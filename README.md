@@ -160,4 +160,11 @@ See [docs/README.md](docs/README.md) for architecture, UX specs, roadmap status,
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** (see [Cargo.toml](Cargo.toml)).
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository shall be dual-licensed as above, without any additional terms or conditions.

@@ -160,4 +160,9 @@ npm run build
 
 ## 许可证
 
-采用 **MIT OR Apache-2.0** 双重许可（见 [Cargo.toml](Cargo.toml)）。
+本项目采用以下任一许可证（由你任选其一）：
+
+- Apache License, Version 2.0（[LICENSE-APACHE](LICENSE-APACHE)）
+- MIT License（[LICENSE-MIT](LICENSE-MIT)）
+
+除非你明确声明其他条款，否则有意提交并合入本仓库的任何贡献均默认按上述双许可授权，不附带额外条款或条件。
