@@ -1,0 +1,156 @@
+import { useEffect, useRef } from "react";
+import { useWorkbench } from "@/state/workbenchStore";
+
+/**
+ * Keyboard-first shortcut baseline (`harn-mvp-spec.md §5.1`).
+ */
+export function useWorkbenchShortcuts(): void {
+  const wb = useWorkbench();
+  const lastEscRef = useRef<number>(0);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+
+      // Esc: Close modals/popovers/new draft, or double-Esc interrupts active turn
+      if (event.key === "Escape") {
+        if (wb.activeModal) {
+          wb.setActiveModal(null);
+          return;
+        }
+        if (wb.quotaPopoverOpen) {
+          wb.setQuotaPopoverOpen(false);
+          return;
+        }
+        if (wb.composingNewThread) {
+          wb.cancelNewThreadDraft();
+          return;
+        }
+        if (
+          wb.activeThread &&
+          (wb.activeThread.status.state === "running" ||
+            wb.activeThread.status.state === "needs_decision")
+        ) {
+          const now = Date.now();
+          if (now - lastEscRef.current < 650) {
+            void wb.cancelTurn(wb.activeThread.id);
+            lastEscRef.current = 0;
+          } else {
+            lastEscRef.current = now;
+            wb.notify("Press Esc again to interrupt active turn");
+          }
+        }
+        return;
+      }
+
+      // Mod+K: Command Palette (surfaces pending attention items at top)
+      if (mod && !event.shiftKey && key === "k") {
+        event.preventDefault();
+        wb.setActiveModal(
+          wb.activeModal?.kind === "command_palette" ? null : { kind: "command_palette" },
+        );
+        return;
+      }
+
+      // Mod+,: Open or close unified Settings panel
+      if (mod && !event.shiftKey && event.key === ",") {
+        event.preventDefault();
+        wb.setActiveModal((current) =>
+          current?.kind === "settings" ? null : { kind: "settings", tab: "providers" },
+        );
+        return;
+      }
+
+      // Mod+Shift+N: New Worktree
+      if (mod && event.shiftKey && key === "n") {
+        event.preventDefault();
+        const projectId = wb.activeWorkspace?.project_id ?? wb.projects[0]?.id;
+        if (projectId) {
+          wb.setActiveModal({ kind: "new_workspace", projectId });
+        }
+        return;
+      }
+
+      // Do not fire background workbench shortcuts while a modal dialog is open.
+      if (wb.activeModal) {
+        return;
+      }
+
+      // Mod+J: Jump next Needs Decision / Error / Ready thread
+      if (mod && !event.shiftKey && key === "j") {
+        event.preventDefault();
+        wb.jumpNextFocus();
+        return;
+      }
+
+      // Mod+[: Return to workspace prior to jump
+      if (mod && !event.shiftKey && event.key === "[") {
+        if (wb.prevJumpOrigin) {
+          event.preventDefault();
+          wb.returnToPrevOrigin();
+        }
+        return;
+      }
+
+      // Mod+N: Start inline new thread draft (zero modal friction)
+      if (mod && !event.shiftKey && key === "n") {
+        event.preventDefault();
+        if (wb.activeWorkspaceId) {
+          wb.startNewThreadDraft();
+        }
+        return;
+      }
+
+      // Mod+1..9: Switch 1:N Thread tabs in active workspace
+      if (mod && !event.shiftKey && key >= "1" && key <= "9") {
+        if (wb.activeWorkspaceId) {
+          const wsThreads = wb.threads.filter((t) => t.workspace_id === wb.activeWorkspaceId);
+          const idx = Number(key) - 1;
+          const target = wsThreads[idx];
+          if (target) {
+            event.preventDefault();
+            wb.selectThread(wb.activeWorkspaceId, target.id);
+          }
+        }
+        return;
+      }
+
+      // Mod+Shift+D / P: Toggle Diff / Preview; Ctrl+` or Mod+Shift+`: Toggle Terminal
+      if (mod && event.shiftKey && key === "d") {
+        event.preventDefault();
+        wb.toggleInspector("diff");
+        return;
+      }
+      if (mod && event.shiftKey && key === "p") {
+        event.preventDefault();
+        wb.toggleInspector("preview");
+        return;
+      }
+      if (
+        (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "`") ||
+        (mod && event.shiftKey && (event.key === "`" || event.key === "~"))
+      ) {
+        event.preventDefault();
+        wb.toggleAuxShell();
+        return;
+      }
+
+      // Mod+O: Open workspace in external $EDITOR
+      if (mod && !event.shiftKey && key === "o") {
+        event.preventDefault();
+        if (wb.activeWorkspace) {
+          wb.notify(
+            wb.hasExtensions
+              ? `Opened ${wb.activeWorkspace.path} in $EDITOR`
+              : "Open in $EDITOR requires desktop shell integration (Gate 2+)",
+          );
+        }
+        return;
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [wb]);
+}

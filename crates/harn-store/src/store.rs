@@ -1,0 +1,498 @@
+//! Object-safe asynchronous storage abstraction for Harn.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use harn_protocol::{
+    AnnotationId, AnnotationStatus, EnvironmentId, EventSeq, FocusCounts, ProjectId,
+    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
+};
+
+use crate::error::StoreError;
+use crate::models::{
+    AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
+    NewProviderInstance, NewThread, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
+    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, WorkspaceRecord,
+};
+
+/// Heap-allocated `Send` future returned by object-safe [`Store`] methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Object-safe asynchronous persistence boundary isolating storage engines (such as Turso).
+pub trait Store: Send + Sync {
+    /// Applies schema migrations idempotently and bootstraps the `"local"` environment record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if applying DDL, recording the migration version, or bootstrapping
+    /// the local environment fails.
+    fn migrate(&self) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Lists all persisted execution environments ordered deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding environment rows fails.
+    fn list_environments(&self) -> BoxFuture<'_, Result<Vec<EnvironmentRecord>, StoreError>>;
+
+    /// Inserts a new repository project row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ConstraintViolation`] if the primary key, foreign key, or
+    /// `(environment_id, root_path)` uniqueness constraint fails.
+    fn create_project(
+        &self,
+        project: NewProject,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StoreError>>;
+
+    /// Fetches a single project by identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedData`] if persisted columns violate domain invariants.
+    fn get_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> BoxFuture<'_, Result<Option<ProjectRecord>, StoreError>>;
+
+    /// Lists persisted projects, optionally filtered by `environment_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding project rows fails.
+    fn list_projects(
+        &self,
+        environment_id: Option<&EnvironmentId>,
+    ) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StoreError>>;
+
+    /// Deletes a project by identifier, cascading to its workspaces, threads, events, annotations,
+    /// checkpoints, and artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if no project with `project_id` exists.
+    fn delete_project(&self, project_id: &ProjectId) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Inserts a new workspace row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ConstraintViolation`] if the primary key, foreign key, or
+    /// `(project_id, path)` uniqueness constraint fails.
+    fn create_workspace(
+        &self,
+        workspace: NewWorkspace,
+    ) -> BoxFuture<'_, Result<WorkspaceRecord, StoreError>>;
+
+    /// Fetches a single workspace by identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedData`] if persisted columns violate domain invariants.
+    fn get_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> BoxFuture<'_, Result<Option<WorkspaceRecord>, StoreError>>;
+
+    /// Lists persisted workspaces, optionally filtered by `project_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding workspace rows fails.
+    fn list_workspaces(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> BoxFuture<'_, Result<Vec<WorkspaceRecord>, StoreError>>;
+
+    /// Lists all descendant workspaces rooted under `parent_workspace_id` (excluding the parent
+    /// itself) in deterministic breadth-first lineage order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding workspace rows fails.
+    fn list_descendant_workspaces(
+        &self,
+        parent_workspace_id: &WorkspaceId,
+    ) -> BoxFuture<'_, Result<Vec<WorkspaceRecord>, StoreError>>;
+
+    /// Deletes a workspace by identifier, cascading to threads and clearing child parent links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if no workspace with `workspace_id` exists.
+    fn delete_workspace(&self, workspace_id: &WorkspaceId)
+    -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Atomically deletes `workspace_ids` in caller-supplied order inside a single immediate
+    /// transaction.
+    ///
+    /// Callers removing a parent/child subtree should order leaves before parents. Cascades to
+    /// threads, events, annotations, checkpoints, and artifacts, and detaches any surviving direct
+    /// children via `ON DELETE SET NULL`. An empty slice is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] (and rolls back the entire transaction) if any identifier
+    /// in `workspace_ids` does not exist.
+    fn delete_workspaces(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Inserts a new provider account instance row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ConstraintViolation`] if a schema constraint fails.
+    fn create_provider_instance(
+        &self,
+        instance: NewProviderInstance,
+    ) -> BoxFuture<'_, Result<ProviderInstanceRecord, StoreError>>;
+
+    /// Fetches a single provider account instance by identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedData`] if persisted columns violate domain invariants.
+    fn get_provider_instance(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> BoxFuture<'_, Result<Option<ProviderInstanceRecord>, StoreError>>;
+
+    /// Replaces the instructions for future session handshakes, or clears them with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the instance does not exist.
+    fn set_provider_system_prompt(
+        &self,
+        instance_id: &ProviderInstanceId,
+        append: Option<String>,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Persists the latest serialized quota snapshot and timestamp for a provider account instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Json`] if `quota_json` is not valid JSON, or
+    /// [`StoreError::NotFound`] if `instance_id` does not exist.
+    fn update_provider_quota(
+        &self,
+        instance_id: &ProviderInstanceId,
+        quota_json: String,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Lists all persisted provider account instances ordered deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding provider instance rows fails.
+    fn list_provider_instances(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<ProviderInstanceRecord>, StoreError>>;
+
+    /// Deletes a provider account instance by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if no instance with `instance_id` exists, or
+    /// [`StoreError::ConstraintViolation`] if any thread still references this instance.
+    fn delete_provider_instance(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Inserts a new conversation thread initialized in [`ThreadStatus::Idle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ConstraintViolation`] if a foreign key or primary key constraint fails.
+    fn create_thread(&self, thread: NewThread) -> BoxFuture<'_, Result<ThreadRecord, StoreError>>;
+
+    /// Fetches a single thread by identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedData`] if persisted columns violate domain invariants.
+    fn get_thread(
+        &self,
+        thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<Option<ThreadRecord>, StoreError>>;
+
+    /// Lists persisted threads, optionally filtered by `workspace_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding thread rows fails.
+    fn list_threads(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> BoxFuture<'_, Result<Vec<ThreadRecord>, StoreError>>;
+
+    /// Deletes a thread by identifier, cascading to its canonical event stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if no thread with `thread_id` exists.
+    fn delete_thread(&self, thread_id: &ThreadId) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Loads the specified queue or all persisted queues for a subscription snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when reading or decoding the snapshot fails.
+    fn thread_queues(
+        &self,
+        thread_id: Option<&ThreadId>,
+    ) -> BoxFuture<'_, Result<HashMap<ThreadId, ThreadQueue>, StoreError>>;
+
+    /// Persists an ordered queue under the daemon's thread lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if the parent thread is gone or the write fails.
+    fn save_thread_queue(
+        &self,
+        thread_id: &ThreadId,
+        queue: ThreadQueue,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Atomically verifies `expected` status (CAS) and transitions a thread to `next`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `thread_id` does not exist, or
+    /// [`StoreError::InvalidStateTransition`] if the current persisted status does not match
+    /// `expected` or the transition is disallowed by the thread state machine.
+    fn transition_thread_status(
+        &self,
+        thread_id: &ThreadId,
+        expected: &ThreadStatus,
+        next: ThreadStatus,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Atomically verifies `expected` status (CAS), transitions a thread to `next`, and appends
+    /// the accompanying canonical `event` and optional queue revision in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `thread_id` does not exist,
+    /// [`StoreError::InvalidStateTransition`] if the CAS or state machine check fails,
+    /// [`StoreError::Json`] if `event.payload_json` is invalid, or
+    /// [`StoreError::ConstraintViolation`] if `event.thread_id` does not match `thread_id`.
+    fn transition_thread_status_with_event(
+        &self,
+        thread_id: &ThreadId,
+        expected: &ThreadStatus,
+        next: ThreadStatus,
+        event: NewEvent,
+        queue: Option<ThreadQueue>,
+    ) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
+
+    /// Persists the provider-native session identifier for cross-restart thread resumption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `thread_id` does not exist.
+    fn update_thread_provider_session(
+        &self,
+        thread_id: &ThreadId,
+        provider_session_id: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Adds incremental input and output token counts onto a thread's persisted cumulative totals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `thread_id` does not exist, or [`StoreError::Database`]
+    /// if adding the deltas would overflow SQLite's signed 64-bit integer range.
+    fn add_thread_token_usage(
+        &self,
+        thread_id: &ThreadId,
+        delta_input: u64,
+        delta_output: u64,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Atomically adds incremental token deltas (when non-zero) onto a thread's cumulative totals
+    /// and appends the corresponding `usage_reported` canonical `event` within one immediate
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `thread_id` does not exist, [`StoreError::Json`] if
+    /// `event.payload_json` is invalid, [`StoreError::ConstraintViolation`] if `event.thread_id`
+    /// does not match `thread_id`, or [`StoreError::Database`] if token totals would overflow.
+    fn record_thread_usage_with_event(
+        &self,
+        thread_id: &ThreadId,
+        delta_input: u64,
+        delta_output: u64,
+        event: NewEvent,
+    ) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
+
+    /// Reconciles any threads left in `running` or `needs_decision` after an abnormal daemon exit.
+    ///
+    /// Transitions each interrupted thread to [`ThreadStatus::Error`] and appends a canonical
+    /// `error` event within a single immediate transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or updating interrupted rows fails.
+    fn reconcile_interrupted_threads_on_boot(
+        &self,
+        error_code: &str,
+        error_message: &str,
+    ) -> BoxFuture<'_, Result<Vec<ReconciledThread>, StoreError>>;
+
+    /// Appends a canonical event and returns its strictly monotonic global [`EventSeq`].
+    ///
+    /// Sequence numbers never decrease or reuse deleted values across thread/workspace deletions
+    /// or daemon restarts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Json`] if `event.payload_json` is not valid JSON, or
+    /// [`StoreError::ConstraintViolation`] if `event.thread_id` does not exist.
+    fn append_event(&self, event: NewEvent) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
+
+    /// Reads canonical events strictly after `after` in ascending `seq` order, up to `limit` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding event rows fails.
+    fn list_events_after(
+        &self,
+        after: EventSeq,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>>;
+
+    /// Reads canonical events for a single thread strictly after `after_seq` (or from the
+    /// beginning when `None`) in ascending `seq` order, up to `limit` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding event rows fails.
+    fn list_thread_events(
+        &self,
+        thread_id: &ThreadId,
+        after_seq: Option<EventSeq>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>>;
+
+    /// Reads canonical events joined with their owning [`WorkspaceId`] strictly after `after`,
+    /// optionally filtered to a single workspace, in ascending `seq` order up to `limit` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding event rows fails.
+    fn list_workspace_events_after(
+        &self,
+        after: EventSeq,
+        workspace_id: Option<&WorkspaceId>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredWorkspaceEvent>, StoreError>>;
+
+    /// Returns the highest persisted [`EventSeq`], or [`EventSeq::ZERO`] when `events` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the database query fails.
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
+
+    /// Computes Focus Bar attention counts (`needs_decision`, `ready`, `error`) using the
+    /// partial index `idx_threads_focus`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the database query fails or returns unexpected counts.
+    fn focus_counts(&self) -> BoxFuture<'_, Result<FocusCounts, StoreError>>;
+
+    /// Inserts a new diff review annotation initialized in [`AnnotationStatus::Open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Json`] if `annotation.anchor_json` is invalid JSON, or
+    /// [`StoreError::ConstraintViolation`] if the primary key, foreign key, or line-range CHECK
+    /// constraint fails.
+    fn create_annotation(
+        &self,
+        annotation: NewAnnotation,
+    ) -> BoxFuture<'_, Result<AnnotationRecord, StoreError>>;
+
+    /// Fetches a single diff review annotation by identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedData`] if persisted columns violate domain invariants.
+    fn get_annotation(
+        &self,
+        annotation_id: &AnnotationId,
+    ) -> BoxFuture<'_, Result<Option<AnnotationRecord>, StoreError>>;
+
+    /// Lists persisted diff annotations for `workspace_id`, optionally filtered by `status` and
+    /// `file_path`, ordered deterministically by `file_path`, `start_line`, `created_at_ms`, and `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding annotation rows fails.
+    fn list_annotations(
+        &self,
+        workspace_id: &WorkspaceId,
+        status: Option<AnnotationStatus>,
+        file_path: Option<&str>,
+    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>>;
+
+    /// Atomically updates an existing diff review annotation with the non-`None` fields in `patch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `annotation_id` does not exist, [`StoreError::Json`] if
+    /// `patch.anchor_json` is invalid JSON, or [`StoreError::ConstraintViolation`] if the merged
+    /// line range violates `start_line >= 1 && end_line >= start_line`.
+    fn update_annotation(
+        &self,
+        annotation_id: &AnnotationId,
+        patch: AnnotationPatch,
+    ) -> BoxFuture<'_, Result<AnnotationRecord, StoreError>>;
+
+    /// Deletes a diff review annotation by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if no annotation with `annotation_id` exists.
+    fn delete_annotation(
+        &self,
+        annotation_id: &AnnotationId,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Atomically verifies that every identifier in `annotation_ids` belongs to `workspace_id` and
+    /// is currently [`AnnotationStatus::Open`], marks them [`AnnotationStatus::Sent`] with
+    /// `sent_thread_id` and `sent_turn_id`, and returns the updated records in caller-supplied order.
+    ///
+    /// An empty slice is a no-op returning an empty `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if any identifier does not exist in `workspace_id`, or
+    /// [`StoreError::ConstraintViolation`] if any annotation is not [`AnnotationStatus::Open`] or
+    /// `sent_thread_id` violates the foreign key constraint.
+    fn mark_annotations_sent(
+        &self,
+        workspace_id: &WorkspaceId,
+        annotation_ids: &[AnnotationId],
+        sent_thread_id: &ThreadId,
+        sent_turn_id: &TurnId,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>>;
+}
+
+const _: () = {
+    const fn assert_object_safe<T: ?Sized + Send + Sync>() {}
+    assert_object_safe::<dyn Store>();
+    assert_object_safe::<Arc<dyn Store>>();
+};

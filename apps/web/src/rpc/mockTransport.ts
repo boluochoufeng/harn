@@ -1,0 +1,2164 @@
+import {
+  METHOD_ANNOTATION_CREATE,
+  METHOD_ANNOTATION_DELETE,
+  METHOD_ANNOTATION_LIST,
+  METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_UPDATE,
+  METHOD_FS_LIST_DIR,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_LIST,
+  METHOD_PROJECT_REMOVE,
+  METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_LIST_INSTANCES,
+  METHOD_PROVIDER_PROBE_HEALTH,
+  METHOD_PROVIDER_REFRESH_QUOTA,
+  METHOD_SYSTEM_HELLO,
+  METHOD_SYSTEM_STATUS,
+  METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+  METHOD_THREAD_ANSWER_QUESTION,
+  METHOD_THREAD_CANCEL_TURN,
+  METHOD_THREAD_CREATE,
+  METHOD_THREAD_EVENTS,
+  METHOD_THREAD_LIST,
+  METHOD_THREAD_MARK_READ,
+  METHOD_THREAD_QUEUE,
+  METHOD_THREAD_RESOLVE_APPROVAL,
+  METHOD_THREAD_SEND_MESSAGE,
+  METHOD_WORKSPACE_CREATE,
+  METHOD_WORKSPACE_DIFF,
+  METHOD_WORKSPACE_LIST,
+  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_REMOVE,
+  NOTIF_EVENT_APPENDED,
+  NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_QUOTA_UPDATED,
+  NOTIF_THREAD_QUEUE_CHANGED,
+  NOTIF_THREAD_STATUS_CHANGED,
+  PROTOCOL_VERSION,
+  RPC_CODE_ANNOTATION_DETACHED,
+  RPC_CODE_BRANCH_IN_USE,
+  RPC_CODE_DIRTY_WORKSPACE,
+  RPC_CODE_INVALID_PARAMS,
+  RPC_CODE_INVALID_STATE_TRANSITION,
+  RPC_CODE_NOT_FOUND,
+  RPC_CODE_SSH_BOOTSTRAP_FAILED,
+  type AnnotationId,
+  type AnnotationStatus,
+  type DiffAnnotation,
+  type EnvironmentId,
+  type EventKind,
+  type EventSeq,
+  type FileDiff,
+  type FocusCounts,
+  type FsDirEntry,
+  type FsListDirResult,
+  type JsonValue,
+  type Project,
+  type ProjectAddParams,
+  type ProjectAddResult,
+  type ProviderHealthStatus,
+  type PromptContext,
+  type ProviderInstance,
+  type ProviderInstanceHealth,
+  type ProviderInstanceId,
+  type Thread,
+  type ThreadEvent,
+  type ThreadId,
+  type ThreadQueue,
+  type ThreadStatus,
+  type TurnId,
+  type Workspace,
+  type WorkspaceId,
+} from "@/generated/protocol";
+import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
+import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
+import {
+  HarnRpcError,
+  type EnvironmentInfo,
+  type HandOffOutcome,
+  type HandOffRequest,
+  type RpcMethodMap,
+  type RpcMethodName,
+  type RpcNotificationEvent,
+  type RpcTransport,
+  type SshConfigCandidate,
+  type WorkbenchExtensions,
+} from "./types";
+import { createInitialMockState } from "./mock/fixtures";
+import {
+  ACP_PERMISSION_MODES,
+  buildMockWorkspaceDiff,
+  CODEX_PERMISSION_MODES,
+  type QueuedDecision,
+} from "./mock/mockDiffs";
+
+function isAbsolutePath(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+}
+
+function basenameOf(raw: string): string {
+  const normalized = raw.replace(/[\\/]+$/, "");
+  const idx = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+const MOCK_HOME_DIR = "/home/demo";
+
+const MOCK_VIRTUAL_DIRS: readonly { path: string; isGitRepo: boolean }[] = [
+  { path: "/", isGitRepo: false },
+  { path: "/home", isGitRepo: false },
+  { path: "/home/demo", isGitRepo: false },
+  { path: "/home/demo/.config", isGitRepo: false },
+  { path: "/home/demo/.harn", isGitRepo: false },
+  { path: "/home/demo/Code", isGitRepo: false },
+  { path: "/home/demo/Code/Rust", isGitRepo: false },
+  { path: "/home/demo/Code/Rust/harn", isGitRepo: true },
+  { path: "/home/demo/Code/Rust/harn-tools", isGitRepo: true },
+  { path: "/home/demo/Code/TypeScript", isGitRepo: false },
+  { path: "/home/demo/Code/TypeScript/harn-docs", isGitRepo: true },
+  { path: "/srv", isGitRepo: false },
+  { path: "/srv/repos", isGitRepo: false },
+  { path: "/srv/repos/billing-api", isGitRepo: true },
+  { path: "/srv/repos/payments-worker", isGitRepo: true },
+  { path: "/tmp", isGitRepo: false },
+];
+
+function normalizeMockPosixPath(raw: string): string {
+  const collapsed = raw.trim().replace(/\/+/g, "/");
+  if (collapsed === "/") return "/";
+  return collapsed.replace(/\/+$/, "");
+}
+
+function parentMockPath(dir: string): string | null {
+  if (dir === "/") return null;
+  const idx = dir.lastIndexOf("/");
+  return idx <= 0 ? "/" : dir.slice(0, idx);
+}
+
+const MAX_MOCK_BATCH_ANNOTATIONS = 200;
+
+function validateMockRelativePath(raw: string): string {
+  if (!raw || !raw.trim()) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_PARAMS,
+      message: "file_path must not be empty",
+    });
+  }
+  if (/[\0\n\r\\]/.test(raw) || raw.startsWith("/") || raw.endsWith("/")) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_PARAMS,
+      message: "file_path must be a normalized POSIX repository-relative path",
+    });
+  }
+  for (const seg of raw.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg === ".git") {
+      throw new HarnRpcError({
+        code: RPC_CODE_INVALID_PARAMS,
+        message: `file_path \`${raw}\` contains invalid segment`,
+      });
+    }
+  }
+  return raw;
+}
+
+function validateMockLineRange(startLine: number, endLine: number): void {
+  if (!Number.isInteger(startLine) || startLine < 1) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_PARAMS,
+      message: "start_line must be >= 1 (1-based line numbers)",
+    });
+  }
+  if (!Number.isInteger(endLine) || endLine < startLine) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_PARAMS,
+      message: `end_line (${endLine}) must be >= start_line (${startLine})`,
+    });
+  }
+  if (endLine - startLine + 1 > 200) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_PARAMS,
+      message: "annotation line span exceeds maximum of 200 lines",
+    });
+  }
+}
+
+function validateMockAnnotationStatusUpdate(
+  current: AnnotationStatus,
+  next: AnnotationStatus,
+  rangeChanged: boolean,
+): void {
+  if ((next === "sent" || next === "detached") && next !== current) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_STATE_TRANSITION,
+      message: `annotation status \`${next}\` is managed by the daemon and cannot be set via update`,
+      data: { kind: "invalid_state_transition" },
+    });
+  }
+  if (current === next) return;
+  if (
+    ((current === "open" || current === "sent" || current === "detached") && next === "resolved") ||
+    (current === "resolved" && next === "open") ||
+    (current === "detached" && next === "open" && rangeChanged)
+  ) {
+    return;
+  }
+  throw new HarnRpcError({
+    code: RPC_CODE_INVALID_STATE_TRANSITION,
+    message: `annotation status transition \`${current}\` -> \`${next}\` is not permitted`,
+    data: { kind: "invalid_state_transition" },
+  });
+}
+
+function findOldSideDeletedAnchor(
+  files: readonly FileDiff[],
+  filePath: string,
+  startLine: number,
+  endLine: number,
+  preferredFingerprint?: string | null,
+): { canonicalFilePath: string; hunkFingerprint: string } | null {
+  const expectedLen = endLine - startLine + 1;
+  const preferred = preferredFingerprint?.trim() || null;
+  let fallback: { canonicalFilePath: string; hunkFingerprint: string } | null = null;
+
+  for (const file of files) {
+    const displayPath = file.new_path ?? file.old_path;
+    if (displayPath !== filePath && file.old_path !== filePath) continue;
+    if (file.is_binary || file.is_truncated) continue;
+    for (const hunk of file.hunks) {
+      const oldLines = hunk.lines.filter((line) => line.old_line != null);
+      const pos = oldLines.findIndex((line) => line.old_line === startLine);
+      if (pos < 0 || pos + expectedLen > oldLines.length) continue;
+      const window = oldLines.slice(pos, pos + expectedLen);
+      const allDeletedConsecutive = window.every(
+        (line, idx) => line.kind === "deleted" && line.old_line === startLine + idx,
+      );
+      if (!allDeletedConsecutive) continue;
+      const candidate = {
+        canonicalFilePath: file.old_path ?? filePath,
+        hunkFingerprint: hunk.hunk_fingerprint,
+      };
+      if (!preferred || hunk.hunk_fingerprint === preferred) {
+        return candidate;
+      }
+      if (!fallback) fallback = candidate;
+    }
+  }
+  return fallback;
+}
+
+export interface MockTransportOptions {
+  /** Stream delay per chunk in milliseconds (default 140ms; set 0 in fast unit tests). */
+  streamDelayMs?: number;
+}
+
+/**
+ * Deterministic Gate 1 MockTransport + non-Gate-1 WorkbenchExtensions.
+ * Enforces real `harnd` invariants: strict path validation, atomic status/event transitions,
+ * FIFO decision queue, `mark_read` without `event.appended`, and `after_seq` replay + snapshot.
+ */
+export class MockTransport implements RpcTransport {
+  readonly mode = "mock" as const;
+  readonly extensions: WorkbenchExtensions;
+
+  private readonly streamDelayMs: number;
+  private readonly listeners = new Set<(event: RpcNotificationEvent) => void>();
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+
+  private nextSeq: EventSeq = 1;
+  private nextIdCounter = 100;
+
+  private readonly environments: EnvironmentInfo[];
+  private readonly sshCandidates: SshConfigCandidate[];
+  private readonly projects: Project[];
+  private readonly workspaces: Workspace[];
+  private readonly dirtyFilesByWs: Map<WorkspaceId, number>;
+  private readonly providerInstances: ProviderInstance[];
+  private readonly providerHealth: Map<ProviderInstanceId, ProviderHealthStatus>;
+  private readonly threads: Thread[];
+  private readonly events: ThreadEvent[];
+  private readonly pendingDecisions: Map<ThreadId, QueuedDecision[]>;
+  private readonly queues = new Map<ThreadId, ThreadQueue>();
+  private readonly activeTurnTimers = new Map<ThreadId, Set<ReturnType<typeof setTimeout>>>();
+  private readonly annotations: DiffAnnotation[];
+  private readonly detachOnNextSendIds = new Set<AnnotationId>();
+
+  constructor(options: MockTransportOptions = {}) {
+    this.streamDelayMs = options.streamDelayMs ?? 140;
+    const seed = createInitialMockState();
+    this.environments = seed.environments;
+    this.sshCandidates = seed.sshCandidates;
+    this.projects = seed.projects;
+    this.workspaces = seed.workspaces;
+    this.dirtyFilesByWs = seed.dirtyFilesByWs;
+    this.providerInstances = seed.providerInstances;
+    this.providerHealth = seed.providerHealth;
+    this.threads = seed.threads;
+    this.events = seed.events;
+    this.pendingDecisions = seed.pendingDecisions;
+    this.annotations = seed.annotations;
+    this.nextSeq = seed.nextSeq;
+    this.extensions = this.buildExtensions();
+  }
+
+  /** Test helper: marks the given open annotation IDs as detached during the next `annotation.send_batch`. */
+  queueDetachOnNextSend(annotationIds: readonly AnnotationId[]): void {
+    for (const id of annotationIds) {
+      this.detachOnNextSendIds.add(id);
+    }
+  }
+
+  onNotification(listener: (event: RpcNotificationEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  close(): void {
+    for (const timer of this.timers) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+    this.activeTurnTimers.clear();
+    this.listeners.clear();
+  }
+
+  async call<M extends RpcMethodName>(
+    method: M,
+    params: RpcMethodMap[M]["params"],
+  ): Promise<RpcMethodMap[M]["result"]> {
+    switch (method) {
+      case METHOD_SYSTEM_HELLO: {
+        const p = params as RpcMethodMap[typeof METHOD_SYSTEM_HELLO]["params"];
+        if (p.protocol_version !== PROTOCOL_VERSION) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `protocol_version mismatch: expected ${PROTOCOL_VERSION}, got ${p.protocol_version}`,
+          });
+        }
+        return {
+          harnd_version: "0.1.0",
+          host_arch: "x86_64",
+          host_os: "linux",
+          latest_event_seq: this.latestSeq(),
+        } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_SYSTEM_STATUS: {
+        const activeTurns = this.threads.filter(
+          (t) => t.status.state === "running" || t.status.state === "needs_decision",
+        ).length;
+        return {
+          focus_counts: this.computeFocusCounts(),
+          active_turns: activeTurns,
+          memory_rss_bytes: 29_360_128, // ~28 MiB
+          cgroup_available: true,
+        } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_SYSTEM_SUBSCRIBE_EVENTS: {
+        const p = params as RpcMethodMap[typeof METHOD_SYSTEM_SUBSCRIBE_EVENTS]["params"];
+        const wsFilter = p.workspace_id ?? null;
+        const replay = this.events.filter((ev) => {
+          if (ev.seq <= p.after_seq) return false;
+          if (!wsFilter) return true;
+          const t = this.threads.find((th) => th.id === ev.thread_id);
+          return t?.workspace_id === wsFilter;
+        });
+
+        for (const ev of replay) {
+          const t = this.threads.find((th) => th.id === ev.thread_id);
+          if (!t) continue;
+          this.emit({
+            method: NOTIF_EVENT_APPENDED,
+            params: {
+              seq: ev.seq,
+              thread_id: ev.thread_id,
+              workspace_id: t.workspace_id,
+              turn_id: ev.turn_id ?? null,
+              kind: ev.kind,
+              payload: ev.payload,
+              created_at_ms: ev.created_at_ms,
+            },
+          });
+        }
+
+        // Linearized projection snapshot right after replay
+        for (const t of this.threads) {
+          if (wsFilter && t.workspace_id !== wsFilter) continue;
+          const queue = this.queues.get(t.id);
+          if (queue) this.publishQueue(t, queue);
+          this.emit({
+            method: NOTIF_THREAD_STATUS_CHANGED,
+            params: {
+              thread_id: t.id,
+              workspace_id: t.workspace_id,
+              status: t.status,
+            },
+          });
+        }
+        this.emit({
+          method: NOTIF_FOCUS_COUNTS_CHANGED,
+          params: this.computeFocusCounts(),
+        });
+        for (const inst of this.providerInstances) {
+          if (inst.quota_snapshot) {
+            this.emit({
+              method: NOTIF_QUOTA_UPDATED,
+              params: {
+                provider_instance_id: inst.id,
+                quota_snapshot: inst.quota_snapshot,
+                updated_at_ms: inst.quota_updated_at_ms ?? Date.now(),
+              },
+            });
+          }
+        }
+
+        return {
+          subscribed: true,
+          latest_event_seq: this.latestSeq(),
+        } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_FS_LIST_DIR: {
+        const p = params as RpcMethodMap[typeof METHOD_FS_LIST_DIR]["params"];
+        return this.listMockDir(p.path ?? null, Boolean(p.show_hidden)) as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROJECT_LIST: {
+        const p = params as RpcMethodMap[typeof METHOD_PROJECT_LIST]["params"];
+        const list = p.environment_id
+          ? this.projects.filter((pr) => pr.environment_id === p.environment_id)
+          : [...this.projects];
+        return { projects: list } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROJECT_ADD: {
+        const p = params as RpcMethodMap[typeof METHOD_PROJECT_ADD]["params"];
+        return this.addProjectInternal("local", p) as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROJECT_REMOVE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROJECT_REMOVE]["params"];
+        const project = this.projects.find((pr) => pr.id === p.project_id);
+        if (!project) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `project not found: ${p.project_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+
+        const projectWorkspaces = this.workspaces.filter((ws) => ws.project_id === project.id);
+
+        if (p.remove_mode === "safe") {
+          let totalDirty = 0;
+          const dirtyWorkspaceIds: WorkspaceId[] = [];
+          for (const ws of projectWorkspaces) {
+            if (ws.vcs_kind !== "git_worktree") continue;
+            const dirtyFiles = this.dirtyFilesByWs.get(ws.id) ?? 0;
+            if (dirtyFiles > 0) {
+              totalDirty += dirtyFiles;
+              dirtyWorkspaceIds.push(ws.id);
+            }
+          }
+          if (totalDirty > 0) {
+            throw new HarnRpcError({
+              code: RPC_CODE_DIRTY_WORKSPACE,
+              message: `project \`${project.name}\` has ${totalDirty} uncommitted or untracked file(s) across managed worktrees`,
+              data: {
+                kind: "dirty_workspace",
+                dirty_files: totalDirty,
+                child_workspaces: dirtyWorkspaceIds,
+              },
+            });
+          }
+        }
+
+        const removedWorkspaceIds = projectWorkspaces.map((ws) => ws.id);
+        this.purgeRemovedWorkspaces(removedWorkspaceIds);
+
+        const projIdx = this.projects.findIndex((pr) => pr.id === project.id);
+        if (projIdx >= 0) this.projects.splice(projIdx, 1);
+
+        this.emit({
+          method: NOTIF_FOCUS_COUNTS_CHANGED,
+          params: this.computeFocusCounts(),
+        });
+
+        return {
+          project_id: project.id,
+          removed_workspace_ids: removedWorkspaceIds,
+        } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKSPACE_LIST: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_LIST]["params"];
+        const list = p.project_id
+          ? this.workspaces.filter((ws) => ws.project_id === p.project_id)
+          : [...this.workspaces];
+        return { workspaces: list } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKSPACE_CREATE: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_CREATE]["params"];
+        const project = this.projects.find((pr) => pr.id === p.project_id);
+        if (!project) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `project not found: ${p.project_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const branch = p.mode.branch_name.trim();
+        if (!branch) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "branch_name must not be empty",
+          });
+        }
+
+        const projectWorkspaces = this.workspaces.filter((w) => w.project_id === project.id);
+        let parent: Workspace | null = null;
+        if (p.mode.kind === "new_worktree") {
+          const parentId = p.mode.parent_workspace_id;
+          if (parentId) {
+            const foundParent = this.workspaces.find((w) => w.id === parentId);
+            if (!foundParent) {
+              throw new HarnRpcError({
+                code: RPC_CODE_NOT_FOUND,
+                message: `parent workspace not found: ${parentId}`,
+                data: { kind: "not_found" },
+              });
+            }
+            if (foundParent.project_id !== project.id) {
+              throw new HarnRpcError({
+                code: RPC_CODE_INVALID_PARAMS,
+                message: `parent workspace \`${foundParent.id}\` belongs to project \`${foundParent.project_id}\`, expected \`${project.id}\``,
+              });
+            }
+            parent = foundParent;
+          }
+        } else {
+          const existingRoot = projectWorkspaces.find((w) => w.path === project.root_path);
+          if (existingRoot) {
+            throw new HarnRpcError({
+              code: RPC_CODE_INVALID_PARAMS,
+              message: `project \`${project.id}\` already has workspace \`${existingRoot.id}\` registered at \`${existingRoot.path}\`; remove it or create a linked worktree instead`,
+            });
+          }
+        }
+
+        // Exception #9: branch_in_use check
+        const conflict = projectWorkspaces.find((w) => w.branch_or_change === branch);
+        if (conflict) {
+          throw new HarnRpcError({
+            code: RPC_CODE_BRANCH_IN_USE,
+            message: `Branch "${branch}" is already checked out at ${conflict.path}`,
+            data: { kind: "branch_in_use", conflict_path: conflict.path },
+          });
+        }
+
+        const now = Date.now();
+        const wsId = this.genId("ws");
+        const slug = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
+        const nextSortOrder =
+          projectWorkspaces.reduce((max, w) => Math.max(max, w.sort_order), -1) + 1;
+        const effectiveBaseRef =
+          p.mode.base_ref?.trim() ||
+          (p.mode.kind === "new_worktree" ? parent?.branch_or_change : undefined) ||
+          project.default_base_ref;
+
+        const ws: Workspace = {
+          id: wsId,
+          project_id: project.id,
+          parent_workspace_id: parent?.id ?? null,
+          name: p.name?.trim() || branch,
+          vcs_kind: p.mode.kind === "new_worktree" ? "git_worktree" : "git_branch",
+          path:
+            p.mode.kind === "new_worktree"
+              ? `${project.root_path}/.worktrees/${slug}-${wsId}`
+              : project.root_path,
+          branch_or_change: branch,
+          base_ref: effectiveBaseRef,
+          preview_port: null,
+          memory_limit_mb: 4096,
+          sort_order: nextSortOrder,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.workspaces.push(ws);
+        this.dirtyFilesByWs.set(ws.id, 0);
+        return { workspace: ws } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKSPACE_REGISTER_LOCAL: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REGISTER_LOCAL]["params"];
+        if (!isAbsolutePath(p.path)) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "workspace path must be a non-empty absolute path",
+          });
+        }
+        const project = this.projects.find((pr) => pr.id === p.project_id);
+        if (!project) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `project not found: ${p.project_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const trimmedPath = p.path.trim();
+        const normalizedTarget =
+          trimmedPath === "/" ? "/" : trimmedPath.replace(/\/+/g, "/").replace(/\/+$/, "");
+        const duplicatePath = this.workspaces.find((w) => {
+          if (w.project_id !== project.id) return false;
+          const existing = w.path === "/" ? "/" : w.path.replace(/\/+/g, "/").replace(/\/+$/, "");
+          return existing === normalizedTarget;
+        });
+        if (duplicatePath) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `cannot create workspace: path \`${normalizedTarget}\` is already registered in project \`${project.id}\``,
+          });
+        }
+        const now = Date.now();
+        const ws: Workspace = {
+          id: this.genId("ws"),
+          project_id: project.id,
+          parent_workspace_id: null,
+          name: p.name?.trim() || basenameOf(normalizedTarget),
+          vcs_kind: "git_branch",
+          path: normalizedTarget,
+          branch_or_change: p.branch_or_change?.trim() || "local",
+          base_ref: p.base_ref?.trim() || project.default_base_ref,
+          preview_port: null,
+          memory_limit_mb: 4096,
+          sort_order:
+            this.workspaces
+              .filter((w) => w.project_id === project.id)
+              .reduce((max, w) => Math.max(max, w.sort_order), -1) + 1,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.workspaces.push(ws);
+        this.dirtyFilesByWs.set(ws.id, 0);
+        return { workspace: ws } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKSPACE_REMOVE: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REMOVE]["params"];
+        const target = this.workspaces.find((w) => w.id === p.workspace_id);
+        if (!target) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `workspace not found: ${p.workspace_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+
+        const descendants = collectDescendantWorkspaces(target.id, this.workspaces);
+        const descendantIds = descendants.map((ws) => ws.id);
+        const directChildIds = descendants
+          .filter((ws) => ws.parent_workspace_id === target.id)
+          .map((ws) => ws.id);
+
+        let toRemoveLeavesFirst: Workspace[];
+        let removedWorkspaceIds: WorkspaceId[];
+        let detachedChildIds: WorkspaceId[];
+
+        if (p.child_policy === "keep_children") {
+          toRemoveLeavesFirst = [target];
+          removedWorkspaceIds = [target.id];
+          detachedChildIds = directChildIds;
+        } else if (p.child_policy === "remove_children") {
+          toRemoveLeavesFirst = [...descendants.slice().reverse(), target];
+          removedWorkspaceIds = [target.id, ...descendantIds];
+          detachedChildIds = [];
+        } else {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "unsupported workspace child policy",
+          });
+        }
+
+        // Atomic preflight mirroring `workspace_lifecycle.rs`: safe mode refuses dirty worktrees
+        // or any recursive descendants (even when `keep_children` is selected).
+        if (p.remove_mode === "safe") {
+          let totalDirty = 0;
+          for (const ws of toRemoveLeavesFirst) {
+            if (ws.vcs_kind !== "git_worktree") continue;
+            totalDirty += this.dirtyFilesByWs.get(ws.id) ?? 0;
+          }
+          if (totalDirty > 0 || descendantIds.length > 0) {
+            const childCount = descendantIds.length;
+            const message =
+              totalDirty > 0 && childCount > 0
+                ? `workspace \`${target.name}\` has ${totalDirty} uncommitted or untracked file(s) and ${childCount} child workspace(s)`
+                : totalDirty > 0
+                  ? `workspace \`${target.name}\` has ${totalDirty} uncommitted or untracked file(s)`
+                  : `workspace \`${target.name}\` has ${childCount} child workspace(s)`;
+            throw new HarnRpcError({
+              code: RPC_CODE_DIRTY_WORKSPACE,
+              message,
+              data: {
+                kind: "dirty_workspace",
+                dirty_files: totalDirty,
+                child_workspaces: descendantIds,
+              },
+            });
+          }
+        }
+
+        if (p.child_policy === "keep_children") {
+          for (const ws of this.workspaces) {
+            if (ws.parent_workspace_id === target.id) {
+              ws.parent_workspace_id = null;
+            }
+          }
+        }
+
+        this.purgeRemovedWorkspaces(removedWorkspaceIds);
+        this.emit({
+          method: NOTIF_FOCUS_COUNTS_CHANGED,
+          params: this.computeFocusCounts(),
+        });
+
+        return {
+          removed_workspace_ids: removedWorkspaceIds,
+          detached_child_ids: detachedChildIds,
+        } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKSPACE_DIFF: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_DIFF]["params"];
+        const ws = this.requireWorkspace(p.workspace_id);
+        return buildMockWorkspaceDiff(ws, p.scope) as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_ANNOTATION_LIST: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_LIST]["params"];
+        const ws = this.requireWorkspace(p.workspace_id);
+        const fileFilter = p.file_path ? validateMockRelativePath(p.file_path) : null;
+        const list = this.annotations
+          .filter((ann) => {
+            if (ann.workspace_id !== ws.id) return false;
+            if (p.status && ann.status !== p.status) return false;
+            if (fileFilter && ann.file_path !== fileFilter) return false;
+            return true;
+          })
+          .sort(
+            (a, b) =>
+              a.file_path.localeCompare(b.file_path) ||
+              a.start_line - b.start_line ||
+              a.created_at_ms - b.created_at_ms ||
+              a.id.localeCompare(b.id),
+          )
+          .map((ann) => ({ ...ann }));
+        return { annotations: list } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_ANNOTATION_CREATE: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_CREATE]["params"];
+        const ws = this.requireWorkspace(p.workspace_id);
+        const rawPath = validateMockRelativePath(p.file_path);
+        validateMockLineRange(p.start_line, p.end_line);
+        if (!p.body_md.trim()) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "annotation body_md must not be empty",
+          });
+        }
+
+        const diff = buildMockWorkspaceDiff(ws, p.scope);
+        let canonicalFilePath = rawPath;
+        let hunkFingerprint =
+          p.hunk_fingerprint?.trim() || `v1:mock-${p.side}-${p.start_line}-${p.end_line}`;
+        if (p.side === "old") {
+          const anchor = findOldSideDeletedAnchor(
+            diff.files,
+            rawPath,
+            p.start_line,
+            p.end_line,
+            p.hunk_fingerprint,
+          );
+          if (!anchor) {
+            throw new HarnRpcError({
+              code: RPC_CODE_INVALID_PARAMS,
+              message: `deleted old-side line range ${p.start_line}..=${p.end_line} not found in \`${rawPath}\` (${p.scope} diff)`,
+            });
+          }
+          canonicalFilePath = anchor.canonicalFilePath;
+          hunkFingerprint = anchor.hunkFingerprint;
+        }
+
+        const anchorSnapshot = extractAnchorSnapshotFromDiff(diff.files, {
+          file_path: canonicalFilePath,
+          side: p.side,
+          start_line: p.start_line,
+          end_line: p.end_line,
+          hunk_fingerprint: hunkFingerprint,
+        });
+
+        const now = Date.now();
+        const annotation: DiffAnnotation = {
+          id: this.genId("ann"),
+          workspace_id: ws.id,
+          file_path: canonicalFilePath,
+          side: p.side,
+          scope: p.scope,
+          start_line: p.start_line,
+          end_line: p.end_line,
+          hunk_fingerprint: hunkFingerprint,
+          body_md: p.body_md,
+          status: "open",
+          sent_thread_id: null,
+          sent_turn_id: null,
+          anchor: anchorSnapshot ?? null,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.annotations.push(annotation);
+        return { annotation: { ...annotation } } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_ANNOTATION_UPDATE: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_UPDATE]["params"];
+        if (p.body_md != null && !p.body_md.trim()) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "annotation body_md must not be empty",
+          });
+        }
+        const existing = this.annotations.find((ann) => ann.id === p.annotation_id);
+        if (!existing) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `annotation not found: ${p.annotation_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const rangeChanged = p.start_line != null || p.end_line != null;
+        const contentOrAnchorChanged =
+          p.body_md != null || rangeChanged || p.hunk_fingerprint != null;
+        if (existing.status === "sent" && contentOrAnchorChanged) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `annotation \`${existing.id}\` has already been sent and its content or range cannot be edited`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        if (p.status != null) {
+          validateMockAnnotationStatusUpdate(existing.status, p.status, rangeChanged);
+        }
+        if (rangeChanged) {
+          const nextStart = p.start_line ?? existing.start_line;
+          const nextEnd = p.end_line ?? existing.end_line;
+          validateMockLineRange(nextStart, nextEnd);
+          if (existing.side === "old") {
+            const ws = this.requireWorkspace(existing.workspace_id);
+            const diff = buildMockWorkspaceDiff(ws, existing.scope);
+            const anchor = findOldSideDeletedAnchor(
+              diff.files,
+              existing.file_path,
+              nextStart,
+              nextEnd,
+              p.hunk_fingerprint,
+            );
+            if (!anchor || anchor.canonicalFilePath !== existing.file_path) {
+              throw new HarnRpcError({
+                code: RPC_CODE_INVALID_PARAMS,
+                message: `deleted old-side line range ${nextStart}..=${nextEnd} not found in \`${existing.file_path}\` (${existing.scope} diff)`,
+              });
+            }
+            existing.hunk_fingerprint = anchor.hunkFingerprint;
+          } else if (p.hunk_fingerprint?.trim()) {
+            existing.hunk_fingerprint = p.hunk_fingerprint.trim();
+          }
+          existing.start_line = nextStart;
+          existing.end_line = nextEnd;
+        } else if (existing.side === "new" && p.hunk_fingerprint?.trim()) {
+          existing.hunk_fingerprint = p.hunk_fingerprint.trim();
+        }
+        if (p.body_md != null) {
+          existing.body_md = p.body_md;
+        }
+        if (p.status != null) {
+          existing.status = p.status;
+          if (p.status === "open") {
+            existing.sent_thread_id = null;
+            existing.sent_turn_id = null;
+          }
+        }
+        existing.updated_at_ms = Date.now();
+        return { annotation: { ...existing } } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_ANNOTATION_DELETE: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_DELETE]["params"];
+        const idx = this.annotations.findIndex((ann) => ann.id === p.annotation_id);
+        if (idx < 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `annotation not found: ${p.annotation_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        this.annotations.splice(idx, 1);
+        this.detachOnNextSendIds.delete(p.annotation_id);
+        return { ok: true } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_ANNOTATION_SEND_BATCH: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_SEND_BATCH]["params"];
+        if (p.annotation_ids.length === 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "annotation_ids must not be empty",
+          });
+        }
+        if (p.annotation_ids.length > MAX_MOCK_BATCH_ANNOTATIONS) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `annotation_ids length (${p.annotation_ids.length}) exceeds maximum batch size of ${MAX_MOCK_BATCH_ANNOTATIONS}`,
+          });
+        }
+        const seen = new Set<AnnotationId>();
+        for (const id of p.annotation_ids) {
+          if (seen.has(id)) {
+            throw new HarnRpcError({
+              code: RPC_CODE_INVALID_PARAMS,
+              message: `duplicate annotation id in batch: ${id}`,
+            });
+          }
+          seen.add(id);
+        }
+        const ws = this.requireWorkspace(p.workspace_id);
+        const targetThread = this.requireThread(p.target_thread_id);
+        if (targetThread.workspace_id !== ws.id) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `target thread \`${targetThread.id}\` belongs to workspace \`${targetThread.workspace_id}\`, expected \`${ws.id}\``,
+          });
+        }
+        if (
+          targetThread.status.state !== "idle" &&
+          targetThread.status.state !== "ready" &&
+          targetThread.status.state !== "error"
+        ) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `cannot send annotations while thread ${targetThread.id} is in state ${targetThread.status.state}`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+
+        const records: DiffAnnotation[] = [];
+        for (const id of p.annotation_ids) {
+          const ann = this.annotations.find((item) => item.id === id);
+          if (!ann || ann.workspace_id !== ws.id) {
+            throw new HarnRpcError({
+              code: RPC_CODE_NOT_FOUND,
+              message: `annotation not found in workspace ${ws.id}: ${id}`,
+              data: { kind: "not_found" },
+            });
+          }
+          records.push(ann);
+        }
+
+        const now = Date.now();
+        for (const rec of records) {
+          if (rec.status === "open" && this.detachOnNextSendIds.delete(rec.id)) {
+            rec.status = "detached";
+            rec.updated_at_ms = now;
+          }
+        }
+
+        const detachedIds = records.filter((r) => r.status === "detached").map((r) => r.id);
+        if (detachedIds.length > 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_ANNOTATION_DETACHED,
+            message: `cannot send batch: ${detachedIds.length} annotation(s) are detached because their target code changed or disappeared`,
+            data: { kind: "annotation_detached", annotation_ids: detachedIds },
+          });
+        }
+
+        const nonOpen = records.filter((r) => r.status !== "open");
+        if (nonOpen.length > 0) {
+          const summary = nonOpen.map((r) => `${r.id} (${r.status})`).join(", ");
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `only open annotations can be sent; ineligible: ${summary}`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+
+        const sortedRecords = [...records].sort((a, b) => {
+          const sideRank = (side: DiffAnnotation["side"]) => (side === "old" ? 0 : 1);
+          return (
+            a.file_path.localeCompare(b.file_path) ||
+            sideRank(a.side) - sideRank(b.side) ||
+            a.start_line - b.start_line ||
+            a.id.localeCompare(b.id)
+          );
+        });
+        const extraTrimmed = p.extra_note?.trim() ?? "";
+        const header = extraTrimmed
+          ? `${extraTrimmed}\n\nPlease address the following diff review notes:`
+          : "Please address the following diff review notes:";
+        const promptText = [
+          header,
+          ...sortedRecords.map(
+            (r) =>
+              `- \`${r.file_path}:${r.start_line}${r.end_line !== r.start_line ? `-${r.end_line}` : ""}\` (${r.side}): ${r.body_md}`,
+          ),
+        ].join("\n");
+        const batchContext: PromptContext = {
+          body_text: extraTrimmed,
+          attachments: sortedRecords.map((r) => ({
+            id: `ann:${r.id}`,
+            kind: "diff_note",
+            label: formatDiffNoteLabel(r.file_path, r.side, r.start_line, r.end_line),
+            payload: r.body_md.trim(),
+            file_path: r.file_path,
+            diff_note: {
+              annotation_id: r.id,
+              scope: r.scope,
+              side: r.side,
+              start_line: r.start_line,
+              end_line: r.end_line,
+              hunk_fingerprint: r.hunk_fingerprint,
+              origin: "batch",
+              ...(r.anchor ? { anchor: r.anchor } : {}),
+            },
+          })),
+        };
+
+        const sendRes = await this.call(METHOD_THREAD_SEND_MESSAGE, {
+          thread_id: targetThread.id,
+          text: promptText,
+          context: batchContext,
+        });
+
+        const sentAt = Date.now();
+        for (const rec of records) {
+          rec.status = "sent";
+          rec.sent_thread_id = targetThread.id;
+          rec.sent_turn_id = sendRes.turn_id;
+          rec.updated_at_ms = sentAt;
+        }
+
+        return {
+          turn_id: sendRes.turn_id,
+          event_seq: sendRes.event_seq,
+          sent_count: records.length,
+          annotations: records.map((r) => ({ ...r })),
+        } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROVIDER_LIST_INSTANCES: {
+        return { instances: [...this.providerInstances] } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROVIDER_ADD_INSTANCE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
+        if (!p.label.trim()) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "provider account label must not be empty",
+          });
+        }
+        if (p.isolation.mode === "custom" && !isAbsolutePath(p.isolation.path)) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "custom isolated_home_dir must be a non-empty absolute path",
+          });
+        }
+        const now = Date.now();
+        const id = this.genId("prov");
+        const slug = p.label
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-");
+        const isolatedHome =
+          p.isolation.mode === "managed"
+            ? `~/.harn/homes/${p.driver_kind}-${slug}`
+            : p.isolation.mode === "custom"
+              ? p.isolation.path.trim()
+              : null;
+
+        const inst: ProviderInstance = {
+          id,
+          driver_kind: p.driver_kind,
+          acp_registry_id: p.acp_registry_id ?? null,
+          label: p.label.trim(),
+          isolated_home_dir: isolatedHome,
+          quota_snapshot:
+            p.driver_kind === "codex"
+              ? {
+                  plan_type: "pro",
+                  ordinary_usage_allowed: true,
+                  buckets: [
+                    {
+                      limit_id: "codex",
+                      limit_name: "Codex",
+                      primary: {
+                        used_percent: 0,
+                        window_duration_mins: 300,
+                        resets_at_ms: now + 5 * 3600_000,
+                      },
+                    },
+                  ],
+                }
+              : null,
+          quota_updated_at_ms: p.driver_kind === "codex" ? now : null,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.providerInstances.push(inst);
+        this.providerHealth.set(id, {
+          state: "healthy",
+          cli_version: p.driver_kind === "codex" ? "codex-cli 0.173.0" : "acp 1.4.0",
+          auth: {
+            state: "unauthenticated",
+            login_hint:
+              p.driver_kind === "codex"
+                ? `Run CODEX_HOME=${isolatedHome ?? "~/.codex"} codex login in Terminal`
+                : `Run ${p.acp_registry_id ?? "agent"} login in Terminal`,
+          },
+          models:
+            p.driver_kind === "codex"
+              ? [
+                  {
+                    id: "gpt-5.4",
+                    display_name: "GPT-5.4",
+                    is_default: true,
+                    supported_reasoning_efforts: ["low", "medium", "high"],
+                    default_reasoning_effort: "high",
+                  },
+                ]
+              : [
+                  {
+                    id: "default",
+                    display_name: "ACP Default",
+                    is_default: true,
+                  },
+                ],
+          allowed_permission_modes:
+            p.driver_kind === "codex" ? CODEX_PERMISSION_MODES : ACP_PERMISSION_MODES,
+          quota: inst.quota_snapshot ?? null,
+        });
+        return { instance: inst } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
+        const index = this.providerInstances.findIndex((item) => item.id === p.instance_id);
+        const inst = this.providerInstances[index];
+        if (!inst || inst.driver_kind !== "acp" || inst.acp_registry_id !== "agy") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "System instructions require an Agy instance",
+          });
+        }
+        const updated = {
+          ...inst,
+          system_prompt_append: p.system_prompt_append.trim() ? p.system_prompt_append : null,
+          updated_at_ms: Date.now(),
+        };
+        this.providerInstances[index] = updated;
+        return updated as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROVIDER_PROBE_HEALTH: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
+        const target = p.instance_id
+          ? this.providerInstances.filter((i) => i.id === p.instance_id)
+          : this.providerInstances;
+        const reports: ProviderInstanceHealth[] = target.map((inst) => ({
+          instance_id: inst.id,
+          driver_kind: inst.driver_kind,
+          label: inst.label,
+          health: this.providerHealth.get(inst.id) ?? {
+            state: "unavailable",
+            error: { code: -32020, message: "driver probe unavailable" },
+          },
+        }));
+        return { instances: reports } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROVIDER_REFRESH_QUOTA: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_REFRESH_QUOTA]["params"];
+        const now = Date.now();
+        const target = p.instance_id
+          ? this.providerInstances.filter((i) => i.id === p.instance_id)
+          : this.providerInstances;
+        const quotas = target.map((inst) => {
+          if (inst.quota_snapshot) {
+            inst.quota_updated_at_ms = now;
+            this.emit({
+              method: NOTIF_QUOTA_UPDATED,
+              params: {
+                provider_instance_id: inst.id,
+                quota_snapshot: inst.quota_snapshot,
+                updated_at_ms: now,
+              },
+            });
+          }
+          return {
+            instance_id: inst.id,
+            driver_kind: inst.driver_kind,
+            quota_snapshot: inst.quota_snapshot ?? null,
+            updated_at_ms: inst.quota_updated_at_ms ?? null,
+          };
+        });
+        return { quotas } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_LIST: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_LIST]["params"];
+        const list = p.workspace_id
+          ? this.threads.filter((t) => t.workspace_id === p.workspace_id)
+          : [...this.threads];
+        return { threads: list } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_CREATE: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_CREATE]["params"];
+        const ws = this.workspaces.find((w) => w.id === p.workspace_id);
+        const inst = this.providerInstances.find((i) => i.id === p.provider_instance_id);
+        if (!ws || !inst) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: "workspace or provider instance not found",
+            data: { kind: "not_found" },
+          });
+        }
+        const now = Date.now();
+        const defaultMode = inst.driver_kind === "codex" ? "own" : "default";
+        const thread: Thread = {
+          id: this.genId("thr"),
+          workspace_id: ws.id,
+          parent_thread_id: null,
+          provider_instance_id: inst.id,
+          model_id: p.model_id ?? "",
+          permission_mode: p.permission_mode ?? defaultMode,
+          provider_session_id: null,
+          title: p.title?.trim() || `${inst.driver_kind === "codex" ? "Codex" : "ACP"} session`,
+          status: { state: "idle" },
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.threads.push(thread);
+        this.emit({
+          method: NOTIF_THREAD_STATUS_CHANGED,
+          params: {
+            thread_id: thread.id,
+            workspace_id: thread.workspace_id,
+            status: thread.status,
+          },
+        });
+        return { thread } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_QUEUE: {
+        const { thread_id, revision, action } = params as RpcMethodMap[typeof METHOD_THREAD_QUEUE]["params"];
+        const thread = this.requireThread(thread_id);
+        const current = this.queues.get(thread_id) ?? { revision: 0, paused: false, items: [] };
+        if (action.kind === "get") return current as RpcMethodMap[M]["result"];
+        if (current.revision !== revision || (action.kind === "enqueue" &&
+            (thread.status.state !== "running" || thread.status.turn_id !== action.turn_id))) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Queue or turn changed" });
+        }
+        const items = [...current.items];
+        let paused = current.paused;
+        switch (action.kind) {
+          case "enqueue": items.push(action.message); break;
+          case "edit": items[action.index] = { ...items[action.index]!, text: action.text, context: action.context }; break;
+          case "move": items.splice(action.to, 0, items.splice(action.index, 1)[0]!); break;
+          case "remove": items.splice(action.index, 1); break;
+          case "pause": paused = true; break;
+          case "resume": paused = false; break;
+        }
+        const queue = { revision: revision + 1, paused: paused && items.length > 0, items };
+        this.publishQueue(thread, queue);
+        if (action.kind === "resume" && thread.status.state !== "running" && thread.status.state !== "needs_decision") {
+          this.runQueueHead(thread, queue);
+        }
+        return queue as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_SEND_MESSAGE: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_SEND_MESSAGE]["params"];
+        const thread = this.requireThread(p.thread_id);
+        const trimmed = p.text.trim();
+        if (!trimmed) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "message text must not be empty",
+          });
+        }
+        if (thread.status.state === "running" || thread.status.state === "needs_decision") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `cannot send message while thread is in ${thread.status.state} state`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+
+        return this.startTurn(thread, trimmed, p.context) as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_CANCEL_TURN: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_CANCEL_TURN]["params"];
+        const thread = this.requireThread(p.thread_id);
+        if (thread.status.state !== "running" && thread.status.state !== "needs_decision") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: "thread has no active turn to cancel",
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        const turnId = thread.status.turn_id;
+        this.clearThreadTimers(thread.id);
+        this.pendingDecisions.delete(thread.id);
+        this.appendEvent(thread, turnId, "turn_cancelled", { turn_id: turnId, duration_ms: 420 });
+        this.setThreadStatus(thread, { state: "idle" });
+        return { ok: true } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_MARK_READ: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_MARK_READ]["params"];
+        const thread = this.requireThread(p.thread_id);
+        if (thread.status.state === "ready" || thread.status.state === "error") {
+          // Strict Gate 1 contract: NO event.appended, ONLY thread.status_changed + focus.counts_changed
+          this.setThreadStatus(thread, { state: "idle" });
+        }
+        return { ok: true } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_RESOLVE_APPROVAL: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_RESOLVE_APPROVAL]["params"];
+        const thread = this.requireThread(p.thread_id);
+        if (
+          thread.status.state !== "needs_decision" ||
+          thread.status.approval_id !== p.approval_id
+        ) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `approval ${p.approval_id} is not the active decision for thread ${thread.id}`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        const turnId = thread.status.turn_id;
+        const queue = this.pendingDecisions.get(thread.id) ?? [];
+        queue.shift();
+        this.appendEvent(thread, turnId, "approval_resolved", {
+          approval_id: p.approval_id,
+          decision: p.decision as unknown as JsonValue,
+        });
+        this.advanceAfterDecision(thread, turnId, queue, p.decision.decision === "deny");
+        return { ok: true } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_ANSWER_QUESTION: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_ANSWER_QUESTION]["params"];
+        const thread = this.requireThread(p.thread_id);
+        if (
+          thread.status.state !== "needs_decision" ||
+          thread.status.approval_id !== p.approval_id
+        ) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `question ${p.approval_id} is not the active decision for thread ${thread.id}`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        const turnId = thread.status.turn_id;
+        const queue = this.pendingDecisions.get(thread.id) ?? [];
+        const decision = queue.shift();
+        const answers = { ...p.answers };
+        if (decision?.kind === "question") {
+          for (const question of decision.questions) {
+            if (question.is_secret && question.id in answers) answers[question.id] = ["[REDACTED]"];
+          }
+        }
+        this.appendEvent(thread, turnId, "question_answered", {
+          approval_id: p.approval_id,
+          answers,
+        });
+        this.advanceAfterDecision(thread, turnId, queue, false);
+        return { ok: true } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_THREAD_EVENTS: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_EVENTS]["params"];
+        this.requireThread(p.thread_id);
+        const afterSeq = p.after_seq ?? 0;
+        let list = this.events.filter((e) => e.thread_id === p.thread_id && e.seq > afterSeq);
+        if (p.limit && p.limit > 0) {
+          list = list.slice(0, p.limit);
+        }
+        return { events: list } as RpcMethodMap[M]["result"];
+      }
+
+      default:
+        throw new HarnRpcError({
+          code: RPC_CODE_INVALID_PARAMS,
+          message: `unsupported method: ${String(method)}`,
+        });
+    }
+  }
+
+  private listMockDir(rawPath: string | null, showHidden: boolean): FsListDirResult {
+    const known = new Map<string, boolean>();
+    const addDirWithAncestors = (dirPath: string, isGitRepo: boolean) => {
+      const norm = normalizeMockPosixPath(dirPath);
+      if (!norm.startsWith("/")) return;
+      known.set(norm, Boolean(known.get(norm) || isGitRepo));
+      let cur = parentMockPath(norm);
+      while (cur !== null) {
+        if (!known.has(cur)) known.set(cur, false);
+        cur = parentMockPath(cur);
+      }
+    };
+
+    for (const item of MOCK_VIRTUAL_DIRS) {
+      addDirWithAncestors(item.path, item.isGitRepo);
+    }
+    for (const proj of this.projects) {
+      addDirWithAncestors(proj.root_path, true);
+    }
+    for (const ws of this.workspaces) {
+      addDirWithAncestors(ws.path, true);
+    }
+
+    const trimmed = rawPath?.trim() ?? "";
+    let resolved: string;
+    if (!trimmed || trimmed === "~") {
+      resolved = MOCK_HOME_DIR;
+    } else if (trimmed.startsWith("~/")) {
+      const suffix = trimmed.slice(2).replace(/^\/+/, "");
+      resolved = normalizeMockPosixPath(suffix ? `${MOCK_HOME_DIR}/${suffix}` : MOCK_HOME_DIR);
+    } else if (trimmed.startsWith("/")) {
+      resolved = normalizeMockPosixPath(trimmed);
+    } else {
+      throw new HarnRpcError({
+        code: RPC_CODE_INVALID_PARAMS,
+        message: `path must be an absolute path: ${trimmed}`,
+      });
+    }
+
+    if (!known.has(resolved)) {
+      throw new HarnRpcError({
+        code: RPC_CODE_INVALID_PARAMS,
+        message: `path is not accessible (${resolved}): directory not found`,
+      });
+    }
+
+    const entries: FsDirEntry[] = [];
+    for (const [candidate, isGit] of known.entries()) {
+      if (candidate === resolved) continue;
+      if (parentMockPath(candidate) !== resolved) continue;
+      const name = basenameOf(candidate);
+      if (!showHidden && name.startsWith(".")) continue;
+      entries.push({ name, path: candidate, is_git_repo: isGit });
+    }
+
+    entries.sort((a, b) =>
+      a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.name.localeCompare(b.name),
+    );
+
+    return {
+      current_path: resolved,
+      parent_path: parentMockPath(resolved),
+      is_git_repo: Boolean(known.get(resolved)),
+      entries,
+      truncated: false,
+    };
+  }
+
+  private addProjectInternal(envId: EnvironmentId, p: ProjectAddParams): ProjectAddResult {
+    if (!isAbsolutePath(p.root_path)) {
+      throw new HarnRpcError({
+        code: RPC_CODE_INVALID_PARAMS,
+        message: "root_path must be a non-empty absolute filesystem path",
+      });
+    }
+    const now = Date.now();
+    const project: Project = {
+      id: this.genId("proj"),
+      environment_id: envId,
+      name: p.name?.trim() || basenameOf(p.root_path),
+      root_path: p.root_path.trim(),
+      default_base_ref: p.default_base_ref?.trim() || "main",
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    this.projects.push(project);
+
+    const ws: Workspace = {
+      id: this.genId("ws"),
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: project.default_base_ref,
+      vcs_kind: "git_branch",
+      path: project.root_path,
+      branch_or_change: project.default_base_ref,
+      base_ref: project.default_base_ref,
+      preview_port: null,
+      memory_limit_mb: 4096,
+      sort_order: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    this.workspaces.push(ws);
+    this.dirtyFilesByWs.set(ws.id, 0);
+
+    const defaultProvider = this.providerInstances[0];
+    if (defaultProvider) {
+      const thr: Thread = {
+        id: this.genId("thr"),
+        workspace_id: ws.id,
+        parent_thread_id: null,
+        provider_instance_id: defaultProvider.id,
+        model_id: "gpt-5.4",
+        permission_mode: "ask",
+        provider_session_id: null,
+        title: "Session 1",
+        status: { state: "idle" },
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        created_at_ms: now,
+        updated_at_ms: now,
+      };
+      this.threads.push(thr);
+    }
+    return { project };
+  }
+
+  private advanceAfterDecision(
+    thread: Thread,
+    turnId: TurnId,
+    queue: QueuedDecision[],
+    wasDenied: boolean,
+  ): void {
+    const nextItem = queue[0];
+    if (nextItem) {
+      this.exposeDecisionItem(thread, turnId, nextItem);
+      return;
+    }
+
+    this.pendingDecisions.delete(thread.id);
+    this.setThreadStatus(thread, { state: "running", turn_id: turnId });
+
+    const step = (delay: number, fn: () => void) => this.scheduleForThread(thread.id, delay, fn);
+    const d = this.streamDelayMs;
+
+    if (wasDenied) {
+      const msgId = this.genId("msg");
+      step(d, () => {
+        this.appendEvent(thread, turnId, "assistant_message", {
+          item_id: msgId,
+          text: "Understood. I skipped that command after your denial and kept the workspace untouched. Let me know if you want a read-only check instead.",
+          is_delta: false,
+          phase: "final_answer",
+        });
+        this.appendEvent(thread, turnId, "turn_completed", { turn_id: turnId, duration_ms: 920 });
+        this.setThreadStatus(thread, { state: "ready" });
+      });
+      return;
+    }
+
+    const toolId = this.genId("tc");
+    const msgId = this.genId("msg");
+    step(d, () => {
+      this.appendEvent(thread, turnId, "tool_call", {
+        tool_call_id: toolId,
+        kind: "command_execution",
+        input: { kind: "command", command: "cargo test -p harn-daemon auth_pkce -- --nocapture", cwd: null },
+      });
+    });
+    step(d * 2, () => {
+      this.appendEvent(thread, turnId, "tool_result", {
+        tool_call_id: toolId,
+        kind: "command_execution",
+        is_delta: false,
+        status: "completed",
+        output: "running 4 tests\ntest auth::pkce_verifier_roundtrip ... ok\ntest auth::missing_bearer_maps_invalid_params ... ok\ntest result: ok. 4 passed; 0 failed",
+        exit_code: 0,
+        duration_ms: 1180,
+      });
+    });
+    step(d * 3, () => {
+      this.appendEvent(thread, turnId, "assistant_message", {
+        item_id: msgId,
+        text: "All 4 `auth_pkce` tests passed with zero warnings. `AuthError::MissingBearer` now maps deterministically to `RPC_CODE_INVALID_PARAMS` while keeping internal typed context.",
+        is_delta: false,
+        phase: "final_answer",
+      });
+      this.recordMockUsage(thread, turnId, 1840, 412, 16_450, 128_000);
+      this.appendEvent(thread, turnId, "turn_completed", { turn_id: turnId, duration_ms: 2140 });
+      this.setThreadStatus(thread, { state: "ready" });
+    });
+  }
+
+  private simulateTurnStream(thread: Thread, turnId: TurnId, promptText: string): void {
+    const d = this.streamDelayMs;
+    const step = (delay: number, fn: () => void) => this.scheduleForThread(thread.id, delay, fn);
+    const reasonId = this.genId("rsn");
+    const msgId = this.genId("msg");
+    const lower = promptText.toLowerCase();
+
+    step(d, () => {
+      this.appendEvent(thread, turnId, "reasoning", {
+        item_id: reasonId,
+        summary_index: 0,
+        delta: "Inspecting workspace diff and checking Gate 1 protocol contracts...",
+        is_delta: true,
+      });
+    });
+
+    step(d * 2, () => {
+      this.appendEvent(thread, turnId, "reasoning", {
+        item_id: reasonId,
+        summary_parts: [
+          "Inspected workspace files and Gate 1 protocol types. Verified zero hand-written protocol drift.",
+        ],
+        is_delta: false,
+      });
+    });
+
+    // Trigger an approval flow if user asks to run/test/migrate
+    if (lower.includes("test") || lower.includes("run") || lower.includes("审批")) {
+      const approvalId = this.genId("apr");
+      const item: QueuedDecision = {
+        kind: "approval",
+        approvalId,
+        toolCallId: this.genId("tc"),
+        action: {
+          kind: "command_execution",
+          command: "cargo test --workspace -- --nocapture",
+          cwd: this.workspaces.find((w) => w.id === thread.workspace_id)?.path ?? null,
+          reason: "Run workspace test suite to validate changes",
+        },
+        options: [
+          { option_id: "accept", label: "Allow once", kind: "allow_once" },
+          { option_id: "acceptForSession", label: "Allow for session", kind: "allow_session" },
+          { option_id: "decline", label: "Deny", kind: "deny_once" },
+        ],
+      };
+      step(d * 3, () => {
+        this.pendingDecisions.set(thread.id, [item]);
+        this.exposeDecisionItem(thread, turnId, item);
+      });
+      return;
+    }
+
+    // Stream delta chunks then complete cleanly
+    const chunk1 = "I reviewed your request against the current worktree state. ";
+    const chunk2 = "The relevant types in `apps/web/src/generated/protocol.ts` and daemon handlers are aligned; ";
+    const chunk3 = "no breaking drift was detected.";
+
+    step(d * 3, () => {
+      this.appendEvent(thread, turnId, "assistant_message", {
+        item_id: msgId,
+        delta: chunk1,
+        is_delta: true,
+        phase: "final_answer",
+      });
+    });
+    step(d * 4, () => {
+      this.appendEvent(thread, turnId, "assistant_message", {
+        item_id: msgId,
+        delta: chunk2,
+        is_delta: true,
+        phase: "final_answer",
+      });
+    });
+    step(d * 5, () => {
+      this.appendEvent(thread, turnId, "assistant_message", {
+        item_id: msgId,
+        text: chunk1 + chunk2 + chunk3,
+        is_delta: false,
+        phase: "final_answer",
+      });
+      this.recordMockUsage(thread, turnId, 980, 260, 15_200, 128_000);
+      this.appendEvent(thread, turnId, "turn_completed", { turn_id: turnId, duration_ms: 1340 });
+      this.setThreadStatus(thread, { state: "ready" });
+    });
+  }
+
+  private exposeDecisionItem(thread: Thread, turnId: TurnId, item: QueuedDecision): void {
+    if (item.kind === "approval") {
+      this.appendEvent(thread, turnId, "approval_requested", {
+        approval_id: item.approvalId,
+        tool_call_id: item.toolCallId,
+        action: item.action as unknown as JsonValue,
+        options: item.options as unknown as JsonValue,
+      });
+    } else {
+      this.appendEvent(thread, turnId, "question_asked", {
+        approval_id: item.approvalId,
+        tool_call_id: item.toolCallId,
+        is_blocking: true,
+        questions: item.questions as unknown as JsonValue,
+      });
+    }
+    this.setThreadStatus(thread, {
+      state: "needs_decision",
+      turn_id: turnId,
+      approval_id: item.approvalId,
+    });
+  }
+
+  private recordMockUsage(
+    thread: Thread,
+    turnId: TurnId,
+    inDelta: number,
+    outDelta: number,
+    ctxUsed: number,
+    ctxWindow: number,
+  ): void {
+    thread.total_input_tokens += inDelta;
+    thread.total_output_tokens += outDelta;
+    this.appendEvent(thread, turnId, "usage_reported", {
+      usage: {
+        scope: "incremental",
+        input_tokens: inDelta,
+        output_tokens: outDelta,
+        context_used_tokens: ctxUsed,
+        context_window_tokens: ctxWindow,
+      },
+      delta_input_tokens: inDelta,
+      delta_output_tokens: outDelta,
+    });
+  }
+
+  private startTurn(thread: Thread, text: string, context?: PromptContext) {
+    const turnId = this.genId("turn");
+    const seq = this.appendEvent(thread, turnId, "user_message", context ? { text, context } : { text });
+    this.appendEvent(thread, turnId, "turn_started", { turn_id: turnId });
+    this.setThreadStatus(thread, { state: "running", turn_id: turnId });
+    this.simulateTurnStream(thread, turnId, text);
+    return { turn_id: turnId, event_seq: seq };
+  }
+
+  private publishQueue(thread: Thread, queue: ThreadQueue) {
+    this.queues.set(thread.id, queue);
+    this.emit({
+      method: NOTIF_THREAD_QUEUE_CHANGED,
+      params: { thread_id: thread.id, workspace_id: thread.workspace_id, queue },
+    });
+  }
+
+  private runQueueHead(thread: Thread, queue: ThreadQueue) {
+    const [head, ...items] = queue.items;
+    if (!head || queue.paused) return;
+    this.publishQueue(thread, { revision: queue.revision + 1, items, paused: false });
+    this.startTurn(thread, head.text, head.context);
+  }
+
+  private setThreadStatus(thread: Thread, next: ThreadStatus): void {
+    thread.status = next;
+    thread.updated_at_ms = Date.now();
+    this.emit({
+      method: NOTIF_THREAD_STATUS_CHANGED,
+      params: {
+        thread_id: thread.id,
+        workspace_id: thread.workspace_id,
+        status: next,
+      },
+    });
+    this.emit({
+      method: NOTIF_FOCUS_COUNTS_CHANGED,
+      params: this.computeFocusCounts(),
+    });
+    const queue = this.queues.get(thread.id);
+    if (queue?.items.length && !queue.paused) {
+      if (next.state === "ready") this.runQueueHead(thread, queue);
+      if (next.state === "error" || next.state === "idle") {
+        this.publishQueue(thread, { ...queue, revision: queue.revision + 1, paused: true });
+      }
+    }
+  }
+
+  private appendEvent(
+    thread: Thread,
+    turnId: TurnId | null,
+    kind: EventKind,
+    payload: JsonValue,
+    createdAtMs = Date.now(),
+  ): EventSeq {
+    const seq = this.nextSeq++;
+    const ev: ThreadEvent = {
+      seq,
+      thread_id: thread.id,
+      turn_id: turnId,
+      kind,
+      payload,
+      created_at_ms: createdAtMs,
+    };
+    this.events.push(ev);
+    this.emit({
+      method: NOTIF_EVENT_APPENDED,
+      params: {
+        seq,
+        thread_id: thread.id,
+        workspace_id: thread.workspace_id,
+        turn_id: turnId,
+        kind,
+        payload,
+        created_at_ms: createdAtMs,
+      },
+    });
+    return seq;
+  }
+
+  private computeFocusCounts(): FocusCounts {
+    let needs_decision = 0;
+    let ready = 0;
+    let error = 0;
+    for (const t of this.threads) {
+      if (t.status.state === "needs_decision") needs_decision++;
+      else if (t.status.state === "ready") ready++;
+      else if (t.status.state === "error") error++;
+    }
+    return { needs_decision, ready, error };
+  }
+
+  private emit(event: RpcNotificationEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  private requireWorkspace(workspaceId: WorkspaceId): Workspace {
+    const ws = this.workspaces.find((w) => w.id === workspaceId);
+    if (!ws) {
+      throw new HarnRpcError({
+        code: RPC_CODE_NOT_FOUND,
+        message: `workspace not found: ${workspaceId}`,
+        data: { kind: "not_found" },
+      });
+    }
+    return ws;
+  }
+
+  private requireThread(threadId: ThreadId): Thread {
+    const t = this.threads.find((th) => th.id === threadId);
+    if (!t) {
+      throw new HarnRpcError({
+        code: RPC_CODE_NOT_FOUND,
+        message: `thread not found: ${threadId}`,
+        data: { kind: "not_found" },
+      });
+    }
+    return t;
+  }
+
+  private scheduleForThread(threadId: ThreadId, delayMs: number, fn: () => void): void {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      this.activeTurnTimers.get(threadId)?.delete(timer);
+      fn();
+    }, delayMs);
+    this.timers.add(timer);
+    let bucket = this.activeTurnTimers.get(threadId);
+    if (!bucket) {
+      bucket = new Set();
+      this.activeTurnTimers.set(threadId, bucket);
+    }
+    bucket.add(timer);
+  }
+
+  private purgeRemovedWorkspaces(workspaceIds: readonly WorkspaceId[]): void {
+    const removedSet = new Set(workspaceIds);
+    for (let i = this.workspaces.length - 1; i >= 0; i--) {
+      const ws = this.workspaces[i];
+      if (ws && removedSet.has(ws.id)) {
+        this.workspaces.splice(i, 1);
+      }
+    }
+    for (const id of removedSet) {
+      this.dirtyFilesByWs.delete(id);
+    }
+    const removedThreadIds = new Set<ThreadId>();
+    for (let i = this.threads.length - 1; i >= 0; i--) {
+      const thr = this.threads[i];
+      if (thr && removedSet.has(thr.workspace_id)) {
+        removedThreadIds.add(thr.id);
+        this.clearThreadTimers(thr.id);
+        this.pendingDecisions.delete(thr.id);
+        this.threads.splice(i, 1);
+      }
+    }
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      const ev = this.events[i];
+      if (ev && removedThreadIds.has(ev.thread_id)) {
+        this.events.splice(i, 1);
+      }
+    }
+    for (let i = this.annotations.length - 1; i >= 0; i--) {
+      const ann = this.annotations[i];
+      if (ann && removedSet.has(ann.workspace_id)) {
+        this.detachOnNextSendIds.delete(ann.id);
+        this.annotations.splice(i, 1);
+      }
+    }
+  }
+
+  private clearThreadTimers(threadId: ThreadId): void {
+    const bucket = this.activeTurnTimers.get(threadId);
+    if (!bucket) return;
+    for (const timer of bucket) {
+      clearTimeout(timer);
+      this.timers.delete(timer);
+    }
+    bucket.clear();
+  }
+
+  private latestSeq(): EventSeq {
+    return Math.max(0, this.nextSeq - 1);
+  }
+
+  private genId(prefix: string): string {
+    return `${prefix}_${++this.nextIdCounter}`;
+  }
+
+  private buildExtensions(): WorkbenchExtensions {
+    return {
+      listEnvironments: async () => [...this.environments],
+      listSshCandidates: async () => [...this.sshCandidates],
+      connectSshHost: async (aliasOrSpec, onStage) => {
+        const cleanAlias = aliasOrSpec.replace(/^.*@/, "").replace(/:.*$/, "").split(".")[0] || aliasOrSpec;
+        const candidate = this.sshCandidates.find((c) => c.alias === cleanAlias);
+        const stages = [
+          "SSH handshake & ControlMaster multiplex",
+          "Probe uname -m & ~/.harn/bin/harnd SHA-256",
+          "Stream static harnd binary (glibc 2.28+) & chmod +x",
+          "Start remote harnd & forward Unix socket (-L)",
+        ];
+
+        for (let i = 0; i < stages.length; i++) {
+          onStage?.(i, stages[i] ?? "");
+          await this.sleep(this.streamDelayMs > 0 ? 280 : 0);
+          if (candidate?.simulateFailure && i === 2) {
+            throw new HarnRpcError({
+              code: RPC_CODE_SSH_BOOTSTRAP_FAILED,
+              message: `SSH bootstrap failed at stage upload_harnd on ${cleanAlias}`,
+              data: {
+                kind: "ssh_bootstrap_failed",
+                stage: "upload_harnd",
+                stderr:
+                  "write ~/.harn/bin/harnd-0.1.0-x86_64: No space left on device (run `ssh legacy-box df -h ~`)",
+              },
+            });
+          }
+        }
+
+        const envId = `ssh:${cleanAlias}`;
+        const existing = this.environments.find((e) => e.id === envId);
+        if (existing) {
+          existing.status = "online";
+          return existing;
+        }
+
+        const env: EnvironmentInfo = {
+          id: envId,
+          kind: "ssh",
+          label: `ssh:${cleanAlias}`,
+          sshAlias: cleanAlias,
+          hostSummary: candidate?.hostSpec ?? aliasOrSpec,
+          arch: candidate?.archHint ?? "aarch64",
+          harndVersion: "0.1.0",
+          status: "online",
+        };
+        this.environments.push(env);
+        if (candidate) {
+          candidate.connected = true;
+        }
+
+        const now = Date.now();
+        const proj: Project = {
+          id: this.genId("proj"),
+          environment_id: env.id,
+          name: cleanAlias === "gpu-train-01" ? "train-pipeline" : "remote-service",
+          root_path: `/srv/repos/${cleanAlias === "gpu-train-01" ? "train-pipeline" : "remote-service"}`,
+          default_base_ref: "main",
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.projects.push(proj);
+
+        const ws: Workspace = {
+          id: this.genId("ws"),
+          project_id: proj.id,
+          parent_workspace_id: null,
+          name: "main",
+          vcs_kind: "git_branch",
+          path: proj.root_path,
+          branch_or_change: "main",
+          base_ref: "main",
+          preview_port: null,
+          memory_limit_mb: 8192,
+          sort_order: 0,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.workspaces.push(ws);
+        this.dirtyFilesByWs.set(ws.id, 0);
+
+        const thr: Thread = {
+          id: this.genId("thr"),
+          workspace_id: ws.id,
+          parent_thread_id: null,
+          provider_instance_id: "prov_codex_work",
+          model_id: "gpt-5.4",
+          permission_mode: "ask",
+          provider_session_id: null,
+          title: "Remote setup",
+          status: { state: "idle" },
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.threads.push(thr);
+        return env;
+      },
+
+      setEnvironmentStatus: async (envId, status) => {
+        const env = this.environments.find((e) => e.id === envId);
+        if (!env) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `environment not found: ${envId}`,
+            data: { kind: "not_found" },
+          });
+        }
+        env.status = status;
+        return { ...env };
+      },
+
+      addProjectToEnvironment: async (envId, params) => this.addProjectInternal(envId, params),
+
+      handOffThread: async (req: HandOffRequest): Promise<HandOffOutcome> => {
+        const src = this.requireThread(req.sourceThreadId);
+        const srcWs = this.workspaces.find((w) => w.id === src.workspace_id);
+        const targetProvider = this.providerInstances.find(
+          (p) => p.id === req.targetProviderInstanceId,
+        );
+        if (!srcWs || !targetProvider) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: "source workspace or target provider not found",
+            data: { kind: "not_found" },
+          });
+        }
+
+        let targetWs = srcWs;
+        if (req.destination === "new_child_worktree") {
+          const branch = req.childBranchName?.trim() || `${srcWs.branch_or_change}-handoff`;
+          const created = await this.call(METHOD_WORKSPACE_CREATE, {
+            project_id: srcWs.project_id,
+            name: null,
+            mode: {
+              kind: "new_worktree",
+              branch_name: branch,
+              base_ref: srcWs.branch_or_change,
+              parent_workspace_id: srcWs.id,
+            },
+          });
+          targetWs = created.workspace;
+        }
+
+        // Strict permission safety invariant: NEVER inherit elevated/unknown modes on handoff
+        const effectivePermissionMode =
+          targetProvider.driver_kind === "codex" ? "ask" : "default";
+        const downgradedFrom =
+          src.permission_mode !== effectivePermissionMode ? src.permission_mode : undefined;
+
+        const now = Date.now();
+        const handoffId = this.genId("ho");
+        const snapshotPath = `~/.harn/snapshots/${handoffId}.md`;
+        const newThread: Thread = {
+          id: this.genId("thr"),
+          workspace_id: targetWs.id,
+          parent_thread_id: src.id,
+          provider_instance_id: targetProvider.id,
+          model_id: req.targetModelId ?? (targetProvider.driver_kind === "codex" ? "gpt-5.4" : "gemini-2.5-pro"),
+          permission_mode: effectivePermissionMode,
+          provider_session_id: null,
+          title: `Hand Off · ${src.title}`,
+          status: { state: "idle" },
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.threads.push(newThread);
+        this.appendEvent(newThread, null, "handoff_in", {
+          source_thread_title: src.title,
+          snapshot_path: snapshotPath,
+          downgraded_permission_mode: effectivePermissionMode,
+          summary:
+            req.instruction.trim() ||
+            `Continued from "${src.title}" on branch ${srcWs.branch_or_change}. Read-only transcript saved to ${snapshotPath}.`,
+        });
+        this.setThreadStatus(newThread, { state: "idle" });
+
+        return {
+          thread: newThread,
+          workspace: targetWs,
+          snapshotPath,
+          effectivePermissionMode,
+          downgradedFrom,
+        };
+      },
+
+      setWorkspaceMemoryLimit: async (workspaceId: WorkspaceId, limitMb: number) => {
+        const ws = this.workspaces.find((w) => w.id === workspaceId);
+        if (!ws) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `workspace not found: ${workspaceId}`,
+            data: { kind: "not_found" },
+          });
+        }
+        ws.memory_limit_mb = limitMb;
+        return { ...ws };
+      },
+
+      runAuxShellCommand: async (workspaceId: WorkspaceId, command: string) => {
+        const ws = this.workspaces.find((w) => w.id === workspaceId);
+        const trimmed = command.trim();
+        if (trimmed === "git status" || trimmed === "git status -sb") {
+          return `## ${ws?.branch_or_change ?? "main"}...origin/${ws?.base_ref ?? "main"}\n M crates/harn-daemon/src/rpc.rs\n M apps/web/src/rpc/wsTransport.ts`;
+        }
+        if (trimmed === "pwd") {
+          return ws?.path ?? "/home/demo/Code/Rust/harn";
+        }
+        if (trimmed.startsWith("codex login")) {
+          return "Browser OAuth flow started for isolated CODEX_HOME. Authentication persisted.";
+        }
+        return `[aux-shell] executed \`${trimmed}\` in ${ws?.path ?? "."} (exit 0)`;
+      },
+    };
+  }
+
+  private sleep(ms: number): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const t = setTimeout(() => {
+        this.timers.delete(t);
+        resolve();
+      }, ms);
+      this.timers.add(t);
+    });
+  }
+
+}

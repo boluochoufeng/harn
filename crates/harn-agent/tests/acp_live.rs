@@ -1,0 +1,993 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use harn_agent::acp::AcpDriver;
+use harn_agent::{AgentDriver, AuthStatus, DriverError, DriverEvent, TurnFailureKind, TurnRequest};
+use harn_protocol::{
+    ApprovalDecision, ApprovalOptionKind, EnvVar, HttpHeader, McpServerSpec, ToolAutoReview,
+};
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[path = "support/acp.rs"]
+mod support;
+use support::{collect, mock_config, mock_driver, next, probe_spec, session_spec, turn_id};
+
+fn mock(root: &Path, scenario: &str) -> (harn_agent::acp::AcpDriver, PathBuf) {
+    let record = root.join("record.json");
+    let driver = mock_driver(vec![
+        "--scenario".into(),
+        scenario.into(),
+        "--record".into(),
+        record.to_string_lossy().into_owned(),
+    ]);
+    (driver, record)
+}
+
+fn recorded(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).expect("mock must write a record"))
+        .expect("mock record is valid JSON")
+}
+
+#[tokio::test]
+async fn probe_discovers_metadata_models_modes_and_isolation() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let (driver, record) = mock(root.path(), "basic");
+    let health = driver
+        .probe_health(probe_spec(&home, "mock"))
+        .await
+        .unwrap();
+    assert_eq!(health.agent_name.as_deref(), Some("Mock ACP"));
+    assert_eq!(health.cli_version.as_deref(), Some("1.2.3"));
+    assert_eq!(health.models.len(), 2);
+    assert!(health.models[0].is_default);
+    assert_eq!(health.allowed_permission_modes[1].id, "interactive");
+    assert_eq!(
+        health.allowed_permission_modes[1].description.as_deref(),
+        Some("Ask first.")
+    );
+    let rec = recorded(&record);
+    assert_eq!(rec["env"]["HOME"], home.to_str().unwrap());
+    assert_eq!(
+        rec["env"]["XDG_CONFIG_HOME"],
+        home.join(".config").to_str().unwrap()
+    );
+    assert_eq!(
+        rec["env"]["XDG_DATA_HOME"],
+        home.join(".local/share").to_str().unwrap()
+    );
+    assert_eq!(
+        rec["env"]["XDG_CACHE_HOME"],
+        home.join(".cache").to_str().unwrap()
+    );
+    assert_eq!(
+        rec["env"]["XDG_STATE_HOME"],
+        home.join(".local/state").to_str().unwrap()
+    );
+    assert!(!Path::new(rec["cwd"].as_str().unwrap()).exists());
+    let frames = rec["inbound"].as_array().unwrap();
+    assert_eq!(frames.last().unwrap()["method"], "session/close");
+
+    let (driver, _) = mock(root.path(), "no-info");
+    let health = driver
+        .probe_health(probe_spec(&home, "fallback-id"))
+        .await
+        .unwrap();
+    assert_eq!(health.agent_name.as_deref(), Some("fallback-id"));
+    assert_eq!(health.cli_version, None);
+
+    let (driver, _) = mock(root.path(), "auth-required");
+    let health = driver
+        .probe_health(probe_spec(&home, "mock"))
+        .await
+        .unwrap();
+    assert_eq!(
+        health.auth,
+        AuthStatus::Unauthenticated {
+            login_hint: Some("Authenticate using Mock ACP: Mock Login".to_owned()),
+        }
+    );
+
+    for id in ["", "/definitely-missing-harn-acp-executable"] {
+        assert!(matches!(
+            AcpDriver::new().probe_health(probe_spec(&home, id)).await,
+            Err(DriverError::CliNotInstalled {
+                install_hint: Some(_),
+                ..
+            })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn subscription_is_independent_of_auth_and_quota() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "tier");
+    let health = driver
+        .probe_health(probe_spec(root.path(), "agy"))
+        .await
+        .unwrap();
+    assert_eq!(health.auth, AuthStatus::Unknown);
+    assert!(health.quota.is_none());
+    let tier = health.tier.unwrap();
+    assert_eq!(tier.id, "test-id");
+    assert_eq!(tier.name, "Test Plan");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_quota_uses_the_instance_home_without_an_acp_handshake() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new().unwrap();
+    let home = root.path();
+    let script = home.join("agy");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+test "$*" = "usage --json" && test "$XDG_CONFIG_HOME" = "$HOME/.config" || exit 2
+cat "$HOME/usage.json"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = mock_config(vec![]);
+    config.launch_override.as_mut().unwrap().executable = script;
+    let driver = AcpDriver::with_config(config);
+    assert!(
+        driver
+            .refresh_quota(probe_spec(home, "qwen"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(driver.refresh_quota(probe_spec(home, "agy")).await.is_err());
+    std::fs::write(home.join("usage.json"), r#"{"command":{"data":{"groups":[
+        {"name":"Gemini","buckets":[
+            {"id":"week","name":"Weekly","remaining_fraction":0.25,"reset_time":"2026-12-13T08:02:05.123Z"},
+            {"id":"5h","name":"Five hours","remaining_fraction":0}]},
+        {"name":"Other","buckets":[{"id":"other","name":"Weekly","reset_time":"2026-12-13T09:02:05+01:00"}]}
+    ]}}}"#).unwrap();
+    let quota = driver
+        .refresh_quota(probe_spec(home, "agy"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(quota.buckets.is_empty());
+    let groups = &quota.model_groups;
+    assert_eq!(groups[0].name, "Gemini");
+    assert_eq!(groups[0].pools[0].remaining_basis_points, Some(2500));
+    assert_eq!(groups[0].pools[0].resets_at_ms, Some(1797148925123));
+    assert_eq!(groups[0].pools[1].remaining_basis_points, Some(0));
+    assert_eq!(groups[1].pools[0].remaining_basis_points, None);
+    assert_eq!(groups[1].pools[0].resets_at_ms, Some(1797148925000));
+    std::fs::write(home.join("usage.json"), r#"{"command":"invalid"}"#).unwrap();
+    assert!(driver.refresh_quota(probe_spec(home, "agy")).await.is_err());
+}
+
+#[tokio::test]
+async fn model_probe_preserves_default_and_scopes_effort_to_the_requested_model() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "effort");
+    let mut spec = probe_spec(root.path(), "agy");
+    spec.model_id = Some("model-b".into());
+    let models = driver.probe_health(spec).await.unwrap().models;
+    assert!(models[0].is_default);
+    assert!(models[0].supported_reasoning_efforts.is_empty());
+    assert!(!models[1].is_default);
+    assert_eq!(models[1].supported_reasoning_efforts, ["low", "high"]);
+}
+
+#[tokio::test]
+async fn resumed_session_applies_each_effort_before_prompt_and_tracks_config_updates() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), "effort");
+    let mut spec = session_spec(root.path(), "agy", "interactive");
+    spec.system_prompt_append = Some("Session only".into());
+    spec.existing_session_id = Some("saved".into());
+    let mut session = driver.start_session(spec).await.unwrap();
+    let updates = session.model_updates().unwrap();
+    for (index, (prompt, effort, expected)) in [
+        ("first", Some("low"), "low"),
+        ("inherit", None, "low"),
+        ("reset", Some("low"), "high"),
+        ("reapply", Some("low"), "low"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = TurnRequest::new(turn_id(index as u64 + 1), prompt)
+            .with_reasoning_effort(effort.map(str::to_owned));
+        let mut stream = session.send_turn(request).await.unwrap();
+        assert!(matches!(
+            collect(&mut stream).await.last(),
+            Some(DriverEvent::TurnCompleted { .. })
+        ));
+        assert_eq!(
+            updates
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .default_reasoning_effort
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    let mismatch =
+        TurnRequest::new(turn_id(5), "must not be sent").with_reasoning_effort(Some("high".into()));
+    assert!(matches!(
+        session.send_turn(mismatch).await,
+        Err(DriverError::Protocol { message, .. }) if message.contains("did not select")
+    ));
+    let rejected = TurnRequest::new(turn_id(6), "must not be sent")
+        .with_reasoning_effort(Some("xhigh".into()));
+    assert!(matches!(
+        session.send_turn(rejected).await,
+        Err(DriverError::ProviderRpc { code: -32602, .. })
+    ));
+    session.close().await.unwrap();
+
+    let rec = recorded(&record);
+    let frames = rec["inbound"].as_array().unwrap();
+    assert_eq!(frames[1]["method"], "session/resume");
+    assert_eq!(
+        rec["inbound"].to_string().matches("Session only").count(),
+        1
+    );
+    let order: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame["method"].as_str()? {
+            "session/set_config_option" => {
+                assert_eq!(frame["params"]["configId"], "thinking");
+                frame["params"]["value"].as_str()
+            }
+            "session/prompt" => frame["params"]["prompt"][0]["text"].as_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "low", "first", "inherit", "reset", "low", "reapply", "high", "xhigh"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn missing_or_stale_effort_rejects_the_turn_before_sending() {
+    let root = TempDir::new().unwrap();
+    for scenario in ["basic", "effort"] {
+        let (driver, record) = mock(root.path(), scenario);
+        let mut spec = session_spec(root.path(), "agy", "interactive");
+        spec.model_id = Some("model-b".into());
+        let mut session = driver.start_session(spec).await.unwrap();
+        let request = TurnRequest::new(turn_id(1), "must not be sent")
+            .with_reasoning_effort(Some("xhigh".into()));
+        assert!(matches!(
+            session.send_turn(request).await,
+            Err(DriverError::Protocol { .. })
+        ));
+        session.close().await.unwrap();
+        assert!(
+            !recorded(&record)["inbound"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|frame| frame["method"] == "session/prompt")
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_enforces_mode_model_and_mcp_capabilities() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), "basic");
+    let mut spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    spec.model_id = Some("model-b".to_owned());
+    spec.shared_mcp_servers = vec![
+        McpServerSpec::Stdio {
+            name: "local".into(),
+            command: "/mock".into(),
+            args: vec!["arg".into()],
+            env: vec![EnvVar {
+                name: "TOKEN".into(),
+                value: "secret-value".into(),
+            }],
+        },
+        McpServerSpec::Http {
+            name: "http".into(),
+            url: "https://example.invalid/http".into(),
+            headers: vec![HttpHeader {
+                name: "Authorization".into(),
+                value: "Bearer secret".into(),
+            }],
+        },
+        McpServerSpec::Sse {
+            name: "sse".into(),
+            url: "https://example.invalid/sse".into(),
+            headers: Vec::new(),
+        },
+    ];
+    let session = driver.start_session(spec.clone()).await.unwrap();
+    assert_eq!(session.provider_session_id(), Some("mock-session"));
+    session.close().await.unwrap();
+    let rec = recorded(&record);
+    assert_eq!(rec["cwd"], root.path().to_str().unwrap());
+    let frames = rec["inbound"].as_array().unwrap();
+    assert_eq!(
+        frames[1]["params"]["mcpServers"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        frames[1]["params"]["mcpServers"][0]["env"][0]["value"],
+        "secret-value"
+    );
+    assert_eq!(frames[2]["method"], "session/set_config_option");
+    assert_eq!(frames[2]["params"]["configId"], "model-selector");
+    assert_eq!(frames[2]["params"]["value"], "model-b");
+    assert_eq!(frames[3]["method"], "session/set_mode");
+    assert_eq!(frames[3]["params"]["modeId"], "interactive");
+    assert_eq!(frames[4]["method"], "session/close");
+
+    let (driver, record) = mock(root.path(), "remote-mcp");
+    driver
+        .start_session(spec.clone())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let rec = recorded(&record);
+    let servers = rec["inbound"][1]["params"]["mcpServers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(servers.len(), 3);
+    assert_eq!(servers[1]["type"], "http");
+    assert_eq!(servers[1]["headers"][0]["value"], "Bearer secret");
+    assert_eq!(servers[2]["type"], "sse");
+    let debug = format!("{spec:?}");
+    assert!(debug.contains("mock"));
+    assert!(debug.contains("local"));
+    assert!(debug.contains("arg"));
+    assert!(!debug.contains("secret-value"));
+    assert!(!debug.contains("Bearer secret"));
+
+    spec.permission_mode = "ask".to_owned();
+    assert!(
+        matches!(driver.start_session(spec.clone()).await, Err(DriverError::UnsupportedPermissionMode { mode, .. }) if mode == "ask")
+    );
+    spec.permission_mode = "interactive".to_owned();
+    spec.model_id = Some("unknown-model".to_owned());
+    assert!(matches!(
+        driver.start_session(spec.clone()).await,
+        Err(DriverError::Protocol { .. })
+    ));
+    spec.model_id = None;
+    let (driver, _) = mock(root.path(), "mode-mismatch");
+    assert!(matches!(
+        driver.start_session(spec).await,
+        Err(DriverError::UnsupportedPermissionMode { .. })
+    ));
+}
+
+#[tokio::test]
+async fn requested_model_requires_selector_and_config_only_modes_use_config_rpc() {
+    let root = TempDir::new().unwrap();
+    let mut spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    spec.model_id = Some("model-a".to_owned());
+    let (driver, _) = mock(root.path(), "no-model-selector");
+    assert!(matches!(
+        driver.start_session(spec.clone()).await,
+        Err(DriverError::Protocol { message, .. }) if message.contains("model selector")
+    ));
+
+    spec.model_id = None;
+    let (driver, record) = mock(root.path(), "config-only-mode");
+    driver
+        .start_session(spec)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let rec = recorded(&record);
+    let frames = rec["inbound"].as_array().unwrap();
+    assert_eq!(frames[2]["method"], "session/set_config_option");
+    assert_eq!(frames[2]["params"]["configId"], "mode");
+    assert_eq!(frames[2]["params"]["value"], "interactive");
+    assert_eq!(frames[3]["method"], "session/close");
+}
+
+#[tokio::test]
+async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
+    let root = TempDir::new().unwrap();
+    let text = "Keep answers \"brief\".\nUse Chinese.";
+    for (scenario, registry, append, expected) in [
+        ("append", "agy", Some(text), Some("session/new")),
+        ("resume", "agy", Some(text), Some("session/resume")),
+        ("load", "agy", Some(text), Some("session/load")),
+        ("append", "agy", None, None),
+        ("basic", "agy", Some(text), None),
+        ("append", "other", Some(text), None),
+    ] {
+        let (driver, record) = mock(root.path(), scenario);
+        let mut spec = session_spec(root.path(), registry, "interactive");
+        spec.system_prompt_append = append.map(str::to_owned);
+        spec.existing_session_id = Some("saved".into());
+        let session = driver.start_session(spec).await.unwrap();
+        session.close().await.unwrap();
+        let frames = recorded(&record);
+        let setup = &frames["inbound"][1];
+        if let Some(method) = expected {
+            assert_eq!(setup["method"], method);
+            assert_eq!(
+                setup["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+                text
+            );
+        } else {
+            assert!(setup["params"].get("_meta").is_none());
+        }
+    }
+    let (driver, record) = mock(root.path(), "append");
+    let health = driver
+        .probe_health(probe_spec(root.path(), "agy"))
+        .await
+        .unwrap();
+    assert_eq!(health.supports_system_prompt_append, Some(true));
+    assert!(
+        recorded(&record)["inbound"][1]["params"]
+            .get("_meta")
+            .is_none()
+    );
+
+    let (driver, _) = mock(root.path(), "append-error");
+    let mut spec = session_spec(root.path(), "agy", "interactive");
+    spec.system_prompt_append = Some(text.into());
+    assert!(matches!(driver.start_session(spec).await,
+        Err(DriverError::ProviderRpc {message, ..}) if message == "rejected [REDACTED]"));
+
+    let (driver, _) = mock(root.path(), "append-stderr");
+    let mut spec = session_spec(root.path(), "agy", "interactive");
+    spec.system_prompt_append = Some(text.into());
+    assert!(matches!(driver.start_session(spec).await,
+        Err(DriverError::Runtime {message}) if message.contains("[REDACTED]") && !message.contains("brief")));
+}
+
+#[tokio::test]
+async fn short_instructions_do_not_rewrite_unrelated_prompt_errors() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "append");
+    let mut spec = session_spec(root.path(), "agy", "interactive");
+    spec.system_prompt_append = Some("prompt".into());
+    let mut session = driver.start_session(spec).await.unwrap();
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn_id(1), "rpc-error"))
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(
+        matches!(events.last(), Some(DriverEvent::TurnFailed {failure, ..})
+        if failure.message == "prompt rejected: [REDACTED]")
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn resumes_or_loads_existing_sessions_when_advertised() {
+    let root = TempDir::new().unwrap();
+    let mut spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    spec.existing_session_id = Some("prior-session".to_owned());
+    for (scenario, method, native_id) in [
+        ("resume", "session/resume", "prior-session"),
+        ("load", "session/load", "prior-session"),
+        ("basic", "session/new", "mock-session"),
+    ] {
+        let (driver, record) = mock(root.path(), scenario);
+        let session = driver.start_session(spec.clone()).await.unwrap();
+        assert_eq!(session.provider_session_id(), Some(native_id));
+        session.close().await.unwrap();
+        assert_eq!(recorded(&record)["inbound"][1]["method"], method);
+    }
+}
+
+#[tokio::test]
+async fn agy_reviews_follow_tool_ids_and_do_not_create_permission_requests() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "auto-review");
+    let spec = session_spec(root.path(), "agy", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    let mut session = driver.start_session(spec).await.unwrap();
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn_id(1), "test"))
+        .await
+        .unwrap();
+    let escalation = ToolAutoReview::Escalated {
+        mode: "accept-edits".into(),
+        trigger: Some("default_fallback".into()),
+    };
+    let mut requests = 0;
+    let mut results = Vec::new();
+    while let Some(event) = next(&mut stream).await {
+        match event {
+            DriverEvent::ApprovalRequested {
+                approval_id,
+                auto_review,
+                options,
+                ..
+            } => {
+                requests += 1;
+                assert_eq!(auto_review.as_ref(), Some(&escalation));
+                assert_eq!(options[2].kind, ApprovalOptionKind::DenyOnce);
+                session
+                    .resolve_approval(&approval_id, ApprovalDecision::Deny { reason: None })
+                    .await
+                    .unwrap();
+            }
+            DriverEvent::ToolCallCompleted {
+                tool_call_id,
+                result,
+                ..
+            } => {
+                results.push((tool_call_id, result.status, result.auto_review));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(requests, 1);
+    assert_eq!(
+        results,
+        [
+            (
+                "edit".into(),
+                harn_agent::ToolCallStatus::Completed,
+                Some(ToolAutoReview::Approved {
+                    mode: "accept-edits".into()
+                })
+            ),
+            (
+                "call-1\nopaque-id".into(),
+                harn_agent::ToolCallStatus::Declined,
+                Some(escalation)
+            ),
+        ]
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_approvals_and_cancellation_are_independent_of_stream_consumption() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), "basic");
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    let mut session = driver.start_session(spec).await.unwrap();
+    let mut approval_ids = Vec::new();
+    for (number, decision) in [
+        (
+            1,
+            Some(ApprovalDecision::SelectOption {
+                option_id: "persist".into(),
+            }),
+        ),
+        (
+            2,
+            Some(ApprovalDecision::Deny {
+                reason: Some("no".into()),
+            }),
+        ),
+        (3, None),
+    ] {
+        let id = turn_id(number);
+        let mut stream = session
+            .send_turn(TurnRequest::new(id.clone(), "test"))
+            .await
+            .unwrap();
+        assert!(
+            session
+                .send_turn(TurnRequest::new(turn_id(999), "overlap"))
+                .await
+                .is_err()
+        );
+        let approval_id = loop {
+            if let DriverEvent::ApprovalRequested {
+                approval_id,
+                tool_call_id,
+                options,
+                ..
+            } = next(&mut stream).await.unwrap()
+            {
+                assert_eq!(
+                    tool_call_id.as_deref(),
+                    Some(format!("call-{number}\nopaque-id").as_str())
+                );
+                assert_eq!(options[0].label, "Always allow \"echo\"");
+                assert_eq!(options[0].kind, ApprovalOptionKind::AllowAlways);
+                break approval_id;
+            }
+        };
+        assert!(!approval_ids.contains(&approval_id));
+        approval_ids.push(approval_id.clone());
+        assert!(matches!(
+            session
+                .resolve_approval(
+                    &approval_id,
+                    ApprovalDecision::SelectOption {
+                        option_id: "bogus".into()
+                    }
+                )
+                .await,
+            Err(DriverError::InvalidApproval { .. })
+        ));
+        if let Some(decision) = decision {
+            session
+                .resolve_approval(&approval_id, decision)
+                .await
+                .unwrap();
+        } else {
+            session.cancel_turn(&id).await.unwrap();
+        }
+        let events = collect(&mut stream).await;
+        let expected = match number {
+            1 => harn_agent::ToolCallStatus::Completed,
+            2 => harn_agent::ToolCallStatus::Declined,
+            _ => harn_agent::ToolCallStatus::Cancelled,
+        };
+        assert!(events.iter().any(|event| matches!(event, DriverEvent::ToolCallCompleted { result, .. } if result.status == expected)));
+        if number == 3 {
+            assert!(matches!(
+                events.last(),
+                Some(DriverEvent::TurnInterrupted { .. })
+            ));
+        } else {
+            assert!(matches!(
+                events.last(),
+                Some(DriverEvent::TurnCompleted { .. })
+            ));
+            assert!(events.iter().any(|event| matches!(event, DriverEvent::AssistantMessageCompleted { text, .. } if text == "done")));
+        }
+        assert!(
+            session
+                .resolve_approval(&approval_id, ApprovalDecision::AllowOnce)
+                .await
+                .is_err()
+        );
+    }
+    session.close().await.unwrap();
+    let rec = recorded(&record);
+    let outcomes: Vec<_> = rec["inbound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|frame| frame["result"]["outcome"].as_object())
+        .collect();
+    assert_eq!(outcomes[0]["optionId"], "persist");
+    assert_eq!(outcomes[1]["optionId"], "reject");
+    assert_eq!(outcomes[2]["outcome"], "cancelled");
+}
+
+#[tokio::test]
+async fn premature_eof_flushes_reasoning_and_fails_turn() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "basic");
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    let mut session = driver.start_session(spec).await.unwrap();
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn_id(1), "eof"))
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(
+        matches!(&events[2], DriverEvent::ReasoningCompleted { summary_parts, .. } if summary_parts == &["thinking"])
+    );
+    assert!(
+        matches!(events.last(), Some(DriverEvent::TurnFailed { failure, .. })
+        if failure.message.contains("ACP prompt exited unexpectedly") &&
+            failure.message.contains("exit status"))
+    );
+    assert!(matches!(
+        session
+            .send_turn(TurnRequest::new(turn_id(2), "unreachable"))
+            .await,
+        Err(DriverError::SessionClosed)
+    ));
+    assert!(matches!(
+        session.cancel_turn(&turn_id(1)).await,
+        Err(DriverError::SessionClosed)
+    ));
+    assert!(session.close().await.is_err());
+}
+
+#[tokio::test]
+async fn broken_pipe_preserves_session_closed_for_prompt_and_cancel() {
+    let root = TempDir::new().unwrap();
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+
+    // The child closes stdin but keeps stdout open, forcing the request write failure
+    // rather than the actor's normal EOF path.
+    let (driver, _) = mock(root.path(), "closed-stdin");
+    let mut session = driver.start_session(spec.clone()).await.unwrap();
+    assert!(matches!(
+        session
+            .send_turn(TurnRequest::new(turn_id(1), "unreachable"))
+            .await,
+        Err(DriverError::SessionClosed)
+    ));
+    assert!(matches!(
+        session.close().await,
+        Err(DriverError::SessionClosed)
+    ));
+
+    let (driver, _) = mock(root.path(), "basic");
+    let mut session = driver.start_session(spec).await.unwrap();
+    let id = turn_id(1);
+    let mut stream = session
+        .send_turn(TurnRequest::new(id.clone(), "closed-stdin"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut stream).await,
+        Some(DriverEvent::TurnStarted { .. })
+    ));
+    // The mock closes stdin before publishing this thought chunk.
+    assert!(matches!(
+        next(&mut stream).await,
+        Some(DriverEvent::ReasoningDelta { .. })
+    ));
+    assert!(matches!(
+        session.cancel_turn(&id).await,
+        Err(DriverError::SessionClosed)
+    ));
+    let events = collect(&mut stream).await;
+    assert!(matches!(
+        events.last(),
+        Some(DriverEvent::TurnFailed { .. })
+    ));
+    assert!(matches!(
+        session.close().await,
+        Err(DriverError::SessionClosed)
+    ));
+}
+
+#[tokio::test]
+async fn prompt_rpc_errors_keep_authentication_and_numeric_code_classification() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "basic");
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    let mut session = driver.start_session(spec).await.unwrap();
+    for (number, prompt, expected) in [
+        (
+            1,
+            "auth-required",
+            TurnFailureKind::Unauthorized {
+                http_status_code: None,
+            },
+        ),
+        (
+            2,
+            "rpc-error",
+            TurnFailureKind::Other {
+                raw_code: Some("-32004".into()),
+            },
+        ),
+    ] {
+        let mut stream = session
+            .send_turn(TurnRequest::new(turn_id(number), prompt))
+            .await
+            .unwrap();
+        let events = collect(&mut stream).await;
+        assert!(
+            matches!(events.last(), Some(DriverEvent::TurnFailed { failure, .. })
+            if failure.kind == expected && failure.message == "prompt rejected")
+        );
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_frame_is_rejected_before_newline() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let (driver, _) = mock(root.path(), "oversized-frame");
+    let result = driver.probe_health(probe_spec(&home, "mock")).await;
+    assert!(matches!(result, Err(DriverError::Protocol { message, .. })
+        if message.contains("exceeds maximum size")));
+}
+
+#[tokio::test]
+async fn unknown_updates_are_ignored_but_malformed_known_updates_fail() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "basic");
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    let mut session = driver.start_session(spec.clone()).await.unwrap();
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn_id(1), "unknown-update"))
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(events.iter().any(|event| matches!(
+        event, DriverEvent::AssistantMessageCompleted { text, .. } if text == "done")));
+    assert!(matches!(
+        events.last(),
+        Some(DriverEvent::TurnCompleted { .. })
+    ));
+    session.close().await.unwrap();
+
+    for prompt in [
+        "malformed-update",
+        "malformed-nested-update",
+        "malformed-usage-update",
+        "partial-usage-update",
+    ] {
+        let mut session = driver.start_session(spec.clone()).await.unwrap();
+        let mut stream = session
+            .send_turn(TurnRequest::new(turn_id(1), prompt))
+            .await
+            .unwrap();
+        let events = collect(&mut stream).await;
+        assert!(matches!(
+            events.last(),
+            Some(DriverEvent::TurnFailed { .. })
+        ));
+        assert!(matches!(
+            session.close().await,
+            Err(DriverError::Protocol {
+                source: Some(_),
+                ..
+            })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn startup_errors_preserve_json_sources_and_redact_stderr() {
+    let root = TempDir::new().unwrap();
+    let mut spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    const SECRET: &str = "source-secret";
+    spec.shared_mcp_servers = vec![McpServerSpec::Stdio {
+        name: "local".into(),
+        command: "/mock".into(),
+        args: Vec::new(),
+        env: vec![EnvVar {
+            name: "TOKEN".into(),
+            value: SECRET.into(),
+        }],
+    }];
+    let (driver, _) = mock(root.path(), "startup-stderr");
+    let err = driver
+        .start_session(spec.clone())
+        .await
+        .err()
+        .expect("mock startup exits");
+    assert!(matches!(&err, DriverError::Runtime { message }
+        if message.contains("mock startup failed: [REDACTED]") && message.contains("37")));
+    assert!(!format!("{err:?}").contains(SECRET));
+
+    let mut config = mock_config(vec!["--scenario".into(), "startup-timeout".into()]);
+    config.handshake_timeout = Duration::from_secs(1);
+    let driver = AcpDriver::with_config(config);
+    let err = driver
+        .start_session(spec.clone())
+        .await
+        .err()
+        .expect("mock startup times out");
+    assert!(matches!(&err, DriverError::Runtime { message }
+        if message.contains("ACP session setup timed out")
+            && message.contains("mock startup failed: [REDACTED]")
+            && message.contains("exit status")));
+    assert!(!format!("{err:?}").contains(SECRET));
+
+    for scenario in ["malformed-json", "malformed-schema"] {
+        let (driver, _) = mock(root.path(), scenario);
+        let err = driver
+            .start_session(spec.clone())
+            .await
+            .err()
+            .expect("invalid startup JSON");
+        let source = std::error::Error::source(&err).expect("JSON error source is preserved");
+        let source = source.downcast_ref::<serde_json::Error>().unwrap();
+        if scenario == "malformed-json" {
+            assert!(source.is_syntax());
+            assert_eq!(source.line(), 1);
+            assert!(source.column() > 0);
+        } else {
+            assert!(source.is_data());
+            assert!(source.to_string().contains("invalid-protocol-version"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_optional_end_turn_usage_does_not_fabricate_counts() {
+    let root = TempDir::new().unwrap();
+    let (driver, _) = mock(root.path(), "partial-end-usage");
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    let mut session = driver.start_session(spec).await.unwrap();
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn_id(1), "partial usage"))
+        .await
+        .unwrap();
+    while let Some(event) = next(&mut stream).await {
+        if let DriverEvent::ApprovalRequested { approval_id, .. } = event {
+            session
+                .resolve_approval(&approval_id, ApprovalDecision::AllowSession)
+                .await
+                .unwrap();
+            break;
+        }
+    }
+    let events = collect(&mut stream).await;
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::UsageReported { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].context_used_tokens, Some(12));
+    assert_eq!(usage[0].context_window_tokens, Some(100));
+    assert_eq!(usage[0].output_tokens, None);
+    assert_eq!(usage[0].input_tokens, None);
+    assert_eq!(usage[0].total_tokens, None);
+    assert!(matches!(
+        events.last(),
+        Some(DriverEvent::TurnCompleted { .. })
+    ));
+    session.close().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn close_and_drop_reap_processes() {
+    let root = TempDir::new().unwrap();
+    let spec = session_spec(root.path(), "mock", "interactive");
+    std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
+    for close in [true, false] {
+        let (driver, record) = mock(root.path(), "ignore-eof");
+        let session = driver.start_session(spec.clone()).await.unwrap();
+        let pid = recorded(&record)["pid"].as_u64().unwrap();
+        let start = Instant::now();
+        if close {
+            session.close().await.unwrap();
+        } else {
+            drop(session);
+            assert!(start.elapsed() < Duration::from_millis(100));
+        }
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while process.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires locally installed ACP CLI; uses a fresh isolated account home"]
+async fn isolated_local_acp_smoke() {
+    let driver = AcpDriver::new();
+    for registry in ["agy", "qwen", "cursor-agent"] {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let health = driver
+            .probe_health(probe_spec(&home, registry))
+            .await
+            .unwrap();
+        assert_eq!(health.kind, harn_protocol::DriverKind::Acp);
+        assert!(health.agent_name.is_some());
+    }
+}

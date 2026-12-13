@@ -1,0 +1,101 @@
+//! Code-as-SSOT protocol types, NDJSON JSON-RPC 2.0 wire framing, and TypeScript export for Harn.
+
+mod agent;
+mod annotation;
+mod diff;
+mod domain;
+mod error;
+mod fs;
+mod ids;
+mod notifications;
+mod project;
+mod provider;
+mod rpc;
+mod system;
+mod thread;
+mod ts_export;
+mod workspace;
+
+pub use agent::{
+    ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase, AuthStatus, EnvVar,
+    FileChangeEntry, FileChangeKind, HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup,
+    ModelQuotaPool, PermissionModeOption, PlanStep, PlanStepStatus, QuestionItem, QuestionOption,
+    QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow, ToolAutoReview, UsageReport, UsageScope,
+};
+pub use annotation::{
+    AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
+    AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams, AnnotationListResult,
+    AnnotationSendBatchParams, AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams,
+    AnnotationUpdateResult, DiffAnnotation, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE,
+    METHOD_ANNOTATION_LIST, METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
+};
+pub use diff::{
+    DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff, VcsHeadRef,
+    VcsSnapshotFacts,
+};
+pub use domain::{
+    ApprovalDecision, DriverKind, EventKind, FocusCounts, RemoveMode, ThreadStatus, VcsKind,
+};
+pub use error::{
+    InvalidIdReason, ParseKindError, ProtocolError, RPC_CODE_ANNOTATION_DETACHED,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
+    RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
+    RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
+    RpcErrorKind,
+};
+pub use fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
+pub use ids::{
+    AnnotationId, ApprovalId, ArtifactId, CheckpointId, EnvironmentId, EventSeq, ProjectId,
+    ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
+};
+pub use notifications::{
+    EventAppendedNotification, FocusCountsChangedNotification, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED,
+    NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED, QuotaUpdatedNotification,
+    ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    ThreadStatusChangedNotification,
+};
+pub use project::{
+    METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, Project, ProjectAddParams,
+    ProjectAddResult, ProjectListParams, ProjectListResult, ProjectRemoveParams,
+    ProjectRemoveResult,
+};
+pub use provider::{
+    HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
+    ProviderInstanceHealth, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
+    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, SubscriptionTier,
+};
+pub use rpc::{
+    JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,
+    RpcFrame, RpcNotification, RpcRequest, RpcResponse, decode_frame, encode_frame,
+    encode_ndjson_line,
+};
+pub use system::{
+    ClientKind, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult,
+};
+pub use thread::{
+    DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
+    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
+    METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL,
+    METHOD_THREAD_SEND_MESSAGE, PromptAttachment, PromptAttachmentKind, PromptContext, QueueAction,
+    QueuedMessage, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
+    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueue, ThreadQueueParams,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult,
+};
+pub use ts_export::render_typescript;
+pub use workspace::{
+    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
+    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+};

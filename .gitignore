@@ -1,0 +1,26 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Frontend / Tauri
+node_modules/
+apps/web/dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Local databases & runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db

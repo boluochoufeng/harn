@@ -1,0 +1,414 @@
+//! `thread.*` RPC method constants and DTOs.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+use crate::annotation::AnnotationAnchorSnapshot;
+use crate::diff::{DiffScope, DiffSide};
+use crate::domain::{ApprovalDecision, EventKind, ThreadStatus};
+use crate::ids::{
+    AnnotationId, ApprovalId, EventSeq, ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
+};
+
+/// JSON-RPC method name for listing conversation threads.
+pub const METHOD_THREAD_LIST: &str = "thread.list";
+
+/// JSON-RPC method name for creating a new conversation thread.
+pub const METHOD_THREAD_CREATE: &str = "thread.create";
+
+/// JSON-RPC method name for submitting a user message and starting a turn.
+pub const METHOD_THREAD_SEND_MESSAGE: &str = "thread.send_message";
+
+/// JSON-RPC method name for cancelling an active or approval-blocked turn.
+pub const METHOD_THREAD_CANCEL_TURN: &str = "thread.cancel_turn";
+
+/// JSON-RPC method name for marking a completed or errored thread as read (`Idle`).
+pub const METHOD_THREAD_MARK_READ: &str = "thread.mark_read";
+
+/// JSON-RPC method name for resolving a pending human approval prompt.
+pub const METHOD_THREAD_RESOLVE_APPROVAL: &str = "thread.resolve_approval";
+
+/// JSON-RPC method name for answering a pending structured user-input question prompt.
+pub const METHOD_THREAD_ANSWER_QUESTION: &str = "thread.answer_question";
+
+/// JSON-RPC method name for reading paginated canonical events for a thread.
+pub const METHOD_THREAD_EVENTS: &str = "thread.events";
+
+/// Conversation thread state returned over RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Thread {
+    /// Unique thread identifier.
+    pub id: ThreadId,
+    /// Owning workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Optional parent thread identifier (for example, hand-off lineage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
+    /// Provider account instance backing this thread.
+    pub provider_instance_id: ProviderInstanceId,
+    /// Selected model identifier (empty string inherits provider default).
+    pub model_id: String,
+    /// Driver-native permission mode identifier.
+    pub permission_mode: String,
+    /// Optional provider-native session or thread identifier for cross-restart resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
+    /// Thread display title.
+    pub title: String,
+    /// Deterministic lifecycle state.
+    pub status: ThreadStatus,
+    /// Cumulative input token count reported across turns.
+    pub total_input_tokens: u64,
+    /// Cumulative output token count reported across turns.
+    pub total_output_tokens: u64,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+    /// Last modification timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Parameters for `thread.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadListParams {
+    /// Optional workspace filter (`None` lists threads across all workspaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// Result returned by `thread.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadListResult {
+    /// Matching threads in deterministic creation order.
+    pub threads: Vec<Thread>,
+}
+
+/// Parameters for `thread.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadCreateParams {
+    /// Owning workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Provider account instance identifier backing this thread.
+    pub provider_instance_id: ProviderInstanceId,
+    /// Optional target model identifier (`None` inherits the provider's configured default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Optional driver-native permission mode (defaults to `"own"` for Codex, `"default"` for ACP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Optional thread display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Result returned by `thread.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadCreateResult {
+    /// Newly created thread initialized in [`ThreadStatus::Idle`].
+    pub thread: Thread,
+}
+
+/// Source of a prompt attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PromptAttachmentKind {
+    /// Browser element selection.
+    Dom,
+    /// Review note on a changed file.
+    DiffNote,
+    /// Workspace file reference.
+    File,
+    /// Quoted conversation text.
+    Quote,
+    /// Folded clipboard text.
+    Paste,
+}
+
+/// How a diff-review note attachment entered a user prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DiffNoteAttachmentOrigin {
+    /// Manually attached as an editable composer chip without marking the annotation sent.
+    #[default]
+    Manual,
+    /// Delivered by `annotation.send_batch`, which marks the annotation sent to the target turn.
+    Batch,
+}
+
+/// Snapshot anchor stored on a [`PromptAttachmentKind::DiffNote`] entry for exact diff
+/// navigation and staleness checks independent of subsequent annotation or file edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiffNoteAttachmentRef {
+    /// Stable identifier of the originating [`crate::DiffAnnotation`].
+    pub annotation_id: AnnotationId,
+    /// Diff comparison scope recorded when this snapshot was captured.
+    pub scope: DiffScope,
+    /// Diff side targeted by the note (`old` deleted lines or `new` current lines).
+    pub side: DiffSide,
+    /// 1-based inclusive starting line number at capture time.
+    pub start_line: u32,
+    /// 1-based inclusive ending line number at capture time (`>= start_line`).
+    pub end_line: u32,
+    /// Hunk fingerprint recorded at capture time.
+    pub hunk_fingerprint: String,
+    /// Distinguishes formal `annotation.send_batch` deliveries from manual composer references.
+    #[serde(default)]
+    pub origin: DiffNoteAttachmentOrigin,
+    /// Captured anchored code lines and surrounding context at capture time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub anchor: Option<AnnotationAnchorSnapshot>,
+}
+
+/// Original composer attachment retained for history and replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PromptAttachment {
+    /// Identifies the attachment within the prompt.
+    pub id: String,
+    /// Selects the attachment presentation and navigation behavior.
+    pub kind: PromptAttachmentKind,
+    /// Preserves the original chip label.
+    pub label: String,
+    /// Contains the quote, text block, or file reference.
+    pub payload: String,
+    /// Locates the source in the workspace when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_path: Option<String>,
+    /// Identifies the conversation that supplied a quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_thread_id: Option<ThreadId>,
+    /// Identifies the turn that supplied a quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_turn_id: Option<TurnId>,
+    /// Structured diff-note snapshot for [`PromptAttachmentKind::DiffNote`] entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub diff_note: Option<DiffNoteAttachmentRef>,
+}
+
+/// Structured parts of a user message before text serialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PromptContext {
+    /// User-authored text excluding attachment blocks.
+    pub body_text: String,
+    /// Ordered attachments shown alongside the body.
+    pub attachments: Vec<PromptAttachment>,
+}
+
+/// Parameters for `thread.send_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadSendMessageParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Non-empty user prompt text.
+    pub text: String,
+    /// Original composer content for display, separate from the serialized agent prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context: Option<PromptContext>,
+    /// Optional per-turn reasoning effort override (for example, `"low"`, `"medium"`, `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Result returned by `thread.send_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadSendMessageResult {
+    /// Canonical identifier allocated for the started turn.
+    pub turn_id: TurnId,
+    /// Global canonical event sequence assigned to the persisted `user_message` event.
+    pub event_seq: EventSeq,
+}
+
+/// Parameters for `thread.cancel_turn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadCancelTurnParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+}
+
+/// Result returned by `thread.cancel_turn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadCancelTurnResult {
+    /// Confirms the cancellation request was accepted.
+    pub ok: bool,
+}
+
+/// Parameters for `thread.mark_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadMarkReadParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+}
+
+/// Result returned by `thread.mark_read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadMarkReadResult {
+    /// Confirms the thread is now marked read (`Idle`).
+    pub ok: bool,
+}
+
+/// Parameters for `thread.resolve_approval`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadResolveApprovalParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Pending approval identifier from [`ThreadStatus::NeedsDecision`].
+    pub approval_id: ApprovalId,
+    /// User decision sent back to the agent driver.
+    pub decision: ApprovalDecision,
+}
+
+/// Result returned by `thread.resolve_approval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadResolveApprovalResult {
+    /// Confirms the approval decision was delivered and applied.
+    pub ok: bool,
+}
+
+/// Parameters for `thread.answer_question`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadAnswerQuestionParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Pending question prompt identifier from [`ThreadStatus::NeedsDecision`].
+    pub approval_id: ApprovalId,
+    /// Map of `QuestionItem.id` to one or more selected or entered answer strings.
+    pub answers: BTreeMap<String, Vec<String>>,
+}
+
+/// Result returned by `thread.answer_question`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadAnswerQuestionResult {
+    /// Confirms the answers were delivered and applied.
+    pub ok: bool,
+}
+
+/// Parameters for `thread.events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadEventsParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Optional exclusive lower bound (`seq > after_seq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<EventSeq>,
+    /// Optional maximum number of events to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Single persisted canonical thread event returned by `thread.events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadEvent {
+    /// Strictly monotonic global canonical event sequence cursor.
+    pub seq: EventSeq,
+    /// Owning thread identifier.
+    pub thread_id: ThreadId,
+    /// Optional turn identifier associated with this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// Canonical event discriminator.
+    pub kind: EventKind,
+    /// Structured JSON event payload.
+    pub payload: Value,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Result returned by `thread.events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadEventsResult {
+    /// Canonical events ordered by ascending `seq`.
+    pub events: Vec<ThreadEvent>,
+}
+
+/// JSON-RPC method for reading or changing a thread's pending follow-ups.
+pub const METHOD_THREAD_QUEUE: &str = "thread.queue";
+
+/// Prompt and model settings captured when the user queues a follow-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct QueuedMessage {
+    /// Complete agent prompt including serialized attachments.
+    pub text: String,
+    /// Original composer content for display, separate from the serialized agent prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context: Option<PromptContext>,
+    /// Per-turn override independent of later composer changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Durable FIFO snapshot returned by `thread.queue`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadQueue {
+    /// Advances on every mutation, including automatic dispatch.
+    pub revision: u64,
+    /// Prevents dispatch until explicitly resumed.
+    pub paused: bool,
+    /// Pending prompts in execution order.
+    pub items: Vec<QueuedMessage>,
+}
+
+/// Operation on a versioned thread queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueueAction {
+    /// Reads the latest snapshot without modifying it.
+    Get,
+    /// Appends a follow-up while the specified turn is still running.
+    Enqueue {
+        /// Guards against late submissions after a turn boundary.
+        turn_id: TurnId,
+        /// Captures the user prompt and its reasoning effort.
+        message: QueuedMessage,
+    },
+    /// Replaces prompt text without changing its model settings.
+    Edit {
+        /// Zero-based position in the supplied revision.
+        index: usize,
+        /// Complete replacement prompt.
+        text: String,
+        /// Updated display content matching the replacement prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        context: Option<PromptContext>,
+    },
+    /// Removes a pending follow-up.
+    Remove {
+        /// Zero-based position in the supplied revision.
+        index: usize,
+    },
+    /// Moves a follow-up to a new position in the FIFO.
+    Move {
+        /// Zero-based source position.
+        index: usize,
+        /// Zero-based final position.
+        to: usize,
+    },
+    /// Suspends dispatch without interrupting the current turn.
+    Pause,
+    /// Starts the first follow-up immediately if the thread is inactive.
+    Resume,
+}
+
+/// Parameters for `thread.queue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadQueueParams {
+    /// Identifies the owning conversation.
+    pub thread_id: ThreadId,
+    /// Identifies the snapshot being modified. Ignored for reads.
+    pub revision: u64,
+    /// Describes the requested operation.
+    pub action: QueueAction,
+}

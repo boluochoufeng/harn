@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/harn-protocol",
+    "crates/harn-ledger",
+    "crates/harn-agent",
+    "crates/harn-store",
+    "crates/harn-vcs",
+    "crates/harn-daemon",
+    "crates/harn-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_end_turn_token_usage"] }
+agent-client-protocol-schema = "1.22.0"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-core = "0.3"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.30"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = "12.0.1"
+# Spike 3 finding: default `fts` feature fails to compile on Rust 1.100.0; disable default features.
+turso = { version = "0.8.4", default-features = false, features = ["pure-rust-crypto"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+mod_module_files = "warn"
+todo = "warn"
+unwrap_used = "warn"

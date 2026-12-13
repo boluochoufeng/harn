@@ -1,0 +1,5166 @@
+import { StrictMode } from "react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import App from "@/App";
+import { useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
+import {
+  JSONRPC_VERSION,
+  METHOD_ANNOTATION_CREATE,
+  METHOD_ANNOTATION_DELETE,
+  METHOD_ANNOTATION_LIST,
+  METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_UPDATE,
+  METHOD_FS_LIST_DIR,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_LIST,
+  METHOD_PROJECT_REMOVE,
+  METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_LIST_INSTANCES,
+  METHOD_PROVIDER_PROBE_HEALTH,
+  METHOD_PROVIDER_REFRESH_QUOTA,
+  METHOD_SYSTEM_HELLO,
+  METHOD_SYSTEM_STATUS,
+  METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+  METHOD_THREAD_CREATE,
+  METHOD_THREAD_EVENTS,
+  METHOD_THREAD_LIST,
+  METHOD_THREAD_SEND_MESSAGE,
+  METHOD_WORKSPACE_CREATE,
+  METHOD_WORKSPACE_DIFF,
+  METHOD_WORKSPACE_LIST,
+  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_REMOVE,
+  NOTIF_EVENT_APPENDED,
+  NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_THREAD_MODEL_CHANGED,
+  NOTIF_THREAD_STATUS_CHANGED,
+  RPC_CODE_ANNOTATION_DETACHED,
+  RPC_CODE_BRANCH_IN_USE,
+  RPC_CODE_DIRTY_WORKSPACE,
+  RPC_CODE_INTERNAL_ERROR,
+  RPC_CODE_INVALID_PARAMS,
+  RPC_CODE_INVALID_STATE_TRANSITION,
+  RPC_CODE_NOT_FOUND,
+  type AnnotationCreateParams,
+  type AnnotationDeleteParams,
+  type AnnotationId,
+  type AnnotationSendBatchParams,
+  type AnnotationUpdateParams,
+  type DiffAnnotation,
+  type DiffScope,
+  type FsDirEntry,
+  type Project,
+  type ProjectAddParams,
+  type ProjectRemoveParams,
+  type ProviderAddInstanceParams,
+  type ProviderHealthStatus,
+  type ProviderInstance,
+  type Thread,
+  type ThreadEvent,
+  type ThreadStatus,
+  type Workspace,
+  type WorkspaceCreateParams,
+  type WorkspaceDiffParams,
+  type WorkspaceDiffResult,
+  type WorkspaceRemoveParams,
+} from "@/generated/protocol";
+import {
+  extractAnchorSnapshotFromDiff,
+  formatDiffNoteLabel,
+} from "@/lib/promptAttachments";
+import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
+import {
+  HarnRpcError,
+  resolveTransportSelection,
+  resolveWebSocketUrl,
+  WebSocketRpcTransport,
+  type RpcMethodMap,
+  type RpcMethodName,
+  type RpcNotificationEvent,
+  type RpcTransport,
+} from "@/rpc";
+
+function expectWorkspaceBrief(branch: string) {
+  const briefs = screen.getAllByRole("region", { name: "Workspace brief" });
+  const matched = briefs.some((brief) => {
+    const heading = within(brief).queryByRole("heading", { level: 1 });
+    return Boolean(heading?.textContent?.includes(branch));
+  });
+  expect(matched).toBe(true);
+}
+
+class FakeGate1LiveTransport implements RpcTransport {
+  readonly mode = "websocket" as const;
+  readonly endpoint = "ws://localhost:5173/ws";
+  readonly calls: string[] = [];
+  quotaError: string | null = null;
+  readonly projectAddParams: ProjectAddParams[] = [];
+  readonly projectRemoveParams: ProjectRemoveParams[] = [];
+  readonly workspaceCreateParams: WorkspaceCreateParams[] = [];
+  readonly workspaceRemoveParams: WorkspaceRemoveParams[] = [];
+  readonly workspaceDiffParams: WorkspaceDiffParams[] = [];
+  readonly annotationCreateParams: AnnotationCreateParams[] = [];
+  readonly sentReasoningEfforts: (string | null | undefined)[] = [];
+  readonly annotationUpdateParams: AnnotationUpdateParams[] = [];
+  readonly annotationDeleteParams: AnnotationDeleteParams[] = [];
+  readonly annotationSendBatchParams: AnnotationSendBatchParams[] = [];
+  readonly providerAddParams: ProviderAddInstanceParams[] = [];
+  readonly probeInstanceIds: (string | null)[] = [];
+
+  private failHelloCount: number;
+  private failNextSendMessage = false;
+  private nextWorkspaceRemoveError: HarnRpcError | null = null;
+  private nextProjectRemoveError: HarnRpcError | null = null;
+  private nextWorkspaceListError: HarnRpcError | null = null;
+  private nextAnnotationUpdateError: HarnRpcError | null = null;
+  private deferredSendGate: Promise<void> | null = null;
+  private deferredCreateWorkspaceGate: Promise<void> | null = null;
+  private deferredRemoveWorkspaceGate: Promise<void> | null = null;
+  private deferredRemoveProjectGate: Promise<void> | null = null;
+  private deferredProbeGate: Promise<void> | null = null;
+  private maxEventsPerPage: number;
+  private detectedDefaultBaseRef: string;
+  private externalBranchConflicts: Record<string, string>;
+  private dirtyFilesByWs: Record<string, number>;
+  private conflictTrailingSlash: boolean;
+  private healthOverrides: Record<string, ProviderHealthStatus>;
+  private virtualDirs: { path: string; isGitRepo: boolean }[];
+  private deferredEventGates = new Map<string, Promise<void>>();
+  private deferredDiffGates = new Map<string, Promise<void>>();
+  private deferredAnnListGates = new Map<string, Promise<void>>();
+  private deferredAnnCreateGate: Promise<void> | null = null;
+  private deferredAnnSendBatchGate: Promise<void> | null = null;
+  private diffByWsScope: Record<string, Partial<Record<DiffScope, WorkspaceDiffResult>>>;
+  private diffErrorByWs: Record<string, HarnRpcError>;
+  private annotations: DiffAnnotation[];
+  private detachOnNextSendIds = new Set<AnnotationId>();
+  private projects: Project[];
+  private workspaces: Workspace[];
+  private instances: ProviderInstance[];
+  private threads: Thread[];
+  private events: ThreadEvent[];
+  private seq: number;
+  private nextAnnSeq = 1;
+  private listeners = new Set<(event: RpcNotificationEvent) => void>();
+
+  constructor(
+    opts: {
+      failHelloCount?: number;
+      maxEventsPerPage?: number;
+      detectedDefaultBaseRef?: string;
+      externalBranchConflicts?: Record<string, string>;
+      dirtyFilesByWs?: Record<string, number>;
+      conflictTrailingSlash?: boolean;
+      healthOverrides?: Record<string, ProviderHealthStatus>;
+      virtualDirs?: { path: string; isGitRepo: boolean }[];
+      diffByWsScope?: Record<string, Partial<Record<DiffScope, WorkspaceDiffResult>>>;
+      diffErrorByWs?: Record<string, HarnRpcError>;
+      annotations?: DiffAnnotation[];
+      projects?: Project[];
+      workspaces?: Workspace[];
+      instances?: ProviderInstance[];
+      threads?: Thread[];
+      events?: ThreadEvent[];
+    } = {},
+  ) {
+    this.failHelloCount = opts.failHelloCount ?? 0;
+    this.maxEventsPerPage = opts.maxEventsPerPage ?? 1000;
+    this.detectedDefaultBaseRef = opts.detectedDefaultBaseRef ?? "main";
+    this.externalBranchConflicts = { ...(opts.externalBranchConflicts ?? {}) };
+    this.dirtyFilesByWs = { ...(opts.dirtyFilesByWs ?? {}) };
+    this.conflictTrailingSlash = opts.conflictTrailingSlash ?? false;
+    this.healthOverrides = { ...(opts.healthOverrides ?? {}) };
+    this.diffByWsScope = { ...(opts.diffByWsScope ?? {}) };
+    this.diffErrorByWs = { ...(opts.diffErrorByWs ?? {}) };
+    this.annotations = (opts.annotations ?? []).map((a) => ({ ...a }));
+    this.virtualDirs = opts.virtualDirs
+      ? [...opts.virtualDirs]
+      : [
+          { path: "/", isGitRepo: false },
+          { path: "/home", isGitRepo: false },
+          { path: "/home/demo", isGitRepo: false },
+          { path: "/home/demo/.hidden-dir", isGitRepo: false },
+          { path: "/home/demo/Code", isGitRepo: false },
+          { path: "/home/demo/Code/Rust", isGitRepo: false },
+          { path: "/home/demo/Code/Rust/harn", isGitRepo: true },
+          { path: "/home/demo/Code/Rust/picked-repo", isGitRepo: true },
+          { path: "/tmp", isGitRepo: false },
+          { path: "/tmp/picked-local-ws", isGitRepo: false },
+        ];
+    this.projects = [...(opts.projects ?? [])];
+    this.workspaces = [...(opts.workspaces ?? [])];
+    this.instances = [...(opts.instances ?? [])];
+    this.threads = [...(opts.threads ?? [])];
+    this.events = [...(opts.events ?? [])];
+    this.seq = this.events.reduce((max, e) => Math.max(max, e.seq), 0);
+  }
+
+  setFailNextSend(fail: boolean): void {
+    this.failNextSendMessage = fail;
+  }
+
+  deferNextSend(gate: Promise<void>): void {
+    this.deferredSendGate = gate;
+  }
+
+  deferNextWorkspaceCreate(gate: Promise<void>): void {
+    this.deferredCreateWorkspaceGate = gate;
+  }
+
+  deferNextWorkspaceRemove(gate: Promise<void>): void {
+    this.deferredRemoveWorkspaceGate = gate;
+  }
+
+  deferNextProjectRemove(gate: Promise<void>): void {
+    this.deferredRemoveProjectGate = gate;
+  }
+
+  failNextWorkspaceRemove(err: HarnRpcError): void {
+    this.nextWorkspaceRemoveError = err;
+  }
+
+  failNextProjectRemove(err: HarnRpcError): void {
+    this.nextProjectRemoveError = err;
+  }
+
+  failNextWorkspaceList(err: HarnRpcError): void {
+    this.nextWorkspaceListError = err;
+  }
+
+  setDirtyFiles(workspaceId: string, count: number): void {
+    this.dirtyFilesByWs[workspaceId] = count;
+  }
+
+  deferNextProbe(gate: Promise<void>): void {
+    this.deferredProbeGate = gate;
+  }
+
+  deferThreadEvents(threadId: string, gate: Promise<void>): void {
+    this.deferredEventGates.set(threadId, gate);
+  }
+
+  deferNextDiff(workspaceId: string, scope: DiffScope, gate: Promise<void>): void {
+    this.deferredDiffGates.set(`${workspaceId}:${scope}`, gate);
+  }
+
+  deferNextAnnotationList(workspaceId: string, gate: Promise<void>): void {
+    this.deferredAnnListGates.set(workspaceId, gate);
+  }
+
+  deferNextAnnotationCreate(gate: Promise<void>): void {
+    this.deferredAnnCreateGate = gate;
+  }
+
+  deferNextAnnotationSendBatch(gate: Promise<void>): void {
+    this.deferredAnnSendBatchGate = gate;
+  }
+
+  setWorkspaceDiff(workspaceId: string, scope: DiffScope, result: WorkspaceDiffResult): void {
+    this.diffByWsScope[workspaceId] = {
+      ...(this.diffByWsScope[workspaceId] ?? {}),
+      [scope]: result,
+    };
+  }
+
+  setWorkspaceDiffError(workspaceId: string, err: HarnRpcError | null): void {
+    if (err) {
+      this.diffErrorByWs[workspaceId] = err;
+    } else {
+      delete this.diffErrorByWs[workspaceId];
+    }
+  }
+
+  failNextAnnotationUpdate(err: HarnRpcError): void {
+    this.nextAnnotationUpdateError = err;
+  }
+
+  queueDetachOnNextSend(ids: readonly AnnotationId[]): void {
+    for (const id of ids) this.detachOnNextSendIds.add(id);
+  }
+
+  pushThreadStatus(threadId: string, status: ThreadStatus): void {
+    const thread = this.threads.find((t) => t.id === threadId);
+    if (!thread) return;
+    thread.status = status;
+    this.emit({
+      method: NOTIF_THREAD_STATUS_CHANGED,
+      params: {
+        thread_id: thread.id,
+        workspace_id: thread.workspace_id,
+        status,
+      },
+    });
+  }
+
+  pushThreadEvent(ev: ThreadEvent): void {
+    const thread = this.threads.find((t) => t.id === ev.thread_id);
+    if (!thread) return;
+    this.events.push(ev);
+    this.seq = Math.max(this.seq, ev.seq);
+    this.emit({
+      method: NOTIF_EVENT_APPENDED,
+      params: { ...ev, workspace_id: thread.workspace_id },
+    });
+  }
+
+  private closeListeners = new Set<(reason: string) => void>();
+
+  onNotification(listener: (event: RpcNotificationEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  onClose(listener: (reason: string) => void): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
+  simulateDisconnect(reason = "socket closed"): void {
+    for (const l of this.closeListeners) l(reason);
+  }
+
+  close(): void {
+    this.listeners.clear();
+    this.closeListeners.clear();
+  }
+
+  emit(event: RpcNotificationEvent): void {
+    for (const l of this.listeners) l(event);
+  }
+
+  async call<M extends RpcMethodName>(
+    method: M,
+    params: RpcMethodMap[M]["params"],
+  ): Promise<RpcMethodMap[M]["result"]> {
+    this.calls.push(method);
+    const now = Date.now();
+
+    switch (method) {
+      case METHOD_SYSTEM_HELLO: {
+        if (this.failHelloCount > 0) {
+          this.failHelloCount -= 1;
+          throw new HarnRpcError({
+            code: RPC_CODE_INTERNAL_ERROR,
+            message: `Cannot connect to harnd at ${this.endpoint}`,
+          });
+        }
+        return {
+          harnd_version: "0.1.0",
+          host_arch: "x86_64",
+          host_os: "linux",
+          latest_event_seq: this.seq,
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_SYSTEM_STATUS:
+        return {
+          focus_counts: {
+            needs_decision: this.threads.filter((t) => t.status.state === "needs_decision").length,
+            ready: this.threads.filter((t) => t.status.state === "ready").length,
+            error: this.threads.filter((t) => t.status.state === "error").length,
+          },
+          active_turns: 0,
+          memory_rss_bytes: 24 * 1024 * 1024,
+          cgroup_available: true,
+        } as RpcMethodMap[M]["result"];
+      case METHOD_SYSTEM_SUBSCRIBE_EVENTS:
+        return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
+      case METHOD_FS_LIST_DIR: {
+        const p = params as RpcMethodMap[typeof METHOD_FS_LIST_DIR]["params"];
+        const norm = (raw: string) => {
+          const collapsed = raw.trim().replace(/\/+/g, "/");
+          return collapsed === "/" ? "/" : collapsed.replace(/\/+$/, "");
+        };
+        const parentOf = (dir: string): string | null => {
+          if (dir === "/") return null;
+          const idx = dir.lastIndexOf("/");
+          return idx <= 0 ? "/" : dir.slice(0, idx);
+        };
+        const dirMap = new Map(this.virtualDirs.map((d) => [norm(d.path), d.isGitRepo]));
+        const requested = p.path?.trim() ? norm(p.path) : "/home/demo";
+        if (!dirMap.has(requested)) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `directory not found: ${requested}`,
+          });
+        }
+        const entries: FsDirEntry[] = [];
+        for (const [candidate, isGitRepo] of dirMap.entries()) {
+          if (candidate === requested || parentOf(candidate) !== requested) continue;
+          const name = candidate.split("/").filter(Boolean).pop() ?? candidate;
+          if (!p.show_hidden && name.startsWith(".")) continue;
+          entries.push({ name, path: candidate, is_git_repo: isGitRepo });
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        return {
+          current_path: requested,
+          parent_path: parentOf(requested),
+          is_git_repo: Boolean(dirMap.get(requested)),
+          entries,
+          truncated: false,
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROJECT_LIST:
+        return { projects: [...this.projects] } as RpcMethodMap[M]["result"];
+      case METHOD_PROJECT_ADD: {
+        const p = params as RpcMethodMap[typeof METHOD_PROJECT_ADD]["params"];
+        this.projectAddParams.push(p);
+        const project: Project = {
+          id: `prj_${this.projects.length + 1}`,
+          environment_id: "local",
+          name: p.name ?? p.root_path.split("/").filter(Boolean).pop() ?? "project",
+          root_path: p.root_path,
+          default_base_ref: p.default_base_ref ?? this.detectedDefaultBaseRef,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.projects.push(project);
+        return { project } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROJECT_REMOVE: {
+        if (this.deferredRemoveProjectGate) {
+          const gate = this.deferredRemoveProjectGate;
+          this.deferredRemoveProjectGate = null;
+          await gate;
+        }
+        const p = params as RpcMethodMap[typeof METHOD_PROJECT_REMOVE]["params"];
+        this.projectRemoveParams.push(p);
+        if (this.nextProjectRemoveError) {
+          const err = this.nextProjectRemoveError;
+          this.nextProjectRemoveError = null;
+          throw err;
+        }
+        const project = this.projects.find((pr) => pr.id === p.project_id);
+        if (!project) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `project not found: ${p.project_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const projectWorkspaces = this.workspaces.filter((w) => w.project_id === project.id);
+        if (p.remove_mode === "safe") {
+          let totalDirty = 0;
+          const dirtyIds: string[] = [];
+          for (const ws of projectWorkspaces) {
+            if (ws.vcs_kind !== "git_worktree") continue;
+            const dirty = this.dirtyFilesByWs[ws.id] ?? 0;
+            if (dirty > 0) {
+              totalDirty += dirty;
+              dirtyIds.push(ws.id);
+            }
+          }
+          if (totalDirty > 0) {
+            throw new HarnRpcError({
+              code: RPC_CODE_DIRTY_WORKSPACE,
+              message: `project \`${project.name}\` has ${totalDirty} uncommitted or untracked file(s) across managed worktrees`,
+              data: {
+                kind: "dirty_workspace",
+                dirty_files: totalDirty,
+                child_workspaces: dirtyIds,
+              },
+            });
+          }
+        }
+        const removedIds = projectWorkspaces.map((w) => w.id);
+        const removedSet = new Set(removedIds);
+        this.workspaces = this.workspaces.filter((w) => !removedSet.has(w.id));
+        this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
+        this.projects = this.projects.filter((pr) => pr.id !== project.id);
+        this.emit({
+          method: NOTIF_FOCUS_COUNTS_CHANGED,
+          params: {
+            needs_decision: this.threads.filter((t) => t.status.state === "needs_decision").length,
+            ready: this.threads.filter((t) => t.status.state === "ready").length,
+            error: this.threads.filter((t) => t.status.state === "error").length,
+          },
+        });
+        return {
+          project_id: project.id,
+          removed_workspace_ids: removedIds,
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_WORKSPACE_LIST:
+        if (this.nextWorkspaceListError) {
+          const err = this.nextWorkspaceListError;
+          this.nextWorkspaceListError = null;
+          throw err;
+        }
+        return { workspaces: [...this.workspaces] } as RpcMethodMap[M]["result"];
+      case METHOD_WORKSPACE_CREATE: {
+        if (this.deferredCreateWorkspaceGate) {
+          const gate = this.deferredCreateWorkspaceGate;
+          this.deferredCreateWorkspaceGate = null;
+          await gate;
+        }
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_CREATE]["params"];
+        this.workspaceCreateParams.push(p);
+        const project = this.projects.find((pr) => pr.id === p.project_id);
+        if (!project) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `project not found: ${p.project_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const branch = p.mode.branch_name.trim();
+        if (!branch) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "branch_name must not be empty",
+          });
+        }
+        const projectWorkspaces = this.workspaces.filter((w) => w.project_id === project.id);
+        let parent: Workspace | null = null;
+        if (p.mode.kind === "new_worktree") {
+          const parentId = p.mode.parent_workspace_id;
+          if (parentId) {
+            parent = this.workspaces.find((w) => w.id === parentId) ?? null;
+            if (!parent) {
+              throw new HarnRpcError({
+                code: RPC_CODE_NOT_FOUND,
+                message: `parent workspace not found: ${parentId}`,
+                data: { kind: "not_found" },
+              });
+            }
+          }
+        } else {
+          const existingRoot = projectWorkspaces.find((w) => w.path === project.root_path);
+          if (existingRoot) {
+            throw new HarnRpcError({
+              code: RPC_CODE_INVALID_PARAMS,
+              message: `project \`${project.id}\` already has workspace \`${existingRoot.id}\` registered at \`${existingRoot.path}\`; remove it or create a linked worktree instead`,
+            });
+          }
+        }
+
+        const externalConflict = this.externalBranchConflicts[branch];
+        if (externalConflict) {
+          throw new HarnRpcError({
+            code: RPC_CODE_BRANCH_IN_USE,
+            message: `branch \`${branch}\` is already checked out at \`${externalConflict}\``,
+            data: { kind: "branch_in_use", conflict_path: externalConflict },
+          });
+        }
+
+        const conflict = projectWorkspaces.find((w) => w.branch_or_change === branch);
+        if (conflict) {
+          const reportedPath = this.conflictTrailingSlash ? `${conflict.path}/` : conflict.path;
+          throw new HarnRpcError({
+            code: RPC_CODE_BRANCH_IN_USE,
+            message: `branch \`${branch}\` is already checked out at \`${reportedPath}\``,
+            data: { kind: "branch_in_use", conflict_path: reportedPath },
+          });
+        }
+
+        const wsId = `ws_${this.workspaces.length + 1}`;
+        const slug = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
+        const nextSort =
+          projectWorkspaces.reduce((max, w) => Math.max(max, w.sort_order), -1) + 1;
+        const workspace: Workspace = {
+          id: wsId,
+          project_id: project.id,
+          parent_workspace_id: parent?.id ?? null,
+          name: p.name?.trim() || branch,
+          vcs_kind: p.mode.kind === "new_worktree" ? "git_worktree" : "git_branch",
+          path:
+            p.mode.kind === "new_worktree"
+              ? `/tmp/harn-home/worktrees/${project.id}/${slug}-${wsId}`
+              : project.root_path,
+          branch_or_change: branch,
+          base_ref:
+            p.mode.base_ref?.trim() ||
+            (p.mode.kind === "new_worktree" ? parent?.branch_or_change : undefined) ||
+            project.default_base_ref,
+          preview_port: null,
+          memory_limit_mb: null,
+          sort_order: nextSort,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.workspaces.push(workspace);
+        return { workspace } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_WORKSPACE_REGISTER_LOCAL: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REGISTER_LOCAL]["params"];
+        const workspace: Workspace = {
+          id: `ws_${this.workspaces.length + 1}`,
+          project_id: p.project_id,
+          parent_workspace_id: null,
+          name: p.name ?? p.path.split("/").filter(Boolean).pop() ?? "workspace",
+          vcs_kind: "git_branch",
+          path: p.path,
+          branch_or_change: p.branch_or_change ?? "local",
+          base_ref: p.base_ref ?? "main",
+          preview_port: null,
+          memory_limit_mb: null,
+          sort_order: this.workspaces.length,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.workspaces.push(workspace);
+        return { workspace } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_WORKSPACE_REMOVE: {
+        if (this.deferredRemoveWorkspaceGate) {
+          const gate = this.deferredRemoveWorkspaceGate;
+          this.deferredRemoveWorkspaceGate = null;
+          await gate;
+        }
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REMOVE]["params"];
+        this.workspaceRemoveParams.push(p);
+        if (this.nextWorkspaceRemoveError) {
+          const err = this.nextWorkspaceRemoveError;
+          this.nextWorkspaceRemoveError = null;
+          throw err;
+        }
+        const target = this.workspaces.find((w) => w.id === p.workspace_id);
+        if (!target) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `workspace not found: ${p.workspace_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const descendants = collectDescendantWorkspaces(target.id, this.workspaces);
+        const descendantIds = descendants.map((w) => w.id);
+        const directChildIds = descendants
+          .filter((w) => w.parent_workspace_id === target.id)
+          .map((w) => w.id);
+        const toRemove =
+          p.child_policy === "remove_children"
+            ? [...descendants.slice().reverse(), target]
+            : [target];
+        if (p.remove_mode === "safe") {
+          let totalDirty = 0;
+          for (const ws of toRemove) {
+            if (ws.vcs_kind !== "git_worktree") continue;
+            totalDirty += this.dirtyFilesByWs[ws.id] ?? 0;
+          }
+          if (totalDirty > 0 || descendantIds.length > 0) {
+            throw new HarnRpcError({
+              code: RPC_CODE_DIRTY_WORKSPACE,
+              message: `workspace \`${target.name}\` cannot be safely removed`,
+              data: {
+                kind: "dirty_workspace",
+                dirty_files: totalDirty,
+                child_workspaces: descendantIds,
+              },
+            });
+          }
+        }
+        const removedIds =
+          p.child_policy === "remove_children" ? [target.id, ...descendantIds] : [target.id];
+        const detachedIds = p.child_policy === "keep_children" ? directChildIds : [];
+        if (p.child_policy === "keep_children") {
+          for (const ws of this.workspaces) {
+            if (ws.parent_workspace_id === target.id) {
+              ws.parent_workspace_id = null;
+            }
+          }
+        }
+        const removedSet = new Set(removedIds);
+        this.workspaces = this.workspaces.filter((w) => !removedSet.has(w.id));
+        this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
+        this.emit({
+          method: NOTIF_FOCUS_COUNTS_CHANGED,
+          params: {
+            needs_decision: this.threads.filter((t) => t.status.state === "needs_decision").length,
+            ready: this.threads.filter((t) => t.status.state === "ready").length,
+            error: this.threads.filter((t) => t.status.state === "error").length,
+          },
+        });
+        return {
+          removed_workspace_ids: removedIds,
+          detached_child_ids: detachedIds,
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_WORKSPACE_DIFF: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_DIFF]["params"];
+        this.workspaceDiffParams.push(p);
+        const gateKey = `${p.workspace_id}:${p.scope}`;
+        const gate = this.deferredDiffGates.get(gateKey);
+        if (gate) {
+          this.deferredDiffGates.delete(gateKey);
+          await gate;
+        }
+        const diffErr = this.diffErrorByWs[p.workspace_id];
+        if (diffErr) {
+          throw diffErr;
+        }
+        const ws = this.workspaces.find((w) => w.id === p.workspace_id);
+        if (!ws) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `workspace not found: ${p.workspace_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        const configured = this.diffByWsScope[p.workspace_id]?.[p.scope];
+        if (configured) {
+          return configured as RpcMethodMap[M]["result"];
+        }
+        return {
+          workspace_id: ws.id,
+          scope: p.scope,
+          base_ref: ws.base_ref,
+          files: [],
+          total_additions: 0,
+          total_deletions: 0,
+          is_truncated: false,
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_ANNOTATION_LIST: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_LIST]["params"];
+        const listGate = this.deferredAnnListGates.get(p.workspace_id);
+        if (listGate) {
+          this.deferredAnnListGates.delete(p.workspace_id);
+          await listGate;
+        }
+        const list = this.annotations
+          .filter((ann) => {
+            if (ann.workspace_id !== p.workspace_id) return false;
+            if (p.status && ann.status !== p.status) return false;
+            if (p.file_path && ann.file_path !== p.file_path) return false;
+            return true;
+          })
+          .sort(
+            (a, b) =>
+              a.file_path.localeCompare(b.file_path) ||
+              a.start_line - b.start_line ||
+              a.created_at_ms - b.created_at_ms ||
+              a.id.localeCompare(b.id),
+          )
+          .map((a) => ({ ...a }));
+        return { annotations: list } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_ANNOTATION_CREATE: {
+        if (this.deferredAnnCreateGate) {
+          const gate = this.deferredAnnCreateGate;
+          this.deferredAnnCreateGate = null;
+          await gate;
+        }
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_CREATE]["params"];
+        this.annotationCreateParams.push(p);
+        let canonicalPath = p.file_path;
+        const createDiff = this.diffByWsScope[p.workspace_id]?.[p.scope];
+        if (p.side === "old") {
+          const matchedFile = createDiff?.files.find(
+            (f) => f.old_path === p.file_path || f.new_path === p.file_path,
+          );
+          if (matchedFile?.old_path) {
+            canonicalPath = matchedFile.old_path;
+          }
+        }
+        const anchor = createDiff
+          ? extractAnchorSnapshotFromDiff(createDiff.files, {
+              file_path: canonicalPath,
+              side: p.side,
+              start_line: p.start_line,
+              end_line: p.end_line,
+              hunk_fingerprint: p.hunk_fingerprint ?? "v1:live-default",
+            })
+          : undefined;
+        const ann: DiffAnnotation = {
+          id: `ann_live_${this.nextAnnSeq++}`,
+          workspace_id: p.workspace_id,
+          file_path: canonicalPath,
+          side: p.side,
+          scope: p.scope,
+          start_line: p.start_line,
+          end_line: p.end_line,
+          hunk_fingerprint: p.hunk_fingerprint ?? "v1:live-default",
+          body_md: p.body_md,
+          status: "open",
+          sent_thread_id: null,
+          sent_turn_id: null,
+          ...(anchor ? { anchor } : {}),
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.annotations.push(ann);
+        return { annotation: { ...ann } } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_ANNOTATION_UPDATE: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_UPDATE]["params"];
+        this.annotationUpdateParams.push(p);
+        if (this.nextAnnotationUpdateError) {
+          const err = this.nextAnnotationUpdateError;
+          this.nextAnnotationUpdateError = null;
+          throw err;
+        }
+        const existing = this.annotations.find((a) => a.id === p.annotation_id);
+        if (!existing) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `annotation not found: ${p.annotation_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        if (existing.status === "sent" && (p.body_md != null || p.start_line != null || p.end_line != null)) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `annotation \`${existing.id}\` has already been sent and cannot be edited`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        if (p.body_md != null) existing.body_md = p.body_md;
+        if (p.status != null) existing.status = p.status;
+        if (p.start_line != null) existing.start_line = p.start_line;
+        if (p.end_line != null) existing.end_line = p.end_line;
+        existing.updated_at_ms = now;
+        return { annotation: { ...existing } } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_ANNOTATION_DELETE: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_DELETE]["params"];
+        this.annotationDeleteParams.push(p);
+        const idx = this.annotations.findIndex((a) => a.id === p.annotation_id);
+        if (idx < 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `annotation not found: ${p.annotation_id}`,
+            data: { kind: "not_found" },
+          });
+        }
+        this.annotations.splice(idx, 1);
+        return { ok: true } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_ANNOTATION_SEND_BATCH: {
+        if (this.deferredAnnSendBatchGate) {
+          const gate = this.deferredAnnSendBatchGate;
+          this.deferredAnnSendBatchGate = null;
+          await gate;
+        }
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_SEND_BATCH]["params"];
+        this.annotationSendBatchParams.push(p);
+        const target = this.threads.find((t) => t.id === p.target_thread_id);
+        if (!target || target.workspace_id !== p.workspace_id) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `invalid target thread ${p.target_thread_id}`,
+          });
+        }
+        if (target.status.state === "running" || target.status.state === "needs_decision") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: `cannot send annotations while thread ${target.id} is ${target.status.state}`,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        const batch = p.annotation_ids.map((id) => {
+          const rec = this.annotations.find((a) => a.id === id && a.workspace_id === p.workspace_id);
+          if (!rec) {
+            throw new HarnRpcError({
+              code: RPC_CODE_NOT_FOUND,
+              message: `annotation not found: ${id}`,
+              data: { kind: "not_found" },
+            });
+          }
+          return rec;
+        });
+        for (const rec of batch) {
+          if (rec.status === "open" && this.detachOnNextSendIds.delete(rec.id)) {
+            rec.status = "detached";
+            rec.updated_at_ms = now;
+          }
+        }
+        const detachedIds = batch.filter((r) => r.status === "detached").map((r) => r.id);
+        if (detachedIds.length > 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_ANNOTATION_DETACHED,
+            message: `cannot send batch: ${detachedIds.length} annotation(s) are detached`,
+            data: { kind: "annotation_detached", annotation_ids: detachedIds },
+          });
+        }
+        const promptText = [
+          p.extra_note?.trim() ? `${p.extra_note.trim()}\n` : "",
+          ...batch.map((r) => `- ${r.file_path}:${r.start_line}-${r.end_line} (${r.side}): ${r.body_md}`),
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const turnId = `trn_${this.seq + 1}`;
+        const promptCtx = {
+          body_text: p.extra_note?.trim() ?? "",
+          attachments: batch.map((r, idx) => ({
+            id: `batch_att_${idx + 1}_${r.id}`,
+            kind: "diff_note" as const,
+            label: formatDiffNoteLabel(r.file_path, r.side, r.start_line, r.end_line),
+            payload: r.body_md.trim(),
+            file_path: r.file_path,
+            diff_note: {
+              annotation_id: r.id,
+              scope: r.scope,
+              side: r.side,
+              start_line: r.start_line,
+              end_line: r.end_line,
+              hunk_fingerprint: r.hunk_fingerprint,
+              origin: "batch" as const,
+              ...(r.anchor ? { anchor: r.anchor } : {}),
+            },
+          })),
+        };
+        const ev: ThreadEvent = {
+          seq: ++this.seq,
+          thread_id: target.id,
+          turn_id: turnId,
+          kind: "user_message",
+          payload: { text: promptText, context: promptCtx },
+          created_at_ms: now,
+        };
+        this.events.push(ev);
+        this.emit({
+          method: NOTIF_EVENT_APPENDED,
+          params: { ...ev, workspace_id: target.workspace_id },
+        });
+        for (const rec of batch) {
+          rec.status = "sent";
+          rec.sent_thread_id = target.id;
+          rec.sent_turn_id = turnId;
+          rec.updated_at_ms = now;
+        }
+        return {
+          turn_id: turnId,
+          event_seq: ev.seq,
+          sent_count: batch.length,
+          annotations: batch.map((r) => ({ ...r })),
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROVIDER_LIST_INSTANCES:
+        return { instances: [...this.instances] } as RpcMethodMap[M]["result"];
+      case METHOD_PROVIDER_ADD_INSTANCE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
+        this.providerAddParams.push(p);
+        const id = `prv_${this.instances.length + 1}`;
+        const isolatedHome =
+          p.isolation.mode === "managed"
+            ? `/tmp/harn-dev/accounts/${id}`
+            : p.isolation.mode === "custom"
+              ? p.isolation.path
+              : null;
+        const instance: ProviderInstance = {
+          id,
+          driver_kind: p.driver_kind,
+          acp_registry_id: p.acp_registry_id ?? null,
+          label: p.label,
+          isolated_home_dir: isolatedHome,
+          quota_snapshot: null,
+          quota_updated_at_ms: null,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.instances.push(instance);
+        return { instance } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
+        const index = this.instances.findIndex((item) => item.id === p.instance_id);
+        const inst = this.instances[index];
+        if (!inst || inst.driver_kind !== "acp" || inst.acp_registry_id !== "agy") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "System instructions require an Agy instance",
+          });
+        }
+        const updated = {
+          ...inst,
+          system_prompt_append: p.system_prompt_append.trim() ? p.system_prompt_append : null,
+          updated_at_ms: Date.now(),
+        };
+        this.instances[index] = updated;
+        return updated as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROVIDER_PROBE_HEALTH: {
+        if (this.deferredProbeGate) {
+          const gate = this.deferredProbeGate;
+          this.deferredProbeGate = null;
+          await gate;
+        }
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
+        this.probeInstanceIds.push(p.instance_id ?? null);
+        const targets = p.instance_id
+          ? this.instances.filter((i) => i.id === p.instance_id)
+          : this.instances;
+        return {
+          instances: targets.map((inst) => ({
+            instance_id: inst.id,
+            driver_kind: inst.driver_kind,
+            label: inst.label,
+            health: this.healthOverrides[`${inst.id}/${p.model_id}`] ?? this.healthOverrides[inst.id] ?? {
+              state: "healthy" as const,
+              cli_version: "0.118.0",
+              auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
+              models: [
+                {
+                  id: "gpt-5.4",
+                  display_name: "gpt-5.4",
+                  is_default: true,
+                  context_window: 272_000,
+                  supported_reasoning_efforts: ["low", "high"],
+                },
+              ],
+              allowed_permission_modes: [{ id: "ask", label: "Ask", description: "Ask before shell" }],
+              quota: null,
+            },
+          })),
+        } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROVIDER_REFRESH_QUOTA:
+        if (this.quotaError) throw new Error(this.quotaError);
+        return { quotas: [] } as RpcMethodMap[M]["result"];
+      case METHOD_THREAD_LIST:
+        return { threads: [...this.threads] } as RpcMethodMap[M]["result"];
+      case METHOD_THREAD_CREATE: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_CREATE]["params"];
+        const thread: Thread = {
+          id: `thr_${this.threads.length + 1}`,
+          workspace_id: p.workspace_id,
+          parent_thread_id: null,
+          provider_instance_id: p.provider_instance_id,
+          model_id: p.model_id ?? "gpt-5.4",
+          permission_mode: p.permission_mode ?? "ask",
+          provider_session_id: null,
+          title: p.title ?? "New thread",
+          status: { state: "idle" },
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.threads.push(thread);
+        return { thread } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_THREAD_SEND_MESSAGE: {
+        if (this.deferredSendGate) {
+          const gate = this.deferredSendGate;
+          this.deferredSendGate = null;
+          await gate;
+        }
+        if (this.failNextSendMessage) {
+          this.failNextSendMessage = false;
+          throw new HarnRpcError({
+            code: RPC_CODE_INTERNAL_ERROR,
+            message: "Simulated daemon failure before persistence",
+          });
+        }
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_SEND_MESSAGE]["params"];
+        this.sentReasoningEfforts.push(p.reasoning_effort);
+        const thread = this.threads.find((t) => t.id === p.thread_id);
+        const turnId = `trn_${this.seq + 1}`;
+        const ev: ThreadEvent = {
+          seq: ++this.seq,
+          thread_id: p.thread_id,
+          turn_id: turnId,
+          kind: "user_message",
+          payload: { text: p.text },
+          created_at_ms: now,
+        };
+        this.events.push(ev);
+        if (thread) {
+          thread.status = { state: "ready" };
+          this.emit({
+            method: NOTIF_EVENT_APPENDED,
+            params: { ...ev, workspace_id: thread.workspace_id },
+          });
+          this.emit({
+            method: NOTIF_THREAD_STATUS_CHANGED,
+            params: {
+              thread_id: thread.id,
+              workspace_id: thread.workspace_id,
+              status: thread.status,
+            },
+          });
+        }
+        return { turn_id: turnId } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_THREAD_EVENTS: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_EVENTS]["params"];
+        const gate = this.deferredEventGates.get(p.thread_id);
+        if (gate) {
+          await gate;
+        }
+        const after = p.after_seq ?? 0;
+        const limit = Math.min(p.limit ?? 100, this.maxEventsPerPage);
+        const matched = this.events
+          .filter((e) => e.thread_id === p.thread_id && e.seq > after)
+          .sort((a, b) => a.seq - b.seq)
+          .slice(0, limit);
+        return { events: matched } as RpcMethodMap[M]["result"];
+      }
+      default:
+        throw new Error(`Unexpected RPC call in test: ${method}`);
+    }
+  }
+}
+
+function makeBaseSeed() {
+  const now = 1_700_000_000_000;
+  const project: Project = {
+    id: "prj_1",
+    environment_id: "local",
+    name: "harn",
+    root_path: "/home/demo/Code/Rust/harn",
+    default_base_ref: "main",
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+  const workspace: Workspace = {
+    id: "ws_1",
+    project_id: "prj_1",
+    parent_workspace_id: null,
+    name: "harn",
+    vcs_kind: "git_branch",
+    path: "/home/demo/Code/Rust/harn",
+    branch_or_change: "main",
+    base_ref: "main",
+    preview_port: null,
+    memory_limit_mb: null,
+    sort_order: 0,
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+  const instance: ProviderInstance = {
+    id: "prv_1",
+    driver_kind: "codex",
+    acp_registry_id: null,
+    label: "Codex · Live",
+    isolated_home_dir: "/tmp/harn-dev/accounts/prv_1",
+    quota_snapshot: null,
+    quota_updated_at_ms: null,
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+  return { now, project, workspace, instance };
+}
+
+class ControllableWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+
+  static instances: ControllableWebSocket[] = [];
+  static throwOnConstruct: Error | null = null;
+
+  readonly url: string;
+  readyState = ControllableWebSocket.CONNECTING;
+  sentFrames: { id: number; method: string; params: Record<string, unknown> }[] = [];
+  helloCount = 0;
+  closeCalls = 0;
+
+  private listeners = new Map<string, Set<(evt: unknown) => void>>();
+
+  constructor(url: string) {
+    if (ControllableWebSocket.throwOnConstruct) {
+      throw ControllableWebSocket.throwOnConstruct;
+    }
+    this.url = url;
+    ControllableWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      if (this.readyState !== ControllableWebSocket.CONNECTING) return;
+      this.readyState = ControllableWebSocket.OPEN;
+      this.dispatch("open", {});
+    });
+  }
+
+  addEventListener(type: string, listener: (evt: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  send(raw: string): void {
+    const req = JSON.parse(raw) as { id: number; method: string; params: Record<string, unknown> };
+    this.sentFrames.push(req);
+    if (req.method === METHOD_SYSTEM_HELLO) {
+      this.helloCount += 1;
+      if (this.helloCount > 1) {
+        this.respondErr(req.id, -32600, "system.hello handshake already completed");
+        return;
+      }
+      this.respondOk(req.id, {
+        harnd_version: "0.1.0",
+        host_arch: "x86_64",
+        host_os: "linux",
+        latest_event_seq: 0,
+      });
+      return;
+    }
+    if (req.method === METHOD_SYSTEM_STATUS) {
+      this.respondOk(req.id, {
+        focus_counts: { needs_decision: 0, ready: 0, error: 0 },
+        active_turns: 0,
+        memory_rss_bytes: 20 * 1024 * 1024,
+        cgroup_available: true,
+      });
+      return;
+    }
+    if (req.method === METHOD_SYSTEM_SUBSCRIBE_EVENTS) {
+      this.respondOk(req.id, { subscribed: true, latest_event_seq: 0 });
+      return;
+    }
+    if (req.method === METHOD_PROJECT_LIST) {
+      this.respondOk(req.id, { projects: [] });
+      return;
+    }
+    if (req.method === METHOD_WORKSPACE_LIST) {
+      this.respondOk(req.id, { workspaces: [] });
+      return;
+    }
+    if (req.method === METHOD_THREAD_LIST) {
+      this.respondOk(req.id, { threads: [] });
+      return;
+    }
+    if (req.method === METHOD_PROVIDER_LIST_INSTANCES) {
+      this.respondOk(req.id, { instances: [] });
+      return;
+    }
+    if (req.method === METHOD_PROVIDER_PROBE_HEALTH) {
+      this.respondOk(req.id, { instances: [] });
+      return;
+    }
+    this.respondErr(req.id, -32601, `Method not found: ${req.method}`);
+  }
+
+  close(): void {
+    this.closeCalls += 1;
+    if (this.readyState === ControllableWebSocket.CLOSED) return;
+    this.readyState = ControllableWebSocket.CLOSED;
+    this.dispatch("close", { code: 1000, reason: "" });
+  }
+
+  simulateDrop(code = 1006, reason = "harnd restarted"): void {
+    this.readyState = ControllableWebSocket.CLOSED;
+    this.dispatch("close", { code, reason });
+  }
+
+  private respondOk(id: number, result: unknown): void {
+    queueMicrotask(() => {
+      if (this.readyState !== ControllableWebSocket.OPEN) return;
+      this.dispatch("message", {
+        data: JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }),
+      });
+    });
+  }
+
+  private respondErr(id: number, code: number, message: string): void {
+    queueMicrotask(() => {
+      if (this.readyState !== ControllableWebSocket.OPEN) return;
+      this.dispatch("message", {
+        data: JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, error: { code, message } }),
+      });
+    });
+  }
+
+  private dispatch(type: string, evt: unknown): void {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(evt);
+    }
+  }
+}
+
+const originalWebSocket = globalThis.WebSocket;
+
+afterEach(() => {
+  globalThis.WebSocket = originalWebSocket;
+  ControllableWebSocket.instances = [];
+  ControllableWebSocket.throwOnConstruct = null;
+});
+
+describe("WebSocket transport selection & URL resolution", () => {
+  it("defaults to same-origin /ws and honors ?transport=mock and ?ws overrides", () => {
+    expect(resolveWebSocketUrl("/ws", { protocol: "http:", host: "localhost:5173" })).toBe(
+      "ws://localhost:5173/ws",
+    );
+    expect(resolveWebSocketUrl("/ws", { protocol: "https:", host: "harn.local:8443" })).toBe(
+      "wss://harn.local:8443/ws",
+    );
+    expect(resolveWebSocketUrl("ws://127.0.0.1:4869")).toBe("ws://127.0.0.1:4869");
+
+    expect(resolveTransportSelection("")).toEqual({
+      kind: "websocket",
+      url: expect.stringMatching(/^ws:\/\/.+\/ws$/),
+    });
+    expect(resolveTransportSelection("?transport=mock")).toEqual({ kind: "mock" });
+    expect(resolveTransportSelection("?ws=ws://127.0.0.1:4869")).toEqual({
+      kind: "websocket",
+      url: "ws://127.0.0.1:4869",
+    });
+    expect(resolveTransportSelection("", "mock")).toEqual({ kind: "mock" });
+  });
+});
+
+describe("Live Gate 1 mode without MockTransport extensions", () => {
+  it("isolates model probes from chat and releases the socket and pending request on failure", async () => {
+    globalThis.WebSocket = ControllableWebSocket as unknown as typeof WebSocket;
+    const { result } = renderHook(useWorkbench, { wrapper: WorkbenchProvider });
+    await waitFor(() => expect(result.current.connectionState).toBe("connected"));
+    const model = { id: "carbon", display_name: "Carbon", is_default: false };
+    const [chat] = ControllableWebSocket.instances;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      // The test socket advertises an empty catalog, so the same model can be retried.
+      await expect(result.current.probeModel("prv_1", model)).rejects.toThrow("selected model");
+      const probe = ControllableWebSocket.instances[attempt]!;
+      expect(probe.sentFrames.map((f) => f.method)).toEqual([METHOD_SYSTEM_HELLO, METHOD_PROVIDER_PROBE_HEALTH]);
+      expect(probe.closeCalls).toBe(1);
+    }
+    expect(chat!.closeCalls).toBe(0);
+  });
+
+  it("shares pending ACP model probes and consumes each explicit effort once", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const neon = {
+      id: "neon", display_name: "Neon", is_default: true,
+      supported_reasoning_efforts: ["low", "high", "xhigh"],
+      reasoning_effort_labels: { xhigh: "Extra" }, default_reasoning_effort: "high",
+    };
+    const carbon = { id: "carbon", display_name: "Carbon", is_default: false };
+    const planner = { id: "planner", display_name: "Planner", is_default: false };
+    const health: ProviderHealthStatus = {
+      state: "healthy", auth: { state: "unknown" }, models: [neon, carbon, planner],
+      allowed_permission_modes: [{ id: "default", label: "Default" }],
+    };
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace],
+      instances: [{ ...instance, driver_kind: "acp", acp_registry_id: "agy" }],
+      healthOverrides: {
+        [instance.id]: health,
+        [`${instance.id}/carbon`]: { ...health, models: [{ ...carbon, supported_reasoning_efforts: ["low", "high"] }] },
+      },
+    });
+    render(<App transport={transport} />);
+    const pick = (name: string) => {
+      fireEvent.click(screen.getByTitle("Select provider and model"));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("button", { name }));
+    };
+    await screen.findByLabelText("Reasoning effort: High");
+    let release!: () => void;
+    transport.deferNextProbe(new Promise<void>((resolve) => { release = resolve; }));
+    pick("Carbon");
+    expect(screen.getByText("Loading effort…")).toBeInTheDocument();
+    pick("Planner");
+    await waitFor(() => expect(screen.queryByText("Loading effort…")).toBeNull());
+    expect(screen.queryByLabelText(/Reasoning effort:/)).toBeNull();
+    const probes = () => transport.calls.filter((method) => method === METHOD_PROVIDER_PROBE_HEALTH);
+    const count = probes().length;
+    pick("Carbon");
+    expect(screen.getByText("Loading effort…")).toBeInTheDocument();
+    expect(probes()).toHaveLength(count);
+    pick("Planner");
+    await act(async () => release());
+    expect(screen.queryByLabelText(/Reasoning effort:/)).toBeNull();
+    pick("Carbon");
+    fireEvent.click(await screen.findByLabelText("Reasoning effort: Low"));
+    expect(screen.queryByRole("button", { name: "Extra" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Low" }));
+    pick("Neon");
+    fireEvent.click(screen.getByLabelText("Reasoning effort: High"));
+    fireEvent.click(screen.getByRole("button", { name: "Extra" }));
+    const send = (text: string) => {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    };
+    const changeLevel = (level: string) => act(() => transport.emit({
+      method: NOTIF_THREAD_MODEL_CHANGED,
+      params: { thread_id: "thr_1", workspace_id: workspace.id,
+        model: { ...neon, default_reasoning_effort: level } },
+    }));
+
+    transport.deferNextSend(new Promise<void>((resolve) => { release = resolve; }));
+    send("first");
+    await screen.findByRole("button", { name: "Stop" });
+    await act(async () => release());
+    expect(transport.sentReasoningEfforts).toEqual(["xhigh"]);
+    changeLevel("low");
+    fireEvent.click(screen.getByLabelText("Reasoning effort: Low"));
+    fireEvent.click(screen.getByRole("button", { name: "Extra" }));
+    send("explicit level");
+    await waitFor(() => expect(transport.sentReasoningEfforts).toEqual(["xhigh", "xhigh"]));
+    changeLevel("high");
+    expect(screen.getByLabelText("Reasoning effort: High")).toBeInTheDocument();
+    send("inherit live level");
+    await waitFor(() => expect(transport.sentReasoningEfforts).toEqual(["xhigh", "xhigh", undefined]));
+
+    fireEvent.click(screen.getByLabelText("Reasoning effort: High"));
+    fireEvent.click(screen.getByRole("button", { name: "Extra" }));
+    transport.deferNextSend(new Promise<void>((resolve) => { release = resolve; }));
+    send("keep the next selection");
+    await screen.findByRole("button", { name: "Stop" });
+    fireEvent.click(screen.getByLabelText("Reasoning effort: Extra"));
+    fireEvent.click(screen.getByRole("button", { name: "Low" }));
+    await act(async () => release());
+    expect(screen.getByLabelText("Reasoning effort: Low")).toBeInTheDocument();
+  });
+
+  it("handles daemon-offline state with retry, onboards empty DB, locks existing-thread config, preserves failed drafts, and degrades Gate 2-4 controls", async () => {
+    const transport = new FakeGate1LiveTransport({ failHelloCount: 1 });
+    render(<App transport={transport} />);
+
+    // First attempt fails -> shows offline alert and Retry button
+    await waitFor(() => {
+      expect(screen.getByText(/Local harnd daemon is unreachable/i)).toBeInTheDocument();
+    });
+
+    // Retry connects cleanly to empty DB and synthesizes Local environment
+    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Connected to local harnd 0\.1\.0/i)).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("Environment Local")).toBeInTheDocument();
+
+    // Add local project -> calls project.add AND workspace.register_local
+    fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
+    const pathInput = screen.getByPlaceholderText("/absolute/path/to/repository");
+    fireEvent.change(pathInput, { target: { value: "/home/demo/Code/Rust/harn" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+
+    await waitFor(() => {
+      expectWorkspaceBrief("main");
+    });
+    expect(transport.calls).toContain(METHOD_PROJECT_ADD);
+    expect(transport.calls).toContain(METHOD_WORKSPACE_REGISTER_LOCAL);
+
+    // Add provider account from empty-provider banner -> opens Settings > Providers > Add provider
+    fireEvent.click(screen.getByRole("button", { name: "Add provider account" }));
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Provider Codex" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /gpt-5\.4/i })).toBeInTheDocument();
+    });
+
+    // Reasoning effort pill is shown when the active model advertises supported efforts.
+    const effortBtn = screen.getByRole("button", { name: /Reasoning effort/i });
+    expect(effortBtn).toBeEnabled();
+    fireEvent.click(effortBtn);
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    expect(screen.getByRole("button", { name: /Reasoning effort: High/i })).toBeInTheDocument();
+
+    // Send first prompt -> creates thread and appends live user_message
+    const composer = screen.getByPlaceholderText(/Ask Codex/i) as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "Verify live Gate 1 WS bridge" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Verify live Gate 1 WS bridge")).toBeInTheDocument();
+    });
+    expect(composer.value).toBe("");
+    expect(transport.sentReasoningEfforts).toEqual(["high"]);
+
+    // Existing thread model & permission mode pills are locked read-only in Gate 1,
+    // while reasoning effort remains selectable per turn.
+    expect(screen.getByRole("button", { name: /gpt-5\.4/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Ask/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Reasoning effort: High/i })).toBeEnabled();
+
+    // Failed send preserves user draft instead of discarding it
+    transport.setFailNextSend(true);
+    fireEvent.change(composer, { target: { value: "Must not disappear on error" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Simulated daemon failure/i)).toBeInTheDocument();
+    });
+    expect(composer.value).toBe("Must not disappear on error");
+
+    // Delayed successful send preserves intervening edits typed while RPC is in flight
+    let releaseSend!: () => void;
+    transport.deferNextSend(
+      new Promise<void>((resolve) => {
+        releaseSend = resolve;
+      }),
+    );
+    fireEvent.change(composer, { target: { value: "First async prompt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.change(composer, { target: { value: "Follow-up typed while sending" } });
+    releaseSend();
+    await waitFor(() => {
+      expect(screen.getByText("First async prompt")).toBeInTheDocument();
+    });
+    expect(composer.value).toBe("Follow-up typed while sending");
+
+    // Changes panel runs live Gate 2b workspace.diff + annotation.list; Preview still degrades honestly
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Changes" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Working tree clean for harn\./i)).toBeInTheDocument();
+    });
+    expect(transport.calls).toContain(METHOD_WORKSPACE_DIFF);
+    expect(transport.calls).toContain(METHOD_ANNOTATION_LIST);
+    fireEvent.click(screen.getByRole("button", { name: "Add side panel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(screen.getByRole("button", { name: "Pick element" })).toBeDisabled();
+    expect(screen.getByLabelText("Preview port")).toBeDisabled();
+  });
+
+  it("paginates through byte-truncated short pages and displays persisted unknown model_id honestly", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const events: ThreadEvent[] = [];
+    for (let seq = 1; seq <= 74; seq += 1) {
+      events.push({
+        seq,
+        thread_id: "thr_big",
+        turn_id: "trn_1",
+        kind: "user_message",
+        payload: { text: `Message ${seq}` },
+        created_at_ms: now + seq,
+      });
+    }
+    events.push({
+      seq: 75,
+      thread_id: "thr_big",
+      turn_id: "trn_1",
+      kind: "approval_requested",
+      payload: {
+        approval_id: "apr_tail_75",
+        action: { kind: "command_execution", command: "cargo test --workspace" },
+        options: [],
+      },
+      created_at_ms: now + 75,
+    });
+
+    const thread: Thread = {
+      id: "thr_big",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "o3-pro-legacy",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Long History Thread",
+      status: { state: "needs_decision", turn_id: "trn_1", approval_id: "apr_tail_75" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    // Simulate a daemon returning byte-budget-truncated short pages (30 < client limit 200)
+    const transport = new FakeGate1LiveTransport({
+      maxEventsPerPage: 30,
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thread],
+      events,
+    });
+
+    render(<App transport={transport} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
+      expect(screen.getByText(/cargo test --workspace/i)).toBeInTheDocument();
+    });
+    // 30 + 30 + 15 + 0 (empty EOF page) = 4 paginated calls
+    expect(transport.calls.filter((m) => m === METHOD_THREAD_EVENTS).length).toBe(4);
+    // Persisted model_id absent from probe list renders honestly instead of falling back to gpt-5.4
+    expect(screen.getByRole("button", { name: "o3-pro-legacy" })).toBeDisabled();
+  });
+
+  it("does not poison thread history cache when switching tabs while history fetch is in flight", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const threadA: Thread = {
+      id: "thr_a",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Thread Alpha",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const threadB: Thread = {
+      ...threadA,
+      id: "thr_b",
+      title: "Thread Beta",
+    };
+
+    let releaseAlpha!: () => void;
+    const alphaGate = new Promise<void>((resolve) => {
+      releaseAlpha = resolve;
+    });
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [threadA, threadB],
+      events: [
+        {
+          seq: 1,
+          thread_id: "thr_a",
+          turn_id: "trn_a",
+          kind: "user_message",
+          payload: { text: "Alpha persisted prompt" },
+          created_at_ms: now + 1,
+        },
+        {
+          seq: 2,
+          thread_id: "thr_b",
+          turn_id: "trn_b",
+          kind: "user_message",
+          payload: { text: "Beta persisted prompt" },
+          created_at_ms: now + 2,
+        },
+      ],
+    });
+    transport.deferThreadEvents("thr_a", alphaGate);
+
+    render(<App transport={transport} />);
+
+    // Wait for boot and Thread Beta tab to appear while Thread Alpha's history is still pending
+    await waitFor(() => {
+      expect(screen.getByTitle(/Thread Beta/i)).toBeInTheDocument();
+    });
+
+    // Switch to Thread Beta before Alpha resolves
+    fireEvent.click(screen.getByTitle(/Thread Beta/i));
+    await waitFor(() => {
+      expect(screen.getByText("Beta persisted prompt")).toBeInTheDocument();
+    });
+
+    // Now resolve Alpha's deferred history and switch back to Alpha
+    releaseAlpha();
+    fireEvent.click(screen.getByTitle(/Thread Alpha/i));
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha persisted prompt")).toBeInTheDocument();
+    });
+  });
+
+  it("WebSocketRpcTransport stays lazy on construction, runs cleanly under StrictMode, retries with a fresh socket, closes on unmount, and surfaces malformed URLs", async () => {
+    globalThis.WebSocket = ControllableWebSocket as unknown as typeof WebSocket;
+
+    // 1. Constructing WebSocketRpcTransport alone opens zero sockets (prevents StrictMode orphan sockets)
+    const unused = new WebSocketRpcTransport("ws://127.0.0.1:4869/ws");
+    expect(ControllableWebSocket.instances).toHaveLength(0);
+    unused.close();
+
+    // 2. Mounting App in React StrictMode opens exactly 1 socket and sends exactly 1 system.hello
+    const { unmount } = render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Connected to local harnd 0\.1\.0/i)).toBeInTheDocument();
+    });
+    expect(ControllableWebSocket.instances).toHaveLength(1);
+    const firstSocket = ControllableWebSocket.instances[0]!;
+    expect(firstSocket.helloCount).toBe(1);
+
+    // 3. Mid-session drop surfaces error banner; Retry opens a brand-new socket and reconnects
+    act(() => {
+      firstSocket.simulateDrop(1006, "harnd restarted");
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/harnd restarted/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(ControllableWebSocket.instances).toHaveLength(2);
+      expect(screen.queryByText(/harnd restarted/i)).not.toBeInTheDocument();
+    });
+    const secondSocket = ControllableWebSocket.instances[1]!;
+    expect(secondSocket.helloCount).toBe(1);
+
+    // 4. Genuine unmount closes the owned socket cleanly
+    unmount();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(secondSocket.closeCalls).toBeGreaterThanOrEqual(1);
+
+    // 5. Synchronous WebSocket constructor errors surface in the offline UI instead of crashing render
+    ControllableWebSocket.throwOnConstruct = new Error("SyntaxError: invalid ws url");
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Local harnd daemon is unreachable/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Invalid harnd WebSocket URL/i).length).toBeGreaterThan(0);
+    });
+  });
+
+  it("auto-detects project default_base_ref, creates multi-level worktrees via workspace.create, handles existing_branch, register_local, and branch_in_use conflicts in live mode", async () => {
+    const { now, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      detectedDefaultBaseRef: "master",
+      conflictTrailingSlash: true,
+      externalBranchConflicts: {
+        "ext/outside": "/tmp/external-checkout",
+      },
+      instances: [instance],
+    });
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
+    });
+
+    // 1. Add project leaving Base ref empty -> passes default_base_ref: null, auto-registers "master"
+    fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
+    fireEvent.change(screen.getByLabelText("Repository root path"), {
+      target: { value: "/home/demo/Code/Rust/harn" },
+    });
+    expect((screen.getByLabelText("Base ref (optional)") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+
+    await waitFor(() => {
+      expectWorkspaceBrief("master");
+    });
+    expect(transport.projectAddParams).toEqual([
+      {
+        root_path: "/home/demo/Code/Rust/harn",
+        name: null,
+        default_base_ref: null,
+      },
+    ]);
+
+    // 2. Open "+ ws" modal -> validate empty branch -> create root linked worktree (guarded against double submit)
+    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
+    expect(screen.getByRole("tab", { name: "New git worktree" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Use existing branch" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Register local directory" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a branch name.");
+
+    let releaseCreate!: () => void;
+    transport.deferNextWorkspaceCreate(
+      new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      }),
+    );
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "feat/parent" },
+    });
+    fireEvent.change(screen.getByLabelText("Workspace name (optional)"), {
+      target: { value: "Parent Feature" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    // Second click while submitting must be ignored, and tabs/inputs stay locked while in flight
+    const creatingBtn = screen.getByRole("button", { name: "Creating..." });
+    expect(creatingBtn).toBeDisabled();
+    expect(screen.getByLabelText("Branch name")).toBeDisabled();
+    expect(screen.getByRole("tab", { name: "Register local directory" })).toBeDisabled();
+    fireEvent.click(creatingBtn);
+    releaseCreate();
+
+    await waitFor(() => {
+      expectWorkspaceBrief("feat/parent");
+    });
+    expect(transport.workspaceCreateParams).toHaveLength(1);
+    expect(transport.workspaceCreateParams[0]).toEqual({
+      project_id: "prj_1",
+      name: "Parent Feature",
+      mode: {
+        kind: "new_worktree",
+        branch_name: "feat/parent",
+        base_ref: null,
+        parent_workspace_id: null,
+      },
+    });
+
+    // 3. Open live-mode workspace "..." menu -> both Create child worktree and Remove workspace are available in B2b
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for Parent Feature" }));
+    expect(screen.getByRole("button", { name: "Create child worktree" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove workspace" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
+    expect(
+      screen.getByRole("dialog", { name: "Create child worktree from feat/parent" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "feat/child" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+
+    await waitFor(() => {
+      expectWorkspaceBrief("feat/child");
+    });
+    expect(transport.workspaceCreateParams[1]).toEqual({
+      project_id: "prj_1",
+      name: null,
+      mode: {
+        kind: "new_worktree",
+        branch_name: "feat/child",
+        base_ref: null,
+        parent_workspace_id: "ws_2",
+      },
+    });
+
+    // 4. Create 3rd-level grandchild worktree from feat/child -> all 3 levels render in sidebar
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "feat/grandchild" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+
+    await waitFor(() => {
+      expectWorkspaceBrief("feat/grandchild");
+    });
+
+    const sidebarRows = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        'aside[aria-label="Spatial Sidebar"] [data-tree-depth]',
+      ),
+    ).map((el) => ({
+      depth: Number(el.dataset.treeDepth),
+      branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
+    }));
+    expect(sidebarRows).toEqual([
+      { depth: 0, branch: "master" },
+      { depth: 0, branch: "feat/parent" },
+      { depth: 1, branch: "feat/child" },
+      { depth: 2, branch: "feat/grandchild" },
+    ]);
+
+    // 5. Exception #9 (branch_in_use): external conflict shows path without Jump button; internal conflict (with trailing slash) jumps cleanly
+    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "ext/outside" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await waitFor(() => {
+      expect(screen.getByText("/tmp/external-checkout")).toBeInTheDocument();
+      expect(screen.getByText(/checked out outside Harn/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /Jump to/i })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "feat/parent" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Jump to Parent Feature" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Jump to Parent Feature" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expectWorkspaceBrief("feat/parent");
+    });
+
+    // 6. existing_branch preflight error surfaces verbatim when project root is already registered
+    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
+    fireEvent.click(screen.getByRole("tab", { name: "Use existing branch" }));
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "release/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/already has workspace/i);
+    });
+
+    // 7. Register local directory tab still works via workspace.register_local
+    fireEvent.click(screen.getByRole("tab", { name: "Register local directory" }));
+    fireEvent.change(screen.getByLabelText("Local directory path"), {
+      target: { value: "/tmp/extra-dir" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Register workspace" }));
+    await waitFor(() => {
+      expectWorkspaceBrief("local");
+    });
+
+    // 8. existing_branch succeeds on a project without a registered root workspace
+    const emptyProj: Project = {
+      id: "prj_2",
+      environment_id: "local",
+      name: "bare-bind",
+      root_path: "/tmp/bare-bind",
+      default_base_ref: "main",
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const transport2 = new FakeGate1LiveTransport({
+      projects: [emptyProj],
+      workspaces: [],
+      instances: [instance],
+    });
+    const { unmount } = render(<App transport={transport2} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "New workspace" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "New workspace" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Use existing branch" }));
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "develop" },
+    });
+    fireEvent.change(screen.getByLabelText("Base ref (optional)"), {
+      target: { value: "main" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await waitFor(() => {
+      expectWorkspaceBrief("develop");
+    });
+    expect(transport2.workspaceCreateParams[0]).toEqual({
+      project_id: "prj_2",
+      name: null,
+      mode: {
+        kind: "existing_branch",
+        branch_name: "develop",
+        base_ref: "main",
+      },
+    });
+    unmount();
+  });
+
+  it("does not close a newly opened modal on stale completion, resets retargeted workspace modal on Mod+Shift+N, and preserves trailing spaces in POSIX conflict paths", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      externalBranchConflicts: {
+        // Distinct POSIX path with a trailing space must NOT falsely match workspace.path
+        "ext/trailing-space": `${workspace.path} `,
+      },
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+    });
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expectWorkspaceBrief("main");
+    });
+
+    // 1. POSIX trailing space in conflict_path is preserved (no false Jump to main)
+    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "ext/trailing-space" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await waitFor(() => {
+      expect(screen.getByText(/checked out outside Harn/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /Jump to/i })).not.toBeInTheDocument();
+
+    // 2. Submit a deferred creation, dismiss via Escape, open Add Project -> stale completion must NOT close Add Project
+    let releaseDeferred!: () => void;
+    transport.deferNextWorkspaceCreate(
+      new Promise<void>((resolve) => {
+        releaseDeferred = resolve;
+      }),
+    );
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "feat/in-flight" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
+
+    releaseDeferred();
+    await waitFor(() => {
+      expectWorkspaceBrief("feat/in-flight");
+    });
+    // The unrelated Add Project dialog remains open
+    expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+
+    // 3. Opening a child-worktree modal and pressing Mod+Shift+N remounts with clean top-level state
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
+    expect(
+      screen.getByRole("dialog", { name: "Create child worktree from main" }),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Branch name"), {
+      target: { value: "stale-child-draft" },
+    });
+
+    fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: "New workspace in harn" })).toBeInTheDocument();
+    });
+    expect((screen.getByLabelText("Branch name") as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("tab", { name: "New git worktree" })).toBeInTheDocument();
+  });
+
+  it("browses host directories via fs.list_dir in AddProjectModal and Register local directory with fallback, hidden toggle, and filter", async () => {
+    const { instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      detectedDefaultBaseRef: "master",
+      instances: [instance],
+    });
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
+    });
+
+    // 1. Open AddProjectModal, enter a non-existent path, click Browse -> falls back cleanly to $HOME
+    fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
+    fireEvent.change(screen.getByLabelText("Repository root path"), {
+      target: { value: "/does/not/exist" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Code" })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: ".hidden-dir" })).not.toBeInTheDocument();
+
+    // Toggle hidden folders -> .hidden-dir appears
+    fireEvent.click(screen.getByRole("button", { name: "Toggle hidden folders" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: ".hidden-dir" })).toBeInTheDocument();
+    });
+
+    // Navigate Code -> Rust, filter for picked-repo, click Select -> populates input and closes browser
+    fireEvent.click(screen.getByRole("button", { name: "Code" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Rust" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Rust" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Select picked-repo" })).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText("Filter folders"), {
+      target: { value: "picked" },
+    });
+    expect(screen.queryByRole("button", { name: "Select harn" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Select picked-repo" }));
+
+    expect(screen.queryByRole("region", { name: "Directory browser" })).not.toBeInTheDocument();
+    expect((screen.getByLabelText("Repository root path") as HTMLInputElement).value).toBe(
+      "/home/demo/Code/Rust/picked-repo",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    await waitFor(() => {
+      expectWorkspaceBrief("master");
+    });
+    expect(transport.projectAddParams[0]?.root_path).toBe("/home/demo/Code/Rust/picked-repo");
+
+    // 2. Open NewWorkspaceModal -> Register local directory -> Browse -> navigate to /tmp/picked-local-ws -> Use this folder
+    fireEvent.click(screen.getByTitle(/New worktree or branch in picked-repo/i));
+    fireEvent.click(screen.getByRole("tab", { name: "Register local directory" }));
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
+    });
+    // Click root "/" breadcrumb -> tmp -> picked-local-ws -> Use this folder
+    fireEvent.click(screen.getByRole("button", { name: "/" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "tmp" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "tmp" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "picked-local-ws" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "picked-local-ws" }));
+    await waitFor(() => {
+      expect(screen.getByText("/tmp/picked-local-ws")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    expect((screen.getByLabelText("Local directory path") as HTMLInputElement).value).toBe(
+      "/tmp/picked-local-ws",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Register workspace" }));
+    await waitFor(() => {
+      expectWorkspaceBrief("local");
+    });
+  });
+
+  it("saves and clears Agy instructions and explains missing append support", async () => {
+    const { instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      instances: [instance, { ...instance, id: "agy", driver_kind: "acp", acp_registry_id: "agy", label: "Agy" }],
+      healthOverrides: {
+        agy: {
+          state: "healthy",
+          auth: { state: "unknown" },
+          models: [],
+          allowed_permission_modes: [],
+          supports_system_prompt_append: false,
+        },
+      },
+    });
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const input = await screen.findByLabelText("Additional system instructions");
+    const save = screen.getByRole("button", { name: "Save instructions" });
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: "Use short sentences." } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("won’t be applied");
+    fireEvent.click(save);
+    await screen.findByText("System instructions saved");
+    fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const saved = await screen.findByLabelText("Additional system instructions");
+    expect(saved).toHaveValue("Use short sentences.");
+    fireEvent.change(saved, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear instructions" }));
+    await waitFor(() => expect(saved).toHaveValue(""));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps Agy connected with a depleted model pool and preserves the snapshot on refresh failure", async () => {
+    const { now, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      instances: [{
+        ...instance,
+        driver_kind: "acp",
+        acp_registry_id: "agy",
+        label: "Agy",
+        quota_updated_at_ms: now,
+        quota_snapshot: {
+          buckets: [],
+          model_groups: [
+            { name: "Gemini", pools: [
+              { id: "week", name: "Weekly", remaining_basis_points: 2500, resets_at_ms: now + 1000 },
+            ] },
+            { name: "Other models", pools: [
+              { id: "other", name: "Weekly", remaining_basis_points: 0 },
+              { id: "5h", name: "Five hours" },
+            ] },
+          ],
+        },
+      }],
+      healthOverrides: {
+        [instance.id]: {
+          state: "healthy",
+          auth: { state: "unknown" },
+          tier: { id: "test", name: "Test Plan" },
+          models: [],
+          allowed_permission_modes: [],
+        },
+      },
+    });
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const card = await screen.findByRole("region", { name: "Provider Agy" });
+    expect(card).toHaveTextContent("Test Plan");
+    expect(card).toHaveTextContent("Connected");
+    expect(card).toHaveTextContent("Exhausted");
+    expect(card).toHaveTextContent("Unknown");
+    expect(card).toHaveTextContent(`Resets ${new Date(now + 1000).toLocaleString()}`);
+    transport.quotaError = "agy usage failed";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota for Agy" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("agy usage failed");
+    expect(card).toHaveTextContent(`Updated ${new Date(now).toLocaleString()}`);
+    expect(card).toHaveTextContent("25%");
+  });
+
+  it("opens unified Settings via gear button and Mod+,, manages providers with verified presets/isolation/DirectoryPicker, keeps navigation/focus/clipboard/probe invariants, and renders neutral QuotaHud wording", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      healthOverrides: {
+        [instance.id]: {
+          state: "healthy",
+          cli_version: "0.173.0",
+          auth: {
+            state: "unauthenticated",
+            login_hint: "Run `codex login` or configure an OpenAI API key.",
+          },
+          models: [],
+          allowed_permission_modes: [],
+          quota: null,
+        },
+        prv_2: {
+          state: "healthy",
+          cli_version: "0.4.0",
+          auth: {
+            state: "unauthenticated",
+            login_hint: "Run `qwen auth login` to authenticate.",
+          },
+          models: [],
+          allowed_permission_modes: [],
+          quota: null,
+        },
+      },
+    });
+
+    const originalClipboard = navigator.clipboard;
+    const copiedTexts: string[] = [];
+    let failNextCopy = true;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          if (failNextCopy) {
+            failNextCopy = false;
+            throw new Error("clipboard denied");
+          }
+          copiedTexts.push(text);
+        },
+      },
+    });
+
+    try {
+      render(<App transport={transport} />);
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+      });
+
+      // 0. QuotaHud shows neutral configured count (not "Ready" / "connected") when no quota windows exist
+      const quotaTrigger = screen.getByTitle("Quota overview");
+      fireEvent.click(quotaTrigger);
+      expect(screen.getByText(/1 provider\(s\) configured/i)).toBeInTheDocument();
+      expect(screen.queryByText(/connected/i)).not.toBeInTheDocument();
+      fireEvent.click(quotaTrigger);
+
+      // 1. Mod+, from focused composer moves focus into Settings dialog and Tab/Shift+Tab stays contained
+      const composer = screen.getByPlaceholderText(/Ask Codex · Live/i) as HTMLTextAreaElement;
+      composer.focus();
+      expect(document.activeElement).toBe(composer);
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await waitFor(() => {
+        expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+      });
+      const settingsDialog = screen.getByRole("dialog", { name: "Settings" });
+      const initialFocus = document.activeElement;
+      expect(initialFocus).not.toBe(composer);
+      expect(settingsDialog.contains(initialFocus)).toBe(true);
+      // Shift+Tab from the dialog container wraps to the last focusable inside Settings, never background composer
+      fireEvent.keyDown(initialFocus!, { key: "Tab", shiftKey: true });
+      const wrappedLast = document.activeElement;
+      expect(wrappedLast).not.toBe(initialFocus);
+      expect(settingsDialog.contains(wrappedLast)).toBe(true);
+      expect(wrappedLast).not.toBe(composer);
+      // Tab from the last focusable wraps to the first focusable inside Settings
+      fireEvent.keyDown(wrappedLast!, { key: "Tab" });
+      const wrappedFirst = document.activeElement;
+      expect(wrappedFirst).not.toBe(wrappedLast);
+      expect(settingsDialog.contains(wrappedFirst)).toBe(true);
+      expect(wrappedFirst).not.toBe(composer);
+
+      // 2. Unauthenticated isolated Codex card renders exact CODEX_HOME login command & honest copy feedback
+      const expectedCmd =
+        "CODEX_HOME=/tmp/harn-dev/accounts/prv_1 codex -c 'cli_auth_credentials_store=\"file\"' login";
+      expect(screen.getByText(expectedCmd)).toBeInTheDocument();
+
+      const copyBtn = screen.getByRole("button", { name: "Copy login command for Codex · Live" });
+      fireEvent.click(copyBtn);
+      await waitFor(() => {
+        expect(screen.getByText(/Failed to copy to clipboard/i)).toBeInTheDocument();
+      });
+      expect(copyBtn).toHaveTextContent("Copy");
+
+      fireEvent.click(copyBtn);
+      await waitFor(() => {
+        expect(copyBtn).toHaveTextContent("Copied");
+      });
+      expect(copiedTexts).toEqual([expectedCmd]);
+
+      // 3. Refresh calls only provider.probe_health (no duplicate provider.refresh_quota) and disables row probe
+      let releaseRefresh!: () => void;
+      transport.deferNextProbe(
+        new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        }),
+      );
+      const quotaRefreshBefore = transport.calls.filter(
+        (m) => m === METHOD_PROVIDER_REFRESH_QUOTA,
+      ).length;
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(screen.getByRole("button", { name: "Probe health for Codex · Live" })).toBeDisabled();
+      releaseRefresh();
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "Probe health for Codex · Live" }),
+        ).not.toBeDisabled();
+      });
+      expect(transport.calls.filter((m) => m === METHOD_PROVIDER_REFRESH_QUOTA)).toHaveLength(
+        quotaRefreshBefore,
+      );
+
+      // Single-row probe passes explicit instance_id
+      fireEvent.click(screen.getByRole("button", { name: "Probe health for Codex · Live" }));
+      await waitFor(() => {
+        expect(transport.probeInstanceIds[transport.probeInstanceIds.length - 1]).toBe(instance.id);
+      });
+
+      // 4. Add provider uses verified AcpDriverConfig presets, DirectoryPicker custom home, and preserves payload
+      fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      expect(screen.getByText("Managed isolated home")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Gemini CLI/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Claude Code/i })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /Qwen Code/i }));
+      expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Qwen Code");
+      expect((screen.getByLabelText("ACP command or registry ID") as HTMLInputElement).value).toBe(
+        "qwen",
+      );
+      expect(screen.getByText("Host default login")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /Advanced · Credential isolation/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Custom home directory/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+      await waitFor(() => {
+        expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Select Code" }));
+      expect((screen.getByLabelText("Custom credential home path") as HTMLInputElement).value).toBe(
+        "/home/demo/Code",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      await waitFor(() => {
+        expect(screen.getByRole("region", { name: "Provider Qwen Code" })).toBeInTheDocument();
+      });
+      expect(transport.providerAddParams[0]).toEqual({
+        driver_kind: "acp",
+        label: "Qwen Code",
+        acp_registry_id: "qwen",
+        isolation: { mode: "custom", path: "/home/demo/Code" },
+      });
+
+      // Unauthenticated isolated ACP provider shows all 5 HOME/XDG isolation env vars and copies them
+      const expectedAcpEnv =
+        "HOME=/home/demo/Code XDG_CONFIG_HOME=/home/demo/Code/.config XDG_DATA_HOME=/home/demo/Code/.local/share XDG_CACHE_HOME=/home/demo/Code/.cache XDG_STATE_HOME=/home/demo/Code/.local/state";
+      expect(screen.getByText("Run `qwen auth login` to authenticate.")).toBeInTheDocument();
+      expect(screen.getByText(expectedAcpEnv)).toBeInTheDocument();
+      const copyAcpEnvBtn = screen.getByRole("button", {
+        name: "Copy isolated env for Qwen Code",
+      });
+      fireEvent.click(copyAcpEnvBtn);
+      await waitFor(() => {
+        expect(copyAcpEnvBtn).toHaveTextContent("Copied");
+      });
+      expect(copiedTexts).toEqual([expectedCmd, expectedAcpEnv]);
+
+      // 5. Navigating Back while a probe is in flight and reopening Add does not dismiss the new draft
+      let releaseDelayedAddProbe!: () => void;
+      transport.deferNextProbe(
+        new Promise<void>((resolve) => {
+          releaseDelayedAddProbe = resolve;
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      fireEvent.click(screen.getByRole("button", { name: /OpenCode/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
+      fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      fireEvent.change(screen.getByLabelText("Display name"), {
+        target: { value: "Second Draft" },
+      });
+      releaseDelayedAddProbe();
+      // Wait for the full add + deferred probe completion toast to ensure stale onAdded settled
+      await waitFor(() => {
+        expect(screen.getByText(/Added account OpenCode/i)).toBeInTheDocument();
+      });
+      expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Second Draft");
+
+      // 6. Pending Add that finishes while user is on General tab preserves completion navigation to Providers list
+      let releaseOffTabProbe!: () => void;
+      transport.deferNextProbe(
+        new Promise<void>((resolve) => {
+          releaseOffTabProbe = resolve;
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Cursor Agent/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      fireEvent.click(screen.getByRole("tab", { name: "General" }));
+      fireEvent.click(screen.getByRole("button", { name: /Light/i }));
+      expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+
+      releaseOffTabProbe();
+      await waitFor(() => {
+        expect(screen.getByText(/Added account Second Draft/i)).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole("tab", { name: "Daemon" }));
+      expect(screen.getByText("Daemon version")).toBeInTheDocument();
+      expect(screen.getByText("linux / x86_64")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("tab", { name: /^Providers/i }));
+      expect(screen.getByRole("region", { name: "Provider Second Draft" })).toBeInTheDocument();
+      expect(screen.queryByLabelText("Display name")).not.toBeInTheDocument();
+
+      // 7. Mod+, closes Settings and restores focus to composer
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+      });
+      expect(document.activeElement).toBe(composer);
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it("removes workspaces (git_branch unregister, clean/dirty worktree, multi-level keep_children vs remove_children, errors/locks) and projects via standard RPC in live mode", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const projectB: Project = {
+      id: "prj_2",
+      environment_id: "local",
+      name: "docs-site",
+      root_path: "/home/demo/Code/docs-site",
+      default_base_ref: "main",
+      created_at_ms: now + 1,
+      updated_at_ms: now + 1,
+    };
+
+    const wsClean: Workspace = {
+      id: "ws_clean",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "feat/clean",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-clean",
+      branch_or_change: "feat/clean",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 1,
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+    const wsParent: Workspace = {
+      id: "ws_parent",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "feat/parent",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-parent",
+      branch_or_change: "feat/parent",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 2,
+      created_at_ms: now + 20,
+      updated_at_ms: now + 20,
+    };
+    const wsChild: Workspace = {
+      id: "ws_child",
+      project_id: project.id,
+      parent_workspace_id: "ws_parent",
+      name: "feat/child",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-child",
+      branch_or_change: "feat/child",
+      base_ref: "feat/parent",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 3,
+      created_at_ms: now + 30,
+      updated_at_ms: now + 30,
+    };
+    const wsGrandchild: Workspace = {
+      id: "ws_grandchild",
+      project_id: project.id,
+      parent_workspace_id: "ws_child",
+      name: "feat/grandchild",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-grandchild",
+      branch_or_change: "feat/grandchild",
+      base_ref: "feat/child",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 4,
+      created_at_ms: now + 40,
+      updated_at_ms: now + 40,
+    };
+    const wsDocsMain: Workspace = {
+      id: "ws_docs_main",
+      project_id: projectB.id,
+      parent_workspace_id: null,
+      name: "docs-main",
+      vcs_kind: "git_branch",
+      path: projectB.root_path,
+      branch_or_change: "main",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 0,
+      created_at_ms: now + 50,
+      updated_at_ms: now + 50,
+    };
+    const wsDocsDirty: Workspace = {
+      id: "ws_docs_dirty",
+      project_id: projectB.id,
+      parent_workspace_id: null,
+      name: "feat/docs-wip",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_2/feat-docs-wip",
+      branch_or_change: "feat/docs-wip",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 1,
+      created_at_ms: now + 60,
+      updated_at_ms: now + 60,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project, projectB],
+      workspaces: [
+        workspace,
+        wsClean,
+        wsParent,
+        wsChild,
+        wsGrandchild,
+        wsDocsMain,
+        wsDocsDirty,
+      ],
+      dirtyFilesByWs: {
+        ws_parent: 2,
+        ws_child: 1,
+        ws_docs_dirty: 4,
+      },
+      instances: [instance],
+    });
+
+    const readSidebarTree = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          'aside[aria-label="Spatial Sidebar"] [data-tree-depth]',
+        ),
+      ).map((el) => ({
+        depth: Number(el.dataset.treeDepth),
+        branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
+      }));
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expectWorkspaceBrief("main");
+    });
+
+    // 1. Unregister git_branch workspace (explains disk files are preserved, succeeds in safe mode)
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
+    expect(screen.getByRole("button", { name: "Unregister workspace" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
+    expect(screen.getByRole("dialog", { name: "Unregister workspace harn" })).toBeInTheDocument();
+    expect(screen.getByText(/will not be deleted/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      // Active workspace falls back to another remaining workspace in the same project (feat/clean)
+      expectWorkspaceBrief("feat/clean");
+    });
+    expect(transport.workspaceRemoveParams[0]).toEqual({
+      workspace_id: workspace.id,
+      remove_mode: "safe",
+      child_policy: "keep_children",
+    });
+
+    // 2. Clean git_worktree: generic error surfaces visibly; retry succeeds in safe mode with submit lock
+    transport.failNextWorkspaceRemove(
+      new HarnRpcError({
+        code: RPC_CODE_INTERNAL_ERROR,
+        message: "fatal: worktree is locked",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/clean" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("fatal: worktree is locked");
+    });
+
+    let releaseCleanRemove!: () => void;
+    transport.deferNextWorkspaceRemove(
+      new Promise<void>((resolve) => {
+        releaseCleanRemove = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    expect(screen.getByRole("button", { name: "Removing..." })).toBeDisabled();
+    releaseCleanRemove();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expectWorkspaceBrief("feat/parent");
+    });
+
+    // 3. Multi-level parent removal with keep_children: lists both child and grandchild, triggers -32010 dirty_workspace,
+    // switching policy resets checkbox confirmation, force keep_children promotes child to depth 0 while keeping grandchild at depth 1.
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    expect(screen.getByText(/Child workspaces \(2\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/feat\/child, feat\/grandchild/i)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Detach children/i })).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(/Uncommitted changes & child workspaces/i);
+      expect(alert).toHaveTextContent(
+        /Detected 2 uncommitted or untracked file\(s\) and 2 descendant workspace\(s\)/i,
+      );
+    });
+    const forceRemoveBtn = screen.getByRole("button", { name: "Force remove" });
+    expect(forceRemoveBtn).toBeDisabled();
+
+    // Check confirmation, switch child policy -> prior preflight invalidates and re-runs safe for remove_children (2 + 1 = 3 dirty)
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(forceRemoveBtn).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.getByText(/Child workspaces \(2\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(
+        /Detected 3 uncommitted or untracked file\(s\) and 2 descendant workspace\(s\)/i,
+      );
+    });
+
+    // Switch back to Detach children -> invalidates aggregated count and re-runs safe for keep_children (2 dirty, target only)
+    fireEvent.click(screen.getByRole("radio", { name: /Detach children/i }));
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(
+        /Detected 2 uncommitted or untracked file\(s\) and 2 descendant workspace\(s\)/i,
+      );
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expectWorkspaceBrief("feat/child");
+    });
+    expect(transport.workspaceRemoveParams[transport.workspaceRemoveParams.length - 1]).toEqual({
+      workspace_id: "ws_parent",
+      remove_mode: "force",
+      child_policy: "keep_children",
+    });
+    expect(readSidebarTree()).toEqual([
+      { depth: 0, branch: "feat/child" },
+      { depth: 1, branch: "feat/grandchild" },
+      { depth: 0, branch: "main" },
+      { depth: 0, branch: "feat/docs-wip" },
+    ]);
+
+    // 4. Cascade remove_children on feat/child (with grandchild) removes both and falls back to docs-site workspace
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Force remove" })).toBeDisabled();
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expectWorkspaceBrief("main");
+    });
+    expect(transport.workspaceRemoveParams[transport.workspaceRemoveParams.length - 1]).toEqual({
+      workspace_id: "ws_child",
+      remove_mode: "force",
+      child_policy: "remove_children",
+    });
+    expect(readSidebarTree()).toEqual([
+      { depth: 0, branch: "main" },
+      { depth: 0, branch: "feat/docs-wip" },
+    ]);
+
+    // 5. Remove dirty project `docs-site` via RemoveProjectModal: safe triggers -32010 listing dirty worktree, force removes project & clears active workspace
+    fireEvent.click(screen.getByRole("button", { name: "Remove project docs-site" }));
+    expect(screen.getByRole("dialog", { name: "Remove project docs-site" })).toBeInTheDocument();
+    expect(
+      screen.getByText(/repository directory and local branch checkouts will not be deleted/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove project" }));
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(/Uncommitted changes in managed worktrees/i);
+      expect(alert).toHaveTextContent(
+        /Detected 4 uncommitted or untracked file\(s\) across 1 managed worktree\(s\) \(feat\/docs-wip\)/i,
+      );
+    });
+    const forceRemoveProjBtn = screen.getByRole("button", { name: "Force remove project" });
+    expect(forceRemoveProjBtn).toBeDisabled();
+
+    // Non-dirty error during project removal surfaces visibly
+    transport.failNextProjectRemove(
+      new HarnRpcError({
+        code: RPC_CODE_INTERNAL_ERROR,
+        message: "permission denied removing worktree",
+      }),
+    );
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(forceRemoveProjBtn);
+    await waitFor(() => {
+      expect(screen.getByText("permission denied removing worktree")).toBeInTheDocument();
+    });
+
+    // Retry with deferred RPC locks submit button and completes cleanly
+    let releaseProjectRemove!: () => void;
+    transport.deferNextProjectRemove(
+      new Promise<void>((resolve) => {
+        releaseProjectRemove = resolve;
+      }),
+    );
+    fireEvent.click(forceRemoveProjBtn);
+    expect(screen.getByRole("button", { name: "Removing..." })).toBeDisabled();
+    releaseProjectRemove();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Remove project docs-site" })).not.toBeInTheDocument();
+    });
+    expect(transport.projectRemoveParams).toEqual([
+      { project_id: "prj_2", remove_mode: "safe" },
+      { project_id: "prj_2", remove_mode: "force" },
+      { project_id: "prj_2", remove_mode: "force" },
+    ]);
+
+    // 6. Remove empty project `harn` cleanly in safe mode; even if post-delete refresh fails, modal closes and state reconciles
+    transport.failNextWorkspaceList(
+      new HarnRpcError({
+        code: RPC_CODE_INTERNAL_ERROR,
+        message: "transient list failure",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove project harn" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove project" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Remove project harn" })).not.toBeInTheDocument();
+      expect(screen.getByText(/but failed to refresh lists: transient list failure/i)).toBeInTheDocument();
+    });
+    // Empty workspace fallback renders onboarding state instead of crashing
+    expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
+  });
+
+  it("clears invalidated modals without breaking shortcuts, blocks overlapping in-flight removals, and reconciles non-empty thread/jump state when refresh fails", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const wsParent: Workspace = {
+      id: "ws_parent",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "feat/parent",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-parent",
+      branch_or_change: "feat/parent",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 1,
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+    const wsChild: Workspace = {
+      id: "ws_child",
+      project_id: project.id,
+      parent_workspace_id: "ws_parent",
+      name: "feat/child",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-child",
+      branch_or_change: "feat/child",
+      base_ref: "feat/parent",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 2,
+      created_at_ms: now + 20,
+      updated_at_ms: now + 20,
+    };
+    const wsGrandchild: Workspace = {
+      id: "ws_grandchild",
+      project_id: project.id,
+      parent_workspace_id: "ws_child",
+      name: "feat/grandchild",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-grandchild",
+      branch_or_change: "feat/grandchild",
+      base_ref: "feat/child",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 3,
+      created_at_ms: now + 30,
+      updated_at_ms: now + 30,
+    };
+
+    const thrMain: Thread = {
+      id: "thr_main",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Main Thread",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrParent: Thread = {
+      ...thrMain,
+      id: "thr_parent",
+      workspace_id: wsParent.id,
+      title: "Parent Ready Thread",
+      status: { state: "ready" },
+    };
+    const thrChild: Thread = {
+      ...thrMain,
+      id: "thr_child",
+      workspace_id: wsChild.id,
+      title: "Child Thread",
+      status: { state: "error", code: "rate_limited", message: "quota reached" },
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace, wsParent, wsChild, wsGrandchild],
+      instances: [instance],
+      threads: [thrMain, thrParent, thrChild],
+      events: [
+        {
+          seq: 1,
+          thread_id: thrMain.id,
+          turn_id: "trn_m",
+          kind: "user_message",
+          payload: { text: "Main prompt" },
+          created_at_ms: now + 1,
+        },
+        {
+          seq: 2,
+          thread_id: thrParent.id,
+          turn_id: "trn_p",
+          kind: "user_message",
+          payload: { text: "Parent prompt" },
+          created_at_ms: now + 2,
+        },
+        {
+          seq: 3,
+          thread_id: thrChild.id,
+          turn_id: "trn_c",
+          kind: "user_message",
+          payload: { text: "Child prompt" },
+          created_at_ms: now + 3,
+        },
+      ],
+    });
+
+    const readSidebarTree = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          'aside[aria-label="Spatial Sidebar"] [data-tree-depth]',
+        ),
+      ).map((el) => ({
+        depth: Number(el.dataset.treeDepth),
+        branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
+      }));
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByText("Main prompt")).toBeInTheDocument();
+    });
+
+    // 1. Select ws_parent, then focus-jump (Mod+J) to error thread on ws_child so prevJumpOrigin points to ws_parent.
+    fireEvent.click(screen.getByText("Parent Ready Thread"));
+    await waitFor(() => {
+      expect(screen.getByText("Parent prompt")).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByText("Child prompt")).toBeInTheDocument();
+    });
+
+    // Remove ws_parent with keep_children while follow-up workspace.list FAILS -> local reconciliation must still
+    // remove ws_parent, detach ws_child to depth 0, keep ws_child active, and clear stale prevJumpOrigin.
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Force remove" })).toBeDisabled();
+    });
+    transport.failNextWorkspaceList(
+      new HarnRpcError({
+        code: RPC_CODE_INTERNAL_ERROR,
+        message: "list refresh offline",
+      }),
+    );
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.getByText("Child prompt")).toBeInTheDocument();
+      expect(screen.getByText(/but failed to refresh lists: list refresh offline/i)).toBeInTheDocument();
+    });
+    // Mod+[ must NOT jump back to the deleted ws_parent origin
+    fireEvent.keyDown(window, { key: "[", ctrlKey: true });
+    expect(screen.getByText("Child prompt")).toBeInTheDocument();
+    expect(readSidebarTree()).toEqual([
+      { depth: 0, branch: "main" },
+      { depth: 0, branch: "feat/child" },
+      { depth: 1, branch: "feat/grandchild" },
+    ]);
+
+    // 2. Start new-thread draft (Mod+N) on active ws_child, then defer cascade removal of ws_child (including ws_grandchild);
+    // dismiss via Esc, open RemoveWorkspaceModal on ws_grandchild: overlapping submit is blocked, and once ws_child finishes,
+    // invalidated ws_grandchild modal clears, active workspace falls back to ws_1 (Main prompt, composingNewThread reset), and shortcuts work!
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expectWorkspaceBrief("feat/child");
+
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Force remove" })).toBeDisabled();
+    });
+
+    let releaseCascade!: () => void;
+    transport.deferNextWorkspaceRemove(
+      new Promise<void>((resolve) => {
+        releaseCascade = resolve;
+      }),
+    );
+    const removeCallsBeforeCascade = transport.workspaceRemoveParams.length;
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
+    expect(screen.getByRole("button", { name: "Removing..." })).toBeDisabled();
+
+    // Dismiss modal while cascade is in flight, then open modal for descendant ws_grandchild
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/grandchild" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    expect(
+      screen.getByRole("dialog", { name: "Remove workspace feat/grandchild" }),
+    ).toBeInTheDocument();
+
+    // Attempting an overlapping removal on the descendant slated for cascade is rejected without a second RPC
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /Removal is already in progress for this workspace/i,
+      );
+    });
+
+    // Complete cascade removal -> invalidated ws_grandchild modal clears automatically (no zombie activeModal!),
+    // active workspace falls back to ws_1 with composingNewThread reset (shows Main prompt), and only 1 RPC ran.
+    releaseCascade();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.getByText("Main prompt")).toBeInTheDocument();
+      expect(readSidebarTree()).toEqual([{ depth: 0, branch: "main" }]);
+    });
+    expect(transport.workspaceRemoveParams).toHaveLength(removeCallsBeforeCascade + 1);
+
+    // Global shortcuts (Mod+N) still work immediately after invalidated modal cleanup
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expectWorkspaceBrief("main");
+
+    // 3. Unrelated modal (AddProject) remains open when a deferred removal completes
+    let releaseUnregister!: () => void;
+    transport.deferNextWorkspaceRemove(
+      new Promise<void>((resolve) => {
+        releaseUnregister = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
+
+    releaseUnregister();
+    await waitFor(() => {
+      expect(readSidebarTree()).toEqual([]);
+    });
+    expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
+  });
+
+  it("reviews live diffs across scopes, creates Old/New single and Shift-range annotations, handles CRUD, -32012 detached send_batch, non-Git errors, workspace race guards, and silent ready refreshes (B4.1)", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const wsSecond: Workspace = {
+      id: "ws_2",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "feat/ws-two",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-ws-two",
+      branch_or_change: "feat/ws-two",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 1,
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+    const wsNonGit: Workspace = {
+      id: "ws_nongit",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "scratch-local",
+      vcs_kind: "git_branch",
+      path: "/tmp/plain-folder",
+      branch_or_change: "local",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 2,
+      created_at_ms: now + 20,
+      updated_at_ms: now + 20,
+    };
+
+    const thrIdle: Thread = {
+      id: "thr_idle",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Review Target",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrBusy: Thread = {
+      ...thrIdle,
+      id: "thr_busy",
+      title: "Busy Runner",
+      status: { state: "running", turn_id: "trn_busy" },
+    };
+    const thrSecond: Thread = {
+      ...thrIdle,
+      id: "thr_ws2",
+      workspace_id: wsSecond.id,
+      title: "WS2 Thread",
+    };
+
+    const ws1WorkingTreeDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 5,
+      total_deletions: 3,
+      is_truncated: true,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/lib.rs",
+          new_path: "src/lib.rs",
+          additions: 3,
+          deletions: 1,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -10,3 +10,5 @@ fn validate",
+              old_start: 10,
+              old_count: 3,
+              new_start: 10,
+              new_count: 5,
+              hunk_fingerprint: "v1:lib-hunk-1",
+              lines: [
+                { kind: "context", old_line: 10, new_line: 10, content: "fn validate(x: &str) -> bool {" },
+                { kind: "deleted", old_line: 11, new_line: null, content: "    !x.is_empty()" },
+                { kind: "added", old_line: null, new_line: 11, content: "    let trimmed = x.trim();" },
+                { kind: "added", old_line: null, new_line: 12, content: "    !trimmed.is_empty()" },
+                { kind: "added", old_line: null, new_line: 13, content: "        && trimmed.len() <= 128" },
+                { kind: "context", old_line: 12, new_line: 14, content: "}" },
+              ],
+            },
+            {
+              header: "@@ -40,2 +42,2 @@ fn helper",
+              old_start: 40,
+              old_count: 2,
+              new_start: 42,
+              new_count: 2,
+              hunk_fingerprint: "v1:lib-hunk-2",
+              lines: [
+                { kind: "context", old_line: 40, new_line: 42, content: "fn helper() {" },
+                { kind: "context", old_line: 41, new_line: 43, content: "}" },
+              ],
+            },
+          ],
+        },
+        {
+          status: "renamed",
+          old_path: "src/old_auth.rs",
+          new_path: "src/new_auth.rs",
+          additions: 2,
+          deletions: 2,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -20,4 +20,4 @@ fn check_token",
+              old_start: 20,
+              old_count: 4,
+              new_start: 20,
+              new_count: 4,
+              hunk_fingerprint: "v1:rename-hunk-1",
+              lines: [
+                { kind: "context", old_line: 20, new_line: 20, content: "fn check_token(t: &str) {" },
+                { kind: "deleted", old_line: 21, new_line: null, content: "    legacy_step_a(t);" },
+                { kind: "deleted", old_line: 22, new_line: null, content: "    legacy_step_b(t);" },
+                { kind: "added", old_line: null, new_line: 21, content: "    modern_step_a(t);" },
+                { kind: "added", old_line: null, new_line: 22, content: "    modern_step_b(t);" },
+                { kind: "context", old_line: 23, new_line: 23, content: "}" },
+              ],
+            },
+          ],
+        },
+        {
+          status: "added",
+          old_path: null,
+          new_path: "assets/logo.png",
+          additions: 0,
+          deletions: 0,
+          is_binary: true,
+          is_truncated: false,
+          hunks: [],
+        },
+        {
+          status: "modified",
+          old_path: "generated/huge.json",
+          new_path: "generated/huge.json",
+          additions: 0,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: true,
+          hunks: [],
+        },
+      ],
+    };
+
+    const ws1AgainstBaseDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "against_base",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 1,
+      is_truncated: false,
+      files: [
+        {
+          status: "deleted",
+          old_path: "src/deprecated.rs",
+          new_path: null,
+          additions: 0,
+          deletions: 1,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -1,1 +0,0 @@",
+              old_start: 1,
+              old_count: 1,
+              new_start: 0,
+              new_count: 0,
+              hunk_fingerprint: "v1:deleted-file-hunk",
+              lines: [{ kind: "deleted", old_line: 1, new_line: null, content: "pub const OLD: u8 = 1;" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const ws2Diff: WorkspaceDiffResult = {
+      workspace_id: wsSecond.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 0,
+      is_truncated: false,
+      files: [
+        {
+          status: "added",
+          old_path: null,
+          new_path: "src/ws2_only.rs",
+          additions: 1,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -0,0 +1,1 @@",
+              old_start: 0,
+              old_count: 0,
+              new_start: 1,
+              new_count: 1,
+              hunk_fingerprint: "v1:ws2-hunk",
+              lines: [{ kind: "added", old_line: null, new_line: 1, content: "pub fn ws2_marker() {}" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace, wsSecond, wsNonGit],
+      instances: [instance],
+      threads: [thrIdle, thrBusy, thrSecond],
+      events: [
+        {
+          seq: 1,
+          thread_id: thrIdle.id,
+          turn_id: "trn_0",
+          kind: "user_message",
+          payload: { text: "Initial live thread message" },
+          created_at_ms: now,
+        },
+      ],
+      diffByWsScope: {
+        [workspace.id]: {
+          working_tree: ws1WorkingTreeDiff,
+          against_base: ws1AgainstBaseDiff,
+        },
+        [wsSecond.id]: {
+          working_tree: ws2Diff,
+        },
+      },
+      diffErrorByWs: {
+        [wsNonGit.id]: new HarnRpcError({
+          code: RPC_CODE_INVALID_PARAMS,
+          message: "workspace `/tmp/plain-folder` is not a Git repository or worktree root",
+        }),
+      },
+    });
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByText("Initial live thread message")).toBeInTheDocument();
+    });
+
+    // 1. Live stats render directly from WorkspaceDiffResult in StageHeader and LauncherPane (workspace-wide card removed from thread timeline)
+    expect(screen.getByRole("button", { name: "Toggle Changes" })).toHaveTextContent("+5 -3");
+    expect(screen.queryByText("4 files changed")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Restore checkpoint/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+    const launcher = within(screen.getByLabelText("Contextual Panel"));
+    expect(launcher.getByRole("button", { name: /Changes/i })).toHaveTextContent("+5 -3");
+    fireEvent.click(launcher.getByRole("button", { name: /Changes/i }));
+
+    // 2. Multi-hunk, renamed path, binary, truncated file, and result truncation notices render
+    await waitFor(() => {
+      expect(screen.getByText("src/lib.rs")).toBeInTheDocument();
+    });
+    expect(screen.getByText("@@ -10,3 +10,5 @@ fn validate")).toBeInTheDocument();
+    expect(screen.getByText("@@ -40,2 +42,2 @@ fn helper")).toBeInTheDocument();
+    expect(screen.getByText("src/old_auth.rs → src/new_auth.rs")).toBeInTheDocument();
+    expect(screen.getByText("Binary file diff is not displayed.")).toBeInTheDocument();
+    expect(screen.getByText("File diff truncated due to size limits.")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Diff truncated to stay within size limits/i),
+    ).toBeInTheDocument();
+
+    // 3. Switch working_tree -> against_base -> working_tree (no Last turn option)
+    fireEvent.click(screen.getByRole("button", { name: "Diff scope" }));
+    expect(screen.getByRole("menuitem", { name: "Working tree" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Against main" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Last turn" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Against main" }));
+    await waitFor(() => {
+      expect(screen.getByText("src/deprecated.rs")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Diff scope" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Working tree" }));
+    await waitFor(() => {
+      expect(screen.getByText("src/lib.rs")).toBeInTheDocument();
+    });
+
+    // 4. New-side Shift+click multi-line range annotation (carries hunk_fingerprint + scope)
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 11" }));
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 13" }), {
+      shiftKey: true,
+    });
+    expect(screen.getByText(/New L11-13/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Check max length constant" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Check max length constant")).toBeInTheDocument();
+    });
+    expect(transport.annotationCreateParams[0]).toEqual({
+      workspace_id: workspace.id,
+      file_path: "src/lib.rs",
+      side: "new",
+      scope: "working_tree",
+      start_line: 11,
+      end_line: 13,
+      hunk_fingerprint: "v1:lib-hunk-1",
+      body_md: "Check max length constant",
+    });
+
+    // 5. Old-side Shift+click multi-line range annotation on renamed file (normalized to old_path)
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/old_auth.rs old line 21" }));
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/old_auth.rs old line 22" }), {
+      shiftKey: true,
+    });
+    expect(screen.getByText(/Old L21-22/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Ensure old fallback behavior is preserved" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Ensure old fallback behavior is preserved")).toBeInTheDocument();
+    });
+    expect(transport.annotationCreateParams[1]).toEqual({
+      workspace_id: workspace.id,
+      file_path: "src/old_auth.rs",
+      side: "old",
+      scope: "working_tree",
+      start_line: 21,
+      end_line: 22,
+      hunk_fingerprint: "v1:rename-hunk-1",
+      body_md: "Ensure old fallback behavior is preserved",
+    });
+
+    // 6. Edit open note (failed update preserves edit draft; retry saves), Resolve -> Reopen, Delete third note
+    fireEvent.click(screen.getByRole("button", { name: "Edit note src/lib.rs New L11-13" }));
+    const editBox = screen.getByLabelText("Edit note body src/lib.rs New L11-13") as HTMLTextAreaElement;
+    fireEvent.change(editBox, { target: { value: "Extract 128 into MAX_INPUT_LEN" } });
+    transport.failNextAnnotationUpdate(
+      new HarnRpcError({ code: RPC_CODE_INTERNAL_ERROR, message: "transient write busy" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(screen.getByText("transient write busy")).toBeInTheDocument();
+    });
+    expect(editBox.value).toBe("Extract 128 into MAX_INPUT_LEN");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(screen.getByText("Extract 128 into MAX_INPUT_LEN")).toBeInTheDocument();
+    });
+
+    // Resolve and reopen the New L11-13 note
+    fireEvent.click(screen.getByRole("button", { name: "Resolve note src/lib.rs New L11-13" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Reopen note src/lib.rs New L11-13" }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Send 1 note to/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Reopen note src/lib.rs New L11-13" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Send 2 notes to/i })).toBeInTheDocument();
+    });
+
+    // Create and immediately delete a third note
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs old line 11" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Temporary note to delete" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await waitFor(() => {
+      expect(screen.getByText("Temporary note to delete")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete note src/lib.rs Old L11" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Temporary note to delete")).not.toBeInTheDocument();
+    });
+
+    // 7. Send batch menu blocks busy thread (running) and handles -32012 annotation_detached + extra_note preservation
+    fireEvent.click(screen.getByRole("button", { name: /Send 2 notes to/i }));
+    const sendDialog = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    const busyThreadBtn = sendDialog.getByRole("button", { name: /Busy Runner/i });
+    expect(busyThreadBtn).toBeDisabled();
+    expect(busyThreadBtn).toHaveTextContent("running");
+
+    const extraNoteInput = sendDialog.getByLabelText("Extra note for batch") as HTMLTextAreaElement;
+    fireEvent.change(extraNoteInput, { target: { value: "Fix both before merge." } });
+
+    // Trigger -32012 on the Old L21-22 note (ann_live_2)
+    transport.queueDetachOnNextSend(["ann_live_2"]);
+    fireEvent.click(sendDialog.getByRole("button", { name: /Review Target/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/1 review note detached/i);
+      expect(screen.getByText("Detached notes (1)")).toBeInTheDocument();
+      expect(screen.getByText("Ensure old fallback behavior is preserved")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Send 1 note to/i })).toBeInTheDocument();
+    });
+
+    // Resolve detached note, then resend remaining open note with preserved extra_note
+    fireEvent.click(screen.getByRole("button", { name: "Resolve note src/old_auth.rs Old L21-22" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Detached notes (1)")).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const sendDialogRetry = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    expect(
+      (sendDialogRetry.getByLabelText("Extra note for batch") as HTMLTextAreaElement).value,
+    ).toBe("Fix both before merge.");
+    fireEvent.click(sendDialogRetry.getByRole("button", { name: /Review Target/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Send \d+ notes? to/i })).not.toBeInTheDocument();
+      expect(screen.getByText(/sent → Review Target/i)).toBeInTheDocument();
+    });
+    expect(transport.annotationSendBatchParams[1]).toEqual({
+      workspace_id: workspace.id,
+      annotation_ids: ["ann_live_1"],
+      target_thread_id: thrIdle.id,
+      extra_note: "Fix both before merge.",
+    });
+    // Sent note cannot be edited, but can still be resolved
+    expect(
+      screen.queryByRole("button", { name: "Edit note src/lib.rs New L11-13" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Resolve note src/lib.rs New L11-13" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Reopen note src/lib.rs New L11-13" }),
+      ).toBeInTheDocument();
+    });
+
+    // 8. Non-Git workspace renders calm inline error with Retry instead of crashing
+    const sidebar = within(screen.getByLabelText("Spatial Sidebar"));
+    fireEvent.click(sidebar.getByText("scratch-local"));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/is not a Git repository or worktree root/i),
+      ).toBeInTheDocument();
+    });
+
+    // 9. Per-workspace draft isolation + fast workspace-switch race guard (stale ws_1 diff must NOT overwrite ws_2)
+    fireEvent.click(sidebar.getByText("Busy Runner"));
+    await waitFor(() => {
+      expect(screen.getByText("src/lib.rs")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 11" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "WS1 isolated draft" },
+    });
+
+    let releaseSlowWs1Diff!: () => void;
+    transport.deferNextDiff(
+      workspace.id,
+      "working_tree",
+      new Promise<void>((resolve) => {
+        releaseSlowWs1Diff = resolve;
+      }),
+    );
+    // Start a slow refresh on ws_1, then immediately switch to ws_2
+    fireEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    fireEvent.click(sidebar.getByText("WS2 Thread"));
+    await waitFor(() => {
+      expect(screen.getByText("src/ws2_only.rs")).toBeInTheDocument();
+    });
+    // WS1 draft must NOT leak into WS2
+    expect(screen.queryByDisplayValue("WS1 isolated draft")).not.toBeInTheDocument();
+
+    // Now release the stale ws_1 diff response -> WS2 diff must remain intact!
+    releaseSlowWs1Diff();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText("src/ws2_only.rs")).toBeInTheDocument();
+    expect(screen.queryByText("src/lib.rs")).not.toBeInTheDocument();
+
+    // 10. Silent diff refresh when active workspace thread transitions running -> ready
+    transport.setWorkspaceDiff(wsSecond.id, "working_tree", {
+      ...ws2Diff,
+      total_additions: 2,
+      files: [
+        {
+          status: "added",
+          old_path: null,
+          new_path: "src/ws2_after_turn.rs",
+          additions: 2,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [],
+        },
+      ],
+    });
+    act(() => {
+      transport.pushThreadStatus(thrSecond.id, { state: "running", turn_id: "trn_ws2" });
+      transport.pushThreadStatus(thrSecond.id, { state: "ready" });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("src/ws2_after_turn.rs")).toBeInTheDocument();
+    });
+  });
+
+  it("blocks stale draft saves after ready refresh, preserves full annotation list on slow mutation A->B->A return, guards late send navigation, and protects edits on invalid Old Shift-click and batch send", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const wsSecond: Workspace = {
+      id: "ws_2",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "feat/other",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_1/feat-other",
+      branch_or_change: "feat/other",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 1,
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+    const thrMain: Thread = {
+      id: "thr_main",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Main Thread",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrSecondary: Thread = {
+      ...thrMain,
+      id: "thr_secondary",
+      title: "Second WS1 Thread",
+    };
+    const thrOther: Thread = {
+      ...thrMain,
+      id: "thr_other",
+      workspace_id: wsSecond.id,
+      title: "Other WS Thread",
+    };
+
+    const ws1DiffV1: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 2,
+      total_deletions: 2,
+      is_truncated: false,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/lib.rs",
+          new_path: "src/lib.rs",
+          additions: 2,
+          deletions: 2,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -10,3 +10,3 @@ fn alpha",
+              old_start: 10,
+              old_count: 3,
+              new_start: 10,
+              new_count: 3,
+              hunk_fingerprint: "v1:alpha-1",
+              lines: [
+                { kind: "context", old_line: 10, new_line: 10, content: "fn alpha() {" },
+                { kind: "deleted", old_line: 11, new_line: null, content: "    old_alpha();" },
+                { kind: "added", old_line: null, new_line: 11, content: "    new_alpha_v1();" },
+                { kind: "context", old_line: 12, new_line: 12, content: "}" },
+              ],
+            },
+            {
+              header: "@@ -40,3 +40,3 @@ fn beta",
+              old_start: 40,
+              old_count: 3,
+              new_start: 40,
+              new_count: 3,
+              hunk_fingerprint: "v1:beta-1",
+              lines: [
+                { kind: "context", old_line: 40, new_line: 40, content: "fn beta() {" },
+                { kind: "deleted", old_line: 41, new_line: null, content: "    old_beta();" },
+                { kind: "added", old_line: null, new_line: 41, content: "    new_beta();" },
+                { kind: "context", old_line: 42, new_line: 42, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const ws1DiffV2: WorkspaceDiffResult = {
+      ...ws1DiffV1,
+      files: [
+        {
+          ...ws1DiffV1.files[0]!,
+          hunks: [
+            {
+              header: "@@ -10,3 +10,3 @@ fn alpha",
+              old_start: 10,
+              old_count: 3,
+              new_start: 10,
+              new_count: 3,
+              hunk_fingerprint: "v1:alpha-2",
+              lines: [
+                { kind: "context", old_line: 10, new_line: 10, content: "fn alpha() {" },
+                { kind: "deleted", old_line: 11, new_line: null, content: "    old_alpha();" },
+                { kind: "added", old_line: null, new_line: 11, content: "    completely_rewritten_v2();" },
+                { kind: "context", old_line: 12, new_line: 12, content: "}" },
+              ],
+            },
+            ws1DiffV1.files[0]!.hunks[1]!,
+          ],
+        },
+      ],
+    };
+
+    const ws2Diff: WorkspaceDiffResult = {
+      workspace_id: wsSecond.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 0,
+      is_truncated: false,
+      files: [
+        {
+          status: "added",
+          old_path: null,
+          new_path: "src/other.rs",
+          additions: 1,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -0,0 +1,1 @@",
+              old_start: 0,
+              old_count: 0,
+              new_start: 1,
+              new_count: 1,
+              hunk_fingerprint: "v1:other-1",
+              lines: [{ kind: "added", old_line: null, new_line: 1, content: "pub fn other() {}" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const existingAnn: DiffAnnotation = {
+      id: "ann_existing_ws1",
+      workspace_id: workspace.id,
+      file_path: "src/lib.rs",
+      side: "new",
+      scope: "working_tree",
+      start_line: 41,
+      end_line: 41,
+      hunk_fingerprint: "v1:beta-1",
+      body_md: "Pre-existing note on WS1",
+      status: "open",
+      sent_thread_id: null,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace, wsSecond],
+      instances: [instance],
+      threads: [thrMain, thrSecondary, thrOther],
+      events: [
+        {
+          seq: 1,
+          thread_id: thrSecondary.id,
+          turn_id: "trn_sec",
+          kind: "user_message",
+          payload: { text: "Second WS1 thread timeline" },
+          created_at_ms: now,
+        },
+      ],
+      annotations: [existingAnn],
+      diffByWsScope: {
+        [workspace.id]: { working_tree: ws1DiffV1 },
+        [wsSecond.id]: { working_tree: ws2Diff },
+      },
+    });
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Toggle Changes" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Changes" }));
+    await waitFor(() => {
+      expect(screen.getByText("Pre-existing note on WS1")).toBeInTheDocument();
+    });
+
+    // 1. In-flight silent ready refresh blocks Save & Mod+Enter; once resolved, stale anchor stays blocked and preserves text
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 11" }));
+    const draftBox = screen.getByPlaceholderText("Write Markdown review note...");
+    fireEvent.change(draftBox, {
+      target: { value: "Check alpha_v1 edge case" },
+    });
+
+    let releaseSilentDiff!: () => void;
+    transport.deferNextDiff(
+      workspace.id,
+      "working_tree",
+      new Promise<void>((resolve) => {
+        releaseSilentDiff = resolve;
+      }),
+    );
+    transport.setWorkspaceDiff(workspace.id, "working_tree", ws1DiffV2);
+    act(() => {
+      transport.pushThreadStatus(thrMain.id, { state: "running", turn_id: "trn_refresh" });
+      transport.pushThreadStatus(thrMain.id, { state: "ready" });
+    });
+
+    // While silent refresh is still pending, both Save note button and Mod+Enter must be gated
+    expect(screen.getByRole("button", { name: "Save note" })).toBeDisabled();
+    fireEvent.keyDown(draftBox, { key: "Enter", ctrlKey: true });
+    expect(transport.annotationCreateParams).toHaveLength(0);
+
+    releaseSilentDiff();
+    await waitFor(() => {
+      expect(screen.getByText(/Selected lines changed after diff refresh/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Save note" })).toBeDisabled();
+    expect(screen.getByDisplayValue("Check alpha_v1 edge case")).toBeInTheDocument();
+    expect(transport.annotationCreateParams).toHaveLength(0);
+
+    // Clicking the updated line re-anchors while preserving the user's draft text
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 11" }));
+    expect(screen.queryByText(/Selected lines changed after diff refresh/i)).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue("Check alpha_v1 edge case")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save note" })).not.toBeDisabled();
+
+    // 2. Invalid Old Shift+click across hunks keeps existing anchor & typed draft intact with inline error
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs old line 11" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Do not erase old-side draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs old line 41" }), {
+      shiftKey: true,
+    });
+    expect(
+      screen.getByText(/Old-side ranges must cover consecutive deleted lines within the same hunk/i),
+    ).toBeInTheDocument();
+    expect(screen.getByDisplayValue("Do not erase old-side draft")).toBeInTheDocument();
+
+    // 3. Slow mutation + A -> B -> A switch (serial daemon order: mutation resolves BEFORE return list)
+    // must NOT invalidate the return annotation.list or drop pre-existing annotations!
+    let releaseCreate!: () => void;
+    transport.deferNextAnnotationCreate(
+      new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    const sidebar = within(screen.getByLabelText("Spatial Sidebar"));
+    fireEvent.click(sidebar.getByText("Other WS Thread"));
+    await waitFor(() => {
+      expect(screen.getByText("src/other.rs")).toBeInTheDocument();
+    });
+
+    let releaseReturnList!: () => void;
+    transport.deferNextAnnotationList(
+      workspace.id,
+      new Promise<void>((resolve) => {
+        releaseReturnList = resolve;
+      }),
+    );
+    fireEvent.click(sidebar.getByText("Main Thread"));
+
+    // Release slow mutation first, then the newer return annotation.list (exact serial daemon order)
+    releaseCreate();
+    await new Promise((r) => setTimeout(r, 15));
+    releaseReturnList();
+
+    await waitFor(() => {
+      expect(screen.getByText("Pre-existing note on WS1")).toBeInTheDocument();
+      expect(screen.getByText("Do not erase old-side draft")).toBeInTheDocument();
+    });
+
+    // 4. Unsaved open note edit blocks batch send until saved or cancelled
+    fireEvent.click(screen.getByRole("button", { name: "Edit note src/lib.rs New L41" }));
+    fireEvent.change(screen.getByLabelText("Edit note body src/lib.rs New L41"), {
+      target: { value: "Unsaved edited text" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Send 2 notes to/i }));
+    const blockedDialog = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    expect(
+      blockedDialog.getByText(/Save or cancel open note edits before sending/i),
+    ).toBeInTheDocument();
+    expect(blockedDialog.getByRole("button", { name: /Main Thread/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const readyDialog = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    expect(
+      readyDialog.queryByText(/Save or cancel open note edits before sending/i),
+    ).not.toBeInTheDocument();
+    expect(readyDialog.getByRole("button", { name: /Main Thread/i })).not.toBeDisabled();
+
+    // 5. Pending send_batch locks Edit on sending notes and does NOT undo switching to another thread in the same workspace
+    let releaseSend1!: () => void;
+    transport.deferNextAnnotationSendBatch(
+      new Promise<void>((resolve) => {
+        releaseSend1 = resolve;
+      }),
+    );
+    fireEvent.click(readyDialog.getByRole("button", { name: /Main Thread/i }));
+    // Edit/Resolve/Delete on notes in the in-flight batch must be disabled while sending
+    expect(screen.getByRole("button", { name: "Edit note src/lib.rs New L41" })).toBeDisabled();
+
+    // Switch to another existing thread tab in the SAME workspace while send_batch is in flight
+    fireEvent.click(screen.getByTitle(/Second WS1 Thread \(right-click/i));
+    await waitFor(() => {
+      expect(screen.getByText("Second WS1 thread timeline")).toBeInTheDocument();
+    });
+
+    releaseSend1();
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Send \d+ notes? to/i })).not.toBeInTheDocument();
+    });
+    // Must stay on Second WS1 Thread instead of snapping back to Main Thread
+    expect(screen.getByText("Second WS1 thread timeline")).toBeInTheDocument();
+
+    // 6. Late send_batch success does NOT cancel an active + New thread draft
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 41" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Send while opening new thread draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Send 1 note to/i })).toBeInTheDocument();
+    });
+
+    let releaseSendNewDraft!: () => void;
+    transport.deferNextAnnotationSendBatch(
+      new Promise<void>((resolve) => {
+        releaseSendNewDraft = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const sendNewDraftDialog = within(
+      screen.getByRole("dialog", { name: "Send review notes batch" }),
+    );
+    fireEvent.click(sendNewDraftDialog.getByRole("button", { name: /Main Thread/i }));
+    fireEvent.click(screen.getByRole("button", { name: "New thread tab" }));
+    expectWorkspaceBrief("main");
+
+    releaseSendNewDraft();
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Send \d+ notes? to/i })).not.toBeInTheDocument();
+    });
+    expectWorkspaceBrief("main");
+
+    // 7. Late send_batch success does NOT yank user back after switching to another workspace
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 41" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Send while switching workspace" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Send 1 note to/i })).toBeInTheDocument();
+    });
+
+    let releaseSend2!: () => void;
+    transport.deferNextAnnotationSendBatch(
+      new Promise<void>((resolve) => {
+        releaseSend2 = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const send2Dialog = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    fireEvent.click(send2Dialog.getByRole("button", { name: /Main Thread/i }));
+
+    // Immediately switch to ws_2 while send_batch is in flight
+    fireEvent.click(sidebar.getByText("Other WS Thread"));
+    await waitFor(() => {
+      expect(screen.getByText("src/other.rs")).toBeInTheDocument();
+    });
+
+    releaseSend2();
+    await new Promise((r) => setTimeout(r, 20));
+    // Must stay on ws_2 instead of being hijacked back to ws_1
+    expect(screen.getByText("src/other.rs")).toBeInTheDocument();
+    expect(screen.queryByText("src/lib.rs")).not.toBeInTheDocument();
+  });
+
+  it("completes the Phase 3A two-thread precision Diff round-trip, backlink jumps across async history, scope/rename checks, relocation, staleness protection, and return-to-origin restore", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const thrA: Thread = {
+      id: "thr_a",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Thread A",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrB: Thread = {
+      ...thrA,
+      id: "thr_b",
+      title: "Thread B",
+      status: { state: "ready" },
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+    const thrC: Thread = {
+      ...thrA,
+      id: "thr_c",
+      title: "Thread C",
+      status: { state: "idle" },
+      created_at_ms: now + 20,
+      updated_at_ms: now + 20,
+    };
+
+    const wtDiffV1: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 3,
+      total_deletions: 2,
+      is_truncated: false,
+      files: [
+        {
+          status: "renamed",
+          old_path: "src/old_guard.rs",
+          new_path: "src/new_guard.rs",
+          additions: 1,
+          deletions: 2,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -10,4 +10,3 @@ fn verify",
+              old_start: 10,
+              old_count: 4,
+              new_start: 10,
+              new_count: 3,
+              hunk_fingerprint: "v1:guard-1",
+              lines: [
+                { kind: "context", old_line: 10, new_line: 10, content: "fn verify() {" },
+                { kind: "deleted", old_line: 11, new_line: null, content: "    check_old_guard();" },
+                { kind: "deleted", old_line: 12, new_line: null, content: "    log_old_guard();" },
+                { kind: "added", old_line: null, new_line: 11, content: "    check_new_guard();" },
+                { kind: "context", old_line: 13, new_line: 12, content: "}" },
+              ],
+            },
+          ],
+        },
+        {
+          status: "modified",
+          old_path: "src/worker.rs",
+          new_path: "src/worker.rs",
+          additions: 2,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,5 @@ fn run_worker",
+              old_start: 1,
+              old_count: 3,
+              new_start: 1,
+              new_count: 5,
+              hunk_fingerprint: "v1:worker-1",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, content: "fn run_worker() {" },
+                { kind: "added", old_line: null, new_line: 2, content: "    acquire_unique_lock();" },
+                { kind: "added", old_line: null, new_line: 3, content: "    dispatch_once();" },
+                { kind: "context", old_line: 2, new_line: 4, content: "    cleanup_worker();" },
+                { kind: "context", old_line: 3, new_line: 5, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const againstBaseDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "against_base",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 0,
+      is_truncated: false,
+      files: [
+        {
+          status: "added",
+          old_path: null,
+          new_path: "src/base_only.rs",
+          additions: 1,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -0,0 +1,1 @@",
+              old_start: 0,
+              old_count: 0,
+              new_start: 1,
+              new_count: 1,
+              hunk_fingerprint: "v1:base-only",
+              lines: [{ kind: "added", old_line: null, new_line: 1, content: "pub fn base_only() {}" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseNote: DiffAnnotation = {
+      id: "ann_base_only",
+      workspace_id: workspace.id,
+      file_path: "src/base_only.rs",
+      side: "new",
+      scope: "against_base",
+      start_line: 1,
+      end_line: 1,
+      hunk_fingerprint: "v1:base-only",
+      body_md: "Base-scope annotation check",
+      status: "open",
+      sent_thread_id: null,
+      sent_turn_id: null,
+      anchor: {
+        target_lines: ["pub fn base_only() {}"],
+        before_context: [],
+        after_context: [],
+      },
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    // Pre-existing persisted sent annotation pointing to Turn 1 of unloaded Thread C (simulates reload).
+    const preSentNote: DiffAnnotation = {
+      id: "ann_presaved_c",
+      workspace_id: workspace.id,
+      file_path: "src/worker.rs",
+      side: "new",
+      scope: "working_tree",
+      start_line: 3,
+      end_line: 3,
+      hunk_fingerprint: "v1:worker-1",
+      body_md: "Persisted sent note for Thread C turn 1",
+      status: "sent",
+      sent_thread_id: thrC.id,
+      sent_turn_id: "trn_c1",
+      anchor: {
+        target_lines: ["    dispatch_once();"],
+        before_context: ["    acquire_unique_lock();"],
+        after_context: ["    cleanup_worker();"],
+      },
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thrA, thrB, thrC],
+      annotations: [baseNote, preSentNote],
+      events: [
+        {
+          seq: 1,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "user_message",
+          payload: { text: "Refactor guard module in Thread A" },
+          created_at_ms: now,
+        },
+        {
+          seq: 2,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "tool_call",
+          payload: { tool_call_id: "tc_a1", kind: "file_change", input: {} },
+          created_at_ms: now + 1,
+        },
+        {
+          seq: 3,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "tool_result",
+          payload: {
+            tool_call_id: "tc_a1",
+            status: "completed",
+            file_changes: [
+              {
+                path: workspace.path + "/src/old_guard.rs",
+                change: { kind: "update", move_path: workspace.path + "/src/new_guard.rs" },
+                diff: [
+                  "--- a/src/old_guard.rs",
+                  "+++ b/src/new_guard.rs",
+                  "@@ -10,4 +10,3 @@ fn verify",
+                  " fn verify() {",
+                  "-    check_old_guard();",
+                  "-    log_old_guard();",
+                  "+    check_new_guard();",
+                  " }",
+                ].join("\n"),
+              },
+            ],
+          },
+          created_at_ms: now + 2,
+        },
+        {
+          seq: 4,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "turn_completed",
+          payload: {},
+          created_at_ms: now + 3,
+        },
+        {
+          seq: 5,
+          thread_id: thrB.id,
+          turn_id: "trn_b0",
+          kind: "user_message",
+          payload: { text: "Initial Thread B message" },
+          created_at_ms: now + 4,
+        },
+        {
+          seq: 6,
+          thread_id: thrC.id,
+          turn_id: "trn_c1",
+          kind: "user_message",
+          payload: { text: "Thread C exact persisted receiving turn" },
+          created_at_ms: now + 5,
+        },
+        {
+          seq: 7,
+          thread_id: thrC.id,
+          turn_id: "trn_c2",
+          kind: "user_message",
+          payload: { text: "Thread C later unrelated turn" },
+          created_at_ms: now + 6,
+        },
+      ],
+      diffByWsScope: {
+        [workspace.id]: {
+          working_tree: wtDiffV1,
+          against_base: againstBaseDiff,
+        },
+      },
+    });
+
+    let releaseThreadCHistory!: () => void;
+    transport.deferThreadEvents(
+      thrC.id,
+      new Promise<void>((resolve) => {
+        releaseThreadCHistory = resolve;
+      }),
+    );
+
+    const { container } = render(<App transport={transport} />);
+    await screen.findByText("Refactor guard module in Thread A");
+
+    // Record Thread A reading scroll position and unsent draft before entering Diff.
+    const timelineScroll = container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")!;
+    timelineScroll.scrollTop = 210;
+    fireEvent.scroll(timelineScroll);
+    const composerA = screen.getByPlaceholderText(/Ask Codex/i);
+    fireEvent.change(composerA, { target: { value: "Unsent draft in Thread A" } });
+
+    // 1. Expand Thread A's Captured patch and jump to deleted line 11 on renamed old_guard.rs.
+    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Jump to src/old_guard.rs old line 11" }),
+    );
+    await waitFor(() => {
+      const hits = container.querySelectorAll('[data-diff-target-line="true"]');
+      expect(hits).toHaveLength(1);
+      expect(hits[0]).toHaveAttribute("data-diff-target-side", "old");
+      expect(hits[0]).toHaveTextContent("check_old_guard();");
+    });
+
+    // 2. Test async history wait on cross-thread View message for unloaded Thread C -> hits Turn 1, then Back to Thread A!
+    fireEvent.click(screen.getByRole("button", { name: /Show all/i }));
+    const preSentCard = Array.from(container.querySelectorAll<HTMLElement>("[data-annotation-id]")).find(
+      (el) => el.getAttribute("data-annotation-id") === "ann_presaved_c",
+    )!;
+    fireEvent.click(within(preSentCard).getByRole("button", { name: /View message in Thread C/i }));
+    // While Thread C history is still loading, no premature "not found" toast should appear.
+    await new Promise((r) => setTimeout(r, 15));
+    expect(screen.queryByText(/could not be found in thread history/i)).not.toBeInTheDocument();
+    releaseThreadCHistory();
+
+    await waitFor(() => {
+      const highlighted = container.querySelector<HTMLElement>('[data-turn-jump-highlight="true"]');
+      expect(highlighted).not.toBeNull();
+      expect(highlighted?.textContent).toContain("Thread C exact persisted receiving turn");
+      expect(highlighted?.textContent).not.toContain("Thread C later unrelated turn");
+    });
+
+    // Return to Thread A -> restores Thread A reading scrollTop=210 + unsent draft!
+    fireEvent.click(screen.getByRole("button", { name: /Back to Thread A/i }));
+    await screen.findByText("Refactor guard module in Thread A");
+    expect(screen.getByDisplayValue("Unsent draft in Thread A")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")?.scrollTop,
+      ).toBe(210);
+    });
+
+    // 3. Annotate deleted Old L11 and send batch #1 (with extra note) to Thread B.
+    fireEvent.click(screen.getByRole("button", { name: "Resolve note src/base_only.rs New L1" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Send \d+ notes? to/i })).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/old_guard.rs old line 11" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Keep old guard fallback" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await screen.findByText("Keep old guard fallback");
+
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const dlg1 = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    fireEvent.change(dlg1.getByLabelText("Extra note for batch"), {
+      target: { value: "Please inspect old guard removal" },
+    });
+    fireEvent.click(dlg1.getByRole("button", { name: /Thread B/i }));
+
+    // Thread B displays structured diff_note capsule + extra note without duplicating code excerpt.
+    await screen.findByText("Please inspect old guard removal");
+    const capsule1 = screen.getByTitle("src/old_guard.rs · old_guard.rs:L11 (old)");
+    fireEvent.click(capsule1);
+    const excerptPres = container.querySelectorAll("pre");
+    expect(Array.from(excerptPres).some((el) => el.textContent?.includes("-    check_old_guard();"))).toBe(true);
+    expect(screen.getAllByText("Keep old guard fallback")).toHaveLength(2); // 1 in DiffPane + 1 in drawer
+
+    // Clicking Open Diff from Thread B's attachment highlights exact Old L11 in Diff.
+    fireEvent.click(screen.getByRole("button", { name: "Open Diff" }));
+    await waitFor(() => {
+      const hits = container.querySelectorAll('[data-diff-target-line="true"]');
+      expect(hits).toHaveLength(1);
+      expect(hits[0]).toHaveAttribute("data-diff-target-side", "old");
+      expect(hits[0]).toHaveTextContent("check_old_guard();");
+    });
+
+    // 4. Send batch #2 to the SAME Thread B -> View message on batch #1 still jumps to exact Turn #1.
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/worker.rs new line 2" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Check unique lock order" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await screen.findByText("Check unique lock order");
+
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const dlg2 = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    fireEvent.change(dlg2.getByLabelText("Extra note for batch"), {
+      target: { value: "Second batch to Thread B" },
+    });
+    fireEvent.click(dlg2.getByRole("button", { name: /Thread B/i }));
+    await screen.findByText("Second batch to Thread B");
+
+    const oldNoteCard = Array.from(container.querySelectorAll<HTMLElement>("[data-annotation-id]")).find(
+      (el) => el.textContent?.includes("Keep old guard fallback"),
+    )!;
+    fireEvent.click(within(oldNoteCard).getByRole("button", { name: /View message in Thread B/i }));
+    await waitFor(() => {
+      const highlighted = container.querySelector<HTMLElement>('[data-turn-jump-highlight="true"]');
+      expect(highlighted).not.toBeNull();
+      expect(highlighted?.textContent).toContain("Please inspect old guard removal");
+      expect(highlighted?.textContent).not.toContain("Second batch to Thread B");
+    });
+
+    // 5. Scope mismatch & manual scope switch cancellation.
+    fireEvent.click(screen.getByRole("button", { name: "Locate src/base_only.rs New L1 in Diff" }));
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-diff-target-reason="scope_mismatch"]'),
+      ).toBeInTheDocument();
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Switch to Against main/i }));
+    await waitFor(() => {
+      const hits = container.querySelectorAll('[data-diff-target-line="true"]');
+      expect(hits).toHaveLength(1);
+      expect(hits[0]).toHaveTextContent("+pub fn base_only() {}");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Diff scope" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Working tree" }));
+    await waitFor(() => {
+      expect(screen.getByText("src/worker.rs")).toBeInTheDocument();
+    });
+    expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+
+    // 6. Relocation when lines are inserted above worker.rs, then staleness/ambiguity protection.
+    transport.setWorkspaceDiff(workspace.id, "working_tree", {
+      ...wtDiffV1,
+      files: [
+        wtDiffV1.files[0]!,
+        {
+          ...wtDiffV1.files[1]!,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,7 @@ fn run_worker",
+              old_start: 1,
+              old_count: 3,
+              new_start: 1,
+              new_count: 7,
+              hunk_fingerprint: "v1:worker-shifted",
+              lines: [
+                { kind: "added", old_line: null, new_line: 1, content: "// banner 1" },
+                { kind: "added", old_line: null, new_line: 2, content: "// banner 2" },
+                { kind: "context", old_line: 1, new_line: 3, content: "fn run_worker() {" },
+                { kind: "added", old_line: null, new_line: 4, content: "    acquire_unique_lock();" },
+                { kind: "added", old_line: null, new_line: 5, content: "    dispatch_once();" },
+                { kind: "context", old_line: 2, new_line: 6, content: "    cleanup_worker();" },
+                { kind: "context", old_line: 3, new_line: 7, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await screen.findByText(/\+\/\/ banner 1/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Locate src/worker.rs New L2 in Diff" }));
+    await waitFor(() => {
+      expect(container.querySelector('[data-diff-target-status="relocated"]')).toBeInTheDocument();
+      const hits = container.querySelectorAll('[data-diff-target-line="true"]');
+      expect(hits).toHaveLength(1);
+      expect(hits[0]).toHaveTextContent("acquire_unique_lock();");
+    });
+
+    // Ambiguous duplicate -> refuses to highlight, preserves historical snapshot, allows View current file without mutating status.
+    transport.setWorkspaceDiff(workspace.id, "working_tree", {
+      ...wtDiffV1,
+      files: [
+        wtDiffV1.files[0]!,
+        {
+          ...wtDiffV1.files[1]!,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,9 @@ fn run_worker",
+              old_start: 1,
+              old_count: 3,
+              new_start: 1,
+              new_count: 9,
+              hunk_fingerprint: "v1:worker-ambig",
+              lines: [
+                { kind: "added", old_line: null, new_line: 1, content: "// shifted" },
+                { kind: "added", old_line: null, new_line: 2, content: "fn run_worker() {" },
+                { kind: "added", old_line: null, new_line: 3, content: "    acquire_unique_lock();" },
+                { kind: "added", old_line: null, new_line: 4, content: "    dispatch_once();" },
+                { kind: "added", old_line: null, new_line: 5, content: "}" },
+                { kind: "added", old_line: null, new_line: 6, content: "fn run_worker() {" },
+                { kind: "added", old_line: null, new_line: 7, content: "    acquire_unique_lock();" },
+                { kind: "added", old_line: null, new_line: 8, content: "    dispatch_once();" },
+                { kind: "added", old_line: null, new_line: 9, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const updateCountBefore = transport.annotationUpdateParams.length;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => {
+      expect(container.querySelector('[data-diff-target-reason="ambiguous"]')).toBeInTheDocument();
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+      expect(container.querySelector('[data-diff-historical-snapshot="true"]')).toHaveTextContent(
+        "acquire_unique_lock();",
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "View current file" }));
+    expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+    expect(transport.annotationUpdateParams.length).toBe(updateCountBefore);
+  });
+
+  it("guards double-click send_batch idempotency and cancels pending cross-scope jumps on manual scope switch", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const thrMain: Thread = {
+      id: "thr_m",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Main",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const wtDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 0,
+      is_truncated: false,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/app.rs",
+          new_path: "src/app.rs",
+          additions: 1,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -1,1 +1,2 @@",
+              old_start: 1,
+              old_count: 1,
+              new_start: 1,
+              new_count: 2,
+              hunk_fingerprint: "v1:app-wt",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, content: "fn app() {}" },
+                { kind: "added", old_line: null, new_line: 2, content: "fn added_wt() {}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseDiff: WorkspaceDiffResult = {
+      ...wtDiff,
+      scope: "against_base",
+      files: [
+        {
+          ...wtDiff.files[0]!,
+          hunks: [
+            {
+              header: "@@ -1,1 +1,2 @@",
+              old_start: 1,
+              old_count: 1,
+              new_start: 1,
+              new_count: 2,
+              hunk_fingerprint: "v1:app-base",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, content: "fn app() {}" },
+                { kind: "added", old_line: null, new_line: 2, content: "fn added_base() {}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const openBaseNote: DiffAnnotation = {
+      id: "ann_race_1",
+      workspace_id: workspace.id,
+      file_path: "src/app.rs",
+      side: "new",
+      scope: "against_base",
+      start_line: 2,
+      end_line: 2,
+      hunk_fingerprint: "v1:app-base",
+      body_md: "Check base line",
+      status: "open",
+      sent_thread_id: null,
+      sent_turn_id: null,
+      anchor: {
+        target_lines: ["fn added_base() {}"],
+        before_context: ["fn app() {}"],
+        after_context: [],
+      },
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thrMain],
+      annotations: [openBaseNote],
+      diffByWsScope: {
+        [workspace.id]: {
+          working_tree: wtDiff,
+          against_base: baseDiff,
+        },
+      },
+    });
+
+    const { container } = render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Toggle Changes" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Changes" }));
+    await screen.findByText("Check base line");
+
+    // 1. Trigger scope switch jump (working_tree -> against_base) with slow against_base diff,
+    // then manually switch back to Working tree before against_base resolves -> late diff must NOT highlight!
+    let releaseBaseDiff!: () => void;
+    transport.deferNextDiff(
+      workspace.id,
+      "against_base",
+      new Promise<void>((resolve) => {
+        releaseBaseDiff = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Locate src/app.rs New L2 in Diff" }));
+    await screen.findByRole("button", { name: /Switch to Against main/i });
+    fireEvent.click(screen.getByRole("button", { name: /Switch to Against main/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Diff scope" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Working tree" }));
+    releaseBaseDiff();
+
+    await waitFor(() => {
+      expect(screen.getByText(/\+fn added_wt\(\)/)).toBeInTheDocument();
+    });
+    expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+
+    // 2. Rapid synchronous double-click on send batch target fires RPC strictly once.
+    let releaseBatch!: () => void;
+    transport.deferNextAnnotationSendBatch(
+      new Promise<void>((resolve) => {
+        releaseBatch = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const sendDlg = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    const targetBtn = sendDlg.getByRole("button", { name: /Main/i });
+    fireEvent.click(targetBtn);
+    fireEvent.click(targetBtn);
+    releaseBatch();
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Send \d+ notes? to/i })).not.toBeInTheDocument();
+    });
+    expect(transport.annotationSendBatchParams).toHaveLength(1);
+  });
+
+  it("preserves cross-thread origin through B Open Diff, restores repeated Back actions, defers View message until history loads, avoids stale same-scope refresh highlights, and clears rapid jump outlines", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const thrA: Thread = {
+      id: "thr_reg_a",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Origin A",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrB: Thread = {
+      ...thrA,
+      id: "thr_reg_b",
+      title: "Target B",
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+    const thrD: Thread = {
+      ...thrA,
+      id: "thr_reg_d",
+      title: "Unvisited D",
+      created_at_ms: now + 20,
+      updated_at_ms: now + 20,
+    };
+
+    const wtDiffInitial: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 1,
+      is_truncated: false,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/auth.rs",
+          new_path: "src/auth.rs",
+          additions: 1,
+          deletions: 1,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,3 @@",
+              old_start: 1,
+              old_count: 3,
+              new_start: 1,
+              new_count: 3,
+              hunk_fingerprint: "v1:auth-1",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, content: "fn auth() {" },
+                { kind: "deleted", old_line: 2, new_line: null, content: "    old_auth();" },
+                { kind: "added", old_line: null, new_line: 2, content: "    new_auth();" },
+                { kind: "context", old_line: 3, new_line: 3, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const sentToDTurn1: DiffAnnotation = {
+      id: "ann_d1",
+      workspace_id: workspace.id,
+      file_path: "src/auth.rs",
+      side: "new",
+      scope: "working_tree",
+      start_line: 2,
+      end_line: 2,
+      hunk_fingerprint: "v1:auth-1",
+      body_md: "Jump target D turn 1",
+      status: "sent",
+      sent_thread_id: thrD.id,
+      sent_turn_id: "trn_d1",
+      anchor: {
+        target_lines: ["    new_auth();"],
+        before_context: ["fn auth() {"],
+        after_context: ["}"],
+      },
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const sentToDTurn2: DiffAnnotation = {
+      ...sentToDTurn1,
+      id: "ann_d2",
+      body_md: "Jump target D turn 2",
+      sent_turn_id: "trn_d2",
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thrA, thrB, thrD],
+      annotations: [sentToDTurn1, sentToDTurn2],
+      events: [
+        {
+          seq: 1,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "user_message",
+          payload: { text: "Origin A edit" },
+          created_at_ms: now,
+        },
+        {
+          seq: 2,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "tool_call",
+          payload: { tool_call_id: "tc1", kind: "file_change", input: {} },
+          created_at_ms: now + 1,
+        },
+        {
+          seq: 3,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "tool_result",
+          payload: {
+            tool_call_id: "tc1",
+            status: "completed",
+            file_changes: [
+              {
+                path: workspace.path + "/src/auth.rs",
+                change: { kind: "update" },
+                diff: "@@ -1,3 +1,3 @@\n fn auth() {\n-    old_auth();\n+    new_auth();\n }",
+              },
+            ],
+          },
+          created_at_ms: now + 2,
+        },
+        {
+          seq: 4,
+          thread_id: thrA.id,
+          turn_id: "trn_a1",
+          kind: "turn_completed",
+          payload: {},
+          created_at_ms: now + 3,
+        },
+        {
+          seq: 5,
+          thread_id: thrD.id,
+          turn_id: "trn_d0",
+          kind: "user_message",
+          payload: { text: "Older history D turn 0" },
+          created_at_ms: now + 4,
+        },
+        {
+          seq: 6,
+          thread_id: thrD.id,
+          turn_id: "trn_d1",
+          kind: "user_message",
+          payload: { text: "History D turn 1" },
+          created_at_ms: now + 5,
+        },
+      ],
+      diffByWsScope: {
+        [workspace.id]: { working_tree: wtDiffInitial },
+      },
+    });
+
+    const { container } = render(<App transport={transport} />);
+    await screen.findByText("Origin A edit");
+
+    // 1. Finding #3: A -> Captured patch -> send batch to B -> B opens attachment Open Diff -> Back to Origin A stays intact!
+    const scrollA = container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")!;
+    scrollA.scrollTop = 310;
+    fireEvent.scroll(scrollA);
+    fireEvent.change(screen.getByPlaceholderText(/Ask Codex/i), {
+      target: { value: "Draft kept in Origin A" },
+    });
+
+    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/auth.rs old line 2" }));
+    fireEvent.change(screen.getByPlaceholderText("Write Markdown review note..."), {
+      target: { value: "Check old auth path" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await screen.findByText("Check old auth path");
+
+    fireEvent.click(screen.getByRole("button", { name: /Send 1 note to/i }));
+    const sendDlg = within(screen.getByRole("dialog", { name: "Send review notes batch" }));
+    fireEvent.click(sendDlg.getByRole("button", { name: /Target B/i }));
+
+    // B opens its diff_note attachment and clicks Open Diff -> must preserve Back to Origin A!
+    const capsuleB = await screen.findByTitle("src/auth.rs · auth.rs:L2 (old)");
+    fireEvent.click(capsuleB);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Diff" }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(1);
+    });
+    expect(screen.getByRole("button", { name: /Back to Origin A/i })).toBeInTheDocument();
+
+    // First Back restores Origin A scrollTop=310 and draft!
+    fireEvent.click(screen.getByRole("button", { name: /Back to Origin A/i }));
+    await screen.findByText("Origin A edit");
+    expect(screen.getByDisplayValue("Draft kept in Origin A")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")?.scrollTop,
+      ).toBe(310);
+    });
+
+    // 2. Finding #4: Repeated same-thread Back must STILL restore scrollTop=310 (monotonic nonce)!
+    const scrollA2 = container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")!;
+    scrollA2.scrollTop = 310;
+    fireEvent.scroll(scrollA2);
+    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Back to Origin A/i })).toBeInTheDocument();
+    });
+    scrollA2.scrollTop = 520;
+    fireEvent.scroll(scrollA2);
+    fireEvent.click(screen.getByRole("button", { name: /Back to Origin A/i }));
+    await waitFor(() => {
+      expect(
+        container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")?.scrollTop,
+      ).toBe(310);
+    });
+
+    // 3. Finding #5 + #7: Live event on unvisited Thread D must NOT consume View message before history loads,
+    //    and rapid View message clicks on D turn 2 then D turn 1 must not leave turn 2's outline stuck!
+    let releaseDHistory!: () => void;
+    transport.deferThreadEvents(
+      thrD.id,
+      new Promise<void>((resolve) => {
+        releaseDHistory = resolve;
+      }),
+    );
+    act(() => {
+      transport.pushThreadEvent({
+        seq: 50,
+        thread_id: thrD.id,
+        turn_id: "trn_d2",
+        kind: "user_message",
+        payload: { text: "Live arrived D turn 2" },
+        created_at_ms: now + 50,
+      });
+    });
+
+    const cardD2 = Array.from(container.querySelectorAll<HTMLElement>("[data-annotation-id]")).find(
+      (el) => el.getAttribute("data-annotation-id") === "ann_d2",
+    )!;
+    fireEvent.click(within(cardD2).getByRole("button", { name: /View message in Unvisited D/i }));
+    // Even though live `trn_d2` is already rendered, history is still pending -> must NOT highlight/consume yet!
+    await screen.findByText("Live arrived D turn 2");
+    expect(container.querySelector('[data-turn-jump-highlight="true"]')).toBeNull();
+
+    releaseDHistory();
+    await waitFor(() => {
+      expect(screen.getByText("Older history D turn 0")).toBeInTheDocument();
+      const hits = container.querySelectorAll<HTMLElement>('[data-turn-jump-highlight="true"]');
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.textContent).toContain("Live arrived D turn 2");
+    });
+
+    // Immediately click View message for turn 1 within 900ms -> turn 2 highlight MUST clear right away!
+    const cardD1 = Array.from(container.querySelectorAll<HTMLElement>("[data-annotation-id]")).find(
+      (el) => el.getAttribute("data-annotation-id") === "ann_d1",
+    )!;
+    fireEvent.click(within(cardD1).getByRole("button", { name: /View message in Unvisited D/i }));
+    await waitFor(() => {
+      const hits = container.querySelectorAll<HTMLElement>('[data-turn-jump-highlight="true"]');
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.textContent).toContain("History D turn 1");
+    });
+
+    // 4. Finding #6: Same-scope precision jump fetches fresh read-only `workspace.diff` (never calling
+    //    `annotation.list`), refuses to flash stale cached highlight while pending, and surfaces `file_missing`.
+    fireEvent.click(screen.getByRole("button", { name: /Back to Origin A/i }));
+    await screen.findByText("Origin A edit");
+    fireEvent.click(screen.getByText("Reported edits"));
+
+    let releaseFreshDiff!: () => void;
+    transport.setWorkspaceDiff(workspace.id, "working_tree", {
+      ...wtDiffInitial,
+      total_additions: 0,
+      total_deletions: 0,
+      files: [],
+    });
+    transport.deferNextDiff(
+      workspace.id,
+      "working_tree",
+      new Promise<void>((resolve) => {
+        releaseFreshDiff = resolve;
+      }),
+    );
+    const annListCallsBefore = transport.calls.filter((c) => c === METHOD_ANNOTATION_LIST).length;
+    fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
+    // While fresh read-only diff is in flight, must NOT highlight stale cached row!
+    expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+
+    releaseFreshDiff();
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-diff-target-reason="file_missing"]'),
+      ).toBeInTheDocument();
+    });
+    expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+    // Navigation must never call `annotation.list` (which could reconcile/mutate open annotations).
+    expect(transport.calls.filter((c) => c === METHOD_ANNOTATION_LIST).length).toBe(
+      annListCallsBefore,
+    );
+  });
+
+  it("handles new-draft return origins, read-only cross-scope navigation, failed diff locating cleanup, and offline stale highlight refusal", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const thrA: Thread = {
+      id: "thr_edge_a",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Thread A",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrB: Thread = {
+      ...thrA,
+      id: "thr_edge_b",
+      title: "Thread B",
+      created_at_ms: now + 10,
+      updated_at_ms: now + 10,
+    };
+
+    const wtDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 1,
+      is_truncated: false,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/auth.rs",
+          new_path: "src/auth.rs",
+          additions: 1,
+          deletions: 1,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,3 @@",
+              old_start: 1,
+              old_count: 3,
+              new_start: 1,
+              new_count: 3,
+              hunk_fingerprint: "v1:edge-wt",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, content: "fn auth() {" },
+                { kind: "deleted", old_line: 2, new_line: null, content: "    old_edge();" },
+                { kind: "added", old_line: null, new_line: 2, content: "    new_edge();" },
+                { kind: "context", old_line: 3, new_line: 3, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseDiff: WorkspaceDiffResult = {
+      ...wtDiff,
+      scope: "against_base",
+      files: [],
+      total_additions: 0,
+      total_deletions: 0,
+    };
+
+    const sentNoteB: DiffAnnotation = {
+      id: "ann_edge_b",
+      workspace_id: workspace.id,
+      file_path: "src/auth.rs",
+      side: "old",
+      scope: "working_tree",
+      start_line: 2,
+      end_line: 2,
+      hunk_fingerprint: "v1:edge-wt",
+      body_md: "Check deleted edge",
+      status: "sent",
+      sent_thread_id: thrB.id,
+      sent_turn_id: "trn_edge_b1",
+      anchor: {
+        target_lines: ["    old_edge();"],
+        before_context: ["fn auth() {"],
+        after_context: ["}"],
+      },
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thrA, thrB],
+      annotations: [sentNoteB],
+      events: [
+        {
+          seq: 1,
+          thread_id: thrA.id,
+          turn_id: "trn_edge_a1",
+          kind: "user_message",
+          payload: { text: "Edge Thread A edit" },
+          created_at_ms: now,
+        },
+        {
+          seq: 2,
+          thread_id: thrA.id,
+          turn_id: "trn_edge_a1",
+          kind: "tool_call",
+          payload: { tool_call_id: "tc_edge", kind: "file_change", input: {} },
+          created_at_ms: now + 1,
+        },
+        {
+          seq: 3,
+          thread_id: thrA.id,
+          turn_id: "trn_edge_a1",
+          kind: "tool_result",
+          payload: {
+            tool_call_id: "tc_edge",
+            status: "completed",
+            file_changes: [
+              {
+                path: workspace.path + "/src/auth.rs",
+                change: { kind: "update" },
+                diff: "@@ -1,3 +1,3 @@\n fn auth() {\n-    old_edge();\n+    new_edge();\n }",
+              },
+            ],
+          },
+          created_at_ms: now + 2,
+        },
+        {
+          seq: 4,
+          thread_id: thrA.id,
+          turn_id: "trn_edge_a1",
+          kind: "turn_completed",
+          payload: {},
+          created_at_ms: now + 3,
+        },
+        {
+          seq: 5,
+          thread_id: thrB.id,
+          turn_id: "trn_edge_b1",
+          kind: "user_message",
+          payload: {
+            text: "Batch to B",
+            context: {
+              body_text: "Inspect edge deletion",
+              attachments: [
+                {
+                  id: "att_edge_b1",
+                  kind: "diff_note",
+                  label: "auth.rs:L2 (old)",
+                  payload: "Check deleted edge",
+                  file_path: "src/auth.rs",
+                  diff_note: {
+                    annotation_id: sentNoteB.id,
+                    scope: "working_tree",
+                    side: "old",
+                    start_line: 2,
+                    end_line: 2,
+                    hunk_fingerprint: "v1:edge-wt",
+                    origin: "batch",
+                    anchor: {
+                      target_lines: ["    old_edge();"],
+                      before_context: ["fn auth() {"],
+                      after_context: ["}"],
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          created_at_ms: now + 4,
+        },
+      ],
+      diffByWsScope: {
+        [workspace.id]: {
+          working_tree: wtDiff,
+          against_base: baseDiff,
+        },
+      },
+    });
+
+    const { container } = render(<App transport={transport} />);
+    await screen.findByText("Edge Thread A edit");
+
+    // 1a. After reviewing A, starting a new thread draft clears A's origin; View message in B sets origin to new thread.
+    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
+    await screen.findByRole("button", { name: /Back to Thread A/i });
+
+    fireEvent.click(screen.getByRole("button", { name: "New thread tab" }));
+    expectWorkspaceBrief("main");
+    expect(screen.queryByRole("button", { name: /Back to Thread A/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /View message in Thread B/i }));
+    await screen.findByText("Inspect edge deletion");
+    expect(screen.getByRole("button", { name: /Back to new thread/i })).toBeInTheDocument();
+
+    // 1b. Starting a new draft OVER Thread B -> View message in B -> Open Diff from B's attachment must keep Back to new thread!
+    fireEvent.click(screen.getByRole("button", { name: /Back to new thread/i }));
+    expectWorkspaceBrief("main");
+    fireEvent.click(screen.getByRole("button", { name: /View message in Thread B/i }));
+    await screen.findByText("Inspect edge deletion");
+
+    // 2. Scope-changing navigation (`against_base` -> `working_tree` via Open Diff) must stay read-only (0 `annotation.list` calls).
+    fireEvent.click(screen.getByRole("button", { name: "Diff scope" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Against main/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/No changes against main/i)).toBeInTheDocument();
+    });
+
+    const annListBeforeScopeNav = transport.calls.filter(
+      (c) => c === METHOD_ANNOTATION_LIST,
+    ).length;
+    fireEvent.click(screen.getByTitle("src/auth.rs · auth.rs:L2 (old)"));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Diff" }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(1);
+    });
+    expect(transport.calls.filter((c) => c === METHOD_ANNOTATION_LIST).length).toBe(
+      annListBeforeScopeNav,
+    );
+    // Still preserves Back to new thread (not overwritten to Back to Thread B)!
+    expect(screen.getByRole("button", { name: /Back to new thread/i })).toBeInTheDocument();
+
+    // 3. Failed precision lookup hides "Locating..." once diffError settles, showing only Retry error UI.
+    fireEvent.click(screen.getByTitle(/Thread A \(right-click/i));
+    await screen.findByText("Edge Thread A edit");
+    transport.setWorkspaceDiffError(
+      workspace.id,
+      new HarnRpcError({ code: RPC_CODE_INTERNAL_ERROR, message: "git diff exploded" }),
+    );
+    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
+    await screen.findByText("git diff exploded");
+    expect(screen.queryByText(/Locating src\/auth\.rs/i)).toBeNull();
+    expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+
+    // Clear error and Retry -> resolves cleanly.
+    transport.setWorkspaceDiffError(workspace.id, null);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(1);
+    });
+
+    // 4. Disconnected socket refuses to highlight stale cached rows and shows disconnected warning with historical snapshot.
+    act(() => {
+      transport.simulateDisconnect("daemon stopped");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-diff-target-reason="disconnected"]'),
+      ).toBeInTheDocument();
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+      expect(container.querySelector('[data-diff-historical-snapshot="true"]')).toHaveTextContent(
+        "old_edge();",
+      );
+    });
+
+    // 5. Reconnecting with a delayed fresh diff (where the file was removed) must NOT flash or
+    //    scroll to the pre-disconnect cached row before the fresh diff arrives.
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      let releaseReconnectDiff!: () => void;
+      transport.setWorkspaceDiff(workspace.id, "working_tree", {
+        ...wtDiff,
+        total_additions: 0,
+        total_deletions: 0,
+        files: [],
+      });
+      transport.deferNextDiff(
+        workspace.id,
+        "working_tree",
+        new Promise<void>((resolve) => {
+          releaseReconnectDiff = resolve;
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await screen.findByText(/Locating src\/auth\.rs/i);
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+      expect(scrollSpy).not.toHaveBeenCalled();
+
+      releaseReconnectDiff();
+      await waitFor(() => {
+        expect(
+          container.querySelector('[data-diff-target-reason="file_missing"]'),
+        ).toBeInTheDocument();
+      });
+      expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(0);
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+});

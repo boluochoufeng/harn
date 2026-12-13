@@ -1,0 +1,217 @@
+//! `provider.*` RPC method constants and DTOs.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::agent::{AuthStatus, ModelInfo, PermissionModeOption, QuotaSnapshot};
+use crate::domain::DriverKind;
+use crate::ids::ProviderInstanceId;
+use crate::rpc::RpcErrorObject;
+
+/// JSON-RPC method name for listing configured provider account instances.
+pub const METHOD_PROVIDER_LIST_INSTANCES: &str = "provider.list_instances";
+
+/// JSON-RPC method name for creating a new provider account instance.
+pub const METHOD_PROVIDER_ADD_INSTANCE: &str = "provider.add_instance";
+
+/// Replaces the optional system instructions for future Agy sessions.
+pub const METHOD_PROVIDER_SET_SYSTEM_PROMPT: &str = "provider.set_system_prompt";
+
+/// JSON-RPC method name for probing provider CLI health, auth, models, and permission modes.
+pub const METHOD_PROVIDER_PROBE_HEALTH: &str = "provider.probe_health";
+
+/// JSON-RPC method name for refreshing account quota snapshots from the backing driver.
+pub const METHOD_PROVIDER_REFRESH_QUOTA: &str = "provider.refresh_quota";
+
+/// Credential home directory isolation policy for a newly created provider account instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HomeIsolation {
+    /// Allocate a private `0700` directory under `<data_dir>/accounts/<instance_id>`.
+    #[default]
+    Managed,
+    /// Use a caller-specified isolated credential directory path.
+    Custom {
+        /// Filesystem path to the isolated account home directory.
+        path: String,
+    },
+    /// Inherit the host user's default provider configuration directory (for example, `~/.codex`).
+    HostDefault,
+}
+
+/// Persisted provider account instance metadata returned over RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderInstance {
+    /// Unique provider instance identifier.
+    pub id: ProviderInstanceId,
+    /// Agent runtime driver backend kind.
+    pub driver_kind: DriverKind,
+    /// Optional ACP registry identifier or local command name when `driver_kind` is ACP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_registry_id: Option<String>,
+    /// Human-readable account display label.
+    pub label: String,
+    /// Optional isolated credential home directory (`None` inherits the host default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_home_dir: Option<String>,
+    /// Additional instructions applied when opening an Agy session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_append: Option<String>,
+    /// Latest persisted quota snapshot, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_snapshot: Option<QuotaSnapshot>,
+    /// Timestamp of `quota_snapshot` in Unix epoch milliseconds, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_updated_at_ms: Option<i64>,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+    /// Last modification timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Result returned by `provider.list_instances`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderListInstancesResult {
+    /// Configured provider account instances in deterministic order.
+    pub instances: Vec<ProviderInstance>,
+}
+
+/// Parameters for `provider.add_instance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderAddInstanceParams {
+    /// Agent runtime driver backend kind.
+    pub driver_kind: DriverKind,
+    /// Human-readable account label.
+    pub label: String,
+    /// Optional ACP registry identifier or command name (relevant for `DriverKind::Acp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_registry_id: Option<String>,
+    /// Credential home directory isolation policy (defaults to [`HomeIsolation::Managed`]).
+    #[serde(default)]
+    pub isolation: HomeIsolation,
+}
+
+/// Result returned by `provider.add_instance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderAddInstanceResult {
+    /// Newly created provider account instance.
+    pub instance: ProviderInstance,
+}
+
+/// Parameters for `provider.set_system_prompt`, returning the updated [`ProviderInstance`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderSetSystemPromptParams {
+    /// Identifies the Agy account whose instructions change.
+    pub instance_id: ProviderInstanceId,
+    /// Replaces the appended instructions. Empty or whitespace-only text clears them.
+    pub system_prompt_append: String,
+}
+
+/// Parameters for `provider.probe_health`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderProbeHealthParams {
+    /// Optional target provider instance (`None` probes all registered instances).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<ProviderInstanceId>,
+    /// Selects a model in a temporary ACP session to discover its reasoning options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+/// Subscription metadata reported independently of login and quota checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubscriptionTier {
+    /// Stable provider plan identifier.
+    pub id: String,
+    /// Display name as advertised by the provider.
+    pub name: String,
+}
+
+/// Health probe outcome for a single provider account instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProviderHealthStatus {
+    /// Driver responded cleanly with runtime metadata.
+    Healthy {
+        /// Resolved CLI or runtime version string, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli_version: Option<String>,
+        /// Reports whether Agy advertises appended system instructions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supports_system_prompt_append: Option<bool>,
+        /// Subscription reported by the session handshake, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<SubscriptionTier>,
+        /// Probed authentication state for the target account.
+        auth: AuthStatus,
+        /// Models available to this provider instance.
+        #[serde(default)]
+        models: Vec<ModelInfo>,
+        /// Effective native permission modes allowed for this provider instance.
+        #[serde(default)]
+        allowed_permission_modes: Vec<PermissionModeOption>,
+        /// Latest account quota snapshot, if returned during probing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota: Option<QuotaSnapshot>,
+    },
+    /// Driver CLI is missing, unregistered, or failed health probing.
+    Unavailable {
+        /// Structured JSON-RPC error explaining why the instance is unavailable.
+        error: RpcErrorObject,
+    },
+}
+
+/// Per-instance health report entry returned by `provider.probe_health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderInstanceHealth {
+    /// Probed provider instance identifier.
+    pub instance_id: ProviderInstanceId,
+    /// Driver backend kind.
+    pub driver_kind: DriverKind,
+    /// Account display label.
+    pub label: String,
+    /// Structured health outcome.
+    pub health: ProviderHealthStatus,
+}
+
+/// Result returned by `provider.probe_health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderProbeHealthResult {
+    /// Health probe reports in deterministic instance order.
+    pub instances: Vec<ProviderInstanceHealth>,
+}
+
+/// Parameters for `provider.refresh_quota`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRefreshQuotaParams {
+    /// Optional target provider instance (`None` refreshes all registered instances).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<ProviderInstanceId>,
+}
+
+/// Refreshed quota snapshot entry returned by `provider.refresh_quota`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderQuotaEntry {
+    /// Explains why a bulk refresh returned cached data for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
+    /// Provider instance identifier.
+    pub instance_id: ProviderInstanceId,
+    /// Driver backend kind.
+    pub driver_kind: DriverKind,
+    /// Latest quota snapshot, if the driver reported quota data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_snapshot: Option<QuotaSnapshot>,
+    /// Timestamp of `quota_snapshot` in Unix epoch milliseconds, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Result returned by `provider.refresh_quota`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRefreshQuotaResult {
+    /// Refreshed quota entries in deterministic instance order.
+    pub quotas: Vec<ProviderQuotaEntry>,
+}

@@ -1,0 +1,291 @@
+import type {
+  AnnotationCreateParams,
+  AnnotationCreateResult,
+  AnnotationDeleteParams,
+  AnnotationDeleteResult,
+  AnnotationListParams,
+  AnnotationListResult,
+  AnnotationSendBatchParams,
+  AnnotationSendBatchResult,
+  AnnotationUpdateParams,
+  AnnotationUpdateResult,
+  EnvironmentId,
+  EventAppendedNotification,
+  FocusCountsChangedNotification,
+  FsListDirParams,
+  FsListDirResult,
+  METHOD_ANNOTATION_CREATE,
+  METHOD_ANNOTATION_DELETE,
+  METHOD_ANNOTATION_LIST,
+  METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_UPDATE,
+  METHOD_FS_LIST_DIR,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_LIST,
+  METHOD_PROJECT_REMOVE,
+  METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_LIST_INSTANCES,
+  METHOD_PROVIDER_PROBE_HEALTH,
+  METHOD_PROVIDER_REFRESH_QUOTA,
+  METHOD_SYSTEM_HELLO,
+  METHOD_SYSTEM_STATUS,
+  METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+  METHOD_THREAD_ANSWER_QUESTION,
+  METHOD_THREAD_CANCEL_TURN,
+  METHOD_THREAD_CREATE,
+  METHOD_THREAD_EVENTS,
+  METHOD_THREAD_LIST,
+  METHOD_THREAD_MARK_READ,
+  METHOD_THREAD_QUEUE,
+  METHOD_THREAD_RESOLVE_APPROVAL,
+  METHOD_THREAD_SEND_MESSAGE,
+  METHOD_WORKSPACE_CREATE,
+  METHOD_WORKSPACE_DIFF,
+  METHOD_WORKSPACE_LIST,
+  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_REMOVE,
+  NOTIF_EVENT_APPENDED,
+  NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_QUOTA_UPDATED,
+  NOTIF_THREAD_MODEL_CHANGED,
+  NOTIF_THREAD_QUEUE_CHANGED,
+  NOTIF_THREAD_STATUS_CHANGED,
+  ProjectAddParams,
+  ProjectAddResult,
+  ProjectListParams,
+  ProjectListResult,
+  ProjectRemoveParams,
+  ProjectRemoveResult,
+  ProviderAddInstanceParams,
+  ProviderAddInstanceResult,
+  ProviderInstance,
+  ProviderSetSystemPromptParams,
+  ProviderInstanceId,
+  ProviderListInstancesResult,
+  ProviderProbeHealthParams,
+  ProviderProbeHealthResult,
+  ProviderRefreshQuotaParams,
+  ProviderRefreshQuotaResult,
+  QuotaUpdatedNotification,
+  RpcErrorKind,
+  RpcErrorObject,
+  SystemHelloParams,
+  SystemHelloResult,
+  SystemStatusResult,
+  SystemSubscribeEventsParams,
+  SystemSubscribeEventsResult,
+  Thread,
+  ThreadQueue,
+  ThreadModelChangedNotification,
+  ThreadQueueChangedNotification,
+  ThreadQueueParams,
+  ThreadAnswerQuestionParams,
+  ThreadAnswerQuestionResult,
+  ThreadCancelTurnParams,
+  ThreadCancelTurnResult,
+  ThreadCreateParams,
+  ThreadCreateResult,
+  ThreadEventsParams,
+  ThreadEventsResult,
+  ThreadId,
+  ThreadListParams,
+  ThreadListResult,
+  ThreadMarkReadParams,
+  ThreadMarkReadResult,
+  ThreadResolveApprovalParams,
+  ThreadResolveApprovalResult,
+  ThreadSendMessageParams,
+  ThreadSendMessageResult,
+  ThreadStatusChangedNotification,
+  Workspace,
+  WorkspaceCreateParams,
+  WorkspaceCreateResult,
+  WorkspaceDiffParams,
+  WorkspaceDiffResult,
+  WorkspaceId,
+  WorkspaceListParams,
+  WorkspaceListResult,
+  WorkspaceRegisterLocalParams,
+  WorkspaceRegisterLocalResult,
+  WorkspaceRemoveParams,
+  WorkspaceRemoveResult,
+} from "@/generated/protocol";
+
+export interface RpcMethodMap {
+  [METHOD_SYSTEM_HELLO]: { params: SystemHelloParams; result: SystemHelloResult };
+  [METHOD_SYSTEM_STATUS]: { params: Record<string, never>; result: SystemStatusResult };
+  [METHOD_SYSTEM_SUBSCRIBE_EVENTS]: {
+    params: SystemSubscribeEventsParams;
+    result: SystemSubscribeEventsResult;
+  };
+  [METHOD_FS_LIST_DIR]: { params: FsListDirParams; result: FsListDirResult };
+  [METHOD_PROJECT_LIST]: { params: ProjectListParams; result: ProjectListResult };
+  [METHOD_PROJECT_ADD]: { params: ProjectAddParams; result: ProjectAddResult };
+  [METHOD_PROJECT_REMOVE]: { params: ProjectRemoveParams; result: ProjectRemoveResult };
+  [METHOD_WORKSPACE_LIST]: { params: WorkspaceListParams; result: WorkspaceListResult };
+  [METHOD_WORKSPACE_CREATE]: { params: WorkspaceCreateParams; result: WorkspaceCreateResult };
+  [METHOD_WORKSPACE_REGISTER_LOCAL]: {
+    params: WorkspaceRegisterLocalParams;
+    result: WorkspaceRegisterLocalResult;
+  };
+  [METHOD_WORKSPACE_REMOVE]: { params: WorkspaceRemoveParams; result: WorkspaceRemoveResult };
+  [METHOD_WORKSPACE_DIFF]: { params: WorkspaceDiffParams; result: WorkspaceDiffResult };
+  [METHOD_ANNOTATION_LIST]: { params: AnnotationListParams; result: AnnotationListResult };
+  [METHOD_ANNOTATION_CREATE]: { params: AnnotationCreateParams; result: AnnotationCreateResult };
+  [METHOD_ANNOTATION_UPDATE]: { params: AnnotationUpdateParams; result: AnnotationUpdateResult };
+  [METHOD_ANNOTATION_DELETE]: { params: AnnotationDeleteParams; result: AnnotationDeleteResult };
+  [METHOD_ANNOTATION_SEND_BATCH]: {
+    params: AnnotationSendBatchParams;
+    result: AnnotationSendBatchResult;
+  };
+  [METHOD_PROVIDER_LIST_INSTANCES]: {
+    params: Record<string, never>;
+    result: ProviderListInstancesResult;
+  };
+  [METHOD_PROVIDER_ADD_INSTANCE]: {
+    params: ProviderAddInstanceParams;
+    result: ProviderAddInstanceResult;
+  };
+  [METHOD_PROVIDER_SET_SYSTEM_PROMPT]: {
+    params: ProviderSetSystemPromptParams;
+    result: ProviderInstance;
+  };
+  [METHOD_PROVIDER_PROBE_HEALTH]: {
+    params: ProviderProbeHealthParams;
+    result: ProviderProbeHealthResult;
+  };
+  [METHOD_PROVIDER_REFRESH_QUOTA]: {
+    params: ProviderRefreshQuotaParams;
+    result: ProviderRefreshQuotaResult;
+  };
+  [METHOD_THREAD_LIST]: { params: ThreadListParams; result: ThreadListResult };
+  [METHOD_THREAD_CREATE]: { params: ThreadCreateParams; result: ThreadCreateResult };
+  [METHOD_THREAD_QUEUE]: { params: ThreadQueueParams; result: ThreadQueue };
+  [METHOD_THREAD_SEND_MESSAGE]: {
+    params: ThreadSendMessageParams;
+    result: ThreadSendMessageResult;
+  };
+  [METHOD_THREAD_CANCEL_TURN]: {
+    params: ThreadCancelTurnParams;
+    result: ThreadCancelTurnResult;
+  };
+  [METHOD_THREAD_MARK_READ]: { params: ThreadMarkReadParams; result: ThreadMarkReadResult };
+  [METHOD_THREAD_RESOLVE_APPROVAL]: {
+    params: ThreadResolveApprovalParams;
+    result: ThreadResolveApprovalResult;
+  };
+  [METHOD_THREAD_ANSWER_QUESTION]: {
+    params: ThreadAnswerQuestionParams;
+    result: ThreadAnswerQuestionResult;
+  };
+  [METHOD_THREAD_EVENTS]: { params: ThreadEventsParams; result: ThreadEventsResult };
+}
+
+export type RpcMethodName = keyof RpcMethodMap;
+
+export type RpcNotificationEvent =
+  | { method: typeof NOTIF_EVENT_APPENDED; params: EventAppendedNotification }
+  | { method: typeof NOTIF_THREAD_MODEL_CHANGED; params: ThreadModelChangedNotification }
+  | { method: typeof NOTIF_THREAD_QUEUE_CHANGED; params: ThreadQueueChangedNotification }
+  | { method: typeof NOTIF_THREAD_STATUS_CHANGED; params: ThreadStatusChangedNotification }
+  | { method: typeof NOTIF_FOCUS_COUNTS_CHANGED; params: FocusCountsChangedNotification }
+  | { method: typeof NOTIF_QUOTA_UPDATED; params: QuotaUpdatedNotification };
+
+export class HarnRpcError extends Error {
+  readonly code: number;
+  readonly rpcData: RpcErrorObject["data"];
+
+  constructor(err: RpcErrorObject) {
+    super(err.message);
+    this.name = "HarnRpcError";
+    this.code = err.code;
+    this.rpcData = err.data ?? null;
+  }
+
+  get structuredKind(): RpcErrorKind | null {
+    if (
+      this.rpcData &&
+      typeof this.rpcData === "object" &&
+      !Array.isArray(this.rpcData) &&
+      "kind" in this.rpcData &&
+      typeof this.rpcData.kind === "string"
+    ) {
+      return this.rpcData as RpcErrorKind;
+    }
+    return null;
+  }
+}
+
+export interface RpcTransport {
+  readonly mode: "mock" | "websocket" | "tauri";
+  readonly endpoint?: string;
+  call<M extends RpcMethodName>(
+    method: M,
+    params: RpcMethodMap[M]["params"],
+  ): Promise<RpcMethodMap[M]["result"]>;
+  onNotification(listener: (event: RpcNotificationEvent) => void): () => void;
+  onClose?(listener: (reason: string) => void): () => void;
+  close(): void;
+  readonly extensions?: WorkbenchExtensions;
+}
+
+/* ============================================================================
+   Non-Gate-1 Workbench Extensions (Gates 2a / 2b / 3a / 3b / 3c / 4 preview)
+   Kept strictly outside Gate 1 generated protocol types.
+   ============================================================================ */
+
+export type EnvironmentConnectionState = "online" | "reconnecting" | "disconnected";
+
+export interface EnvironmentInfo {
+  id: EnvironmentId;
+  kind: "local" | "ssh";
+  label: string;
+  sshAlias?: string;
+  hostSummary: string;
+  arch: string;
+  harndVersion: string;
+  status: EnvironmentConnectionState;
+}
+
+export interface SshConfigCandidate {
+  alias: string;
+  hostSpec: string;
+  archHint: string;
+  connected: boolean;
+  simulateFailure?: boolean;
+}
+
+export interface HandOffRequest {
+  sourceThreadId: ThreadId;
+  targetProviderInstanceId: ProviderInstanceId;
+  targetModelId?: string;
+  destination: "current_workspace_tab" | "new_child_worktree";
+  childBranchName?: string;
+  instruction: string;
+}
+
+export interface HandOffOutcome {
+  thread: Thread;
+  workspace: Workspace;
+  snapshotPath: string;
+  effectivePermissionMode: string;
+  downgradedFrom?: string;
+}
+
+export interface WorkbenchExtensions {
+  listEnvironments(): Promise<EnvironmentInfo[]>;
+  listSshCandidates(): Promise<SshConfigCandidate[]>;
+  connectSshHost(
+    aliasOrSpec: string,
+    onStage?: (stageIndex: number, label: string) => void,
+  ): Promise<EnvironmentInfo>;
+  setEnvironmentStatus(envId: EnvironmentId, status: EnvironmentConnectionState): Promise<EnvironmentInfo>;
+  addProjectToEnvironment(
+    envId: EnvironmentId,
+    params: ProjectAddParams,
+  ): Promise<ProjectAddResult>;
+  handOffThread(req: HandOffRequest): Promise<HandOffOutcome>;
+  setWorkspaceMemoryLimit(workspaceId: WorkspaceId, limitMb: number): Promise<Workspace>;
+  runAuxShellCommand(workspaceId: WorkspaceId, command: string): Promise<string>;
+}

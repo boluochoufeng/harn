@@ -1,0 +1,109 @@
+# Harn Phase 0 双轨垂直切片实施计划
+
+> **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md) · [harn-protocol-and-schema.md](harn-protocol-and-schema.md)（v0 初始参考草图） · 根工程校验与 Rust 品味见 [AGENTS.md](../../AGENTS.md)
+> **版本**：v1.8（已完成 Slice 0、`A1.1`–`A1.3`、`A2.1`（含 Agy ACP A1–A4 适配）、`A2.2a`–`A2.2c` Gate 2a、`A2.3` Gate 2b Diff/双侧批注、Codex PGID 进程树回收，以及 Web 端 `B1`/`B2`/`B3`/`B4.1` 与对话 UX Phase 1 / 2 / 3A；Checkpoint、`A2.4` cgroups v2 与 Tauri 桌面壳延后；下阶段待推进 `A3.1`–`A3.3`/`B4.2`、对话 Phase 3B+ / Agy P1 候选及 `A4`/`B5`/`C1` · 2026-12-13）
+
+---
+
+## 第一部分：开工前技术 Spike（已完成）
+
+三项高风险外部事实均已实测闭环，完整报告与 11 份脱敏离线回归样本归档于 [../spikes/](../spikes/)：
+
+- **Spike 1（已完成）**：[spike1-codex-app-server.md](../spikes/spike1-codex-app-server.md) — 实测 `codex-cli 0.173.0` 的 `codex app-server --stdio` 帧格式、`approvalPolicy × sandbox × approvalsReviewer` 权限轴与四档权限模式映射、`CODEX_HOME` 多账号零污染隔离，产出 7 份 Codex 脱敏样本。
+- **Spike 2（已完成）**：[spike2-acp-agents.md](../spikes/spike2-acp-agents.md) — 用 `agent-client-protocol 5.6.1` 零厂商特判跑通 `agy 1.5.23`、`qwen 1.0.0-preview.2`、`cursor-agent 2026.11.22`，产出 4 份 ACP 脱敏样本。
+- **Spike 3（已完成）**：[spike3-turso-storage.md](../spikes/spike3-turso-storage.md) — 验证 `turso 0.8.4`（须配置 `default-features = false, features = ["pure-rust-crypto"]`）原样执行 `0001_init.sql`、Single Writer Actor 高频并发读写零报错、标准 `sqlite3` 文件兼容及运行期零 `libsqlite3.so`。
+
+---
+
+## 第二部分：Phase 0 双轨子切片实施计划（24 步 · 每步可审查可验证）
+
+### 拆分与并行原则
+1. **按单一语义闭环与审查体积拆分（约 400–800 LOC / PR）**：不教条限制单 crate（同一动作的 `harn-protocol` DTO + `harn-store` DAO + `harn-daemon` RPC 合并审查更直观），同时绝不提前创建空壳 crate。
+2. **协议先行，双轨并行**：`Slice 0`（`0.1`–`0.3`）落地后，立刻解锁 **Track A（Rust 后端运行时与 CLI）** 与 **Track B（Tauri 桌面壳与 React Web UI）** 并行推进；双方以 `harn-protocol` + `ts-rs` 导出的 `apps/web/src/generated/protocol.ts` 作为 **Protocol Gate** 同步点，前端绝不手写私自定义协议类型（后端真驱动未就位前优先对接 `FakeAgentDriver` 或类型对齐的薄 `MockTransport`）。
+3. **每步保持仓库全绿**：每个子切片完成时必须通过 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（前端工程落地后同步运行 `tsc --noEmit` 与前端测试），并具备明确的本步可运行验收。
+
+```text
+[串行底座]  0.1 协议+ts-rs ─▶ 0.2 Turso存储 ─▶ 0.3 最小harnd+CLI
+                                                       │
+                    ┌──────────────────────────────────┴──────────────────────────────────┐
+                    ▼ Track A: Rust 运行时与 CLI                                           ▼ Track B: Tauri Desktop & Web UI
+            A1.1 Trait+Codex编解码/回放                                             B1 apps/web + Tauri v2 壳(实连 system.*)
+            A1.2 Codex活进程 + harn-ledger                                          B2 三区骨架 + 空间侧栏 + Focus Bar UI
+            A1.3 线程状态机 + subscribe_events + CLI  ══════ [Gate 1: thread.*] ══▶ B3 1:N Chat + 内联审批 + HUD + 快捷键
+            A2.1 通用 ACP 驱动(回放+活进程)                                                 │
+            A2.2a crates/harn-vcs (GitVcs Worktree谱系)                                     │
+            A2.2b Gate 2a 协议+存储+Daemon ws/project ═════ [Gate 2a: ws.*] ═════▶ (B2 切真工作区 CRUD)
+            A2.2c harn ws create/rm & project rm CLI                                        │
+            A2.3 GitVcs Diff/snapshot + 双侧批注后端  ══════ [Gate 2b: diff/ann] ═▶ B4.1 Diff 审阅 + 双侧行级批注 UI
+            A2.4 Codex PGID 回收✅ (cgroups v2 延后)                                        │
+            A3.1 harn-shell (附属人类 PTY)            ══════ [Gate 3a: shell.*] ══▶ │
+            A3.2 Tab Hand Off 确定性引擎              ══════ [Gate 3b: hand_off] ═▶ B4.2 Hand Off + 附属 Shell + Preview UI
+            A3.3 harn-preview 反代 + DOM Picker       ══════ [Gate 3c: preview.*] ▶ │
+            A4.1 低 glibc 单文件 harnd 发布构建                                             │
+            A4.2 SSH 自动下发 + 隧道 + harn --env     ══════ [Gate 4: ssh状态] ═══▶ B5 SSH 引导进度 + 断线重连 UI
+                    └──────────────────────────────────┬──────────────────────────────────┘
+                                                       ▼
+                                           C1 全量 9 类异常态回归 + 性能/OOM 压测收口
+```
+
+---
+
+### 启动底座：Slice 0（串行，3 步 · 完成后解锁双轨）
+
+> 仓库根 [Cargo.toml](../../Cargo.toml)、[clippy.toml](../../clippy.toml) 与 [AGENTS.md](../../AGENTS.md) 已初始化完毕，以下直接进入代码子切片。
+
+| 子切片 | 范围 | 核心交付 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **`0.1`** ✅ | `crates/harn-protocol` | 领域 Newtype ID（`EnvironmentId`/`ProjectId`/`WorkspaceId`/`ProviderInstanceId`/`ThreadId`/`TurnId`/`ApprovalId`/`AnnotationId`/`CheckpointId`/`ArtifactId`）、`EventSeq`、`DriverKind`、`ThreadStatus`、`ApprovalDecision`、`RemoveMode`、`FocusCounts`；JSON-RPC 2.0 NDJSON 帧封装与 §4.4 结构化错误码 `RpcErrorKind`；`system.hello` / `system.status` DTO；`ts-rs`（`12.0.1`）自动导出 `apps/web/src/generated/protocol.ts` | `cargo test -p harn-protocol` 验证 serde 往返、错误码映射与 TS 导出零漂移；`clippy -D warnings` 全绿 |
+| **`0.2`** ✅ | `crates/harn-store` | 对象安全 `Store` Trait 与 `StoreError`（`thiserror`）；原样接入 `0001_init.sql`（10 张 `STRICT` 表 + 7 条索引）；连接初始化 PRAGMA 与 `0600` 文件权限；**Single Writer Actor + 只读连接**；`local` 环境引导、`append_event`（含 UTF-8 lossy 清洗与单调 `EventSeq`）、`list_events_after`、`transition_thread_status`（CAS 校验）、`focus_counts` 及满足外键的最小核心 CRUD | `cargo test -p harn-store` 验证迁移幂等、STRICT/CHECK/FK、非法状态流转拒绝、8 reader + writer 并发零 `SQLITE_BUSY`、重开持久化 |
+| **`0.3`** ✅ | `crates/harn-daemon` + `crates/harn-cli` | `harnd` 监听 `~/.harn/run/harnd.sock`（`0600`）、NDJSON 读写（16 MiB 单行上限）、强制首帧 `system.hello` 协议版本握手、`system.status`（查 `Store::focus_counts` + RSS/OS/arch）、`SIGINT`/`SIGTERM` 优雅清理 socket 与关闭存储；`harn status [--json]` 最小 CLI | 临时目录端到端集成测试（握手成功/版本不匹配拒绝/超限帧拒绝/优雅清理）+ 本机实跑 `harnd` 与 `harn status --json`。**解锁 `B1`。** |
+
+---
+
+### Track A：Rust 后端运行时与 CLI（14 步）
+
+| 子切片 | 涉及范围 | 核心交付 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **`A1.1`** ✅ | `harn-protocol` + `crates/harn-agent` | 融入 Spike 2 §4 细化类型（`PermissionModeOption`、`ApprovalOption`、`ApprovalDecision::SelectOption`、`UsageReport`）；落地对象安全 `AgentDriver` / `AgentSession` / `DriverEvent` / `DriverError` / `SessionStartSpec`（`model_id: Option<String>` 与轻量 `SandboxLaunchPolicy::Direct` 占位值类型）；将 11 份脱敏样本迁入 [crates/harn-agent/tests/fixtures/](../../crates/harn-agent/tests/fixtures/) 并修正文档相对链接；实现原生 Codex 帧编解码与状态翻译（无 `"jsonrpc"`、宽容未知字段、`emittedAtMs`、客户端/服务端 ID 分离与 turn 级审批 ID 隔离、四档 Codex 权限模式 `own`/`ask`/`auto`/`full-access` 及 `approvalsReviewer` 校验与诚实回读、未支持 `ServerRequest` 返回 `-32601`、`item/started(fileChange)` 关联、`turn/completed` 权威边界、瞬时 `willRetry` vs 终态错误） | 7 份 Codex 离线 Replay Fixture 单测全绿（零外网/零外部进程） |
+| **`A1.2`** ✅ | `crates/harn-agent` + `crates/harn-ledger` | `codex app-server --stdio` 活进程驱动（双向 ID 路由、`initialize`/`initialized`、`probe_health`、`thread/start\|resume`、`turn/start\|interrupt`、`resolve_approval`、`-c` 分层配置叠加零改 `~/.codex`、非阻塞 `Drop` + async `close()`）；`harn-ledger` 多账号 `CODEX_HOME` 隔离（防御性 `-c 'cli_auth_credentials_store="file"'`）、`account/rateLimits` `QuotaSnapshot` 解析与 Token/估算成本账本 | Mock stdio 集成测试 + `harn-ledger` 隔离与限流单测 + `#[ignore]` 真实 `codex` 冒烟测试 |
+| **`A1.3`** ✅ | `harn-protocol` + `harn-store` + `harn-daemon` + `harn-cli` | **Gate 1**：补齐 `provider.*` / `thread.*` / `system.subscribe_events` 与推送通知帧（`event.appended`/`thread.status_changed`/`focus.counts_changed`/`quota.updated`）并刷新 `protocol.ts`；`harnd` 落地确定性 `ThreadStatus` 状态机（严分 `needs_decision` 与 `ready`、拒绝向 `running` 重复发消息）、事件落盘、`after_seq` 补发广播，挂载真实 `CodexDriver`/`harn-ledger`（含最小本地目录项目/工作区注册）；CLI 补齐 `harn thread ls/new/send/read/approve/cancel --json` | `FakeAgentDriver` 全状态流转与 `after_seq` 重连测试全绿 + 真机跑通 Codex 发消息 → 流式输出 → `needs_decision` 审批 → `ready` → 杀重启 `harnd` 后 `harn thread read` 历史完好。**解锁 `B3`。** |
+| **`A2.1`** ✅ | `crates/harn-agent` + `crates/harn-daemon` | 基于 `agent-client-protocol`（`5.6.1`）实现通用 ACP 翻译层与活进程 `AcpDriver` 并接入 `harnd`：覆盖 Spike 2 全部防坑点（动态 `modes`/`config_options`、`PermissionOption.name` 原样透传、`agentInfo: None` 回退、含 `\n` 的不透明 `toolCallId`、可选/全零 `Usage`、按 `mcpCapabilities` 过滤非 stdio MCP、显式 `session/set_mode` 防止默认 `auto` 绕过审批、`session/cancel`）。已按 [harn-agy-acp-plan.md](harn-agy-acp-plan.md) 补齐 Agy ACP A1–A4：按模型探测与一次性 `thought_level` 下发（`thread.model_changed`）、订阅套餐与 `agy usage --json` 模型组额度、按实例 `system_prompt_append`（迁移 `0005`）及精准脱敏、`auto_review` 审查元数据透出。 | 4 份 ACP 离线 Replay Fixture（202 帧）单测全绿 + Mock ACP 集成测试 + `#[ignore]` 真机零厂商特判实跑 `agy`/`qwen`/`cursor-agent` 与 Agy `1.5.30` A1–A4 全量实测 |
+| **`A2.2a`** ✅ | `crates/harn-vcs` | 对象安全 `WorkspaceVcs` Trait、`VcsError`（`thiserror`）与 `GitVcs` 工作区生命周期（新建 `git worktree`、复用现有分支、基于父工作区派生子 Worktree、`git worktree list --porcelain` 前置检测 `branch_in_use` 异常态 #9 精准报 `conflict_path`、未提交/未跟踪文件检测与 `RemoveMode::Safe \| Force` 安全/强制删除 + `prune` 支撑 `dirty_workspace` 异常态 #8、仓库默认分支探测） | 临时 Git 仓库集成测试全覆盖（父子 worktree、冲突分支精准报路径、脏工作区安全拒绝/强制清理、prune 与默认分支探测） |
+| **`A2.2b`** ✅ | `harn-protocol` + `harn-store` + `harn-daemon` | **Gate 2a**：补齐 `project.remove` / `workspace.create` / `workspace.remove` RPC 契约并刷新 `protocol.ts`；`harn-store` 补齐 `delete_project` 与子工作区查询/级联辅助；`harnd` 注入 `Arc<dyn WorkspaceVcs>`、落地 `project.remove`/`workspace.create`/`workspace.remove`（支持 `KeepChildren \| RemoveChildren`、删前关闭受影响线程的活跃 `AgentSession`、`VcsError` 映射 `-32010`/`-32011`、`project.add` 默认分支探测） | Daemon 端到端集成测试（父子 worktree 生命周期、异常态 #8/#9、删工作区前停活跃会话）+ `apps/web` 类型检查与构建全绿。**解锁 `B2` 切真。** |
+| **`A2.2c`** ✅ | `crates/harn-cli` | 补齐 `harn ws create`（新建 worktree / 已有分支 / `--parent` / `--base-ref`）、`harn ws rm`（`--force` 与子工作区策略）与 `harn project rm`，全部支持 `--json` 输出 | 参数解析单测 + CLI 端到端集成测试与本机 `harn ws` 验证 |
+| **`A2.3`** ✅ | `harn-protocol` + `harn-store` + `crates/harn-vcs` + `harn-daemon` | **Gate 2b**（拆为 `A2.3a` + `A2.3b` 落地）：`GitVcs` 只读 `WorkingTree`/`AgainstBase` 结构化 `FileDiff[]`（含 hunk 行号与 `hunk_fingerprint`）与 `snapshot_facts`；`diff_annotations` DAO（含 `side` / `scope` / `anchor_json` 与单事务原子批标记）；`workspace.diff` 与 `annotation.{list,create,update,delete,send_batch}` RPC（支持 `Old`/`New` 双侧批注、`-32012` `annotation_detached` 错误码、按工作区并发串行化、异常态 #6 行号重锚定/脱落、动态反引号围栏批量拼装并刷新 `protocol.ts`）。*轻量 Git Checkpoint 与 `A2.3c` CLI 经对齐暂缓（`checkpoints` 表与 `CheckpointId` 留占位）。* | 临时 Git 仓库与 Daemon 端到端集成测试全覆盖（含 `Old`/`New` 双侧、重命名/重建、并发竞态、异常态 #6 重锚与脱落、`-32012` 拦截、批量发送拼装），Rust 250 + Web 15 测试全绿。**已解锁 `B4.1` 与 `A3.2`。** |
+| **`A2.4`**（PGID ✅ / cgroups 延后） | `crates/harn-agent`（后续：`crates/harn-sandbox` + `harn-daemon`） | **已落地**：为 `CodexDriver` 补齐 Unix PGID 进程树回收（`ProcessGroupChild` + `SIGCHLD`/`waitid(WNOWAIT)` 非收割组清扫 + 继承 `stdout` 崩溃防挂起 + 非阻塞 `Drop`，与 ACP 对齐）。**按需延后**：完整 `harn-sandbox`（Linux 无 root `systemd-run --user --scope` `MemoryMax`/`TasksMax`、`cgroup_oom` 异常态 #5、`workspace.set_memory_limit`），不阻塞下游切片。 | Codex 6 场景 Linux 孙子进程回收回归测试全绿（合作关闭、超时升级、Drop、启动失败、继承 `stdout` 退出码 `42` 崩溃、握手取消直测 `Drop`）；cgroups v2 真机 OOM 验收待后续按需启用时补齐 |
+| **`A3.1`** | `harn-protocol` + `crates/harn-shell` + `harn-daemon` | **Gate 3a**：基于 `portable-pty`（`0.9.0`）的独立工作区普通人类 Shell（`shell.open/write/resize/close` + `shell.output` 推送），与 Agent 状态机零耦合 | `cargo test -p harn-shell`（PTY 回显、resize、关闭清理无僵尸进程）。**解锁 `B4.2` Shell 部分。** |
+| **`A3.2`** | `harn-protocol` + `crates/harn-agent` + `harn-store` + `harn-daemon` | **Gate 3b**：确定性 Tab Hand Off 装配引擎（零 LLM / 零回溯 MCP）：落盘只读 `~/.harn/snapshots/<id>.md` + `artifacts` 记录、必保首条 User 目标与近期摘要预算裁剪、工具证据 ≤ 4 KB、UTF-8 字符边界截断、动态反引号围栏、`VcsSnapshotFacts` 客观快照、**权限强制降级铁律**（Codex 强制 `ask`，ACP 显式 `session/set_mode`），支持同工作区或新子 Worktree 落点（新建目标会话按目标实例配置应用 `system_prompt_append` 且不写入快照，不残留源线程的一次性思考强度覆盖）；`thread.hand_off` RPC | 确定性单测全覆盖（预算优先级、嵌套反引号围栏、UTF-8 截断、全权限降级断言、快照文件生成）。**解锁 `B4.2` Hand Off 部分。** |
+| **`A3.3`** | `harn-protocol` + `crates/harn-preview` + `harn-daemon` | **Gate 3c**：轻量本地 HTTP 反向代理（剥离 `X-Frame-Options`/`CSP frame-ancestors`、透传鉴权/拒嵌诊断码处理异常态 #7）；`text/html` 尾注极薄 DOM Picker 脚本（高亮节点、提取 CSS Selector / 截断 `outerHTML` / 关键计算样式经 `postMessage` 回传）；`preview.list_ports/start_proxy/stop_proxy` | `cargo test -p harn-preview`（本地 mock HTTP server 验证头剥离、脚本注入、非 HTML 透传、错误诊断码）。**解锁 `B4.2` Preview 部分。** |
+| **`A4.1`** | CI / 发布构建脚本 | 低版本 glibc 基线环境（`glibc 2.28`/`2.31` 容器或 `cargo-zigbuild`，构建期配 `clang`/`libclang-dev`）产出 `x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu` 单文件 `harnd` 与 SHA-256 清单 | 自动校验 `ldd` 零 `libsqlite3.so`/`libssl.so` 及最高 GLIBC 符号版本合规 |
+| **`A4.2`** | `apps/desktop/src-tauri` + `harn-cli` | **Gate 4**：解析 `~/.ssh/config` → ControlMaster 复用 → 探测 `uname -m` 与远端 `harnd` SHA-256 → `ssh` stdin 流式上传并 `chmod +x` → 启动远端 `harnd` 与 `-L` Unix Socket / Preview 按需端口转发 → 指数退避断线重连（`1s→2s→4s→8s→30s`）+ `after_seq` 增量补齐；精确阶段错误码 `ssh_bootstrap_failed`（异常态 #1/#2）；CLI 补齐 `harn env ls` 与 `--env <alias>` | 回环/Mock SSH 集成测试（首次上传、SHA-256 命中跳过、断线重连 `after_seq` 零丢事件、认证/磁盘失败精准报错）。**解锁 `B5`。** |
+
+---
+
+### Track B：Tauri 桌面壳与 React Web UI（6 步 · 紧跟 Slice 0 并行）
+
+| 子切片 | 依赖闸门 | 核心交付 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **`B1`** ✅（Web） | Slice 0 | 初始化 `apps/web`（Vite + React + TS，直接 import `src/generated/protocol.ts`）与回环 WebSocket 实时桥接（无头 Linux 环境暂缓 `apps/desktop` Tauri v2 壳）；抽象薄 `RpcTransport`（支持基于 `protocol.ts` 的 `MockTransport` 与实连本地 `harnd` 的 `WebSocketRpcTransport`） | `tsc --noEmit` + 前端单测 + 实时连接本地 `harnd` 验证 `system.*`/`project.*`/`workspace.*`/`provider.*`/`thread.*`（`apps/desktop` 待 GUI 环境补齐） |
+| **`B2`** ✅（Web） | `B1`（Gate 1 & 2a） | 三区布局骨架与事件流投影 Store；左侧固定空间侧栏（`Environment → Project → Workspace` 父子树形缩进、5 态语义点、添加项目与 `fs.list_dir` 目录选择器、新建 Worktree/现有分支、派生子 Worktree、安全/强制删除确认弹窗含子工作区策略与异常态 #8/#9）；顶部 Focus Bar（`Needs Decision`/`Ready`/`Error` 计数与秒跳，绝不重排侧栏）。已分 `B2a`/`B2b` 切真接入 `workspace.create`/`remove` 与 `project.remove`。 | 前端 Store 与 Live/Mock 回归测试全绿，已接入本地 `harnd` 实时工作区生命周期 |
+| **`B3`** ✅（Web） | Gate 1 + `B2` | 工作区 `1:N` Thread 标签栏；统一 `SettingsModal` 与 Providers 引导/多账号配额 HUD（含 Agy 套餐、模型组额度与实例系统指令设置）；按 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 与 [harn-agy-acp-plan.md](harn-agy-acp-plan.md) 落地对话 UX **Phase 1 & 2** 与 Agy ACP A1–A4：左对齐 Turn 文档流、GFM/代码高亮、`WorkRail` 轨迹与 `Plan`、按模型思考强度选择器、内联审批/追问（`auto_review` 来源标注与敏感回答脱敏）、`Reported edits`/`Captured patch`、`Mod+F` 轨迹检索、托管 `Queue next` 队列、结构化附件回放、异常态卡片与快捷键基线（*`$EDITOR` 外跳待桌面宿主能力接真*） | 前端单测与 Live 回归全绿，已实测 Codex、Cursor ACP 与 Agy `1.5.30` 多轮对话、排队、计划、额度与审批流程 |
+| **`B4.1`** ✅（Web） | Gate 2b + `B2` | 右侧 Diff 审阅面板（`WorkingTree`/`AgainstBase` 切换、文件增删统计与按本轮路径过滤）；`Old`/`New` 双侧行槽 `+`/拖拽与 `Shift` 多行范围批注、失效批注折叠区（异常态 #6）、`Send N notes to ▾` 批量发送；已叠加对话 UX **Phase 3A** 精确 Old/New 行/hunk 跳转、`diff_note` 结构化附件回放、`sent_turn_id` 持久化回链（`View message`）、跨线程 `Back to <Thread>` 原位/草稿恢复与过时/歧义/重连保护（*`$EDITOR` 外跳为占位提示，Checkpoint 随后端延后*） | 前后端单测与双 Agent（Codex + Cursor）同 worktree 实测全绿（含行偏移重定位、改写过期保护、刷新回链与批量防错发） |
+| **`B4.2`** | Gate 3a/3b/3c + `B3` | `Hand Off ↗` 弹窗（目标驱动/账号/模型、同工作区或新子 Worktree、全权限自动降级醒目安全提示与目标交互模式展示）；底部可折叠附属人类 Shell 面板；右侧 Preview 标签页（端口选择/地址栏/刷新/Desktop-Mobile 视口、`Open in System Browser` 逃生按钮、异常态 #7 提示、`Design Mode 🎯` + `DomElement` Context Chip） | 端到端验收：Codex 改前端 → iframe 点选元素修样式 → Diff 批注发回 → Tab Hand Off 交接 ACP 且权限自动降级 |
+| **`B5`** | Gate 4 + `B2` | `+ Add SSH Host` 列表/手填弹窗、分阶段透明引导进度、侧栏远端环境节点与本地并列展示、`Reconnecting...` 黄色顶标 + 远端工作区只读灰态 + `Reconnect Now`、失败诊断弹窗 | 桌面端选中一台全新 Linux SSH 主机，15 秒内完成首次部署并跑通远端 Chat/Diff/Preview 与断网重连 |
+
+---
+
+### 最终收口（1 步）
+
+| 子切片 | 范围 | 核心交付与验收 |
+| :--- | :--- | :--- |
+| **`C1`** | 全仓回归与压测 | 按 [harn-mvp-spec.md](harn-mvp-spec.md) §4 逐条验收并固化全部 **9 类异常态** 回归用例；实测本地/SSH 远端各 5 个活跃 Worktree 下 `harnd` 常驻内存 < 50 MB、远端 cgroup OOM 不影响 SSH 连接与其他工作区。 |
+
+---
+
+## 第三部分：工程约束与工具配置归口
+
+仓库级工程约束不再在本文档重复抄录，直接以根目录配置文件为准：
+- **Lint 与模块风格（`mod_module_files` / `unwrap_used` 等）**：见 [Cargo.toml](../../Cargo.toml) 与 [clippy.toml](../../clippy.toml)。
+- **校验命令与通用 Rust 设计品味**：见 [AGENTS.md](../../AGENTS.md)。

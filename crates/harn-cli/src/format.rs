@@ -1,0 +1,836 @@
+//! Output formatting for `harn` subcommands (human-readable and JSON modes).
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
+use harn_protocol::{
+    AuthStatus, EventKind, Project, ProjectAddResult, ProjectListResult, ProjectRemoveResult,
+    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderListInstancesResult,
+    ProviderProbeHealthResult, ProviderRefreshQuotaResult, SystemHelloResult, SystemStatusResult,
+    Thread, ThreadCreateResult, ThreadEvent, ThreadEventsResult, ThreadListResult,
+    ThreadSendMessageResult, ThreadStatus, Workspace, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceListResult, WorkspaceRegisterLocalResult, WorkspaceRemoveResult,
+};
+use serde::Serialize;
+
+use crate::cli::OutputFormat;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+pub(crate) fn render_json<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string_pretty(value).context("failed to format output as json")
+}
+
+pub(crate) fn render_status(
+    format: OutputFormat,
+    socket_path: &Path,
+    hello: &SystemHelloResult,
+    status: &SystemStatusResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(status),
+        OutputFormat::Human => Ok(render_human_status(socket_path, hello, status)),
+    }
+}
+
+pub(crate) fn render_project_list(format: OutputFormat, res: &ProjectListResult) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.projects.is_empty() {
+                return Ok("No projects registered.".to_owned());
+            }
+            let mut out = String::new();
+            let _ = writeln!(out, "{:<28} {:<18} {:<10} PATH", "ID", "NAME", "BASE_REF");
+            for project in &res.projects {
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:<18} {:<10} {}",
+                    project.id, project.name, project.default_base_ref, project.root_path
+                );
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+pub(crate) fn render_project_added(format: OutputFormat, res: &ProjectAddResult) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_project_line(&res.project)),
+    }
+}
+
+pub(crate) fn render_project_removed(
+    format: OutputFormat,
+    res: &ProjectRemoveResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            let mut out = format!("project removed: {}", res.project_id);
+            if !res.removed_workspace_ids.is_empty() {
+                let ids: Vec<&str> = res
+                    .removed_workspace_ids
+                    .iter()
+                    .map(WorkspaceId::as_str)
+                    .collect();
+                let _ = write!(out, " removed_workspace_ids=[{}]", ids.join(", "));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn format_project_line(project: &Project) -> String {
+    format!(
+        "project {} ({}) path={} base_ref={}",
+        project.id, project.name, project.root_path, project.default_base_ref
+    )
+}
+
+pub(crate) fn render_workspace_list(
+    format: OutputFormat,
+    res: &WorkspaceListResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.workspaces.is_empty() {
+                return Ok("No workspaces registered.".to_owned());
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{:<28} {:<28} {:<13} {:<20} {:<26} {:<16} PATH",
+                "ID", "PROJECT", "VCS", "BRANCH", "PARENT", "NAME"
+            );
+            for ws in &res.workspaces {
+                let parent = ws
+                    .parent_workspace_id
+                    .as_ref()
+                    .map_or("-", WorkspaceId::as_str);
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:<28} {:<13} {:<20} {:<26} {:<16} {}",
+                    ws.id.as_str(),
+                    ws.project_id.as_str(),
+                    ws.vcs_kind.as_str(),
+                    ws.branch_or_change,
+                    parent,
+                    ws.name,
+                    ws.path
+                );
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+pub(crate) fn render_workspace_created(
+    format: OutputFormat,
+    res: &WorkspaceCreateResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_workspace_line(&res.workspace)),
+    }
+}
+
+pub(crate) fn render_workspace_removed(
+    format: OutputFormat,
+    res: &WorkspaceRemoveResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            let removed: Vec<&str> = res
+                .removed_workspace_ids
+                .iter()
+                .map(WorkspaceId::as_str)
+                .collect();
+            let mut out = format!(
+                "workspace removed: removed_workspace_ids=[{}]",
+                removed.join(", ")
+            );
+            if !res.detached_child_ids.is_empty() {
+                let detached: Vec<&str> = res
+                    .detached_child_ids
+                    .iter()
+                    .map(WorkspaceId::as_str)
+                    .collect();
+                let _ = write!(out, " detached_child_ids=[{}]", detached.join(", "));
+            }
+            Ok(out)
+        }
+    }
+}
+
+pub(crate) fn render_workspace_registered(
+    format: OutputFormat,
+    res: &WorkspaceRegisterLocalResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_workspace_line(&res.workspace)),
+    }
+}
+
+fn format_workspace_line(ws: &Workspace) -> String {
+    let mut out = format!(
+        "workspace {} ({}) project={} vcs={} branch={} base_ref={}",
+        ws.id, ws.name, ws.project_id, ws.vcs_kind, ws.branch_or_change, ws.base_ref
+    );
+    if let Some(parent_id) = &ws.parent_workspace_id {
+        let _ = write!(out, " parent={parent_id}");
+    }
+    let _ = write!(out, " path={}", ws.path);
+    out
+}
+
+pub(crate) fn render_provider_list(
+    format: OutputFormat,
+    res: &ProviderListInstancesResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.instances.is_empty() {
+                return Ok("No provider instances configured.".to_owned());
+            }
+            let mut out = String::new();
+            let _ = writeln!(out, "{:<28} {:<8} {:<18} HOME", "ID", "DRIVER", "LABEL");
+            for inst in &res.instances {
+                let home = inst
+                    .isolated_home_dir
+                    .as_deref()
+                    .unwrap_or("<host-default>");
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:<8} {:<18} {}",
+                    inst.id, inst.driver_kind, inst.label, home
+                );
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+pub(crate) fn render_provider_added(
+    format: OutputFormat,
+    res: &ProviderAddInstanceResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_provider_line(&res.instance)),
+    }
+}
+
+fn format_provider_line(inst: &ProviderInstance) -> String {
+    let home = inst
+        .isolated_home_dir
+        .as_deref()
+        .unwrap_or("<host-default>");
+    format!(
+        "provider {} ({}) driver={} home={}",
+        inst.id, inst.label, inst.driver_kind, home
+    )
+}
+
+pub(crate) fn render_provider_probe(
+    format: OutputFormat,
+    res: &ProviderProbeHealthResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.instances.is_empty() {
+                return Ok("No provider instances to probe.".to_owned());
+            }
+            let mut out = String::new();
+            for entry in &res.instances {
+                match &entry.health {
+                    ProviderHealthStatus::Healthy {
+                        cli_version,
+                        auth,
+                        models,
+                        allowed_permission_modes,
+                        ..
+                    } => {
+                        let ver = cli_version.as_deref().unwrap_or("unknown");
+                        let auth_str = format_auth_status(auth);
+                        let modes: Vec<&str> = allowed_permission_modes
+                            .iter()
+                            .map(|m| m.id.as_str())
+                            .collect();
+                        let _ = writeln!(
+                            out,
+                            "{} ({}, {}): healthy version={} auth={} models={} modes=[{}]",
+                            entry.instance_id,
+                            entry.label,
+                            entry.driver_kind,
+                            ver,
+                            auth_str,
+                            models.len(),
+                            modes.join(",")
+                        );
+                    }
+                    ProviderHealthStatus::Unavailable { error } => {
+                        let _ = writeln!(
+                            out,
+                            "{} ({}, {}): unavailable ({}) {}",
+                            entry.instance_id,
+                            entry.label,
+                            entry.driver_kind,
+                            error.code,
+                            error.message
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            out,
+                            "{} ({}, {}): unknown health status",
+                            entry.instance_id, entry.label, entry.driver_kind
+                        );
+                    }
+                }
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+pub(crate) fn render_provider_quota(
+    format: OutputFormat,
+    res: &ProviderRefreshQuotaResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.quotas.is_empty() {
+                return Ok("No provider instances configured.".to_owned());
+            }
+            let mut out = String::new();
+            for entry in &res.quotas {
+                if let Some(error) = &entry.refresh_error {
+                    let _ = writeln!(out, "{}: quota refresh failed ({error})", entry.instance_id);
+                }
+                if let Some(snap) = &entry.quota_snapshot {
+                    if !snap.model_groups.is_empty() {
+                        for group in &snap.model_groups {
+                            let pools = group
+                                .pools
+                                .iter()
+                                .map(|pool| {
+                                    let pct = pool.remaining_basis_points.map_or_else(
+                                        || "?".to_owned(),
+                                        |bp| format!("{}%", f64::from(bp) / 100.0),
+                                    );
+                                    format!("{}={pct}", pool.id)
+                                })
+                                .collect::<Vec<_>>();
+                            let _ = writeln!(
+                                out,
+                                "{} ({}): {} remaining [{}]",
+                                entry.instance_id,
+                                entry.driver_kind,
+                                group.name,
+                                pools.join(", ")
+                            );
+                        }
+                        if snap.buckets.is_empty() {
+                            continue;
+                        }
+                    }
+                    let plan = snap.plan_type.as_deref().unwrap_or("unknown");
+                    let bucket_summary: Vec<String> = snap
+                        .buckets
+                        .iter()
+                        .map(|b| {
+                            let pct = b
+                                .primary
+                                .as_ref()
+                                .map_or_else(|| "?".to_owned(), |w| format!("{}%", w.used_percent));
+                            format!("{}={pct}", b.limit_id)
+                        })
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "{} ({}): plan={} buckets=[{}]",
+                        entry.instance_id,
+                        entry.driver_kind,
+                        plan,
+                        bucket_summary.join(", ")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{} ({}): quota unavailable",
+                        entry.instance_id, entry.driver_kind
+                    );
+                }
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+pub(crate) fn render_thread_list(format: OutputFormat, res: &ThreadListResult) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.threads.is_empty() {
+                return Ok("No threads found.".to_owned());
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{:<28} {:<16} {:<10} {:<18} TITLE",
+                "ID", "STATUS", "MODE", "TOKENS(in/out)"
+            );
+            for thr in &res.threads {
+                let tokens = format!("{}/{}", thr.total_input_tokens, thr.total_output_tokens);
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:<16} {:<10} {:<18} {}",
+                    thr.id,
+                    format_thread_status_short(&thr.status),
+                    thr.permission_mode,
+                    tokens,
+                    thr.title
+                );
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+pub(crate) fn render_thread_created(
+    format: OutputFormat,
+    res: &ThreadCreateResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_thread_summary(&res.thread)),
+    }
+}
+
+fn format_thread_summary(thr: &Thread) -> String {
+    let model = if thr.model_id.is_empty() {
+        "<default>"
+    } else {
+        &thr.model_id
+    };
+    format!(
+        "thread {} ({}) workspace={} provider={} model={} mode={} status={}",
+        thr.id,
+        thr.title,
+        thr.workspace_id,
+        thr.provider_instance_id,
+        model,
+        thr.permission_mode,
+        format_thread_status_short(&thr.status)
+    )
+}
+
+pub(crate) fn render_send_result(
+    format: OutputFormat,
+    res: &ThreadSendMessageResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format!(
+            "turn {} started (event_seq={})",
+            res.turn_id, res.event_seq
+        )),
+    }
+}
+
+pub(crate) fn render_thread_events(
+    format: OutputFormat,
+    res: &ThreadEventsResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.events.is_empty() {
+                return Ok("No events found.".to_owned());
+            }
+            let completed_keys: std::collections::HashSet<(EventKind, String)> = res
+                .events
+                .iter()
+                .filter(|ev| !is_delta_event(ev))
+                .filter_map(|ev| delta_item_key(ev).map(|key| (ev.kind, key)))
+                .collect();
+
+            let mut out = String::new();
+            for event in &res.events {
+                if let Some(line) = format_human_event(event, &completed_keys) {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            if let Some(last) = res.events.last() {
+                let _ = writeln!(out, "-- cursor: --after {}", last.seq);
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+fn is_delta_event(event: &ThreadEvent) -> bool {
+    event
+        .payload
+        .get("is_delta")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn delta_item_key(event: &ThreadEvent) -> Option<String> {
+    event
+        .payload
+        .get("item_id")
+        .or_else(|| event.payload.get("tool_call_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn format_human_event(
+    event: &ThreadEvent,
+    completed_keys: &std::collections::HashSet<(EventKind, String)>,
+) -> Option<String> {
+    if is_delta_event(event) {
+        if let Some(key) = delta_item_key(event)
+            && completed_keys.contains(&(event.kind, key))
+        {
+            return None;
+        }
+        let delta = event
+            .payload
+            .get("delta")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        return Some(format!("#{} [{}:delta] {}", event.seq, event.kind, delta));
+    }
+
+    let detail = match event.kind {
+        EventKind::UserMessage | EventKind::AssistantMessage => event
+            .payload
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        EventKind::Reasoning => event
+            .payload
+            .get("summary_parts")
+            .and_then(serde_json::Value::as_array)
+            .map_or_default(|parts| {
+                parts
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
+        EventKind::ApprovalRequested => {
+            let apr_id = event
+                .payload
+                .get("approval_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            format!("approval_id={apr_id} action={}", event.payload["action"])
+        }
+        EventKind::QuestionAsked => {
+            let apr_id = event
+                .payload
+                .get("approval_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            format!(
+                "approval_id={apr_id} questions={}",
+                event.payload["questions"]
+            )
+        }
+        EventKind::ApprovalResolved | EventKind::QuestionAnswered => {
+            let apr_id = event
+                .payload
+                .get("approval_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            format!("approval_id={apr_id}")
+        }
+        EventKind::Error => {
+            let code = event
+                .payload
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("error");
+            let msg = event
+                .payload
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            format!("{code}: {msg}")
+        }
+        _ => event.payload.to_string(),
+    };
+
+    Some(format!("#{} [{}] {}", event.seq, event.kind, detail))
+}
+
+fn format_thread_status_short(status: &ThreadStatus) -> String {
+    match status {
+        ThreadStatus::Idle => "idle".to_owned(),
+        ThreadStatus::Running { .. } => "running".to_owned(),
+        ThreadStatus::NeedsDecision { approval_id, .. } => {
+            format!("needs_decision({approval_id})")
+        }
+        ThreadStatus::Ready => "ready".to_owned(),
+        ThreadStatus::Error { code, .. } => format!("error({code})"),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn format_auth_status(auth: &AuthStatus) -> String {
+    match auth {
+        AuthStatus::Authenticated {
+            auth_mode,
+            plan_type,
+        } => match plan_type {
+            Some(plan) => format!("authenticated({auth_mode}/{plan})"),
+            None => format!("authenticated({auth_mode})"),
+        },
+        AuthStatus::Unauthenticated { .. } => "unauthenticated".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn render_human_status(
+    socket_path: &Path,
+    hello: &SystemHelloResult,
+    status: &SystemStatusResult,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "harnd v{} ({}/{})",
+        hello.harnd_version, hello.host_os, hello.host_arch
+    );
+    let _ = writeln!(out, "socket: {}", socket_path.display());
+    let _ = writeln!(out, "events: seq {}", hello.latest_event_seq);
+    let _ = writeln!(
+        out,
+        "focus: needs_decision={} ready={} error={}",
+        status.focus_counts.needs_decision, status.focus_counts.ready, status.focus_counts.error
+    );
+    let _ = writeln!(out, "active_turns: {}", status.active_turns);
+    let _ = writeln!(out, "memory_rss: {}", format_rss(status.memory_rss_bytes));
+    let _ = write!(
+        out,
+        "cgroup_v2: {}",
+        if status.cgroup_available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    out
+}
+
+fn format_rss(bytes: u64) -> String {
+    if bytes == 0 {
+        return "unavailable".to_owned();
+    }
+
+    if bytes >= GIB {
+        let tenths = bytes.saturating_mul(10) / GIB;
+        format!("{}.{} GiB ({bytes} B)", tenths / 10, tenths % 10)
+    } else if bytes >= MIB {
+        let tenths = bytes.saturating_mul(10) / MIB;
+        format!("{}.{} MiB ({bytes} B)", tenths / 10, tenths % 10)
+    } else if bytes >= KIB {
+        let tenths = bytes.saturating_mul(10) / KIB;
+        format!("{}.{} KiB ({bytes} B)", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harn_protocol::{EventSeq, FocusCounts};
+
+    use super::*;
+
+    fn sample_hello() -> SystemHelloResult {
+        SystemHelloResult {
+            harnd_version: "0.1.0".to_owned(),
+            host_arch: "x86_64".to_owned(),
+            host_os: "linux".to_owned(),
+            latest_event_seq: EventSeq::new(42),
+        }
+    }
+
+    fn sample_status() -> SystemStatusResult {
+        SystemStatusResult {
+            focus_counts: FocusCounts {
+                needs_decision: 1,
+                ready: 2,
+                error: 3,
+            },
+            active_turns: 0,
+            memory_rss_bytes: 12 * MIB + 512 * KIB,
+            cgroup_available: true,
+        }
+    }
+
+    #[test]
+    fn renders_valid_json_matching_system_status_result() {
+        let rendered = render_status(
+            OutputFormat::Json,
+            Path::new("/tmp/harnd.sock"),
+            &sample_hello(),
+            &sample_status(),
+        )
+        .unwrap();
+
+        let parsed: SystemStatusResult = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed, sample_status());
+    }
+
+    #[test]
+    fn renders_human_summary_with_all_fields() {
+        let rendered = render_status(
+            OutputFormat::Human,
+            Path::new("/tmp/harnd.sock"),
+            &sample_hello(),
+            &sample_status(),
+        )
+        .unwrap();
+
+        assert!(rendered.contains("harnd v0.1.0 (linux/x86_64)"));
+        assert!(rendered.contains("socket: /tmp/harnd.sock"));
+        assert!(rendered.contains("events: seq 42"));
+        assert!(rendered.contains("focus: needs_decision=1 ready=2 error=3"));
+        assert!(rendered.contains("active_turns: 0"));
+        assert!(rendered.contains("memory_rss: 12.5 MiB (13107200 B)"));
+        assert!(rendered.contains("cgroup_v2: available"));
+    }
+
+    #[test]
+    fn formats_rss_thresholds_cleanly() {
+        assert_eq!(format_rss(0), "unavailable");
+        assert_eq!(format_rss(512), "512 B");
+        assert_eq!(format_rss(2 * KIB), "2.0 KiB (2048 B)");
+        assert_eq!(format_rss(3 * GIB), "3.0 GiB (3221225472 B)");
+    }
+
+    fn sample_workspace(
+        id: &str,
+        parent: Option<&str>,
+        vcs_kind: harn_protocol::VcsKind,
+        branch: &str,
+    ) -> Workspace {
+        Workspace {
+            id: WorkspaceId::try_new(id).unwrap(),
+            project_id: harn_protocol::ProjectId::try_new("prj_demo").unwrap(),
+            parent_workspace_id: parent.map(|p| WorkspaceId::try_new(p).unwrap()),
+            name: format!("ws-{branch}"),
+            vcs_kind,
+            path: format!("/tmp/wt/{id}"),
+            branch_or_change: branch.to_owned(),
+            base_ref: "main".to_owned(),
+            preview_port: None,
+            memory_limit_mb: None,
+            sort_order: 0,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn renders_gate2a_project_and_workspace_results_human_and_json() {
+        let child_ws = sample_workspace(
+            "ws_child",
+            Some("ws_parent"),
+            harn_protocol::VcsKind::GitWorktree,
+            "fix/token",
+        );
+        let created = WorkspaceCreateResult {
+            workspace: child_ws.clone(),
+        };
+        let created_json = render_workspace_created(OutputFormat::Json, &created).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkspaceCreateResult>(&created_json).unwrap(),
+            created
+        );
+        let created_human = render_workspace_created(OutputFormat::Human, &created).unwrap();
+        assert!(created_human.contains("ws_child"));
+        assert!(created_human.contains("vcs=git_worktree"));
+        assert!(created_human.contains("branch=fix/token"));
+        assert!(created_human.contains("base_ref=main"));
+        assert!(created_human.contains("parent=ws_parent"));
+        assert!(created_human.contains("path=/tmp/wt/ws_child"));
+
+        let root_ws =
+            sample_workspace("ws_parent", None, harn_protocol::VcsKind::GitBranch, "main");
+        let list = WorkspaceListResult {
+            workspaces: vec![root_ws, child_ws],
+        };
+        let list_human = render_workspace_list(OutputFormat::Human, &list).unwrap();
+        assert!(list_human.contains("VCS"));
+        assert!(list_human.contains("BRANCH"));
+        assert!(list_human.contains("PARENT"));
+        assert!(list_human.contains("git_branch"));
+        assert!(list_human.contains("git_worktree"));
+        assert!(list_human.contains("ws_parent"));
+
+        let ws_rm = WorkspaceRemoveResult {
+            removed_workspace_ids: vec![WorkspaceId::try_new("ws_parent").unwrap()],
+            detached_child_ids: vec![WorkspaceId::try_new("ws_child").unwrap()],
+        };
+        let ws_rm_json = render_workspace_removed(OutputFormat::Json, &ws_rm).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkspaceRemoveResult>(&ws_rm_json).unwrap(),
+            ws_rm
+        );
+        let ws_rm_human = render_workspace_removed(OutputFormat::Human, &ws_rm).unwrap();
+        assert!(ws_rm_human.contains("removed_workspace_ids=[ws_parent]"));
+        assert!(ws_rm_human.contains("detached_child_ids=[ws_child]"));
+
+        let ws_rm_no_detached = WorkspaceRemoveResult {
+            removed_workspace_ids: vec![WorkspaceId::try_new("ws_leaf").unwrap()],
+            detached_child_ids: Vec::new(),
+        };
+        let ws_rm_leaf_human =
+            render_workspace_removed(OutputFormat::Human, &ws_rm_no_detached).unwrap();
+        assert!(ws_rm_leaf_human.contains("removed_workspace_ids=[ws_leaf]"));
+        assert!(!ws_rm_leaf_human.contains("detached_child_ids"));
+
+        let prj_rm = ProjectRemoveResult {
+            project_id: harn_protocol::ProjectId::try_new("prj_demo").unwrap(),
+            removed_workspace_ids: vec![
+                WorkspaceId::try_new("ws_parent").unwrap(),
+                WorkspaceId::try_new("ws_child").unwrap(),
+            ],
+        };
+        let prj_rm_json = render_project_removed(OutputFormat::Json, &prj_rm).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProjectRemoveResult>(&prj_rm_json).unwrap(),
+            prj_rm
+        );
+        let prj_rm_human = render_project_removed(OutputFormat::Human, &prj_rm).unwrap();
+        assert!(prj_rm_human.contains("prj_demo"));
+        assert!(prj_rm_human.contains("removed_workspace_ids=[ws_parent, ws_child]"));
+
+        let prj_rm_empty = ProjectRemoveResult {
+            project_id: harn_protocol::ProjectId::try_new("prj_empty").unwrap(),
+            removed_workspace_ids: Vec::new(),
+        };
+        let prj_rm_empty_human =
+            render_project_removed(OutputFormat::Human, &prj_rm_empty).unwrap();
+        assert!(prj_rm_empty_human.contains("prj_empty"));
+        assert!(!prj_rm_empty_human.contains("removed_workspace_ids"));
+    }
+}

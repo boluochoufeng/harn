@@ -1,0 +1,216 @@
+//! Structured library errors and JSON-RPC §4.4 application error types.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::ids::{AnnotationId, WorkspaceId};
+
+/// JSON-RPC 2.0 standard error code: invalid JSON received by the server.
+pub const RPC_CODE_PARSE_ERROR: i32 = -32700;
+
+/// JSON-RPC 2.0 standard error code: JSON is not a valid request object.
+pub const RPC_CODE_INVALID_REQUEST: i32 = -32600;
+
+/// JSON-RPC 2.0 standard error code: requested method does not exist.
+pub const RPC_CODE_METHOD_NOT_FOUND: i32 = -32601;
+
+/// JSON-RPC 2.0 standard error code: invalid method parameters.
+pub const RPC_CODE_INVALID_PARAMS: i32 = -32602;
+
+/// JSON-RPC 2.0 standard error code: internal server error.
+pub const RPC_CODE_INTERNAL_ERROR: i32 = -32603;
+
+/// Harn §4.4 error code: requested entity identifier does not exist.
+pub const RPC_CODE_NOT_FOUND: i32 = -32001;
+
+/// Harn §4.4 error code: state transition is not permitted in the current state.
+pub const RPC_CODE_INVALID_STATE_TRANSITION: i32 = -32002;
+
+/// Harn §4.4 error code: safe removal rejected due to uncommitted changes or child workspaces.
+pub const RPC_CODE_DIRTY_WORKSPACE: i32 = -32010;
+
+/// Harn §4.4 error code: branch is already checked out in another worktree.
+pub const RPC_CODE_BRANCH_IN_USE: i32 = -32011;
+
+/// Harn §4.4 error code: one or more diff annotations are detached and cannot be sent.
+pub const RPC_CODE_ANNOTATION_DETACHED: i32 = -32012;
+
+/// Harn §4.4 error code: required agent CLI is missing or not authenticated.
+pub const RPC_CODE_DRIVER_UNAVAILABLE: i32 = -32020;
+
+/// Harn §4.4 error code: agent provider triggered rate limiting.
+pub const RPC_CODE_RATE_LIMITED: i32 = -32021;
+
+/// Harn §4.4 error code: Linux `cgroups v2` memory limit terminated the process tree.
+pub const RPC_CODE_CGROUP_OOM: i32 = -32022;
+
+/// Harn §4.4 error code: SSH handshake, architecture probe, or remote `harnd` bootstrap failed.
+pub const RPC_CODE_SSH_BOOTSTRAP_FAILED: i32 = -32030;
+
+/// Error returned when parsing a canonical enum discriminant string fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown {kind}: {value:?}")]
+pub struct ParseKindError {
+    kind: &'static str,
+    value: String,
+}
+
+impl ParseKindError {
+    /// Creates a parse error for an unrecognized enum discriminant string.
+    #[must_use]
+    pub fn new(kind: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            kind,
+            value: value.into(),
+        }
+    }
+
+    /// Returns the domain enum name that failed to parse.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// Returns the unrecognized raw value.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
+/// Validation failure reason when constructing a semantic identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidIdReason {
+    /// Identifier string was empty.
+    #[error("must not be empty")]
+    Empty,
+    /// Identifier string contained only whitespace characters.
+    #[error("must not be whitespace-only")]
+    WhitespaceOnly,
+    /// Identifier string had leading or trailing whitespace.
+    #[error("must not have leading or trailing whitespace")]
+    SurroundingWhitespace,
+    /// Identifier string contained a Unicode control character.
+    #[error("must not contain control characters")]
+    ControlCharacter,
+}
+
+/// Errors produced by identifier validation and NDJSON JSON-RPC wire framing.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProtocolError {
+    /// A semantic identifier failed boundary validation.
+    #[error("invalid {kind}: {reason}")]
+    InvalidId {
+        /// Domain identifier type name (for example, `"ThreadId"`).
+        kind: &'static str,
+        /// Specific validation failure reason.
+        reason: InvalidIdReason,
+    },
+    /// A wire frame exceeded [`crate::MAX_FRAME_BYTES`].
+    #[error("rpc frame size {actual} bytes exceeds maximum {max} bytes")]
+    FrameTooLarge {
+        /// Observed UTF-8 byte length of the frame payload.
+        actual: usize,
+        /// Maximum allowed byte length.
+        max: usize,
+    },
+    /// A single NDJSON frame contained an embedded `\n` or `\r` line terminator.
+    #[error("rpc frame must be a single line without embedded line terminators")]
+    EmbeddedNewline,
+    /// The `"jsonrpc"` envelope version field was missing or not `"2.0"`.
+    #[error("unsupported jsonrpc version: expected \"2.0\", got {actual:?}")]
+    InvalidJsonRpcVersion {
+        /// Observed field value, or `None` when omitted.
+        actual: Option<String>,
+    },
+    /// JSON serialization or deserialization failed.
+    #[error("invalid json payload: {0}")]
+    Json(#[from] serde_json::Error),
+    /// A decoded JSON object violated JSON-RPC 2.0 structural invariants.
+    #[error("invalid json-rpc frame: {reason}")]
+    InvalidFrame {
+        /// Explanation of the violated structural invariant.
+        reason: &'static str,
+    },
+}
+
+/// Structured Harn application error details carried in JSON-RPC `error.data` (§4.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RpcErrorKind {
+    /// Referenced entity identifier does not exist (`-32001`).
+    NotFound,
+    /// Operation is disallowed in the entity's current state (`-32002`).
+    InvalidStateTransition,
+    /// Safe workspace removal was blocked by dirty files or child workspaces (`-32010`).
+    DirtyWorkspace {
+        /// Number of uncommitted modified or untracked files.
+        dirty_files: u32,
+        /// Child workspace identifiers blocking removal, if any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_workspaces: Vec<WorkspaceId>,
+    },
+    /// Target branch is already checked out in another worktree (`-32011`).
+    BranchInUse {
+        /// Filesystem path of the conflicting worktree.
+        conflict_path: String,
+    },
+    /// One or more diff annotations are detached because their anchored code changed or disappeared (`-32012`).
+    AnnotationDetached {
+        /// Identifiers of the detached annotations blocking the operation.
+        annotation_ids: Vec<AnnotationId>,
+    },
+    /// Required driver CLI is not installed or not authenticated (`-32020`).
+    DriverUnavailable {
+        /// Optional user-facing installation or login hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install_hint: Option<String>,
+    },
+    /// Upstream provider rate-limited the request (`-32021`).
+    RateLimited {
+        /// Optional Unix epoch timestamp (milliseconds) when quota is expected to reset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset_at_ms: Option<i64>,
+    },
+    /// Linux `cgroups v2` memory limit terminated the workspace process tree (`-32022`).
+    CgroupOom {
+        /// Configured memory limit in MiB, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_mb: Option<u32>,
+    },
+    /// SSH connection, architecture detection, or remote `harnd` upload failed (`-32030`).
+    SshBootstrapFailed {
+        /// Bootstrap stage where failure occurred.
+        stage: String,
+        /// Captured stderr excerpt from the failing command.
+        stderr: String,
+    },
+}
+
+impl RpcErrorKind {
+    /// Returns the canonical JSON-RPC error code paired with this error kind.
+    #[must_use]
+    pub const fn code(&self) -> i32 {
+        match self {
+            Self::NotFound => RPC_CODE_NOT_FOUND,
+            Self::InvalidStateTransition => RPC_CODE_INVALID_STATE_TRANSITION,
+            Self::DirtyWorkspace { .. } => RPC_CODE_DIRTY_WORKSPACE,
+            Self::BranchInUse { .. } => RPC_CODE_BRANCH_IN_USE,
+            Self::AnnotationDetached { .. } => RPC_CODE_ANNOTATION_DETACHED,
+            Self::DriverUnavailable { .. } => RPC_CODE_DRIVER_UNAVAILABLE,
+            Self::RateLimited { .. } => RPC_CODE_RATE_LIMITED,
+            Self::CgroupOom { .. } => RPC_CODE_CGROUP_OOM,
+            Self::SshBootstrapFailed { .. } => RPC_CODE_SSH_BOOTSTRAP_FAILED,
+        }
+    }
+}
+
+const _: () = {
+    const fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+    assert_error_bounds::<ParseKindError>();
+    assert_error_bounds::<InvalidIdReason>();
+    assert_error_bounds::<ProtocolError>();
+};

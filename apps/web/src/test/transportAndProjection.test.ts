@@ -1,0 +1,1264 @@
+import { describe, expect, it } from "vitest";
+import {
+  METHOD_ANNOTATION_CREATE,
+  METHOD_ANNOTATION_DELETE,
+  METHOD_ANNOTATION_LIST,
+  METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_UPDATE,
+  METHOD_FS_LIST_DIR,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_LIST,
+  METHOD_PROJECT_REMOVE,
+  METHOD_SYSTEM_HELLO,
+  METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+  METHOD_THREAD_ANSWER_QUESTION,
+  METHOD_THREAD_EVENTS,
+  METHOD_THREAD_LIST,
+  METHOD_THREAD_MARK_READ,
+  METHOD_THREAD_RESOLVE_APPROVAL,
+  METHOD_THREAD_SEND_MESSAGE,
+  METHOD_WORKSPACE_CREATE,
+  METHOD_WORKSPACE_DIFF,
+  METHOD_WORKSPACE_LIST,
+  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_REMOVE,
+  NOTIF_EVENT_APPENDED,
+  NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_THREAD_STATUS_CHANGED,
+  PROTOCOL_VERSION,
+  RPC_CODE_ANNOTATION_DETACHED,
+  RPC_CODE_BRANCH_IN_USE,
+  RPC_CODE_DIRTY_WORKSPACE,
+  RPC_CODE_INVALID_PARAMS,
+  RPC_CODE_INVALID_STATE_TRANSITION,
+  RPC_CODE_NOT_FOUND,
+  type ThreadEvent,
+  type Workspace,
+} from "@/generated/protocol";
+import { orderProjectWorkspaces } from "@/components/sidebar/SpatialSidebar";
+import { isQuotaSnapshotRateLimited } from "@/lib/quota";
+import { HarnRpcError, MockTransport, type RpcNotificationEvent } from "@/rpc";
+import { truncateCodePoints } from "@/lib/format";
+import {
+  parsePromptAttachments,
+  serializeComposerPrompt,
+  summarizePromptFirstLine,
+} from "@/lib/promptAttachments";
+import {
+  sanitizeMarkdownUrl,
+  splitStreamingMarkdownBlocks,
+} from "@/components/ui/MarkdownContent";
+import { stripShellWrapper, summarizeToolStep } from "@/lib/toolSummary";
+import {
+  projectThreadTimeline,
+  projectThreadTimelineIncremental,
+  TimelineProjectionCache,
+} from "@/state/timelineProjection";
+import { mergeEventsBatch } from "@/state/workbenchStore";
+
+describe("MockTransport Gate 1 state machine invariants", () => {
+  it("validates protocol version handshake and replays events after_seq followed by projection snapshot", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const hello = await transport.call(METHOD_SYSTEM_HELLO, {
+      protocol_version: PROTOCOL_VERSION,
+      client_kind: "desktop",
+    });
+    expect(hello.harnd_version).toBe("0.1.0");
+    expect(hello.latest_event_seq).toBeGreaterThan(0);
+
+    const pushed: RpcNotificationEvent[] = [];
+    transport.onNotification((n) => pushed.push(n));
+
+    const sub = await transport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, { after_seq: 0 });
+    expect(sub.subscribed).toBe(true);
+    expect(pushed.some((e) => e.method === NOTIF_EVENT_APPENDED)).toBe(true);
+    expect(pushed.some((e) => e.method === NOTIF_THREAD_STATUS_CHANGED)).toBe(true);
+    expect(pushed.some((e) => e.method === NOTIF_FOCUS_COUNTS_CHANGED)).toBe(true);
+
+    transport.close();
+  });
+
+  it("enforces FIFO blocking decision queue (approval -> queued question -> running -> ready)", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const notifications: RpcNotificationEvent[] = [];
+    transport.onNotification((n) => notifications.push(n));
+
+    // Initial seeded state: thr_auth_codex is blocked on apr_auth_cmd_1, with q_auth_ttl_2 queued behind it
+    await transport.call(METHOD_THREAD_RESOLVE_APPROVAL, {
+      thread_id: "thr_auth_codex",
+      approval_id: "apr_auth_cmd_1",
+      decision: { decision: "allow_once" },
+    });
+
+    const threadsMid = await transport.call(METHOD_THREAD_LIST, { workspace_id: "ws_feat_auth" });
+    const authThread = threadsMid.threads.find((t) => t.id === "thr_auth_codex");
+    expect(authThread?.status).toEqual({
+      state: "needs_decision",
+      turn_id: "turn_auth_1",
+      approval_id: "q_auth_ttl_2",
+    });
+
+    // Answering the queued question resumes the turn and converges to ready
+    await transport.call(METHOD_THREAD_ANSWER_QUESTION, {
+      thread_id: "thr_auth_codex",
+      approval_id: "q_auth_ttl_2",
+      answers: { pkce_ttl: ["Lazy on lookup"] },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const threadsAfter = await transport.call(METHOD_THREAD_LIST, { workspace_id: "ws_feat_auth" });
+    const doneThread = threadsAfter.threads.find((t) => t.id === "thr_auth_codex");
+    expect(doneThread?.status.state).toBe("ready");
+
+    transport.close();
+  });
+
+  it("fades ready -> idle on thread.mark_read WITHOUT appending event.appended", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const pushed: RpcNotificationEvent[] = [];
+    transport.onNotification((n) => pushed.push(n));
+
+    await transport.call(METHOD_THREAD_MARK_READ, { thread_id: "thr_chore_docs" });
+
+    expect(pushed.some((e) => e.method === NOTIF_EVENT_APPENDED)).toBe(false);
+    expect(
+      pushed.some(
+        (e) =>
+          e.method === NOTIF_THREAD_STATUS_CHANGED &&
+          e.params.thread_id === "thr_chore_docs" &&
+          e.params.status.state === "idle",
+      ),
+    ).toBe(true);
+    expect(pushed.some((e) => e.method === NOTIF_FOCUS_COUNTS_CHANGED)).toBe(true);
+    transport.close();
+  });
+
+  it("rejects relative project.add paths, concurrent send on running thread, dirty safe delete, and branch conflict", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+
+    await expect(
+      transport.call(METHOD_PROJECT_ADD, { root_path: "relative/repo" }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    await expect(
+      transport.call(METHOD_THREAD_SEND_MESSAGE, {
+        thread_id: "thr_auth_codex",
+        text: "Should fail while blocked",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+
+    await expect(
+      transport.call(METHOD_WORKSPACE_CREATE, {
+        project_id: "proj_harn",
+        name: null,
+        mode: {
+          kind: "new_worktree",
+          branch_name: "feat/auth",
+          base_ref: "main",
+          parent_workspace_id: null,
+        },
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_BRANCH_IN_USE });
+
+    // existing_branch preflight rejects when project root is already registered
+    await expect(
+      transport.call(METHOD_WORKSPACE_CREATE, {
+        project_id: "proj_harn",
+        name: null,
+        mode: {
+          kind: "existing_branch",
+          branch_name: "release/v1",
+          base_ref: null,
+        },
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    // existing_branch succeeds when project root is not yet registered
+    const bound = await transport.call(METHOD_WORKSPACE_CREATE, {
+      project_id: "proj_billing",
+      name: "Billing Main",
+      mode: {
+        kind: "existing_branch",
+        branch_name: "main",
+        base_ref: null,
+      },
+    });
+    expect(bound.workspace.vcs_kind).toBe("git_branch");
+    expect(bound.workspace.name).toBe("Billing Main");
+    expect(bound.workspace.path).toBe("/srv/repos/billing-api");
+
+    // new_worktree child inherits parent branch when base_ref is omitted and creates zero threads
+    const childRes = await transport.call(METHOD_WORKSPACE_CREATE, {
+      project_id: "proj_harn",
+      name: "Auth Subtask",
+      mode: {
+        kind: "new_worktree",
+        branch_name: "feat/auth-sub",
+        base_ref: null,
+        parent_workspace_id: "ws_feat_auth",
+      },
+    });
+    expect(childRes.workspace.vcs_kind).toBe("git_worktree");
+    expect(childRes.workspace.parent_workspace_id).toBe("ws_feat_auth");
+    expect(childRes.workspace.base_ref).toBe("feat/auth");
+    expect(childRes.workspace.name).toBe("Auth Subtask");
+    const childThreads = await transport.call(METHOD_THREAD_LIST, {
+      workspace_id: childRes.workspace.id,
+    });
+    expect(childThreads.threads).toHaveLength(0);
+
+    // Distinct branch sharing slug with seeded `feat/auth` gets a unique workspace-ID-suffixed path
+    const sameSlugRes = await transport.call(METHOD_WORKSPACE_CREATE, {
+      project_id: "proj_harn",
+      name: null,
+      mode: {
+        kind: "new_worktree",
+        branch_name: "feat-auth",
+        base_ref: "main",
+        parent_workspace_id: null,
+      },
+    });
+    expect(sameSlugRes.workspace.path).not.toBe("/home/demo/Code/Rust/harn/.worktrees/feat-auth");
+    expect(sameSlugRes.workspace.path).toContain(sameSlugRes.workspace.id);
+    await expect(
+      transport.call(METHOD_WORKSPACE_CREATE, {
+        project_id: "proj_harn",
+        name: null,
+        mode: {
+          kind: "new_worktree",
+          branch_name: "feat-auth",
+          base_ref: "main",
+          parent_workspace_id: null,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: RPC_CODE_BRANCH_IN_USE,
+      rpcData: { kind: "branch_in_use", conflict_path: sameSlugRes.workspace.path },
+    });
+
+    // workspace.register_local rejects duplicate (project_id, path)
+    await expect(
+      transport.call(METHOD_WORKSPACE_REGISTER_LOCAL, {
+        project_id: "proj_harn",
+        path: "/home/demo/Code/Rust/harn/",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    // fs.list_dir lists home directories, supports show_hidden, detects git repos, and rejects relative paths
+    const homeDir = await transport.call(METHOD_FS_LIST_DIR, { path: null, show_hidden: false });
+    expect(homeDir.current_path).toBe("/home/demo");
+    expect(homeDir.entries.some((e) => e.name === "Code")).toBe(true);
+    expect(homeDir.entries.some((e) => e.name === ".config")).toBe(false);
+
+    const homeHidden = await transport.call(METHOD_FS_LIST_DIR, { path: "~", show_hidden: true });
+    expect(homeHidden.entries.some((e) => e.name === ".config")).toBe(true);
+
+    const rustDir = await transport.call(METHOD_FS_LIST_DIR, {
+      path: "~/Code/Rust",
+      show_hidden: false,
+    });
+    expect(rustDir.entries.find((e) => e.name === "harn")?.is_git_repo).toBe(true);
+
+    await expect(
+      transport.call(METHOD_FS_LIST_DIR, { path: "relative/dir", show_hidden: false }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    let caughtDirty: unknown = null;
+    try {
+      await transport.call(METHOD_WORKSPACE_REMOVE, {
+        workspace_id: "ws_feat_auth",
+        remove_mode: "safe",
+        child_policy: "keep_children",
+      });
+    } catch (err) {
+      caughtDirty = err;
+    }
+    expect(caughtDirty).toBeInstanceOf(HarnRpcError);
+    expect((caughtDirty as HarnRpcError).code).toBe(RPC_CODE_DIRTY_WORKSPACE);
+    expect((caughtDirty as HarnRpcError).structuredKind?.kind).toBe("dirty_workspace");
+
+    transport.close();
+  });
+
+  it("enforces workspace.remove keep_children vs remove_children and project.remove preflight semantics", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const notifications: RpcNotificationEvent[] = [];
+    transport.onNotification((n) => notifications.push(n));
+
+    // Create a grandchild under ws_fix_token (child of ws_feat_auth) so descendant recursion is 2 levels deep.
+    const grandchildRes = await transport.call(METHOD_WORKSPACE_CREATE, {
+      project_id: "proj_harn",
+      name: "fix/token-sub",
+      mode: {
+        kind: "new_worktree",
+        branch_name: "fix/token-sub",
+        base_ref: null,
+        parent_workspace_id: "ws_fix_token",
+      },
+    });
+    const grandchildId = grandchildRes.workspace.id;
+
+    // 1. Safe keep_children reports target's dirty_files (2) and ALL recursive descendants (child + grandchild).
+    let keepErr: unknown = null;
+    try {
+      await transport.call(METHOD_WORKSPACE_REMOVE, {
+        workspace_id: "ws_feat_auth",
+        remove_mode: "safe",
+        child_policy: "keep_children",
+      });
+    } catch (err) {
+      keepErr = err;
+    }
+    expect(keepErr).toBeInstanceOf(HarnRpcError);
+    expect((keepErr as HarnRpcError).code).toBe(RPC_CODE_DIRTY_WORKSPACE);
+    expect((keepErr as HarnRpcError).structuredKind).toEqual({
+      kind: "dirty_workspace",
+      dirty_files: 2,
+      child_workspaces: ["ws_fix_token", grandchildId],
+    });
+
+    // 2. Safe remove_children sums dirty files across target (2) + dirty descendant ws_fix_token (1) = 3.
+    let cascadeErr: unknown = null;
+    try {
+      await transport.call(METHOD_WORKSPACE_REMOVE, {
+        workspace_id: "ws_feat_auth",
+        remove_mode: "safe",
+        child_policy: "remove_children",
+      });
+    } catch (err) {
+      cascadeErr = err;
+    }
+    expect(cascadeErr).toBeInstanceOf(HarnRpcError);
+    expect((cascadeErr as HarnRpcError).structuredKind).toEqual({
+      kind: "dirty_workspace",
+      dirty_files: 3,
+      child_workspaces: ["ws_fix_token", grandchildId],
+    });
+
+    // 3. Force keep_children deletes only ws_feat_auth, detaches direct child ws_fix_token, keeps grandchild link intact.
+    const keepResult = await transport.call(METHOD_WORKSPACE_REMOVE, {
+      workspace_id: "ws_feat_auth",
+      remove_mode: "force",
+      child_policy: "keep_children",
+    });
+    expect(keepResult).toEqual({
+      removed_workspace_ids: ["ws_feat_auth"],
+      detached_child_ids: ["ws_fix_token"],
+    });
+    const afterKeepWs = await transport.call(METHOD_WORKSPACE_LIST, { project_id: "proj_harn" });
+    expect(afterKeepWs.workspaces.find((w) => w.id === "ws_feat_auth")).toBeUndefined();
+    expect(afterKeepWs.workspaces.find((w) => w.id === "ws_fix_token")?.parent_workspace_id).toBeNull();
+    expect(afterKeepWs.workspaces.find((w) => w.id === grandchildId)?.parent_workspace_id).toBe(
+      "ws_fix_token",
+    );
+    expect(notifications.some((n) => n.method === NOTIF_FOCUS_COUNTS_CHANGED)).toBe(true);
+
+    // 4. Force remove_children cascades across ws_fix_token and its grandchild.
+    const cascadeResult = await transport.call(METHOD_WORKSPACE_REMOVE, {
+      workspace_id: "ws_fix_token",
+      remove_mode: "force",
+      child_policy: "remove_children",
+    });
+    expect(cascadeResult).toEqual({
+      removed_workspace_ids: ["ws_fix_token", grandchildId],
+      detached_child_ids: [],
+    });
+
+    // 5. git_branch without descendants unregisters in safe mode cleanly; clean git_worktree also succeeds in safe mode.
+    const branchRes = await transport.call(METHOD_WORKSPACE_REMOVE, {
+      workspace_id: "ws_main",
+      remove_mode: "safe",
+      child_policy: "keep_children",
+    });
+    expect(branchRes).toEqual({ removed_workspace_ids: ["ws_main"], detached_child_ids: [] });
+
+    // 6. project.remove safe fails on proj_billing (dirty worktree ws_feat_billing: 3 dirty files), force succeeds.
+    let projDirtyErr: unknown = null;
+    try {
+      await transport.call(METHOD_PROJECT_REMOVE, {
+        project_id: "proj_billing",
+        remove_mode: "safe",
+      });
+    } catch (err) {
+      projDirtyErr = err;
+    }
+    expect(projDirtyErr).toBeInstanceOf(HarnRpcError);
+    expect((projDirtyErr as HarnRpcError).code).toBe(RPC_CODE_DIRTY_WORKSPACE);
+    expect((projDirtyErr as HarnRpcError).structuredKind).toEqual({
+      kind: "dirty_workspace",
+      dirty_files: 3,
+      child_workspaces: ["ws_feat_billing"],
+    });
+
+    const projForceRes = await transport.call(METHOD_PROJECT_REMOVE, {
+      project_id: "proj_billing",
+      remove_mode: "force",
+    });
+    expect(projForceRes).toEqual({
+      project_id: "proj_billing",
+      removed_workspace_ids: ["ws_feat_billing"],
+    });
+
+    // 7. project.remove safe succeeds for proj_harn once only clean ws_chore_docs remains.
+    const helloBeforePurge = await transport.call(METHOD_SYSTEM_HELLO, {
+      protocol_version: PROTOCOL_VERSION,
+      client_kind: "desktop",
+    });
+    const projSafeRes = await transport.call(METHOD_PROJECT_REMOVE, {
+      project_id: "proj_harn",
+      remove_mode: "safe",
+    });
+    expect(projSafeRes).toEqual({
+      project_id: "proj_harn",
+      removed_workspace_ids: ["ws_chore_docs"],
+    });
+    const remainingProjects = await transport.call(METHOD_PROJECT_LIST, {});
+    expect(remainingProjects.projects).toHaveLength(0);
+
+    // Purging all workspaces/events must never regress the monotonic latest_event_seq cursor.
+    const helloAfterPurge = await transport.call(METHOD_SYSTEM_HELLO, {
+      protocol_version: PROTOCOL_VERSION,
+      client_kind: "desktop",
+    });
+    expect(helloAfterPurge.latest_event_seq).toBe(helloBeforePurge.latest_event_seq);
+    expect(helloAfterPurge.latest_event_seq).toBeGreaterThan(0);
+
+    transport.close();
+  });
+
+  it("forces permission downgrade on Tab Hand Off", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const outcome = await transport.extensions.handOffThread({
+      sourceThreadId: "thr_billing", // permission_mode: "auto"
+      targetProviderInstanceId: "prov_acp_gemini",
+      destination: "current_workspace_tab",
+      instruction: "Review webhook deduplication",
+    });
+
+    expect(outcome.effectivePermissionMode).toBe("default");
+    expect(outcome.downgradedFrom).toBe("auto");
+    expect(outcome.thread.permission_mode).toBe("default");
+    expect(outcome.snapshotPath).toMatch(/^~\/\.harn\/snapshots\//);
+
+    // Child worktree handoff uses workspace.create and creates only the handoff thread
+    const childOutcome = await transport.extensions.handOffThread({
+      sourceThreadId: "thr_billing",
+      targetProviderInstanceId: "prov_acp_gemini",
+      destination: "new_child_worktree",
+      childBranchName: "feat/billing-handoff",
+      instruction: "Continue in child worktree",
+    });
+    expect(childOutcome.workspace.parent_workspace_id).toBe("ws_feat_billing");
+    const handoffWsThreads = await transport.call(METHOD_THREAD_LIST, {
+      workspace_id: childOutcome.workspace.id,
+    });
+    expect(handoffWsThreads.threads).toHaveLength(1);
+    expect(handoffWsThreads.threads[0]?.id).toBe(childOutcome.thread.id);
+    transport.close();
+  });
+
+  it("serves standard workspace.diff and annotation.* RPCs with Old/New anchoring, status transitions, and -32012 annotation_detached", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+
+    // 1. workspace.diff returns structured multi-hunk diffs for working_tree vs against_base
+    const wtDiff = await transport.call(METHOD_WORKSPACE_DIFF, {
+      workspace_id: "ws_feat_auth",
+      scope: "working_tree",
+    });
+    expect(wtDiff.scope).toBe("working_tree");
+    expect(wtDiff.base_ref).toBe("main");
+    expect(wtDiff.files).toHaveLength(2);
+    expect(wtDiff.files[0]?.hunks).toHaveLength(2);
+
+    const baseDiff = await transport.call(METHOD_WORKSPACE_DIFF, {
+      workspace_id: "ws_feat_auth",
+      scope: "against_base",
+    });
+    expect(baseDiff.files.some((f) => f.status === "renamed")).toBe(true);
+
+    // 2. Old-side annotation on renamed file normalizes file_path to baseline old_path; context lines are rejected for old side
+    const oldNote = await transport.call(METHOD_ANNOTATION_CREATE, {
+      workspace_id: "ws_feat_auth",
+      file_path: "crates/harn-daemon/src/auth_pkce.rs",
+      side: "old",
+      scope: "against_base",
+      start_line: 13,
+      end_line: 13,
+      hunk_fingerprint: "v1:mock-auth-pkce-rename-1",
+      body_md: "Confirm empty verifier case is still covered.",
+    });
+    expect(oldNote.annotation.file_path).toBe("crates/harn-daemon/src/legacy_auth.rs");
+    expect(oldNote.annotation.side).toBe("old");
+    expect(oldNote.annotation.scope).toBe("against_base");
+
+    await expect(
+      transport.call(METHOD_ANNOTATION_CREATE, {
+        workspace_id: "ws_feat_auth",
+        file_path: "crates/harn-daemon/src/rpc.rs",
+        side: "old",
+        scope: "working_tree",
+        start_line: 214, // context line, not deleted
+        end_line: 214,
+        body_md: "Should fail on context line",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    // 3. New-side creation, body editing, resolve/reopen, and illegal status transition checks
+    const newNote = await transport.call(METHOD_ANNOTATION_CREATE, {
+      workspace_id: "ws_chore_docs",
+      file_path: "README.md",
+      side: "new",
+      scope: "against_base",
+      start_line: 35,
+      end_line: 36,
+      hunk_fingerprint: "v1:mock-readme-1",
+      body_md: "Mention `--env` flag",
+    });
+    const edited = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      annotation_id: newNote.annotation.id,
+      body_md: "Mention `--env` flag and exit codes",
+    });
+    expect(edited.annotation.body_md).toBe("Mention `--env` flag and exit codes");
+
+    const resolved = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      annotation_id: newNote.annotation.id,
+      status: "resolved",
+    });
+    expect(resolved.annotation.status).toBe("resolved");
+
+    const reopened = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      annotation_id: newNote.annotation.id,
+      status: "open",
+    });
+    expect(reopened.annotation.status).toBe("open");
+
+    await expect(
+      transport.call(METHOD_ANNOTATION_UPDATE, {
+        annotation_id: newNote.annotation.id,
+        status: "sent",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+
+    // Detached -> open without range re-capture is rejected; detached -> resolved succeeds
+    await expect(
+      transport.call(METHOD_ANNOTATION_UPDATE, {
+        annotation_id: "ann_detached_1",
+        status: "open",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+
+    const detachedResolved = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      annotation_id: "ann_detached_1",
+      status: "resolved",
+    });
+    expect(detachedResolved.annotation.status).toBe("resolved");
+
+    // 4. send_batch rejects busy threads, duplicate IDs, and -32012 detached batches before sending
+    await expect(
+      transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+        workspace_id: "ws_feat_auth",
+        annotation_ids: ["ann_1"],
+        target_thread_id: "thr_auth_acp", // running
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+
+    const secondDocsNote = await transport.call(METHOD_ANNOTATION_CREATE, {
+      workspace_id: "ws_chore_docs",
+      file_path: "README.md",
+      side: "new",
+      scope: "against_base",
+      start_line: 36,
+      end_line: 36,
+      body_md: "This note will detach on send",
+    });
+
+    await expect(
+      transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+        workspace_id: "ws_chore_docs",
+        annotation_ids: [newNote.annotation.id, newNote.annotation.id],
+        target_thread_id: "thr_chore_docs",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    await expect(
+      transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+        workspace_id: "ws_chore_docs",
+        annotation_ids: Array.from({ length: 201 }, (_, idx) => `ann_bulk_${idx}`),
+        target_thread_id: "thr_chore_docs",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+
+    transport.queueDetachOnNextSend([secondDocsNote.annotation.id]);
+    let detachedErr: unknown = null;
+    try {
+      await transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+        workspace_id: "ws_chore_docs",
+        annotation_ids: [newNote.annotation.id, secondDocsNote.annotation.id],
+        target_thread_id: "thr_chore_docs",
+      });
+    } catch (err) {
+      detachedErr = err;
+    }
+    expect(detachedErr).toBeInstanceOf(HarnRpcError);
+    expect((detachedErr as HarnRpcError).code).toBe(RPC_CODE_ANNOTATION_DETACHED);
+    expect((detachedErr as HarnRpcError).structuredKind).toEqual({
+      kind: "annotation_detached",
+      annotation_ids: [secondDocsNote.annotation.id],
+    });
+
+    const docsAnnsAfterDetach = await transport.call(METHOD_ANNOTATION_LIST, {
+      workspace_id: "ws_chore_docs",
+    });
+    expect(
+      docsAnnsAfterDetach.annotations.find((a) => a.id === secondDocsNote.annotation.id)?.status,
+    ).toBe("detached");
+
+    // 5. Sending remaining open note succeeds, marks sent, dispatches prompt with extra_note, and locks content editing
+    const sendRes = await transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+      workspace_id: "ws_chore_docs",
+      annotation_ids: [newNote.annotation.id],
+      target_thread_id: "thr_chore_docs",
+      extra_note: "Prioritize CLI accuracy.",
+    });
+    expect(sendRes.sent_count).toBe(1);
+    expect(sendRes.annotations[0]?.status).toBe("sent");
+    expect(sendRes.annotations[0]?.sent_thread_id).toBe("thr_chore_docs");
+
+    await expect(
+      transport.call(METHOD_ANNOTATION_UPDATE, {
+        annotation_id: newNote.annotation.id,
+        body_md: "Cannot edit sent note",
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+
+    const sentResolved = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      annotation_id: newNote.annotation.id,
+      status: "resolved",
+    });
+    expect(sentResolved.annotation.status).toBe("resolved");
+
+    // 6. Delete works and second delete returns NOT_FOUND
+    const delRes = await transport.call(METHOD_ANNOTATION_DELETE, {
+      annotation_id: secondDocsNote.annotation.id,
+    });
+    expect(delRes.ok).toBe(true);
+    await expect(
+      transport.call(METHOD_ANNOTATION_DELETE, {
+        annotation_id: secondDocsNote.annotation.id,
+      }),
+    ).rejects.toMatchObject({ code: RPC_CODE_NOT_FOUND });
+
+    transport.close();
+  });
+});
+
+describe("orderProjectWorkspaces multi-level tree traversal", () => {
+  const makeWs = (
+    id: string,
+    sortOrder: number,
+    parentId: string | null = null,
+  ): Workspace => ({
+    id,
+    project_id: "proj_1",
+    parent_workspace_id: parentId,
+    name: id,
+    vcs_kind: parentId ? "git_worktree" : "git_branch",
+    path: `/repo/${id}`,
+    branch_or_change: id,
+    base_ref: "main",
+    preview_port: null,
+    memory_limit_mb: null,
+    sort_order: sortOrder,
+    created_at_ms: 1_700_000_000_000 + sortOrder,
+    updated_at_ms: 1_700_000_000_000 + sortOrder,
+  });
+
+  it("orders arbitrarily nested descendants via DFS and handles orphan parents and cycles without dropping nodes", () => {
+    const ordered = orderProjectWorkspaces([
+      makeWs("ws_root", 0, null),
+      makeWs("ws_child_a", 1, "ws_root"),
+      makeWs("ws_grandchild", 2, "ws_child_a"),
+      makeWs("ws_great_grandchild", 3, "ws_grandchild"),
+      makeWs("ws_child_b", 4, "ws_root"),
+      makeWs("ws_orphan", 5, "ws_deleted_parent"),
+      makeWs("ws_cycle_a", 6, "ws_cycle_b"),
+      makeWs("ws_cycle_b", 7, "ws_cycle_a"),
+    ]);
+
+    expect(ordered.map(({ ws, depth }) => [ws.id, depth])).toEqual([
+      ["ws_root", 0],
+      ["ws_child_a", 1],
+      ["ws_grandchild", 2],
+      ["ws_great_grandchild", 3],
+      ["ws_child_b", 1],
+      ["ws_orphan", 0],
+      ["ws_cycle_a", 0],
+      ["ws_cycle_b", 1],
+    ]);
+  });
+});
+
+describe("isQuotaSnapshotRateLimited parity with harn-ledger", () => {
+  const now = 1_700_000_000_000;
+
+  it("handles secondary windows, non-first buckets, expired resets, and spendable credits", () => {
+    // Secondary (7d) exhausted with future reset -> rate limited
+    expect(
+      isQuotaSnapshotRateLimited(
+        {
+          buckets: [
+            {
+              limit_id: "codex",
+              primary: { used_percent: 20, resets_at_ms: now + 60_000 },
+              secondary: { used_percent: 100, resets_at_ms: now + 3600_000 },
+            },
+          ],
+        },
+        now,
+      ),
+    ).toBe(true);
+
+    // Exhausted window whose reset has already passed -> NOT rate limited
+    expect(
+      isQuotaSnapshotRateLimited(
+        {
+          ordinary_usage_allowed: false,
+          buckets: [
+            {
+              limit_id: "codex",
+              rate_limit_reached_type: "rate_limit_reached",
+              primary: { used_percent: 100, resets_at_ms: now - 1000 },
+            },
+          ],
+        },
+        now,
+      ),
+    ).toBe(false);
+
+    // Exhausted window backed by spendable credits -> NOT rate limited
+    expect(
+      isQuotaSnapshotRateLimited(
+        {
+          ordinary_usage_allowed: false,
+          buckets: [
+            {
+              limit_id: "codex",
+              primary: { used_percent: 100, resets_at_ms: now + 60_000 },
+              credits: { has_credits: true, unlimited: false, balance: "50.00" },
+            },
+          ],
+        },
+        now,
+      ),
+    ).toBe(false);
+
+    // Second model bucket exhausted -> rate limited
+    expect(
+      isQuotaSnapshotRateLimited(
+        {
+          buckets: [
+            { limit_id: "codex", primary: { used_percent: 10, resets_at_ms: now + 60_000 } },
+            { limit_id: "o4-mini", primary: { used_percent: 100, resets_at_ms: now + 60_000 } },
+          ],
+        },
+        now,
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("projectThreadTimeline delta merging and phase projection", () => {
+  it("keeps the review on its tool after a decision and never infers one from success", () => {
+    const base = { thread_id: "thr", turn_id: "turn", created_at_ms: 1 };
+    const approved = { decision: "approved", mode: "accept-edits" };
+    const escalated = { decision: "escalated", mode: "accept-edits", trigger: "default_fallback" };
+    const events: ThreadEvent[] = [
+      { ...base, seq: 1, kind: "user_message", payload: { text: "test" } },
+      { ...base, seq: 2, kind: "tool_result", payload: {
+        tool_call_id: "read", status: "completed",
+      } },
+      { ...base, seq: 3, kind: "tool_result", payload: {
+        tool_call_id: "edit", status: "completed", auto_review: approved,
+      } },
+      { ...base, seq: 4, kind: "tool_call", payload: {
+        tool_call_id: "run", kind: "command_execution", input: { kind: "command", command: "echo ok" },
+      } },
+      { ...base, seq: 5, kind: "approval_requested", payload: {
+        tool_call_id: "run", approval_id: "ask", action: { kind: "command_execution", command: "echo ok" },
+        auto_review: escalated,
+      } },
+    ];
+    const cache = new TimelineProjectionCache();
+    const live = projectThreadTimelineIncremental(cache, events, {
+      state: "needs_decision", turn_id: "turn", approval_id: "ask",
+    });
+    expect(live.activeDecision).toMatchObject({ toolCallId: "run", autoReview: escalated });
+
+    const history: ThreadEvent[] = [
+      ...events,
+      { ...base, seq: 6, kind: "approval_resolved", payload: { approval_id: "ask" } },
+      { ...base, seq: 7, kind: "tool_result", payload: { tool_call_id: "run", status: "declined" } },
+    ];
+    const replay = projectThreadTimeline(history, { state: "ready" });
+    expect(projectThreadTimelineIncremental(cache, history, { state: "ready" })).toEqual(replay);
+    expect(replay.activeDecision).toBeNull();
+    const rail = replay.turns[0]?.items.find((item) => item.kind === "work_rail");
+    expect(rail?.steps[0]).not.toHaveProperty("autoReview");
+    expect(rail?.steps[1]).toMatchObject({ id: "edit", autoReview: approved });
+    expect(rail?.steps[2]).toMatchObject({ id: "run", autoReview: escalated, status: "declined" });
+  });
+
+  it("merges assistant_message and reasoning deltas by item_id and pairs active approval", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const res = await transport.call(METHOD_THREAD_EVENTS, { thread_id: "thr_auth_codex" });
+    const projected = projectThreadTimeline(res.events, {
+      state: "needs_decision",
+      turn_id: "turn_auth_1",
+      approval_id: "apr_auth_cmd_1",
+    });
+
+    expect(projected.activeDecision?.kind).toBe("approval");
+    expect(projected.activeDecision?.approvalId).toBe("apr_auth_cmd_1");
+    expect(projected.latestUsage?.context_used_tokens).toBe(14_200);
+    const turnItems = projected.turns.flatMap((t) => t.items);
+    expect(turnItems.some((i) => i.kind === "work_rail")).toBe(true);
+    expect(
+      turnItems.some(
+        (i) => i.kind === "assistant" && i.phase === "commentary",
+      ),
+    ).toBe(true);
+
+    transport.close();
+  });
+
+  it("reuses settled turn object identity across streaming deltas, preserves reasoning summary_index, drops empty reasoning, and cleans terminal streaming/running state without forging tool success", () => {
+    const now = 1_700_000_000_000;
+    const cache = new TimelineProjectionCache();
+
+    const turn1Events: ThreadEvent[] = [
+      {
+        seq: 1,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "user_message" as const,
+        payload: { text: "First prompt" },
+        created_at_ms: now,
+      },
+      {
+        seq: 2,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "turn_started" as const,
+        payload: { turn_id: "turn_1" },
+        created_at_ms: now + 10,
+      },
+      {
+        seq: 3,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "reasoning" as const,
+        payload: { item_id: "r1", summary_index: 0, delta: "First part", is_delta: true },
+        created_at_ms: now + 20,
+      },
+      {
+        seq: 4,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "reasoning" as const,
+        payload: { item_id: "r1", summary_index: 1, delta: "Second part", is_delta: true },
+        created_at_ms: now + 30,
+      },
+      {
+        seq: 5,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "reasoning" as const,
+        payload: { item_id: "r_empty", summary_parts: [], is_delta: false },
+        created_at_ms: now + 40,
+      },
+      {
+        seq: 6,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "tool_call" as const,
+        payload: {
+          tool_call_id: "tc_dangling",
+          kind: "command_execution",
+          input: { kind: "command", command: "cargo test" },
+        },
+        created_at_ms: now + 50,
+      },
+      {
+        seq: 7,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "assistant_message" as const,
+        payload: { item_id: "a1", delta: "Done.", is_delta: true, phase: "final_answer" },
+        created_at_ms: now + 60,
+      },
+      {
+        seq: 8,
+        thread_id: "thr_1",
+        turn_id: "turn_1",
+        kind: "turn_completed" as const,
+        payload: { turn_id: "turn_1", duration_ms: 1500 },
+        created_at_ms: now + 1500,
+      },
+    ];
+
+    const first = projectThreadTimelineIncremental(cache, turn1Events, { state: "ready" });
+    expect(first.turns).toHaveLength(1);
+    const settledTurn1 = first.turns[0]!;
+    expect(settledTurn1.settled).toBe(true);
+    expect(settledTurn1.durationMs).toBe(1500);
+
+    // Reasoning preserved summary_index paragraph breaks and dropped empty ReasoningCompleted.
+    const rail = settledTurn1.items.find((i) => i.kind === "work_rail");
+    expect(rail?.kind).toBe("work_rail");
+    if (rail?.kind === "work_rail") {
+      expect(rail.isCompleted).toBe(true);
+      const reasoningSteps = rail.steps.filter((s) => s.kind === "reasoning");
+      expect(reasoningSteps).toHaveLength(1);
+      expect(reasoningSteps[0]?.text).toBe("First part\n\nSecond part");
+      expect(reasoningSteps[0]?.streaming).toBe(false);
+
+      // Dangling running tool on turn_completed becomes `incomplete`, NEVER forged as `completed`.
+      const toolStep = rail.steps.find((s) => s.kind === "tool");
+      expect(toolStep?.kind).toBe("tool");
+      if (toolStep?.kind === "tool") {
+        expect(toolStep.status).toBe("incomplete");
+      }
+    }
+
+    // Lingering streaming assistant item was cleared by turn_completed.
+    const assistant1 = settledTurn1.items.find((i) => i.kind === "assistant");
+    expect(assistant1?.kind === "assistant" && assistant1.streaming).toBe(false);
+
+    // Now Turn 2 starts and streams deltas -> Turn 1 must preserve exact object identity!
+    const withTurn2Start: ThreadEvent[] = [
+      ...turn1Events,
+      {
+        seq: 9,
+        thread_id: "thr_1",
+        turn_id: "turn_2",
+        kind: "user_message" as const,
+        payload: { text: "Second prompt" },
+        created_at_ms: now + 2000,
+      },
+    ];
+    const projStarting = projectThreadTimelineIncremental(
+      cache,
+      withTurn2Start,
+      { state: "running", turn_id: "turn_2" },
+      { driverLabel: "Codex" },
+    );
+    expect(projStarting.turns[0]).toBe(settledTurn1);
+    expect(projStarting.activeTurnLive?.label).toBe("Starting Codex…");
+
+    const withTurn2Streaming: ThreadEvent[] = [
+      ...withTurn2Start,
+      {
+        seq: 10,
+        thread_id: "thr_1",
+        turn_id: "turn_2",
+        kind: "turn_started" as const,
+        payload: { turn_id: "turn_2" },
+        created_at_ms: now + 2100,
+      },
+      {
+        seq: 11,
+        thread_id: "thr_1",
+        turn_id: "turn_2",
+        kind: "assistant_message" as const,
+        payload: { item_id: "a2", delta: "Working", is_delta: true, phase: "final_answer" },
+        created_at_ms: now + 2200,
+      },
+    ];
+    const projWriting = projectThreadTimelineIncremental(
+      cache,
+      withTurn2Streaming,
+      { state: "running", turn_id: "turn_2" },
+    );
+    expect(projWriting.turns[0]).toBe(settledTurn1);
+    expect(projWriting.activeTurnLive?.label).toBe("Writing response");
+  });
+
+  it("merges events with O(k) tail-append fast path and deduplicates out-of-order overlaps", () => {
+    const mk = (seq: number) => ({
+      seq,
+      thread_id: "thr_1",
+      turn_id: "t1",
+      kind: "assistant_message" as const,
+      payload: { item_id: "a1", delta: `${seq}`, is_delta: true },
+      created_at_ms: seq,
+    });
+
+    const base = [mk(1), mk(2)];
+    const tail = mergeEventsBatch(base, [mk(3), mk(4)]);
+    expect(tail.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+
+    const dup = mergeEventsBatch(tail, [mk(2), mk(4)]);
+    expect(dup).toBe(tail);
+
+    const outOfOrder = mergeEventsBatch(tail, [mk(0), mk(3), mk(5)]);
+    expect(outOfOrder.map((e) => e.seq)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("round-trips structured prompt attachments safely across backticks and blank lines, and sanitizes Markdown URLs", () => {
+    const raw = serializeComposerPrompt("Check this fix", [
+      {
+        id: "c1",
+        kind: "file",
+        label: "crates/harn-daemon/src/rpc.rs",
+        payload: "crates/harn-daemon/src/rpc.rs",
+        filePath: "crates/harn-daemon/src/rpc.rs",
+      },
+      {
+        id: "c2",
+        kind: "paste",
+        label: "Pasted 55 lines",
+        payload: "```rs\nfn a() {}\n```\n\nsecond paragraph",
+      },
+    ]);
+
+    const parsed = parsePromptAttachments(raw);
+    expect(parsed.bodyText).toBe("Check this fix");
+    expect(parsed.attachments).toHaveLength(2);
+    expect(parsed.attachments[0]).toMatchObject({
+      kind: "file",
+      label: "crates/harn-daemon/src/rpc.rs",
+      filePath: "crates/harn-daemon/src/rpc.rs",
+    });
+    expect(parsed.attachments[1]).toMatchObject({
+      kind: "paste",
+      label: "Pasted 55 lines",
+      payload: "```rs\nfn a() {}\n```\n\nsecond paragraph",
+    });
+
+    // Labels containing `]` (such as dynamic routes) parse cleanly and never leak fence markers into summaries.
+    const bracketedRaw = serializeComposerPrompt("", [
+      {
+        id: "c3",
+        kind: "file",
+        label: "src/routes/[id].tsx",
+        payload: "src/routes/[id].tsx",
+        filePath: "src/routes/[id].tsx",
+      },
+      {
+        id: "c4",
+        kind: "paste",
+        label: "Pasted 60 lines",
+        payload: "line 1\nline 2",
+      },
+    ]);
+    const parsedBracketed = parsePromptAttachments(bracketedRaw);
+    expect(parsedBracketed.attachments).toHaveLength(2);
+    expect(parsedBracketed.attachments[0]?.label).toBe("src/routes/[id].tsx");
+    expect(summarizePromptFirstLine(bracketedRaw, "Turn 1")).toBe("src/routes/[id].tsx");
+    expect(summarizePromptFirstLine(raw, "Turn 1")).toBe("Check this fix");
+
+    expect(sanitizeMarkdownUrl("https://example.com/docs")).toBe("https://example.com/docs");
+    expect(sanitizeMarkdownUrl("mailto:dev@example.com")).toBe("mailto:dev@example.com");
+    expect(sanitizeMarkdownUrl("#section-1")).toBe("#section-1");
+    expect(sanitizeMarkdownUrl("javascript:alert(1)")).toBe("");
+    expect(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>")).toBe("");
+    expect(sanitizeMarkdownUrl("//evil.example/tracker.png")).toBe("");
+
+    const chunks = splitStreamingMarkdownBlocks(
+      "Intro paragraph.\n\n```rust\nfn main() {\n  println!(\"hi\");",
+    );
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]?.isUnclosedFence).toBe(false);
+    expect(chunks[1]?.isUnclosedFence).toBe(true);
+  });
+
+  it("incrementally folds active-turn streaming deltas in O(k) while preserving untouched WorkRail/commentary references and stripping shell wrappers", () => {
+    expect(stripShellWrapper("/usr/bin/zsh -lc 'cargo test --workspace --locked'")).toBe(
+      "cargo test --workspace --locked",
+    );
+    expect(stripShellWrapper('/bin/bash -lc "rg -n foo src/"')).toBe("rg -n foo src/");
+    expect(stripShellWrapper("cargo check")).toBe("cargo check");
+
+    const cache = new TimelineProjectionCache();
+    const now = 1_750_000_000_000;
+    const allEvents: ThreadEvent[] = [
+      {
+        seq: 1,
+        thread_id: "thr_perf",
+        turn_id: "trn_1",
+        kind: "user_message",
+        payload: { text: "Audit the repo" },
+        created_at_ms: now,
+      },
+      {
+        seq: 2,
+        thread_id: "thr_perf",
+        turn_id: "trn_1",
+        kind: "assistant_message",
+        payload: { item_id: "c1", text: "Checking repository layout.", is_delta: false, phase: "commentary" },
+        created_at_ms: now + 10,
+      },
+      {
+        seq: 3,
+        thread_id: "thr_perf",
+        turn_id: "trn_1",
+        kind: "tool_call",
+        payload: {
+          tool_call_id: "tc_1",
+          kind: "command_execution",
+          input: { kind: "command", command: "/usr/bin/zsh -lc 'cargo test --quiet'" },
+        },
+        created_at_ms: now + 20,
+      },
+    ];
+    let seq = 4;
+    for (let i = 0; i < 400; i += 1) {
+      allEvents.push({
+        seq: seq++,
+        thread_id: "thr_perf",
+        turn_id: "trn_1",
+        kind: "tool_result",
+        payload: { tool_call_id: "tc_1", delta: `line ${i}\n`, is_delta: true },
+        created_at_ms: now + 20 + i,
+      });
+    }
+    allEvents.push(
+      {
+        seq: seq++,
+        thread_id: "thr_perf",
+        turn_id: "trn_1",
+        kind: "tool_result",
+        payload: { tool_call_id: "tc_1", is_delta: false, status: "completed", output: "ok", duration_ms: 420 },
+        created_at_ms: now + 500,
+      },
+      {
+        seq: seq++,
+        thread_id: "thr_perf",
+        turn_id: "trn_1",
+        kind: "reasoning",
+        payload: { item_id: "rs_empty", summary_parts: [], is_delta: false },
+        created_at_ms: now + 510,
+      },
+    );
+
+    const statusRunning = { state: "running" as const, turn_id: "trn_1" };
+    let streamed = allEvents.slice();
+    const beforeAnswer = projectThreadTimelineIncremental(cache, streamed, statusRunning);
+    const commentaryBefore = beforeAnswer.turns[0]!.items[0];
+    const railBefore = beforeAnswer.turns[0]!.items[1];
+    expect(commentaryBefore?.kind).toBe("assistant");
+    expect(railBefore?.kind).toBe("work_rail");
+
+    // Stream 600 final-answer deltas incrementally; untouched commentary & WorkRail keep exact identity!
+    for (let i = 0; i < 600; i += 1) {
+      streamed = [
+        ...streamed,
+        {
+          seq: seq++,
+          thread_id: "thr_perf",
+          turn_id: "trn_1",
+          kind: "assistant_message",
+          payload: { item_id: "final_1", delta: "ok ", is_delta: true, phase: "final_answer" },
+          created_at_ms: now + 600 + i,
+        },
+      ];
+      if (i % 20 === 0 || i === 599) {
+        const proj = projectThreadTimelineIncremental(cache, streamed, statusRunning);
+        expect(proj.turns[0]!.items[0]).toBe(commentaryBefore);
+        expect(proj.turns[0]!.items[1]).toBe(railBefore);
+      }
+    }
+
+    const incrementalFinal = projectThreadTimelineIncremental(cache, streamed, statusRunning);
+    const scratchFinal = projectThreadTimeline(streamed, statusRunning);
+    expect(incrementalFinal).toEqual(scratchFinal);
+  });
+
+  it("truncates safely on UTF-16 surrogate pairs, preserves runnable shell commands, and retains ACP context telemetry across end_turn usage", () => {
+    // 1. Code-point-safe truncation never produces lone UTF-16 surrogates.
+    const emojiEdge = `${"a".repeat(25)}😀hello world`;
+    const truncated = truncateCodePoints(emojiEdge, 29, "...");
+    expect(truncated).toBe(`${"a".repeat(25)}😀...`);
+    expect(/[\uD800-\uDFFF]/.test(truncated.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""))).toBe(
+      false,
+    );
+
+    // 2. Shell unwrapping preserves runnable commands when double-quote escapes are present,
+    //    and single-action Codex commands prefer the provider's native unescaped `command`.
+    const escapedDoubleQuoted = `/usr/bin/zsh -lc "python3 -c \\"print('attempt-2-ok')\\""`;
+    expect(stripShellWrapper(escapedDoubleQuoted)).toBe(escapedDoubleQuoted);
+    expect(stripShellWrapper("bash -nc 'echo syntax-check-only'")).toBe(
+      "bash -nc 'echo syntax-check-only'",
+    );
+    const singleAction = summarizeToolStep({
+      toolKind: "command_execution",
+      title: escapedDoubleQuoted,
+      command: escapedDoubleQuoted,
+      actions: [{ kind: "run", command: `python3 -c "print('attempt-2-ok')"` }],
+    });
+    expect(singleAction.fullCommand).toBe(`python3 -c "print('attempt-2-ok')"`);
+
+    // 3. ACP `usage_update` context window survives subsequent `end_turn` usage with null context fields.
+    const now = 1_760_000_000_000;
+    const acpEvents: ThreadEvent[] = [
+      {
+        seq: 1,
+        thread_id: "thr_acp",
+        turn_id: "trn_1",
+        kind: "user_message",
+        payload: { text: "Check ACP usage" },
+        created_at_ms: now,
+      },
+      {
+        seq: 2,
+        thread_id: "thr_acp",
+        turn_id: "trn_1",
+        kind: "usage_reported",
+        payload: {
+          usage: {
+            scope: "cumulative",
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            context_used_tokens: 11_168,
+            context_window_tokens: 1_048_576,
+          },
+          delta_input_tokens: 0,
+          delta_output_tokens: 0,
+        },
+        created_at_ms: now + 100,
+      },
+      {
+        seq: 3,
+        thread_id: "thr_acp",
+        turn_id: "trn_1",
+        kind: "usage_reported",
+        payload: {
+          usage: {
+            scope: "cumulative",
+            input_tokens: 13_137,
+            output_tokens: 281,
+            total_tokens: 13_418,
+            context_used_tokens: null,
+            context_window_tokens: null,
+          },
+          delta_input_tokens: 13_137,
+          delta_output_tokens: 281,
+        },
+        created_at_ms: now + 200,
+      },
+      {
+        seq: 4,
+        thread_id: "thr_acp",
+        turn_id: "trn_1",
+        kind: "turn_completed",
+        payload: { turn_id: "trn_1", duration_ms: 200 },
+        created_at_ms: now + 210,
+      },
+    ];
+    const projected = projectThreadTimeline(acpEvents, { state: "ready" });
+    expect(projected.latestUsage?.context_used_tokens).toBe(11_168);
+    expect(projected.latestUsage?.context_window_tokens).toBe(1_048_576);
+    expect(projected.latestUsage?.input_tokens).toBe(13_137);
+  });
+});

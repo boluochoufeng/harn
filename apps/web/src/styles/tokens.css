@@ -1,0 +1,155 @@
+/* ==========================================================================
+   Harn Native Client Design Tokens (v4 — Warm-Neutral Obsidian & Paper Light)
+   Seamless 2-tone window panes separated by 1px hairlines; color reserved
+   strictly for the 5 semantic thread states and code diff.
+   ========================================================================== */
+
+:root {
+  --harn-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --harn-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* 4-step dense workbench typography scale */
+  --harn-text-title: 0.9375rem; /* 15px */
+  --harn-text-body: 0.875rem;   /* 14px */
+  --harn-text-ui: 0.8125rem;    /* 13px */
+  --harn-text-meta: 0.75rem;    /* 12px */
+
+  /* Calibrated motion */
+  --harn-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --harn-dur: 140ms;
+}
+
+/* Native Dark: Seamless Obsidian Sidebar + Calm Graphite Canvas */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --harn-sidebar: #111215;
+  --harn-canvas: #16171b;
+  --harn-drawer: #131418;
+  --harn-elevated: #1c1e23;
+  --harn-elevated-2: #24272f;
+  --harn-composer-bg: #1b1d22;
+  --harn-code-bg: #0f1013;
+  --harn-shell-bg: #0b0c0f;
+  --harn-scrim: rgba(0, 0, 0, 0.56);
+
+  --harn-hover: rgba(255, 255, 255, 0.055);
+  --harn-active: rgba(255, 255, 255, 0.09);
+
+  --harn-border: rgba(255, 255, 255, 0.075);
+  --harn-border-subtle: rgba(255, 255, 255, 0.05);
+  --harn-border-strong: rgba(255, 255, 255, 0.14);
+
+  --harn-fg: #f0f2f5;
+  --harn-fg-2: #a9b1bc;
+  --harn-fg-muted: #828b98;
+
+  --harn-ink-bg: #f3f4f6;
+  --harn-ink-fg: #111215;
+
+  --harn-composer-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+  --harn-popover-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+
+  /* Strict 5-State Semantic Palette */
+  --harn-idle: #767f8c;
+
+  --harn-running: #4c9aff;
+  --harn-running-fg: #8cc2ff;
+  --harn-running-bg: rgba(76, 154, 255, 0.14);
+  --harn-running-bd: rgba(76, 154, 255, 0.34);
+
+  --harn-decision: #f2a93b;
+  --harn-decision-fg: #ffd285;
+  --harn-decision-bg: rgba(242, 169, 59, 0.12);
+  --harn-decision-bd: rgba(242, 169, 59, 0.38);
+
+  --harn-ready: #34c77b;
+  --harn-ready-fg: #84e6b2;
+  --harn-ready-bg: rgba(52, 199, 123, 0.12);
+  --harn-ready-bd: rgba(52, 199, 123, 0.34);
+
+  --harn-error: #f15b5b;
+  --harn-error-fg: #ff9c9c;
+  --harn-error-bg: rgba(241, 91, 91, 0.12);
+  --harn-error-bd: rgba(241, 91, 91, 0.38);
+
+  /* Code Diff Semantics */
+  --harn-diff-add-bg: rgba(52, 199, 123, 0.11);
+  --harn-diff-add-fg: #76e3a8;
+  --harn-diff-del-bg: rgba(241, 91, 91, 0.11);
+  --harn-diff-del-fg: #fa9494;
+
+  /* Muted 4-Hue Syntax Palette (strictly inside --harn-code-bg; >= 5.5:1 contrast) */
+  --harn-syn-kw: #c1b2e7;
+  --harn-syn-type: #a4c6df;
+  --harn-syn-fn: #e3c496;
+  --harn-syn-str: #aacba9;
+  --harn-syn-comment: #828b98;
+}
+
+/* Native Light: Crisp Stone Sidebar + Pure White Canvas */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --harn-sidebar: #f5f6f8;
+  --harn-canvas: #ffffff;
+  --harn-drawer: #fafbfc;
+  --harn-elevated: #f3f4f6;
+  --harn-elevated-2: #e9ecf0;
+  --harn-composer-bg: #ffffff;
+  --harn-code-bg: #f6f7f9;
+  --harn-shell-bg: #14171c;
+  --harn-scrim: rgba(15, 23, 42, 0.34);
+
+  --harn-hover: rgba(15, 23, 42, 0.045);
+  --harn-active: rgba(15, 23, 42, 0.08);
+
+  --harn-border: rgba(15, 23, 42, 0.085);
+  --harn-border-subtle: rgba(15, 23, 42, 0.055);
+  --harn-border-strong: rgba(15, 23, 42, 0.15);
+
+  --harn-fg: #14171c;
+  --harn-fg-2: #4c5563;
+  --harn-fg-muted: #626d7d;
+
+  --harn-ink-bg: #16191f;
+  --harn-ink-fg: #ffffff;
+
+  --harn-composer-shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
+  --harn-popover-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
+
+  --harn-idle: #7b8494;
+
+  --harn-running: #1c6ee6;
+  --harn-running-fg: #1659bd;
+  --harn-running-bg: rgba(28, 110, 230, 0.1);
+  --harn-running-bd: rgba(28, 110, 230, 0.3);
+
+  --harn-decision: #c27600;
+  --harn-decision-fg: #945800;
+  --harn-decision-bg: rgba(217, 134, 0, 0.1);
+  --harn-decision-bd: rgba(194, 118, 0, 0.38);
+
+  --harn-ready: #15804d;
+  --harn-ready-fg: #11663d;
+  --harn-ready-bg: rgba(21, 128, 77, 0.1);
+  --harn-ready-bd: rgba(21, 128, 77, 0.32);
+
+  --harn-error: #cc2b2b;
+  --harn-error-fg: #a11f1f;
+  --harn-error-bg: rgba(204, 43, 43, 0.08);
+  --harn-error-bd: rgba(204, 43, 43, 0.36);
+
+  --harn-diff-add-bg: rgba(21, 128, 77, 0.09);
+  --harn-diff-add-fg: #126b40;
+  --harn-diff-del-bg: rgba(204, 43, 43, 0.08);
+  --harn-diff-del-fg: #b82323;
+
+  /* Muted 4-Hue Syntax Palette (strictly inside --harn-code-bg; >= 5.3:1 contrast) */
+  --harn-syn-kw: #705496;
+  --harn-syn-type: #365e83;
+  --harn-syn-fn: #805419;
+  --harn-syn-str: #416747;
+  --harn-syn-comment: #5e6776;
+}

@@ -1,0 +1,428 @@
+import type {
+  AnnotationId,
+  AnnotationSendBatchResult,
+  AnnotationStatus,
+  ApprovalDecision,
+  ApprovalId,
+  DiffAnnotation,
+  DiffNoteAttachmentRef,
+  DiffScope,
+  DiffSide,
+  DriverKind,
+  EnvironmentId,
+  FocusCounts,
+  FsListDirParams,
+  FsListDirResult,
+  HomeIsolation,
+  ModelInfo,
+  Project,
+  ProjectId,
+  ProjectRemoveResult,
+  PromptAttachmentKind,
+  ProviderInstance,
+  ProviderInstanceHealth,
+  ProviderInstanceId,
+  QueueAction,
+  RemoveMode,
+  SystemHelloResult,
+  SystemStatusResult,
+  Thread,
+  ThreadId,
+  ThreadQueue,
+  ThreadStatus,
+  TurnId,
+  Workspace,
+  WorkspaceChildPolicy,
+  WorkspaceCreateParams,
+  WorkspaceDiffResult,
+  WorkspaceId,
+  WorkspaceRemoveResult,
+} from "@/generated/protocol";
+import type { DiffLineTarget } from "@/lib/diffTarget";
+import type {
+  EnvironmentConnectionState,
+  EnvironmentInfo,
+  HandOffRequest,
+  RpcTransport,
+  SshConfigCandidate,
+} from "@/rpc";
+
+export type ThemeMode = "dark" | "light";
+export type InspectorTab = "launcher" | "diff" | "preview" | "terminal";
+export type ConnectionState = "connecting" | "connected" | "error";
+export type SettingsTab = "providers" | "general" | "daemon";
+
+export interface RegisterLocalWorkspaceRequest {
+  projectId: ProjectId;
+  path: string;
+  name?: string;
+  branchOrChange?: string;
+  baseRef?: string;
+}
+
+export interface CreateDiffAnnotationInput {
+  workspaceId?: WorkspaceId;
+  filePath: string;
+  side: DiffSide;
+  scope: DiffScope;
+  startLine: number;
+  endLine: number;
+  hunkFingerprint?: string | null;
+  bodyMd: string;
+}
+
+export interface UpdateDiffAnnotationInput {
+  annotationId: AnnotationId;
+  bodyMd?: string | null;
+  status?: AnnotationStatus | null;
+  startLine?: number | null;
+  endLine?: number | null;
+  hunkFingerprint?: string | null;
+}
+
+export interface SendAnnotationsBatchInput {
+  workspaceId?: WorkspaceId;
+  annotationIds: AnnotationId[];
+  targetThreadId: ThreadId;
+  extraNote?: string | null;
+}
+
+export interface SidePane {
+  id: string;
+  kind: InspectorTab;
+}
+
+export interface ComposerChip {
+  id: string;
+  kind: PromptAttachmentKind;
+  label: string;
+  payload: string;
+  /** Optional workspace-relative path for jump-to-source links. */
+  filePath?: string;
+  /** Optional originating thread id for cross-tab quote continuation. */
+  sourceThreadId?: ThreadId;
+  /** Optional originating turn id for quote chips. */
+  sourceTurnId?: string | null;
+  /** Optional structured diff-note snapshot for exact diff navigation and staleness checks. */
+  diffNote?: DiffNoteAttachmentRef;
+}
+
+export interface ThreadDraftState {
+  text: string;
+  chips: ComposerChip[];
+}
+
+export interface PendingTurnSend {
+  localId: string;
+  workspaceId: WorkspaceId;
+  threadId: ThreadId | null;
+  stage: "creating_thread" | "sending";
+  text: string;
+  fullText: string;
+  chips: ComposerChip[];
+  reasoningEffort?: string;
+  createdAtMs: number;
+  baselineSeq: number;
+  /** Set when send failed while disconnected so reconnect history decides reconcile vs restore. */
+  unverifiedAfterDisconnect?: boolean;
+  reconciledTurnId?: string | null;
+  reconciledEventSeq?: number | null;
+}
+
+export interface ShellLogLine {
+  id: string;
+  command: string;
+  output: string;
+}
+
+export type ActiveModal =
+  | null
+  | { kind: "add_project"; environmentId: EnvironmentId }
+  | { kind: "remove_project"; projectId: ProjectId }
+  | { kind: "new_workspace"; projectId: ProjectId; parentWorkspaceId?: WorkspaceId }
+  | { kind: "remove_workspace"; workspaceId: WorkspaceId }
+  | { kind: "ssh_hub" }
+  | {
+      kind: "hand_off";
+      threadId: ThreadId;
+      prefillProviderId?: ProviderInstanceId;
+      prefillInstruction?: string;
+    }
+  | { kind: "command_palette" }
+  | { kind: "settings"; tab?: SettingsTab; addingProvider?: boolean };
+
+export interface JumpOrigin {
+  workspaceId: WorkspaceId;
+  threadId: ThreadId | null;
+  composingNewThread?: boolean;
+  scrollTop?: number;
+}
+
+export interface PendingScrollRestore {
+  threadId: ThreadId;
+  scrollTop?: number;
+  turnKey?: string | null;
+  nonce: number;
+}
+
+export interface DiffReviewOrigin {
+  workspaceId: WorkspaceId;
+  threadId: ThreadId | null;
+  threadTitle?: string;
+  composingNewThread?: boolean;
+  turnKey?: string | null;
+  turnIndex?: number | null;
+  scrollTop?: number;
+  sourceLabel?: string;
+}
+
+export interface DiffReviewState {
+  /** Monotonic request nonce so repeated clicks on the same target re-scroll and re-highlight. */
+  nonce: number;
+  workspaceId: WorkspaceId;
+  /** Optional turn-scoped file filter (`visibleFiles` only; notes and totals stay workspace-wide). */
+  paths?: string[];
+  /** Optional file-level scroll/highlight target (single-file button or fallback view). */
+  target?: string;
+  /** Optional precision line/hunk/diff-note target. */
+  lineTarget?: DiffLineTarget;
+  /** Set when this navigation explicitly switched scope and is waiting for the matching diff. */
+  awaitingScope?: DiffScope;
+}
+
+export interface OpenDiffReviewRequest {
+  paths?: string[];
+  target?: string;
+  lineTarget?: DiffLineTarget;
+  origin?: DiffReviewOrigin | null;
+  /** When true and `lineTarget.scope !== diffScope`, switch Diff scope to `lineTarget.scope`. */
+  switchScope?: boolean;
+}
+
+export interface PendingTurnJump {
+  workspaceId: WorkspaceId;
+  threadId: ThreadId;
+  turnId?: TurnId | null;
+  annotationId?: AnnotationId;
+  nonce: number;
+}
+
+export interface WorkbenchContextValue {
+  booted: boolean;
+  transportMode: RpcTransport["mode"];
+  transportEndpoint: string | null;
+  hasExtensions: boolean;
+  connectionState: ConnectionState;
+  connectionError: string | null;
+  retryConnection: () => void;
+  theme: ThemeMode;
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+
+  sidebarOpen: boolean;
+  toggleSidebar: () => void;
+  inspectorWidth: number;
+  setInspectorWidth: (width: number) => void;
+
+  hello: SystemHelloResult | null;
+  systemStatus: SystemStatusResult | null;
+  focusCounts: FocusCounts;
+
+  environments: EnvironmentInfo[];
+  sshCandidates: SshConfigCandidate[];
+  projects: Project[];
+  workspaces: Workspace[];
+  providerInstances: ProviderInstance[];
+  sessionModels: Record<ThreadId, ModelInfo | null>;
+  probeModel: (instanceId: ProviderInstanceId, model: ModelInfo) => Promise<void>;
+  providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth>;
+  threads: Thread[];
+
+  activeWorkspaceId: WorkspaceId | null;
+  activeThreadId: ThreadId | null;
+  activeWorkspace: Workspace | null;
+  activeThread: Thread | null;
+  composingNewThread: boolean;
+  prevJumpOrigin: JumpOrigin | null;
+
+  inspectorOpen: boolean;
+  inspectorTab: InspectorTab;
+  sidePanes: SidePane[];
+  activePaneId: string | null;
+  diffReview: DiffReviewState | null;
+  diffReviewOrigin: DiffReviewOrigin | null;
+  pendingTurnJump: PendingTurnJump | null;
+  setDiffReview: (review: DiffReviewState | null) => void;
+  openDiffReview: (req: OpenDiffReviewRequest) => void;
+  returnFromDiffReview: () => void;
+  jumpToThreadTurn: (req: {
+    workspaceId: WorkspaceId;
+    threadId: ThreadId;
+    turnId?: TurnId | null;
+    annotationId?: AnnotationId;
+  }) => void;
+  clearPendingTurnJump: (nonce?: number) => void;
+  clearPendingScrollRestore: (nonce?: number) => void;
+  diffScope: DiffScope;
+  activeDiffResult: WorkspaceDiffResult | null;
+  diffLoading: boolean;
+  diffRefreshing: boolean;
+  diffError: string | null;
+  activeAnnotations: DiffAnnotation[];
+  annotationsError: string | null;
+  auxShellOpen: boolean;
+  auxShellLogs: ShellLogLine[];
+  terminalLogsByPaneId: Record<string, ShellLogLine[]>;
+
+  activeDraftKey: string | null;
+  composerDraft: string;
+  composerChips: ComposerChip[];
+  pendingSend: PendingTurnSend | null;
+  activeQueue: ThreadQueue | undefined;
+  updateQueue: (threadId: ThreadId, revision: number, action: QueueAction) => Promise<boolean>;
+  visualTurnKeys: Record<string, string>;
+  loadedThreadIds: ReadonlySet<ThreadId>;
+  focusJumpNonce: number;
+  pendingScrollRestore: PendingScrollRestore | null;
+  activeModal: ActiveModal;
+  quotaPopoverOpen: boolean;
+  toastMessage: string | null;
+
+  // Navigation & focus actions
+  selectWorkspace: (workspaceId: WorkspaceId, opts?: { fromFocusJump?: boolean }) => void;
+  selectThread: (
+    workspaceId: WorkspaceId,
+    threadId: ThreadId,
+    opts?: { fromFocusJump?: boolean },
+  ) => void;
+  startNewThreadDraft: () => void;
+  startNewThreadDraftWith: (prefill: {
+    text?: string;
+    chips?: Omit<ComposerChip, "id">[];
+  }) => void;
+  cancelNewThreadDraft: () => void;
+  jumpNextFocus: (preferredState?: "needs_decision" | "ready" | "error") => void;
+  returnToPrevOrigin: () => void;
+  saveThreadScrollTop: (threadId: ThreadId, scrollTop: number) => void;
+  getThreadScrollTop: (threadId: ThreadId) => number | undefined;
+  confirmThreadOutcomeVisible: (threadId: ThreadId) => void;
+
+  // Layout controls
+  setInspectorOpen: (open: boolean) => void;
+  setInspectorTab: (tab: InspectorTab) => void;
+  toggleInspector: (tab?: InspectorTab) => void;
+  openNewLauncherPane: () => void;
+  assignPaneKind: (paneId: string, kind: Exclude<InspectorTab, "launcher">) => void;
+  selectSidePane: (paneId: string) => void;
+  closeSidePane: (paneId: string) => void;
+  setDiffScope: (scope: DiffScope) => void;
+  setAuxShellOpen: (open: boolean) => void;
+  toggleAuxShell: () => void;
+  clearAuxShellLogs: (paneId?: string) => void;
+  setActiveModal: (modal: ActiveModal | ((prev: ActiveModal) => ActiveModal)) => void;
+  setQuotaPopoverOpen: (open: boolean) => void;
+  notify: (message: string) => void;
+
+  // Per-thread composer drafts & context chips
+  setComposerDraft: (
+    value: string | ((prev: string) => string),
+    targetKey?: string,
+  ) => void;
+  addComposerChip: (chip: Omit<ComposerChip, "id">, targetKey?: string) => void;
+  removeComposerChip: (chipId: string, targetKey?: string) => void;
+  updateComposerChipPayload: (chipId: string, payload: string, targetKey?: string) => void;
+  clearComposerChips: (targetKey?: string) => void;
+
+  // Gate 1 RPC operations
+  sendMessage: (
+    threadId: ThreadId,
+    textOverride?: string,
+    reasoningEffort?: string,
+    queueForTurn?: TurnId,
+  ) => Promise<boolean>;
+  startThreadAndSend: (params: {
+    workspaceId: WorkspaceId;
+    providerInstanceId: ProviderInstanceId;
+    modelId?: string;
+    permissionMode?: string;
+    reasoningEffort?: string;
+    text?: string;
+  }) => Promise<boolean>;
+  cancelTurn: (threadId: ThreadId) => Promise<void>;
+  markThreadRead: (threadId: ThreadId) => Promise<void>;
+  resolveApproval: (
+    threadId: ThreadId,
+    approvalId: ApprovalId,
+    decision: ApprovalDecision,
+  ) => Promise<void>;
+  answerQuestion: (
+    threadId: ThreadId,
+    approvalId: ApprovalId,
+    answers: Record<string, string[]>,
+  ) => Promise<void>;
+  createThread: (params: {
+    workspaceId: WorkspaceId;
+    providerInstanceId: ProviderInstanceId;
+    modelId?: string;
+    permissionMode?: string;
+    title?: string;
+  }) => Promise<Thread>;
+  updateThreadLocalConfig: (
+    threadId: ThreadId,
+    patch: Partial<Pick<Thread, "provider_instance_id" | "model_id" | "permission_mode">>,
+  ) => void;
+  addProject: (
+    environmentId: EnvironmentId,
+    rootPath: string,
+    name?: string,
+    baseRef?: string,
+  ) => Promise<void>;
+  removeProject: (
+    projectId: ProjectId,
+    removeMode: RemoveMode,
+  ) => Promise<ProjectRemoveResult>;
+  addProviderAccount: (params: {
+    driverKind: DriverKind;
+    label: string;
+    acpRegistryId?: string;
+    isolation: HomeIsolation;
+  }) => Promise<ProviderInstance>;
+  setProviderSystemPrompt: (instanceId: ProviderInstanceId, append: string) => Promise<void>;
+  probeProviderHealth: (instanceId?: ProviderInstanceId) => Promise<void>;
+  refreshQuotas: (instanceId?: ProviderInstanceId) => Promise<string | null>;
+  listDirectory: (params?: Partial<FsListDirParams>) => Promise<FsListDirResult>;
+  registerLocalWorkspace: (req: RegisterLocalWorkspaceRequest) => Promise<Workspace>;
+  createWorkspace: (params: WorkspaceCreateParams) => Promise<Workspace>;
+  removeWorkspace: (
+    workspaceId: WorkspaceId,
+    removeMode: RemoveMode,
+    childPolicy: WorkspaceChildPolicy,
+  ) => Promise<WorkspaceRemoveResult>;
+  refreshDiff: () => Promise<void>;
+  createDiffAnnotation: (input: CreateDiffAnnotationInput) => Promise<DiffAnnotation>;
+  updateDiffAnnotation: (input: UpdateDiffAnnotationInput) => Promise<DiffAnnotation>;
+  deleteDiffAnnotation: (annotationId: AnnotationId) => Promise<void>;
+  sendAnnotationsBatch: (input: SendAnnotationsBatchInput) => Promise<AnnotationSendBatchResult>;
+
+  // Extension operations
+  connectSshHost: (
+    aliasOrSpec: string,
+    onStage?: (stageIndex: number, label: string) => void,
+  ) => Promise<void>;
+  setEnvironmentStatus: (
+    envId: EnvironmentId,
+    status: EnvironmentConnectionState,
+  ) => Promise<void>;
+  handOffThread: (req: HandOffRequest) => Promise<void>;
+  adjustMemoryLimit: (workspaceId: WorkspaceId, limitMb: number) => Promise<void>;
+  runAuxShellCommand: (command: string, paneId?: string) => Promise<void>;
+}
+
+export function getWorkspaceAggregateStatus(threads: readonly Thread[]): ThreadStatus["state"] {
+  const priority: ThreadStatus["state"][] = ["needs_decision", "error", "running", "ready", "idle"];
+  const states = new Set(threads.map((t) => t.status.state));
+  for (const state of priority) {
+    if (states.has(state)) return state;
+  }
+  return "idle";
+}
