@@ -2417,4 +2417,253 @@ describe("Phase 2 conversation traces", () => {
       Element.prototype.scrollIntoView = origScrollIntoView;
     }
   });
+
+  it("renders Codex Tier-1 tools, expandable arguments, neutral agent_activity rows, and review rationale in WorkRail and LiveStatusBar", async () => {
+    const { now, project, workspace, instance } = makeSeed();
+    const thr: Thread = {
+      id: "thr_codex_tier1_ui",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "auto",
+      provider_session_id: "codex_s1",
+      title: "Tier-1 Codex tools",
+      status: { state: "running", turn_id: "trn_t1" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now - 5_000,
+      updated_at_ms: now,
+    };
+    const events: ThreadEvent[] = [
+      {
+        seq: 1,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "user_message",
+        payload: { text: "Inspect screenshot and query docs" },
+        created_at_ms: now - 4_000,
+      },
+      {
+        seq: 2,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "turn_started",
+        payload: { turn_id: "trn_t1" },
+        created_at_ms: now - 3_900,
+      },
+      {
+        seq: 3,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_call",
+        payload: {
+          tool_call_id: "iv_1",
+          kind: "read",
+          input: {
+            kind: "generic",
+            title: "/workspace/demo-repo/screenshots/login.png",
+            arguments: { path: "/workspace/demo-repo/screenshots/login.png" },
+          },
+        },
+        created_at_ms: now - 3_500,
+      },
+      {
+        seq: 4,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_result",
+        payload: { tool_call_id: "iv_1", is_delta: false, status: "completed" },
+        created_at_ms: now - 3_400,
+      },
+      {
+        seq: 5,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "agent_activity",
+        payload: {
+          activity_id: "cmp_ui_1",
+          activity: { kind: "context_compaction", phase: "completed" },
+        },
+        created_at_ms: now - 3_300,
+      },
+      {
+        seq: 6,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "agent_activity",
+        payload: {
+          activity_id: "sa_ui_1",
+          activity: {
+            kind: "sub_agent",
+            agent_path: "reviewer",
+            agent_thread_id: "thr_sub_ui",
+            activity: "started",
+            model: "gpt-5.4",
+            reasoning_effort: "high",
+          },
+        },
+        created_at_ms: now - 3_250,
+      },
+      {
+        seq: 7,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_call",
+        payload: {
+          tool_call_id: "col_ui_1",
+          kind: "sub_agent",
+          input: {
+            kind: "generic",
+            title: "spawn agent",
+            arguments: { prompt: "Audit migration tests" },
+          },
+        },
+        created_at_ms: now - 3_200,
+      },
+      {
+        seq: 8,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_result",
+        payload: { tool_call_id: "col_ui_1", is_delta: false, status: "completed" },
+        created_at_ms: now - 3_150,
+      },
+      {
+        seq: 9,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "ig_ui_1",
+          kind: "image_generation",
+          input: {
+            kind: "generic",
+            title: "/workspace/demo-repo/diagram.png",
+            arguments: { transparentBackground: true },
+          },
+          is_delta: false,
+          status: "completed",
+          output: "Saved to: /workspace/demo-repo/diagram.png",
+        },
+        created_at_ms: now - 3_100,
+      },
+      {
+        seq: 10,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_call",
+        payload: {
+          tool_call_id: "cmd_denied",
+          kind: "command_execution",
+          input: { kind: "command", command: "rm -rf /tmp/out" },
+        },
+        created_at_ms: now - 3_000,
+      },
+      {
+        seq: 11,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "cmd_denied",
+          is_delta: false,
+          status: "declined",
+          auto_review: {
+            decision: "denied",
+            mode: "auto",
+            reason: "risk_critical",
+            rationale: "Recursive deletion outside workspace is disallowed.",
+          },
+        },
+        created_at_ms: now - 2_900,
+      },
+      {
+        seq: 12,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_call",
+        payload: {
+          tool_call_id: "mcp_live",
+          kind: "generic",
+          input: {
+            kind: "generic",
+            title: "context7/query-docs",
+            arguments: { libraryId: "/tokio-rs/tokio", topic: "select" },
+          },
+        },
+        created_at_ms: now - 2_000,
+      },
+      {
+        seq: 13,
+        thread_id: thr.id,
+        turn_id: "trn_t1",
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "mcp_live",
+          is_delta: true,
+          delta: "Resolving docs index...\nLoading tokio snippets...\n",
+        },
+        created_at_ms: now - 1_000,
+      },
+    ];
+
+    const transport = new Phase1TestTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thr],
+      events,
+    });
+    render(<App transport={transport} />);
+
+    // Expand `Earlier work` to verify all steps in the running turn (including collapsed earlier ones).
+    fireEvent.click(await screen.findByRole("button", { name: /Earlier work · 3/i }));
+
+    // Image view shows short filename with full path in tooltip and stays non-expandable (trivial `{path}`).
+    const readBtn = screen.getByRole("button", { name: /Read\s+login\.png/i });
+    expect(readBtn).toHaveAttribute(
+      "title",
+      "Read /workspace/demo-repo/screenshots/login.png",
+    );
+    expect(readBtn).toBeDisabled();
+
+    // Neutral activity rows render without `Think` or `Tool` prefixes.
+    expect(screen.getByText("Context compacted")).toBeInTheDocument();
+    expect(screen.queryByText(/Think\s+Context compacted/i)).toBeNull();
+    expect(screen.getByText("reviewer")).toBeInTheDocument();
+    expect(screen.getByText("· started")).toBeInTheDocument();
+    expect(screen.getByText("gpt-5.4 · high")).toBeInTheDocument();
+
+    // Semantic Sub-agent and Generate image steps render cleanly without `Tool` prefix and expose Arguments on expand.
+    const subAgentBtn = screen.getByRole("button", { name: /Sub-agent\s+spawn agent/i });
+    expect(subAgentBtn).toBeEnabled();
+    fireEvent.click(subAgentBtn);
+    expect(screen.getAllByText("Arguments")).toHaveLength(1);
+    expect(screen.getByText(/"Audit migration tests"/)).toBeInTheDocument();
+
+    const imgGenBtn = screen.getByRole("button", { name: /Generate image\s+diagram\.png/i });
+    expect(imgGenBtn).toBeEnabled();
+
+    // Hard guardian denial renders `Auto-denied` and expandable `Reason` rationale.
+    expect(screen.getByText("Auto-denied")).toBeInTheDocument();
+    expect(screen.getByText(/risk critical/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Recursive deletion outside workspace/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Reason" }));
+    expect(screen.getByText("Recursive deletion outside workspace is disallowed.")).toBeInTheDocument();
+
+    // Streaming MCP progress renders inline in WorkRail and LiveStatusBar shows the active MCP tool.
+    expect(screen.getByText(/Loading tokio snippets/)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Tool context7/query-docs");
+
+    // ThreadSearch shares WorkRail's argument formatting: hidden `{path}` on Read does not create
+    // a duplicate hit for `login.png`, while pasted formatted JSON fields match cleanly.
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchInput = await screen.findByLabelText("Find in thread");
+    fireEvent.change(searchInput, { target: { value: "login.png" } });
+    expect(screen.getByText("1 / 1")).toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: '"prompt": "Audit migration tests"' } });
+    expect(screen.getByText("1 / 1")).toBeInTheDocument();
+  });
 });

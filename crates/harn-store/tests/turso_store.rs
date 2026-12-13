@@ -285,30 +285,6 @@ async fn migrate_is_idempotent_and_bootstraps_local_environment() {
         first.get_value(1).unwrap(),
         turso::Value::Text("0001_init".to_owned())
     );
-    let second = mig_rows.next().await.unwrap().unwrap();
-    assert_eq!(second.get_value(0).unwrap(), turso::Value::Integer(2));
-    assert_eq!(
-        second.get_value(1).unwrap(),
-        turso::Value::Text("0002_thread_queues".to_owned())
-    );
-    let third = mig_rows.next().await.unwrap().unwrap();
-    assert_eq!(third.get_value(0).unwrap(), turso::Value::Integer(3));
-    assert_eq!(
-        third.get_value(1).unwrap(),
-        turso::Value::Text("0003_plan_updated".to_owned())
-    );
-    let fourth = mig_rows.next().await.unwrap().unwrap();
-    assert_eq!(fourth.get_value(0).unwrap(), turso::Value::Integer(4));
-    assert_eq!(
-        fourth.get_value(1).unwrap(),
-        turso::Value::Text("0004_annotation_sent_turn".to_owned())
-    );
-    let fifth = mig_rows.next().await.unwrap().unwrap();
-    assert_eq!(fifth.get_value(0).unwrap(), turso::Value::Integer(5));
-    assert_eq!(
-        fifth.get_value(1).unwrap(),
-        turso::Value::Text("0005_provider_system_prompt".to_owned())
-    );
     assert!(mig_rows.next().await.unwrap().is_none());
     drop(mig_rows);
 
@@ -499,19 +475,34 @@ async fn schema_strict_and_check_constraints_reject_invalid_writes() {
         "expected CHECK error on threads.status, got: {bad_status_err:?}"
     );
 
-    // CHECK rejects invalid events.kind.
-    let bad_kind_err = conn
-        .execute(
-            "INSERT INTO events (thread_id, turn_id, kind, payload_json, created_at_ms) \
-             VALUES (?1, NULL, 'bogus_event', '{}', 1)",
-            [seed.thread.as_str()],
-        )
+    // `events.kind` is validated by Rust's `EventKind` parser at read boundaries rather than a
+    // hard-coded SQL CHECK enum, so corrupted rows surface as `StoreError::CorruptedData`.
+    conn.execute(
+        "INSERT INTO events (thread_id, turn_id, kind, payload_json, created_at_ms) \
+         VALUES (?1, NULL, 'bogus_event', '{}', 1)",
+        [seed.thread.as_str()],
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    drop(_db);
+
+    let store = TursoStore::open(&db_path).await.unwrap();
+    let corrupt_err = store
+        .list_thread_events(&seed.thread, None, 10)
         .await
         .unwrap_err();
     assert!(
-        matches!(bad_kind_err, turso::Error::Constraint(_)),
-        "expected CHECK error on events.kind, got: {bad_kind_err:?}"
+        matches!(
+            corrupt_err,
+            StoreError::CorruptedData {
+                location: "events.kind",
+                ..
+            }
+        ),
+        "expected CorruptedData on events.kind, got: {corrupt_err:?}"
     );
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -2352,86 +2343,9 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
 }
 
 #[tokio::test]
-async fn plan_migration_keeps_existing_events_checkpoint_links_and_cursor() {
-    let temp = TempDbDir::new("plan-migration");
-    let path = temp.root().join("state.db");
-    {
-        let (_db, conn) = open_raw_turso(&path).await;
-        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
-            .await
-            .unwrap();
-        conn.execute_batch(include_str!("../migrations/0002_thread_queues.sql"))
-            .await
-            .unwrap();
-        conn.execute_batch("INSERT INTO environments (id, kind, label, created_at_ms, updated_at_ms) VALUES ('local', 'local', 'Local', 0, 0);
-            INSERT INTO event_seq_state VALUES (1, 10);").await.unwrap();
-    }
-    let store = TursoStore::open(&path).await.unwrap();
-    let seed = seed_minimal_chain(&store).await;
-    store.close().await.unwrap();
-    {
-        let (_db, conn) = open_raw_turso(&path).await;
-        conn.execute_batch(
-            "INSERT INTO events VALUES (7, 'thr_1', 't', 'turn_started', '{}', 5);
-            INSERT INTO checkpoints VALUES ('checkpoint', 'ws_1', 'thr_1', 7, 'ref', 'test', 5);",
-        )
-        .await
-        .unwrap();
-    }
-    let store = TursoStore::open(&path).await.unwrap();
-    store.migrate().await.unwrap();
-    let event = NewEvent::from_payload(
-        seed.thread.clone(),
-        Some(TurnId::try_new("t").unwrap()),
-        EventKind::PlanUpdated,
-        &serde_json::json!({"steps":[]}),
-        6,
-    )
-    .unwrap();
-    assert_eq!(store.append_event(event).await.unwrap(), EventSeq::new(11));
-    store.migrate().await.unwrap();
-    let events = store
-        .list_thread_events(&seed.thread, None, 5)
-        .await
-        .unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].seq, EventSeq::new(7));
-    assert_eq!(events[1].kind, EventKind::PlanUpdated);
-    store.close().await.unwrap();
-    let (_db, conn) = open_raw_turso(&path).await;
-    let mut rows = conn
-        .query("SELECT event_seq FROM checkpoints", ())
-        .await
-        .unwrap();
-    assert_eq!(
-        rows.next().await.unwrap().unwrap().get_value(0).unwrap(),
-        turso::Value::Integer(7)
-    );
-}
-
-#[tokio::test]
-async fn sent_turn_backlink_migrates_from_v3_and_persists_across_reopen() {
+async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
     let temp = TempDbDir::new("sent-turn-reopen");
     let path = temp.root().join("state.db");
-    {
-        let (_db, conn) = open_raw_turso(&path).await;
-        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
-            .await
-            .unwrap();
-        conn.execute_batch(include_str!("../migrations/0002_thread_queues.sql"))
-            .await
-            .unwrap();
-        conn.execute_batch(include_str!("../migrations/0003_plan_updated.sql"))
-            .await
-            .unwrap();
-        conn.execute_batch(
-            "INSERT INTO schema_migrations VALUES (1, '0001_init', 0), (2, '0002_thread_queues', 0), (3, '0003_plan_updated', 0);
-             INSERT INTO environments (id, kind, label, created_at_ms, updated_at_ms) VALUES ('local', 'local', 'Local', 0, 0);
-             INSERT INTO event_seq_state VALUES (1, 0);",
-        )
-        .await
-        .unwrap();
-    }
 
     let store = TursoStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
@@ -2467,15 +2381,55 @@ async fn sent_turn_backlink_migrates_from_v3_and_persists_across_reopen() {
         .unwrap();
     assert_eq!(marked[0].sent_thread_id.as_ref(), Some(&seed.thread));
     assert_eq!(marked[0].sent_turn_id.as_ref(), Some(&turn_id));
+
+    let plan_seq = store
+        .append_event(
+            NewEvent::from_payload(
+                seed.thread.clone(),
+                Some(turn_id.clone()),
+                EventKind::PlanUpdated,
+                &serde_json::json!({ "steps": [] }),
+                210,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let activity_seq = store
+        .append_event(
+            NewEvent::from_payload(
+                seed.thread.clone(),
+                Some(turn_id.clone()),
+                EventKind::AgentActivity,
+                &serde_json::json!({
+                    "activity_id": "cmp_1",
+                    "activity": { "kind": "context_compaction", "phase": "completed" }
+                }),
+                220,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan_seq, EventSeq::new(1));
+    assert_eq!(activity_seq, EventSeq::new(2));
     store.close().await.unwrap();
 
-    // Reopen database and verify migration idempotency + persisted `sent_turn_id`.
+    // Reopen database and verify migration idempotency, persisted `sent_turn_id`, and event kinds.
     let reopened = TursoStore::open(&path).await.unwrap();
     reopened.migrate().await.unwrap();
     let loaded = reopened.get_annotation(&ann_id).await.unwrap().unwrap();
     assert_eq!(loaded.status, AnnotationStatus::Sent);
     assert_eq!(loaded.sent_thread_id.as_ref(), Some(&seed.thread));
     assert_eq!(loaded.sent_turn_id.as_ref(), Some(&turn_id));
+
+    let events = reopened
+        .list_thread_events(&seed.thread, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, EventKind::PlanUpdated);
+    assert_eq!(events[1].kind, EventKind::AgentActivity);
 
     // Reopening a resolved annotation clears stale delivery lineage.
     reopened

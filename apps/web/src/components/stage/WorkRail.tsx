@@ -1,5 +1,6 @@
 import { memo, useState } from "react";
 import {
+  Bot,
   Brain,
   Check,
   CheckCircle2,
@@ -13,7 +14,9 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  Image,
   Loader2,
+  Minimize2,
   Search,
   ShieldCheck,
   ShieldX,
@@ -22,7 +25,12 @@ import {
   XCircle,
 } from "lucide-react";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
-import { describeCommandAction, summarizeToolStep, type ToolIconKind } from "@/lib/toolSummary";
+import {
+  describeCommandAction,
+  formatToolArguments,
+  summarizeToolStep,
+  type ToolIconKind,
+} from "@/lib/toolSummary";
 import { cleanOutput } from "@/lib/workTrace";
 import type { ProjectedTurn, WorkRailStep } from "@/state/timelineProjection";
 import { ToolReviewNote } from "./ToolReviewNote";
@@ -31,6 +39,8 @@ import { ToolReviewNote } from "./ToolReviewNote";
 const STREAMING_OUTPUT_TAIL_CHARS = 8_000;
 /** Initial preview cap for very large completed tool outputs unless the user expands full output. */
 const COMPLETED_OUTPUT_PREVIEW_CHARS = 16_000;
+/** Initial preview cap for expanded JSON tool arguments unless the user expands full arguments. */
+const ARGUMENTS_PREVIEW_CHARS = 4_000;
 
 type ToolStep = Extract<WorkRailStep, { kind: "tool" }>;
 
@@ -48,6 +58,10 @@ function ToolIcon({ kind }: { kind: ToolIconKind }) {
       return <Globe size={12.5} className="shrink-0" style={{ color: "var(--harn-syn-str)" }} />;
     case "think":
       return <Brain size={12.5} className="shrink-0" style={{ color: "var(--harn-syn-kw)" }} />;
+    case "sub_agent":
+      return <Bot size={12.5} className="shrink-0" style={{ color: "var(--harn-syn-type)" }} />;
+    case "image_generation":
+      return <Image size={12.5} className="shrink-0" style={{ color: "var(--harn-syn-str)" }} />;
     case "shell":
       return <Terminal size={12.5} className="shrink-0" style={{ color: "var(--harn-fg-2)" }} />;
     case "tool":
@@ -197,6 +211,7 @@ const WorkStep = memo(function WorkStep({
 }) {
   const { copiedKey: copiedId, copy } = useCopyFeedback();
   const [fullOutput, setFullOutput] = useState(false);
+  const [fullArgs, setFullArgs] = useState(false);
   if (step.kind === "reasoning") {
     const [first, ...body] = step.text.trim().split("\n");
     const heading = first!.replace(/^\*\*|\*\*$/g, "");
@@ -240,8 +255,14 @@ const WorkStep = memo(function WorkStep({
 
   if (step.kind === "tool") {
     const summary = summarizeToolStep(step);
+    const formattedArguments = formatToolArguments(step);
     const hasDetails = Boolean(
-      step.output || summary.fullCommand || step.cwd || step.actions?.length || step.fileChanges?.length,
+      step.output ||
+        formattedArguments ||
+        summary.fullCommand ||
+        step.cwd ||
+        step.actions?.length ||
+        step.fileChanges?.length,
     );
     const statusBadge = proposed
       ? "Proposed"
@@ -253,6 +274,15 @@ const WorkStep = memo(function WorkStep({
             ? ""
             : step.status;
     const showFullOutput = fullOutput || matched;
+    const showFullArgs = fullArgs || matched;
+    const canTruncateArgs =
+      formattedArguments !== null && formattedArguments.length > ARGUMENTS_PREVIEW_CHARS;
+    const renderedArguments =
+      isOpen && formattedArguments !== null
+        ? showFullArgs || !canTruncateArgs
+          ? formattedArguments
+          : `${formattedArguments.slice(0, ARGUMENTS_PREVIEW_CHARS)}\n…`
+        : "";
     const streaming = step.status === "running";
     const limit = streaming ? STREAMING_OUTPUT_TAIL_CHARS : COMPLETED_OUTPUT_PREVIEW_CHARS;
     const canTruncate = step.output.length > limit;
@@ -266,6 +296,11 @@ const WorkStep = memo(function WorkStep({
                 : step.output.slice(0, limit),
           )
         : "";
+    const tooltip =
+      summary.fullCommand ??
+      (step.toolKind === "read"
+        ? `${summary.action} ${step.title.replace(/^(?:Read|File)\s+/i, "").trim() || summary.target}`
+        : `${summary.action} ${summary.target}`);
     return (
       <div data-trace-seq={step.seq} className="flex flex-col gap-1">
         <button
@@ -273,7 +308,7 @@ const WorkStep = memo(function WorkStep({
           aria-expanded={hasDetails ? isOpen : undefined}
           disabled={!hasDetails}
           onClick={() => onToggle(step.seq, !isOpen)}
-          title={summary.fullCommand ?? `${summary.action} ${summary.target}`}
+          title={tooltip}
           className="group/step -ml-1.5 flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-1.5 py-0.5 text-left text-[12.5px] leading-[20px] hover:bg-[var(--harn-hover)]"
           style={{ color: "var(--harn-fg-2)" }}
         >
@@ -399,6 +434,39 @@ const WorkStep = memo(function WorkStep({
               </div>
             )}
 
+            {formattedArguments && (
+              <div
+                className="flex flex-col"
+                style={{
+                  borderBottom: step.output ? "1px solid var(--harn-border-subtle)" : undefined,
+                }}
+              >
+                <div
+                  className="flex items-center justify-between gap-2 px-3 pt-1.5 text-[10.5px] font-medium uppercase tracking-wide"
+                  style={{ color: "var(--harn-fg-muted)" }}
+                >
+                  <span>Arguments</span>
+                  {canTruncateArgs && !matched && (
+                    <button
+                      type="button"
+                      aria-expanded={fullArgs}
+                      onClick={() => setFullArgs(!fullArgs)}
+                      className="cursor-pointer rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium normal-case tracking-normal hover:bg-[var(--harn-hover)]"
+                      style={{ color: "var(--harn-fg)" }}
+                    >
+                      {fullArgs ? "Show less" : "Show full arguments"}
+                    </button>
+                  )}
+                </div>
+                <pre
+                  className="harn-mono m-0 whitespace-pre-wrap break-all px-3 py-1.5 text-[11.5px] leading-relaxed"
+                  style={{ color: "var(--harn-fg-2)" }}
+                >
+                  {renderedArguments}
+                </pre>
+              </div>
+            )}
+
             {step.output && (
               <pre
                 className="harn-mono m-0 whitespace-pre-wrap break-all px-3 py-2 text-[11.5px] leading-relaxed"
@@ -439,6 +507,71 @@ const WorkStep = memo(function WorkStep({
               </div>
             )}
           </div>
+        )}
+      </div>
+    );
+  }
+
+  if (step.kind === "activity") {
+    const { activity } = step;
+    if (activity.kind === "context_compaction") {
+      const isActive = activity.phase === "active";
+      const isInterrupted = activity.phase === "interrupted";
+      const label = isActive
+        ? "Compacting context"
+        : isInterrupted
+          ? "Compaction interrupted"
+          : "Context compacted";
+      return (
+        <div
+          data-trace-seq={step.seq}
+          className="flex items-center gap-1.5 py-0.5 text-[12px]"
+          style={{ color: "var(--harn-fg-muted)" }}
+        >
+          {isActive ? (
+            <Loader2
+              size={12}
+              className="shrink-0 animate-spin"
+              style={{ color: "var(--harn-running)" }}
+              aria-hidden="true"
+            />
+          ) : isInterrupted ? (
+            <CircleSlash size={12} className="shrink-0" aria-hidden="true" />
+          ) : (
+            <Minimize2 size={12} className="shrink-0" aria-hidden="true" />
+          )}
+          <span className="font-medium" style={{ color: isActive ? "var(--harn-fg-2)" : "var(--harn-fg-muted)" }}>
+            {label}
+          </span>
+        </div>
+      );
+    }
+
+    const modelNote = activity.model
+      ? activity.reasoning_effort
+        ? `${activity.model} · ${activity.reasoning_effort}`
+        : activity.model
+      : null;
+    return (
+      <div
+        data-trace-seq={step.seq}
+        className="flex items-center justify-between gap-2 py-0.5 text-[12px]"
+        style={{ color: "var(--harn-fg-2)" }}
+      >
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <Bot size={12.5} className="shrink-0" style={{ color: "var(--harn-syn-type)" }} aria-hidden="true" />
+          <span className="shrink-0 font-medium" style={{ color: "var(--harn-fg)" }}>
+            Sub-agent
+          </span>
+          <span className="harn-mono truncate text-[12px]">{activity.agent_path}</span>
+          <span className="shrink-0 text-[11px]" style={{ color: "var(--harn-fg-muted)" }}>
+            · {activity.activity}
+          </span>
+        </span>
+        {modelNote && (
+          <span className="harn-mono shrink-0 text-[10.5px]" style={{ color: "var(--harn-fg-muted)" }}>
+            {modelNote}
+          </span>
         )}
       </div>
     );

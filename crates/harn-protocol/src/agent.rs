@@ -39,6 +39,20 @@ pub enum ToolAutoReview {
         /// Names the escalation trigger when the provider gives a reason.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger: Option<String>,
+        /// Optional provider-supplied explanation for escalating the review.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    /// The provider's automatic reviewer rejected this tool without escalating to the user.
+    Denied {
+        /// Identifies the native mode that reviewed the call.
+        mode: String,
+        /// Names the denial reason or risk signal when reported by the provider.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Optional provider-supplied explanation for rejecting the action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
     },
 }
 
@@ -588,4 +602,60 @@ pub struct PlanStep {
     pub step: String,
     /// Records progress without inferring it from tool activity.
     pub status: PlanStepStatus,
+}
+
+/// Lifecycle phase of a model context-compaction activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContextCompactionPhase {
+    /// Context compaction is actively running.
+    Active,
+    /// Context compaction finished.
+    Completed,
+    /// Context compaction was interrupted before completion.
+    Interrupted,
+}
+
+/// Lifecycle transition reported for a sub-agent activity marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SubAgentActivityKind {
+    /// Sub-agent started executing.
+    Started,
+    /// Parent interacted with an existing sub-agent.
+    Interacted,
+    /// Sub-agent execution was interrupted.
+    Interrupted,
+    /// Sub-agent completed executing.
+    Completed,
+}
+
+/// Neutral provider lifecycle activity persisted outside tool invocation counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AgentActivity {
+    /// Model context-window compaction lifecycle transition.
+    ContextCompaction {
+        /// Current compaction phase.
+        phase: ContextCompactionPhase,
+    },
+    /// Sub-agent lifecycle marker emitted independently of tool calls.
+    SubAgent {
+        /// Provider-reported sub-agent path or role label.
+        agent_path: String,
+        /// Provider-native sub-agent thread identifier, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_thread_id: Option<String>,
+        /// Lifecycle transition observed for this sub-agent.
+        activity: SubAgentActivityKind,
+        /// Resolved sub-agent model identifier, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Resolved sub-agent reasoning effort, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+    },
 }

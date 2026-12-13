@@ -1415,3 +1415,64 @@ fn codex_translator_guards_awaiting_turn_starts_and_prunes_stale_approvals_on_in
         Err(DriverError::InvalidApproval { .. })
     ));
 }
+
+#[test]
+fn codex_tier1_notification_constants_and_custom_auto_review_mode_contract() {
+    assert_eq!(
+        harn_agent::codex::NOTIF_MCP_TOOL_CALL_PROGRESS,
+        "item/mcpToolCall/progress"
+    );
+    assert_eq!(
+        harn_agent::codex::NOTIF_THREAD_COMPACTED,
+        "thread/compacted"
+    );
+    assert_eq!(
+        harn_agent::codex::NOTIF_AUTO_APPROVAL_REVIEW_STARTED,
+        "item/autoApprovalReview/started"
+    );
+    assert_eq!(
+        harn_agent::codex::NOTIF_AUTO_APPROVAL_REVIEW_COMPLETED,
+        "item/autoApprovalReview/completed"
+    );
+
+    // Custom config (`on-request` x `readOnly` x `auto_review`) reports `"auto_review"` as review mode.
+    let mut translator = CodexTranslator::new();
+    let start_req = harn_agent::codex::build_thread_start_request(
+        CodexWireId::Int(1),
+        &harn_agent::codex::CodexThreadStartParams {
+            cwd: Path::new("/repo"),
+            model: None,
+            permission_mode: CodexPermissionMode::Own,
+            persistence: harn_agent::codex::ThreadPersistence::Ephemeral,
+        },
+    );
+    translator
+        .register_outbound_frame(&start_req, None)
+        .unwrap();
+    translator
+        .feed_inbound_line(
+            r#"{"id":1,"result":{"thread":{"id":"thr_custom","turns":[]},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"readOnly"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(translator.reported_permission_mode(), None);
+
+    translator
+        .feed_inbound_line(
+            r#"{"method":"item/autoApprovalReview/completed","params":{"threadId":"thr_custom","turnId":"t1","reviewId":"r1","targetItemId":"perm_1","action":{"type":"requestPermissions"},"review":{"status":"aborted"},"startedAtMs":1,"completedAtMs":2,"decisionSource":"agent"}}"#,
+        )
+        .unwrap();
+    let req = translator
+        .feed_inbound_line(
+            r#"{"id":5,"method":"item/permissions/requestApproval","params":{"turnId":"t1","itemId":"perm_1","permissions":{"network":true}}}"#,
+        )
+        .unwrap();
+    assert!(matches!(
+        req.as_slice(),
+        [DriverEvent::ApprovalRequested { auto_review, .. }]
+            if *auto_review == Some(harn_protocol::ToolAutoReview::Escalated {
+                mode: "auto_review".to_owned(),
+                trigger: Some("aborted".to_owned()),
+                rationale: None,
+            })
+    ));
+}

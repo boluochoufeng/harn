@@ -51,15 +51,16 @@ CREATE TABLE IF NOT EXISTS workspaces (
 
 -- 4. Provider 账号实例（按实例隔离凭据目录，与协议解耦；MVP 仅启用 codex / acp，V1 扩展 claude 等）
 CREATE TABLE IF NOT EXISTS provider_instances (
-    id                  TEXT PRIMARY KEY,
-    driver_kind         TEXT NOT NULL CHECK (driver_kind IN ('codex', 'acp')),
-    acp_registry_id     TEXT,                -- driver_kind='acp' 时记录 Registry ID 或本地命令名
-    label               TEXT NOT NULL,
-    isolated_home_dir   TEXT,                -- NULL 表示沿用宿主默认配置目录
-    quota_snapshot_json TEXT,                -- 最新配额/重置时间快照
-    quota_updated_at_ms INTEGER,
-    created_at_ms       INTEGER NOT NULL,
-    updated_at_ms       INTEGER NOT NULL
+    id                    TEXT PRIMARY KEY,
+    driver_kind           TEXT NOT NULL CHECK (driver_kind IN ('codex', 'acp')),
+    acp_registry_id       TEXT,                -- driver_kind='acp' 时记录 Registry ID 或本地命令名
+    label                 TEXT NOT NULL,
+    isolated_home_dir     TEXT,                -- NULL 表示沿用宿主默认配置目录
+    system_prompt_append  TEXT,                -- NULL 表示保留驱动原生系统提示词
+    quota_snapshot_json   TEXT,                -- 最新配额/重置时间快照
+    quota_updated_at_ms   INTEGER,
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL
 ) STRICT;
 
 -- 5. 对话线程（1 Worktree : N Threads；预埋 parent_thread_id 与解耦的 provider_session_id）
@@ -83,28 +84,20 @@ CREATE TABLE IF NOT EXISTS threads (
     updated_at_ms           INTEGER NOT NULL
 ) STRICT;
 
+-- 5b. 线程持久化后续消息队列（清空后仍保留 revision，防止过期编辑命中新提示）
+CREATE TABLE IF NOT EXISTS thread_queues (
+    thread_id   TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    revision    INTEGER NOT NULL,
+    paused      INTEGER NOT NULL CHECK (paused IN (0, 1)),
+    items_json  TEXT NOT NULL
+) STRICT;
+
 -- 6. 规范只追加事件流（全局单调递增 seq 作为 SSH 断线重连与前端投影游标）
 CREATE TABLE IF NOT EXISTS events (
     seq             INTEGER PRIMARY KEY,     -- 全局单调递增游标（由 event_seq_state 事务分配，删行永不复用）
     thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     turn_id         TEXT,
-    kind            TEXT NOT NULL CHECK (kind IN (
-                        'user_message',
-                        'assistant_message',
-                        'reasoning',
-                        'tool_call',
-                        'tool_result',
-                        'approval_requested',
-                        'approval_resolved',
-                        'question_asked',
-                        'question_answered',
-                        'turn_started',
-                        'turn_completed',
-                        'turn_cancelled',
-                        'handoff_in',
-                        'usage_reported',
-                        'error'
-                    )),
+    kind            TEXT NOT NULL,           -- 事件类型由 Rust EventKind 枚举在应用边界校验
     payload_json    TEXT NOT NULL,           -- 严格合法 UTF-8 JSON
     created_at_ms   INTEGER NOT NULL
 ) STRICT;
@@ -129,6 +122,7 @@ CREATE TABLE IF NOT EXISTS diff_annotations (
     body_md             TEXT NOT NULL,
     status              TEXT NOT NULL CHECK (status IN ('open', 'sent', 'detached', 'resolved')),
     sent_thread_id      TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    sent_turn_id        TEXT,                -- 批量发送到的目标 turn，用于跨重载精确回跳
     created_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL
 ) STRICT;

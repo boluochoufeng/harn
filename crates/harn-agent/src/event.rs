@@ -1,8 +1,8 @@
 //! Normalized events emitted by heterogeneous [`crate::AgentSession`] implementations.
 
 use harn_protocol::{
-    ApprovalAction, ApprovalId, ApprovalOption, AssistantMessagePhase, FileChangeEntry, PlanStep,
-    QuotaSnapshot, ToolAutoReview, TurnId, UsageReport,
+    AgentActivity, ApprovalAction, ApprovalId, ApprovalOption, AssistantMessagePhase,
+    FileChangeEntry, PlanStep, QuotaSnapshot, ToolAutoReview, TurnId, UsageReport,
 };
 pub use harn_protocol::{QuestionItem, QuestionOption};
 use serde::Serialize;
@@ -25,6 +25,10 @@ pub enum ToolCallKind {
     Fetch,
     /// Dedicated reasoning or planning tool step reported by the protocol.
     Think,
+    /// Sub-agent delegation or coordination tool invocation.
+    SubAgent,
+    /// Image generation tool invocation.
+    ImageGeneration,
     /// Generic or MCP tool invocation.
     Generic,
 }
@@ -125,6 +129,9 @@ pub enum ToolCallInput {
 pub struct ToolCallResult {
     /// Preserves the provider's automatic review independently of the terminal status.
     pub auto_review: Option<ToolAutoReview>,
+    /// Refined invocation details when completion supplies richer metadata than start (for example,
+    /// a Codex `webSearch` that starts before its query/action is finalized).
+    pub final_input: Option<ToolCallInput>,
     /// Terminal execution status.
     pub status: ToolCallStatus,
     /// Aggregated stdout/stderr or textual result output, if reported.
@@ -272,6 +279,15 @@ pub enum DriverEvent {
         steps: Vec<PlanStep>,
         /// Provider explanation or standalone Markdown plan.
         explanation: Option<String>,
+    },
+    /// Neutral lifecycle activity persisted outside tool execution counts.
+    AgentActivity {
+        /// Canonical Harn turn identifier.
+        turn_id: TurnId,
+        /// Provider-native or synthetic activity identifier for in-place phase updates.
+        activity_id: String,
+        /// Structured lifecycle activity payload.
+        activity: AgentActivity,
     },
     /// Unified workspace diff snapshot updated during a turn.
     TurnDiffUpdated {

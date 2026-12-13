@@ -33,42 +33,6 @@ const MIGRATION_0001_VERSION: i64 = 1;
 /// Canonical migration name recorded in `schema_migrations`.
 const MIGRATION_0001_NAME: &str = "0001_init";
 
-/// Adds durable follow-up queues to existing installations.
-const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_thread_queues.sql");
-
-/// Version number recorded in `schema_migrations` for the queue table.
-const MIGRATION_0002_VERSION: i64 = 2;
-
-/// Canonical migration name recorded in `schema_migrations`.
-const MIGRATION_0002_NAME: &str = "0002_thread_queues";
-
-/// Widens the events table constraint to accept provider plan snapshots.
-const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_plan_updated.sql");
-
-/// Schema version containing the expanded event vocabulary.
-const MIGRATION_0003_VERSION: i64 = 3;
-
-/// Canonical migration name recorded in `schema_migrations`.
-const MIGRATION_0003_NAME: &str = "0003_plan_updated";
-
-/// Adds receiving turn lineage (`sent_turn_id`) onto `diff_annotations`.
-const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_annotation_sent_turn.sql");
-
-/// Schema version adding `diff_annotations.sent_turn_id`.
-const MIGRATION_0004_VERSION: i64 = 4;
-
-/// Canonical migration name recorded in `schema_migrations`.
-const MIGRATION_0004_NAME: &str = "0004_annotation_sent_turn";
-
-/// Adds optional per-instance instructions to session handshakes.
-const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_provider_system_prompt.sql");
-
-/// Schema version containing the provider prompt column.
-const MIGRATION_0005_VERSION: i64 = 5;
-
-/// Canonical migration name recorded in `schema_migrations`.
-const MIGRATION_0005_NAME: &str = "0005_provider_system_prompt";
-
 /// Default display label for the bootstrapped local execution environment.
 const LOCAL_ENVIRONMENT_LABEL: &str = "Local";
 
@@ -428,10 +392,6 @@ async fn exec_migrate(conn: &mut Connection) -> Result<(), StoreError> {
         .await
         .map_err(map_turso_error)?;
 
-    conn.execute_batch(MIGRATION_0002_SQL)
-        .await
-        .map_err(map_turso_error)?;
-
     let now = now_unix_ms();
     let local_env_id = EnvironmentId::local();
     let statements = [
@@ -441,10 +401,6 @@ async fn exec_migrate(conn: &mut Connection) -> Result<(), StoreError> {
             (MIGRATION_0001_VERSION, MIGRATION_0001_NAME, now),
         )
         .map_err(map_turso_error)?,
-        BatchStatement::new(
-            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
-            (MIGRATION_0002_VERSION, MIGRATION_0002_NAME, now),
-        ).map_err(map_turso_error)?,
         BatchStatement::new(
             "INSERT OR IGNORE INTO environments (id, kind, label, created_at_ms, updated_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -467,47 +423,6 @@ async fn exec_migrate(conn: &mut Connection) -> Result<(), StoreError> {
     conn.transactional_batch(statements, TransactionBehavior::Immediate)
         .await
         .map_err(map_turso_error)?;
-
-    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
-        .await
-        .map_err(map_turso_error)?;
-    for (version, name, sql) in [
-        (
-            MIGRATION_0003_VERSION,
-            MIGRATION_0003_NAME,
-            MIGRATION_0003_SQL,
-        ),
-        (
-            MIGRATION_0004_VERSION,
-            MIGRATION_0004_NAME,
-            MIGRATION_0004_SQL,
-        ),
-        (
-            MIGRATION_0005_VERSION,
-            MIGRATION_0005_NAME,
-            MIGRATION_0005_SQL,
-        ),
-    ] {
-        let mut rows = tx
-            .query(
-                "SELECT 1 FROM schema_migrations WHERE version = ?1",
-                [version],
-            )
-            .await
-            .map_err(map_turso_error)?;
-        let applied = rows.next().await.map_err(map_turso_error)?.is_some();
-        drop(rows);
-        if !applied {
-            tx.execute_batch(sql).await.map_err(map_turso_error)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
-                (version, name, now),
-            )
-            .await
-            .map_err(map_turso_error)?;
-        }
-    }
-    tx.commit().await.map_err(map_turso_error)?;
     Ok(())
 }
 

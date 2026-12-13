@@ -17,10 +17,11 @@ mod ts_export;
 mod workspace;
 
 pub use agent::{
-    ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase, AuthStatus, EnvVar,
-    FileChangeEntry, FileChangeKind, HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup,
-    ModelQuotaPool, PermissionModeOption, PlanStep, PlanStepStatus, QuestionItem, QuestionOption,
-    QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow, ToolAutoReview, UsageReport, UsageScope,
+    AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
+    AuthStatus, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind, HttpHeader,
+    McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption, PlanStep,
+    PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits, QuotaSnapshot,
+    QuotaWindow, SubAgentActivityKind, ToolAutoReview, UsageReport, UsageScope,
 };
 pub use annotation::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,

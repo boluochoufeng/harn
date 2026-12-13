@@ -508,6 +508,7 @@ async fn agy_reviews_follow_tool_ids_and_do_not_create_permission_requests() {
     let escalation = ToolAutoReview::Escalated {
         mode: "accept-edits".into(),
         trigger: Some("default_fallback".into()),
+        rationale: None,
     };
     let mut requests = 0;
     let mut results = Vec::new();

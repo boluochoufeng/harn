@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject }
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { parsePromptAttachments } from "@/lib/promptAttachments";
 import { cleanOutput } from "@/lib/workTrace";
-import { describeCommandAction, summarizeToolStep } from "@/lib/toolSummary";
+import { describeCommandAction, formatToolArguments, summarizeToolStep } from "@/lib/toolSummary";
 import type { ProjectedTimeline, TimelineItem } from "@/state/timelineProjection";
 
 function findMatches(projection: ProjectedTimeline, query: string) {
@@ -53,9 +53,28 @@ function findMatches(projection: ProjectedTimeline, query: string) {
               ...(step.actions ?? []).map((a) => describeCommandAction(a).target),
               step.cwd,
               fullCommand,
+              formatToolArguments(step) ?? undefined,
               cleanOutput(step.output),
             ]);
             add(step.seq, [...parts].filter(Boolean).join("\n"));
+          } else if (step.kind === "activity") {
+            const text =
+              step.activity.kind === "context_compaction"
+                ? step.activity.phase === "active"
+                  ? "Compacting context"
+                  : step.activity.phase === "interrupted"
+                    ? "Compaction interrupted"
+                    : "Context compacted"
+                : [
+                    "Sub-agent",
+                    step.activity.agent_path,
+                    step.activity.activity,
+                    step.activity.model,
+                    step.activity.reasoning_effort,
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
+            add(step.seq, text);
           } else {
             add(step.seq, step.kind === "reasoning" ? step.text : [step.label, step.detail].join(" "));
           }

@@ -409,6 +409,7 @@ impl Turn {
             kind: tool_kind(tool.call.kind),
             result: ToolCallResult {
                 auto_review: tool.auto_review,
+                final_input: None,
                 status,
                 output: (!tool.output.is_empty()).then_some(tool.output),
                 exit_code,

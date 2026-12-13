@@ -744,6 +744,7 @@ mod tests {
             EventKind::AssistantMessage,
             EventKind::Reasoning,
             EventKind::PlanUpdated,
+            EventKind::AgentActivity,
             EventKind::ToolCall,
             EventKind::ToolResult,
             EventKind::ApprovalRequested,
@@ -757,7 +758,7 @@ mod tests {
             EventKind::UsageReported,
             EventKind::Error,
         ];
-        assert_eq!(all_events.len(), 16);
+        assert_eq!(all_events.len(), 17);
         for kind in all_events {
             let parsed: EventKind = kind.as_str().parse().unwrap();
             assert_eq!(parsed, kind);

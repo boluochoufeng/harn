@@ -529,6 +529,10 @@ fn render_human_follow_event(
             flush_delta_newline(stdout, streamed_assistant_delta)?;
             writeln!(stdout, "[tool] {}", event.payload)?;
         }
+        EventKind::AgentActivity => {
+            flush_delta_newline(stdout, streamed_assistant_delta)?;
+            writeln!(stdout, "[activity] {}", event.payload)?;
+        }
         EventKind::ApprovalRequested => {
             flush_delta_newline(stdout, streamed_assistant_delta)?;
             let apr_id = event

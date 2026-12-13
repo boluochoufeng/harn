@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use harn_protocol::render_typescript;
 
 const EXPECTED_TYPES: &[&str] = &[
+    "AgentActivity",
     "AnnotationAnchorSnapshot",
     "AnnotationCreateParams",
     "AnnotationCreateResult",
@@ -20,6 +21,7 @@ const EXPECTED_TYPES: &[&str] = &[
     "AnnotationUpdateParams",
     "AnnotationUpdateResult",
     "ToolAutoReview",
+    "SubAgentActivityKind",
     "ApprovalAction",
     "ApprovalDecision",
     "ApprovalId",
@@ -30,6 +32,7 @@ const EXPECTED_TYPES: &[&str] = &[
     "AuthStatus",
     "CheckpointId",
     "ClientKind",
+    "ContextCompactionPhase",
     "DiffAnnotation",
     "DiffFileStatus",
     "DiffHunk",

@@ -664,6 +664,7 @@ async fn script_approval_and_question(
         kind: ToolCallKind::CommandExecution,
         result: ToolCallResult {
             auto_review: None,
+            final_input: None,
             status: ToolCallStatus::Completed,
             output: Some("test result: ok".to_owned()),
             exit_code: Some(0),

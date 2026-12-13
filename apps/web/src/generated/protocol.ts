@@ -58,6 +58,35 @@ export const RPC_CODE_CGROUP_OOM = -32022;
 export const RPC_CODE_SSH_BOOTSTRAP_FAILED = -32030;
 
 /**
+ * Neutral provider lifecycle activity persisted outside tool invocation counts.
+ */
+export type AgentActivity = { "kind": "context_compaction",
+/**
+ * Current compaction phase.
+ */
+phase: ContextCompactionPhase, } | { "kind": "sub_agent",
+/**
+ * Provider-reported sub-agent path or role label.
+ */
+agent_path: string,
+/**
+ * Provider-native sub-agent thread identifier, when reported.
+ */
+agent_thread_id?: string | null,
+/**
+ * Lifecycle transition observed for this sub-agent.
+ */
+activity: SubAgentActivityKind,
+/**
+ * Resolved sub-agent model identifier, when reported.
+ */
+model?: string | null,
+/**
+ * Resolved sub-agent reasoning effort, when reported.
+ */
+reasoning_effort?: string | null, };
+
+/**
  * Anchored code lines and surrounding context captured for diff navigation and staleness checks.
  */
 export type AnnotationAnchorSnapshot = {
@@ -387,6 +416,11 @@ export type CheckpointId = string;
 export type ClientKind = "desktop" | "cli";
 
 /**
+ * Lifecycle phase of a model context-compaction activity.
+ */
+export type ContextCompactionPhase = "active" | "completed" | "interrupted";
+
+/**
  * Persisted line-range review annotation anchored to a workspace diff.
  */
 export type DiffAnnotation = {
@@ -631,7 +665,7 @@ created_at_ms: number, };
 /**
  * Canonical append-only event discriminator (`events.kind`).
  */
-export type EventKind = "user_message" | "assistant_message" | "reasoning" | "plan_updated" | "tool_call" | "tool_result" | "approval_requested" | "approval_resolved" | "question_asked" | "question_answered" | "turn_started" | "turn_completed" | "turn_cancelled" | "handoff_in" | "usage_reported" | "error";
+export type EventKind = "user_message" | "assistant_message" | "reasoning" | "plan_updated" | "agent_activity" | "tool_call" | "tool_result" | "approval_requested" | "approval_resolved" | "question_asked" | "question_answered" | "turn_started" | "turn_completed" | "turn_cancelled" | "handoff_in" | "usage_reported" | "error";
 
 /**
  * Monotonically increasing canonical event sequence cursor.
@@ -1664,6 +1698,11 @@ export type RpcRequest = { jsonrpc: "2.0", id: RequestId, method: string, params
 export type RpcResponse = { jsonrpc: "2.0", id: RequestId, method?: never, params?: never, result: JsonValue, error?: never, } | { jsonrpc: "2.0", id: RequestId | null, method?: never, params?: never, result?: never, error: RpcErrorObject, };
 
 /**
+ * Lifecycle transition reported for a sub-agent activity marker.
+ */
+export type SubAgentActivityKind = "started" | "interacted" | "interrupted" | "completed";
+
+/**
  * Subscription metadata reported independently of login and quota checks.
  */
 export type SubscriptionTier = {
@@ -2173,7 +2212,23 @@ mode: string,
 /**
  * Names the escalation trigger when the provider gives a reason.
  */
-trigger?: string | null, };
+trigger?: string | null,
+/**
+ * Optional provider-supplied explanation for escalating the review.
+ */
+rationale?: string | null, } | { "decision": "denied",
+/**
+ * Identifies the native mode that reviewed the call.
+ */
+mode: string,
+/**
+ * Names the denial reason or risk signal when reported by the provider.
+ */
+reason?: string | null,
+/**
+ * Optional provider-supplied explanation for rejecting the action.
+ */
+rationale?: string | null, };
 
 /**
  * Unique identifier for a single agent turn within a thread.

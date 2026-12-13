@@ -3802,11 +3802,25 @@ fn map_tool_driver_event(event: &DriverEvent) -> Option<(EventKind, Value)> {
                 "duration_ms": result.duration_ms,
                 "file_changes": result.file_changes,
             });
+            if let Some(input) = &result.final_input {
+                payload["input"] = json!(input);
+            }
             if let Some(review) = &result.auto_review {
                 payload["auto_review"] = json!(review);
             }
             Some((EventKind::ToolResult, payload))
         }
+        DriverEvent::AgentActivity {
+            activity_id,
+            activity,
+            ..
+        } => Some((
+            EventKind::AgentActivity,
+            json!({
+                "activity_id": activity_id,
+                "activity": activity,
+            }),
+        )),
         DriverEvent::TransientError {
             message,
             additional_details,

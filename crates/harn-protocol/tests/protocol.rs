@@ -870,6 +870,83 @@ fn agent_mode_approval_and_usage_dtos_round_trip() {
         serde_json::from_value::<UsageReport>(usage_val).unwrap(),
         populated_usage
     );
+
+    let reviews = [
+        (
+            harn_protocol::ToolAutoReview::Approved {
+                mode: "auto".to_owned(),
+            },
+            json!({ "decision": "approved", "mode": "auto" }),
+        ),
+        (
+            harn_protocol::ToolAutoReview::Escalated {
+                mode: "auto".to_owned(),
+                trigger: Some("risk_high".to_owned()),
+                rationale: Some("Modifies files outside workspace".to_owned()),
+            },
+            json!({
+                "decision": "escalated",
+                "mode": "auto",
+                "trigger": "risk_high",
+                "rationale": "Modifies files outside workspace"
+            }),
+        ),
+        (
+            harn_protocol::ToolAutoReview::Denied {
+                mode: "auto".to_owned(),
+                reason: Some("risk_critical".to_owned()),
+                rationale: Some("Destructive shell command".to_owned()),
+            },
+            json!({
+                "decision": "denied",
+                "mode": "auto",
+                "reason": "risk_critical",
+                "rationale": "Destructive shell command"
+            }),
+        ),
+    ];
+    for (review, expected_json) in reviews {
+        let encoded = serde_json::to_value(&review).unwrap();
+        assert_eq!(encoded, expected_json);
+        assert_eq!(
+            serde_json::from_value::<harn_protocol::ToolAutoReview>(encoded).unwrap(),
+            review
+        );
+    }
+
+    let activities = [
+        (
+            harn_protocol::AgentActivity::ContextCompaction {
+                phase: harn_protocol::ContextCompactionPhase::Active,
+            },
+            json!({ "kind": "context_compaction", "phase": "active" }),
+        ),
+        (
+            harn_protocol::AgentActivity::SubAgent {
+                agent_path: "reviewer".to_owned(),
+                agent_thread_id: Some("thr_sub_1".to_owned()),
+                activity: harn_protocol::SubAgentActivityKind::Started,
+                model: Some("gpt-5.4".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            },
+            json!({
+                "kind": "sub_agent",
+                "agent_path": "reviewer",
+                "agent_thread_id": "thr_sub_1",
+                "activity": "started",
+                "model": "gpt-5.4",
+                "reasoning_effort": "high"
+            }),
+        ),
+    ];
+    for (activity, expected_json) in activities {
+        let encoded = serde_json::to_value(&activity).unwrap();
+        assert_eq!(encoded, expected_json);
+        assert_eq!(
+            serde_json::from_value::<harn_protocol::AgentActivity>(encoded).unwrap(),
+            activity
+        );
+    }
 }
 
 #[test]
@@ -1041,6 +1118,7 @@ fn gate1_domain_enums_and_method_constants_round_trip() {
         EventKind::AssistantMessage,
         EventKind::Reasoning,
         EventKind::PlanUpdated,
+        EventKind::AgentActivity,
         EventKind::ToolCall,
         EventKind::ToolResult,
         EventKind::ApprovalRequested,

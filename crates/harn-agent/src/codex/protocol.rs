@@ -68,6 +68,14 @@ pub const NOTIF_REASONING_SUMMARY_PART_ADDED: &str = "item/reasoning/summaryPart
 pub const NOTIF_REASONING_SUMMARY_TEXT_DELTA: &str = "item/reasoning/summaryTextDelta";
 /// Server notification: incremental command stdout/stderr chunk.
 pub const NOTIF_COMMAND_OUTPUT_DELTA: &str = "item/commandExecution/outputDelta";
+/// Server notification: incremental progress line emitted during an MCP tool call.
+pub const NOTIF_MCP_TOOL_CALL_PROGRESS: &str = "item/mcpToolCall/progress";
+/// Server notification: deprecated context-compaction marker (superseded by `contextCompaction` items).
+pub const NOTIF_THREAD_COMPACTED: &str = "thread/compacted";
+/// Server notification: Codex guardian automatic approval review started.
+pub const NOTIF_AUTO_APPROVAL_REVIEW_STARTED: &str = "item/autoApprovalReview/started";
+/// Server notification: Codex guardian automatic approval review completed.
+pub const NOTIF_AUTO_APPROVAL_REVIEW_COMPLETED: &str = "item/autoApprovalReview/completed";
 /// Server notification: token usage updated after a model call.
 pub const NOTIF_TOKEN_USAGE_UPDATED: &str = "thread/tokenUsage/updated";
 /// Server notification: sparse quota / rate-limit push update.

@@ -7,10 +7,11 @@ use std::fmt::Write as _;
 use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::agent::{
-    ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase, AuthStatus, EnvVar,
-    FileChangeEntry, FileChangeKind, HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup,
-    ModelQuotaPool, PermissionModeOption, PlanStep, PlanStepStatus, QuestionItem, QuestionOption,
-    QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow, ToolAutoReview, UsageReport, UsageScope,
+    AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
+    AuthStatus, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind, HttpHeader,
+    McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption, PlanStep,
+    PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits, QuotaSnapshot,
+    QuotaWindow, SubAgentActivityKind, ToolAutoReview, UsageReport, UsageScope,
 };
 use crate::annotation::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
@@ -269,6 +270,9 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<PermissionModeOption>();
     collector.collect::<PlanStep>();
     collector.collect::<PlanStepStatus>();
+    collector.collect::<ContextCompactionPhase>();
+    collector.collect::<SubAgentActivityKind>();
+    collector.collect::<AgentActivity>();
     collector.collect::<DiffNoteAttachmentOrigin>();
     collector.collect::<DiffNoteAttachmentRef>();
     collector.collect::<PromptAttachment>();

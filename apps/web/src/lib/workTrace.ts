@@ -21,7 +21,8 @@ export function workWindow(turn: ProjectedTurn) {
   const running: number[] = [];
   const hidden = new Set<number>();
   let latestComment: number | undefined;
-  let primary: number | undefined;
+  let commandPrimary: number | undefined;
+  let outputPrimary: number | undefined;
   let hasWorkRail = false;
   for (const item of turn.items) {
     if (item.kind === "work_rail") {
@@ -30,8 +31,16 @@ export function workWindow(turn: ProjectedTurn) {
       for (const step of item.steps) {
         if (step.kind === "tool" && step.status === "running") {
           running.push(step.seq);
-          if (step.toolKind === "command_execution") primary = step.seq;
-        } else if (step.kind !== "reasoning" || !step.streaming) {
+          if (step.toolKind === "command_execution") commandPrimary = step.seq;
+          else if (step.output) outputPrimary = step.seq;
+        } else if (
+          (step.kind !== "reasoning" || !step.streaming) &&
+          !(
+            step.kind === "activity" &&
+            step.activity.kind === "context_compaction" &&
+            step.activity.phase === "active"
+          )
+        ) {
           completed.push(step.seq);
         }
       }
@@ -40,6 +49,7 @@ export function workWindow(turn: ProjectedTurn) {
       latestComment = item.seq;
     }
   }
+  const primary = commandPrimary ?? outputPrimary;
   // Keep the primary command and at most two other concurrent calls in first-seen order.
   const others = running.filter((seq) => seq !== primary);
   for (const seq of others.slice(0, primary === undefined ? -3 : -2)) hidden.add(seq);

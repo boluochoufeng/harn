@@ -1,4 +1,5 @@
 import type {
+  AgentActivity,
   ApprovalAction,
   ApprovalDecision,
   ApprovalId,
@@ -6,6 +7,7 @@ import type {
   AssistantMessagePhase,
   EventSeq,
   FileChangeEntry,
+  JsonValue,
   PromptContext,
   QuestionItem,
   ThreadEvent,
@@ -16,6 +18,7 @@ import type {
 import { truncateCodePoints } from "@/lib/format";
 import { summarizeToolStep } from "@/lib/toolSummary";
 import {
+  parseAgentActivity,
   parseApprovalRequested,
   parseApprovalResolved,
   parseAssistantMessage,
@@ -64,6 +67,7 @@ export type WorkRailStep =
       cwd?: string | null;
       description?: string;
       actions?: CommandAction[];
+      arguments?: JsonValue;
       output: string;
       status: ToolStepStatus;
       exitCode?: number | null;
@@ -71,6 +75,12 @@ export type WorkRailStep =
       fileChanges?: FileChangeEntry[];
       startedAtMs: number;
       lastOutputAtMs: number;
+    }
+  | {
+      kind: "activity";
+      id: string;
+      seq: EventSeq;
+      activity: AgentActivity;
     }
   | {
       kind: "decision_audit";
@@ -194,6 +204,7 @@ export type LiveActivityKind =
   | "sending"
   | "starting_driver"
   | "waiting"
+  | "compacting"
   | "thinking"
   | "running_tool"
   | "updating"
@@ -274,6 +285,7 @@ interface TurnReducerState {
     { railIndex: number; stepIndex: number; partsByIndex: Map<number, string> }
   >;
   toolLocByCallId: Map<string, { railIndex: number; stepIndex: number }>;
+  activityLocById: Map<string, { railIndex: number; stepIndex: number }>;
   requestedApprovals: Map<
     ApprovalId,
     Omit<Extract<ActiveDecision, { kind: "approval" }>, "kind" | "approvalId">
@@ -413,6 +425,26 @@ function summarizeToolSubject(step: Extract<WorkRailStep, { kind: "tool" }>): st
   return truncateCodePoints(combined, 48);
 }
 
+function formatToolStepTitle(
+  kind: ToolCallKind,
+  fields: { command?: string; changes?: FileChangeEntry[]; title?: string },
+): string {
+  if (kind === "command_execution") return `$ ${fields.command ?? "command"}`;
+  if (kind === "file_change") {
+    return `Edited ${fields.changes?.map((c) => c.path).join(", ") || "files"}`;
+  }
+  if (fields.title !== undefined) return fields.title;
+  return kind === "image_generation" ? "" : "Tool call";
+}
+
+function isActiveCompactionStep(step: WorkRailStep): boolean {
+  return (
+    step.kind === "activity" &&
+    step.activity.kind === "context_compaction" &&
+    step.activity.phase === "active"
+  );
+}
+
 function cloneAndCloseLingeringStreamingState(
   items: readonly TimelineItem[],
   danglingToolStatus: Exclude<ToolStepStatus, "running" | "completed">,
@@ -428,7 +460,8 @@ function cloneAndCloseLingeringStreamingState(
       const hasOpenStep = item.steps.some(
         (step) =>
           (step.kind === "reasoning" && step.streaming) ||
-          (step.kind === "tool" && step.status === "running"),
+          (step.kind === "tool" && step.status === "running") ||
+          isActiveCompactionStep(step),
       );
       if (item.isCompleted && !hasOpenStep) return item;
       changed = true;
@@ -442,6 +475,12 @@ function cloneAndCloseLingeringStreamingState(
               }
               if (step.kind === "tool" && step.status === "running") {
                 return { ...step, status: danglingToolStatus };
+              }
+              if (isActiveCompactionStep(step)) {
+                return {
+                  ...step,
+                  activity: { kind: "context_compaction", phase: "interrupted" },
+                } as Extract<WorkRailStep, { kind: "activity" }>;
               }
               return step;
             })
@@ -568,6 +607,7 @@ function createTurnReducerState(bucket: TurnBucket): TurnReducerState {
     streamingReasoningIds: new Set(),
     reasoningLocByItemId: new Map(),
     toolLocByCallId: new Map(),
+    activityLocById: new Map(),
     requestedApprovals: new Map(),
     requestedQuestions: new Map(),
   };
@@ -640,7 +680,8 @@ function applyTurnEvents(
         const hasOpen = item.steps.some(
           (step) =>
             (step.kind === "reasoning" && step.streaming) ||
-            (step.kind === "tool" && step.status === "running"),
+            (step.kind === "tool" && step.status === "running") ||
+            isActiveCompactionStep(step),
         );
         if (!item.isCompleted || hasOpen) {
           const rail = ensureMutableBodyItem<Extract<TimelineItem, { kind: "work_rail" }>>(idx);
@@ -655,6 +696,11 @@ function applyTurnEvents(
             } else if (step.kind === "tool" && step.status === "running") {
               ensureMutableStep<Extract<WorkRailStep, { kind: "tool" }>>(idx, sIdx).status =
                 danglingToolStatus;
+            } else if (isActiveCompactionStep(step)) {
+              ensureMutableStep<Extract<WorkRailStep, { kind: "activity" }>>(idx, sIdx).activity = {
+                kind: "context_compaction",
+                phase: "interrupted",
+              };
             }
           }
         }
@@ -710,6 +756,33 @@ function applyTurnEvents(
 
       case "plan_updated": {
         state.plan = parsePlanUpdated(ev.payload, ev.seq);
+        break;
+      }
+
+      case "agent_activity": {
+        const parsed = parseAgentActivity(ev.payload);
+        if (!parsed) break;
+        const existingLoc = state.activityLocById.get(parsed.activityId);
+        if (!existingLoc) {
+          const railIndex = ensureWorkRailIndex(ev.seq);
+          const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
+          const step: Extract<WorkRailStep, { kind: "activity" }> = {
+            kind: "activity",
+            id: parsed.activityId,
+            seq: ev.seq,
+            activity: parsed.activity,
+          };
+          const stepIndex = rail.steps.length;
+          rail.steps.push(step);
+          clonedStepKeys.add(`${railIndex}:${stepIndex}`);
+          state.activityLocById.set(parsed.activityId, { railIndex, stepIndex });
+        } else {
+          const step = ensureMutableStep<Extract<WorkRailStep, { kind: "activity" }>>(
+            existingLoc.railIndex,
+            existingLoc.stepIndex,
+          );
+          step.activity = parsed.activity;
+        }
         break;
       }
 
@@ -803,12 +876,7 @@ function applyTurnEvents(
       case "tool_call": {
         const parsed = parseToolCall(ev.payload);
         const existingLoc = state.toolLocByCallId.get(parsed.toolCallId);
-        const title =
-          parsed.kind === "command_execution"
-            ? `$ ${parsed.command ?? "command"}`
-            : parsed.kind === "file_change"
-              ? `Edited ${parsed.changes?.map((c) => c.path).join(", ") || "files"}`
-              : parsed.title ?? "Tool call";
+        const title = formatToolStepTitle(parsed.kind, parsed);
 
         if (!existingLoc) {
           const railIndex = ensureWorkRailIndex(ev.seq);
@@ -823,6 +891,7 @@ function applyTurnEvents(
             cwd: parsed.cwd,
             description: parsed.description,
             actions: parsed.actions,
+            arguments: parsed.arguments,
             output: "",
             status: "running",
             fileChanges: parsed.changes,
@@ -843,6 +912,7 @@ function applyTurnEvents(
           if (parsed.command) step.command = parsed.command;
           if (parsed.description) step.description = parsed.description;
           if (parsed.actions) step.actions = parsed.actions;
+          if (parsed.arguments !== undefined) step.arguments = parsed.arguments;
           if (parsed.changes) step.fileChanges = parsed.changes;
         }
         break;
@@ -854,12 +924,18 @@ function applyTurnEvents(
         if (!loc) {
           const railIndex = ensureWorkRailIndex(ev.seq);
           const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
+          const toolKind = parsed.kind ?? "generic";
           const step: Extract<WorkRailStep, { kind: "tool" }> = {
             kind: "tool",
             id: parsed.toolCallId,
             seq: ev.seq,
-            toolKind: "generic",
-            title: "Tool output",
+            toolKind,
+            title: parsed.hasInput ? formatToolStepTitle(toolKind, parsed) : "Tool output",
+            command: parsed.command,
+            cwd: parsed.cwd,
+            description: parsed.description,
+            actions: parsed.actions,
+            arguments: parsed.arguments,
             output: "",
             status: "running",
             startedAtMs: ev.created_at_ms,
@@ -875,6 +951,15 @@ function applyTurnEvents(
           loc.railIndex,
           loc.stepIndex,
         );
+        if (parsed.kind) step.toolKind = parsed.kind;
+        if (parsed.hasInput) {
+          step.title = formatToolStepTitle(step.toolKind, parsed);
+          if (parsed.command) step.command = parsed.command;
+          if (parsed.cwd !== undefined) step.cwd = parsed.cwd;
+          if (parsed.description) step.description = parsed.description;
+          if (parsed.actions) step.actions = parsed.actions;
+          if (parsed.arguments !== undefined) step.arguments = parsed.arguments;
+        }
         if (parsed.autoReview) step.autoReview = parsed.autoReview;
         step.lastOutputAtMs = ev.created_at_ms;
         if (parsed.isDelta) {
@@ -1198,6 +1283,7 @@ function deriveActiveTurnLive(
 
   // Inspect active turn's live items for truthful activity state.
   const runningTools: Extract<WorkRailStep, { kind: "tool" }>[] = [];
+  let activeCompaction: Extract<WorkRailStep, { kind: "activity" }> | null = null;
   let streamingReasoning: Extract<WorkRailStep, { kind: "reasoning" }> | null = null;
   let streamingAssistant: Extract<TimelineItem, { kind: "assistant" }> | null = null;
 
@@ -1206,6 +1292,8 @@ function deriveActiveTurnLive(
       for (const step of item.steps) {
         if (step.kind === "tool" && step.status === "running") {
           runningTools.push(step);
+        } else if (isActiveCompactionStep(step)) {
+          activeCompaction = step as Extract<WorkRailStep, { kind: "activity" }>;
         } else if (step.kind === "reasoning" && step.streaming) {
           streamingReasoning = step;
         }
@@ -1236,6 +1324,17 @@ function deriveActiveTurnLive(
       startedAtMs: activeTurn.startedAtMs,
       lastActivityAtMs: tool.lastOutputAtMs,
       isToolOutputQuietCandidate: tool.toolKind === "command_execution",
+      turnId: status.turn_id,
+    };
+  }
+
+  if (activeCompaction) {
+    return {
+      kind: "compacting",
+      label: "Compacting context",
+      startedAtMs: activeTurn.startedAtMs,
+      lastActivityAtMs: activeTurn.lastActivityAtMs,
+      isToolOutputQuietCandidate: false,
       turnId: status.turn_id,
     };
   }

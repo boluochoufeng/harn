@@ -48,7 +48,8 @@ import {
   sanitizeMarkdownUrl,
   splitStreamingMarkdownBlocks,
 } from "@/components/ui/MarkdownContent";
-import { stripShellWrapper, summarizeToolStep } from "@/lib/toolSummary";
+import { formatToolArguments, stripShellWrapper, summarizeToolStep } from "@/lib/toolSummary";
+import { workWindow } from "@/lib/workTrace";
 import {
   projectThreadTimeline,
   projectThreadTimelineIncremental,
@@ -1260,5 +1261,323 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
     expect(projected.latestUsage?.context_used_tokens).toBe(11_168);
     expect(projected.latestUsage?.context_window_tokens).toBe(1_048_576);
     expect(projected.latestUsage?.input_tokens).toBe(13_137);
+  });
+
+  it("summarizes Tier-1 tools (including sub_agent and image_generation), refines tool_result input in place, projects neutral agent_activity, and preserves auto_review rationale", () => {
+    expect(
+      summarizeToolStep({ toolKind: "search", title: "rust 2024 edition" }),
+    ).toMatchObject({ icon: "search", action: "Search", target: "rust 2024 edition" });
+    expect(
+      summarizeToolStep({ toolKind: "fetch", title: "https://doc.rust-lang.org/edition-guide/" }),
+    ).toMatchObject({ icon: "fetch", action: "Fetch", target: "https://doc.rust-lang.org/edition-guide/" });
+    expect(
+      summarizeToolStep({ toolKind: "read", title: "/workspace/demo-repo/screenshots/login.png" }),
+    ).toMatchObject({ icon: "read", action: "Read", target: "login.png" });
+    expect(
+      summarizeToolStep({ toolKind: "read", title: "crates/harn-agent/src/lib.rs" }),
+    ).toMatchObject({ icon: "read", action: "Read", target: "src/lib.rs" });
+    expect(
+      summarizeToolStep({ toolKind: "read", title: "Read README.md" }),
+    ).toMatchObject({ icon: "read", action: "Read", target: "README.md" });
+    expect(
+      summarizeToolStep({ toolKind: "sub_agent", title: "spawn agent" }),
+    ).toMatchObject({ icon: "sub_agent", action: "Sub-agent", target: "spawn agent" });
+    expect(
+      summarizeToolStep({ toolKind: "image_generation", title: "" }),
+    ).toMatchObject({ icon: "image_generation", action: "Generate image", target: "" });
+    expect(
+      summarizeToolStep({ toolKind: "image_generation", title: "/workspace/demo-repo/diagram.png" }),
+    ).toMatchObject({ icon: "image_generation", action: "Generate image", target: "diagram.png" });
+    expect(
+      summarizeToolStep({ toolKind: "generic", title: "context7/query-docs" }),
+    ).toMatchObject({ icon: "tool", action: "Tool", target: "context7/query-docs" });
+    expect(
+      formatToolArguments({
+        toolKind: "read",
+        arguments: { path: "/workspace/demo-repo/screenshots/login.png" },
+      }),
+    ).toBeNull();
+    expect(
+      formatToolArguments({
+        toolKind: "sub_agent",
+        arguments: { prompt: "Audit tests" },
+      }),
+    ).toBe('{\n  "prompt": "Audit tests"\n}');
+
+    const now = 1_770_000_000_000;
+    const base = { thread_id: "thr_codex_t1", turn_id: "trn_1" };
+    const statusRunning = { state: "running" as const, turn_id: "trn_1" };
+
+    // 1. Running webSearch surfaces in LiveStatusBar instead of falling back to "Waiting for agent".
+    const wsRunningEvents: ThreadEvent[] = [
+      { ...base, seq: 1, kind: "user_message", payload: { text: "Check docs" }, created_at_ms: now },
+      { ...base, seq: 2, kind: "turn_started", payload: { turn_id: "trn_1" }, created_at_ms: now + 5 },
+      {
+        ...base,
+        seq: 3,
+        kind: "tool_call",
+        payload: { tool_call_id: "ws_1", kind: "search", input: { kind: "generic", title: "web" } },
+        created_at_ms: now + 10,
+      },
+    ];
+    const projWsRunning = projectThreadTimeline(wsRunningEvents, statusRunning);
+    expect(projWsRunning.activeTurnLive).toMatchObject({
+      kind: "running_tool",
+      label: "Search web",
+      isToolOutputQuietCandidate: false,
+    });
+
+    // 2. Single `tool_result` carrying refined `kind` + `input` updates webSearch in place (no duplicate
+    //    `tool_call`), and active context_compaction shows "Compacting context" outside running tool counts.
+    const compactingEvents: ThreadEvent[] = [
+      ...wsRunningEvents,
+      {
+        ...base,
+        seq: 4,
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "ws_1",
+          kind: "fetch",
+          input: {
+            kind: "generic",
+            title: "https://example.com/docs",
+            arguments: { action: "openPage", url: "https://example.com/docs" },
+          },
+          is_delta: false,
+          status: "completed",
+          output: "- Docs",
+        },
+        created_at_ms: now + 30,
+      },
+      {
+        ...base,
+        seq: 5,
+        kind: "agent_activity",
+        payload: {
+          activity_id: "cmp_1",
+          activity: { kind: "context_compaction", phase: "active" },
+        },
+        created_at_ms: now + 50,
+      },
+      {
+        ...base,
+        seq: 6,
+        kind: "agent_activity",
+        payload: {
+          activity_id: "sa_1",
+          activity: {
+            kind: "sub_agent",
+            agent_path: "reviewer",
+            agent_thread_id: "thr_sub_1",
+            activity: "started",
+            model: "gpt-5.4",
+            reasoning_effort: "high",
+          },
+        },
+        created_at_ms: now + 60,
+      },
+    ];
+    const projCompacting = projectThreadTimeline(compactingEvents, statusRunning);
+    expect(projCompacting.activeTurnLive).toMatchObject({
+      kind: "compacting",
+      label: "Compacting context",
+    });
+    expect(workWindow(projCompacting.turns[0]!).hidden.has(5)).toBe(false);
+
+    // 3. Compaction completes in place, MCP streams progress, and detached child approval (`tool_call_id: null`)
+    //    does NOT overwrite a parent tool's autoReview.
+    const mcpProgressEvents: ThreadEvent[] = [
+      ...compactingEvents,
+      {
+        ...base,
+        seq: 7,
+        kind: "agent_activity",
+        payload: {
+          activity_id: "cmp_1",
+          activity: { kind: "context_compaction", phase: "completed" },
+        },
+        created_at_ms: now + 80,
+      },
+      {
+        ...base,
+        seq: 8,
+        kind: "tool_call",
+        payload: {
+          tool_call_id: "mcp_1",
+          kind: "generic",
+          input: {
+            kind: "generic",
+            title: "context7/query-docs",
+            arguments: { libraryId: "/tokio-rs/tokio" },
+          },
+        },
+        created_at_ms: now + 100,
+      },
+      {
+        ...base,
+        seq: 9,
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "mcp_1",
+          is_delta: true,
+          delta: "Fetching docs...\n",
+        },
+        created_at_ms: now + 5_000,
+      },
+      {
+        ...base,
+        seq: 10,
+        kind: "approval_requested",
+        payload: {
+          approval_id: "apr_child_stdin",
+          tool_call_id: null,
+          action: { kind: "command_execution", command: "python3 repl.py" },
+          options: [],
+          auto_review: {
+            decision: "escalated",
+            mode: "auto",
+            trigger: "risk_high",
+            rationale: "Interactive stdin write requires confirmation.",
+          },
+        },
+        created_at_ms: now + 5_100,
+      },
+      {
+        ...base,
+        seq: 11,
+        kind: "approval_resolved",
+        payload: { approval_id: "apr_child_stdin" },
+        created_at_ms: now + 5_200,
+      },
+    ];
+    const projMcpRunning = projectThreadTimeline(mcpProgressEvents, statusRunning);
+    expect(projMcpRunning.activeTurnLive).toMatchObject({
+      kind: "running_tool",
+      label: "Tool context7/query-docs",
+      lastActivityAtMs: now + 5_000,
+    });
+    expect(workWindow(projMcpRunning.turns[0]!).primary).toBe(8);
+
+    // 4. Hard guardian denial preserves `rationale`, completed-only `tool_result` uses `kind` + `input`,
+    //    and incremental projection matches full replay.
+    const deniedEvents: ThreadEvent[] = [
+      ...mcpProgressEvents,
+      {
+        ...base,
+        seq: 12,
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "mcp_1",
+          is_delta: false,
+          status: "declined",
+          auto_review: {
+            decision: "denied",
+            mode: "auto",
+            reason: "risk_critical",
+            rationale: "External write blocked by policy.",
+          },
+        },
+        created_at_ms: now + 6_000,
+      },
+      {
+        ...base,
+        seq: 13,
+        kind: "tool_result",
+        payload: {
+          tool_call_id: "img_1",
+          kind: "image_generation",
+          input: {
+            kind: "generic",
+            title: "/workspace/demo-repo/diagram.png",
+            arguments: { transparentBackground: true },
+          },
+          is_delta: false,
+          status: "completed",
+          output: "Saved to: /workspace/demo-repo/diagram.png",
+        },
+        created_at_ms: now + 6_100,
+      },
+      {
+        ...base,
+        seq: 14,
+        kind: "turn_completed",
+        payload: { turn_id: "trn_1", duration_ms: 6_100 },
+        created_at_ms: now + 6_100,
+      },
+    ];
+    const cache = new TimelineProjectionCache();
+    const projDone = projectThreadTimeline(deniedEvents, { state: "ready" });
+    expect(projectThreadTimelineIncremental(cache, deniedEvents, { state: "ready" })).toEqual(projDone);
+    const rail = projDone.turns[0]!.items.find((item) => item.kind === "work_rail");
+    expect(rail?.kind).toBe("work_rail");
+    if (rail?.kind === "work_rail") {
+      // 1 webSearch + 1 compaction (upserted in place) + 1 subAgent activity + 1 MCP + 1 decision + 1 imageGeneration = 6 steps.
+      expect(rail.steps).toHaveLength(6);
+      expect(rail.steps[0]).toMatchObject({
+        kind: "tool",
+        id: "ws_1",
+        toolKind: "fetch",
+        title: "https://example.com/docs",
+        arguments: { action: "openPage", url: "https://example.com/docs" },
+        status: "completed",
+      });
+      expect(rail.steps[1]).toMatchObject({
+        kind: "activity",
+        id: "cmp_1",
+        activity: { kind: "context_compaction", phase: "completed" },
+      });
+      expect(rail.steps[2]).toMatchObject({
+        kind: "activity",
+        id: "sa_1",
+        activity: { kind: "sub_agent", agent_path: "reviewer", activity: "started" },
+      });
+      expect(rail.steps[3]).toMatchObject({
+        kind: "tool",
+        id: "mcp_1",
+        status: "declined",
+        arguments: { libraryId: "/tokio-rs/tokio" },
+        autoReview: {
+          decision: "denied",
+          mode: "auto",
+          reason: "risk_critical",
+          rationale: "External write blocked by policy.",
+        },
+      });
+      expect(rail.steps[4]).toMatchObject({
+        kind: "decision_audit",
+      });
+      expect(rail.steps[5]).toMatchObject({
+        kind: "tool",
+        id: "img_1",
+        toolKind: "image_generation",
+        title: "/workspace/demo-repo/diagram.png",
+        arguments: { transparentBackground: true },
+        status: "completed",
+      });
+    }
+
+    // 5. Dangling active compaction transitions to `interrupted` when the turn is cancelled.
+    const cancelledCompaction: ThreadEvent[] = [
+      { ...base, seq: 1, kind: "user_message", payload: { text: "Compact" }, created_at_ms: now },
+      { ...base, seq: 2, kind: "turn_started", payload: { turn_id: "trn_1" }, created_at_ms: now + 5 },
+      {
+        ...base,
+        seq: 3,
+        kind: "agent_activity",
+        payload: {
+          activity_id: "cmp_cancel",
+          activity: { kind: "context_compaction", phase: "active" },
+        },
+        created_at_ms: now + 10,
+      },
+      { ...base, seq: 4, kind: "turn_cancelled", payload: { turn_id: "trn_1" }, created_at_ms: now + 20 },
+    ];
+    const projCancelled = projectThreadTimeline(cancelledCompaction, { state: "idle" });
+    const cancelledRail = projCancelled.turns[0]!.items.find((item) => item.kind === "work_rail");
+    expect(cancelledRail?.kind === "work_rail" && cancelledRail.steps[0]).toMatchObject({
+      kind: "activity",
+      id: "cmp_cancel",
+      activity: { kind: "context_compaction", phase: "interrupted" },
+    });
   });
 });

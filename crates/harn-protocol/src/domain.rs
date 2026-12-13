@@ -106,6 +106,8 @@ pub enum EventKind {
     Reasoning,
     /// Full replacement of the structured steps for this turn.
     PlanUpdated,
+    /// Neutral provider lifecycle activity persisted outside tool invocations.
+    AgentActivity,
     /// Tool invocation requested by the model.
     ToolCall,
     /// Tool execution output returned to the model.
@@ -141,6 +143,7 @@ impl EventKind {
             Self::AssistantMessage => "assistant_message",
             Self::Reasoning => "reasoning",
             Self::PlanUpdated => "plan_updated",
+            Self::AgentActivity => "agent_activity",
             Self::ToolCall => "tool_call",
             Self::ToolResult => "tool_result",
             Self::ApprovalRequested => "approval_requested",
@@ -172,6 +175,7 @@ impl FromStr for EventKind {
             "assistant_message" => Ok(Self::AssistantMessage),
             "reasoning" => Ok(Self::Reasoning),
             "plan_updated" => Ok(Self::PlanUpdated),
+            "agent_activity" => Ok(Self::AgentActivity),
             "tool_call" => Ok(Self::ToolCall),
             "tool_result" => Ok(Self::ToolResult),
             "approval_requested" => Ok(Self::ApprovalRequested),

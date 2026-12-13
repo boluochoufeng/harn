@@ -1,14 +1,17 @@
 import type {
+  AgentActivity,
   ApprovalAction,
   ApprovalDecision,
   ApprovalId,
   ApprovalOption,
   AssistantMessagePhase,
+  ContextCompactionPhase,
   FileChangeEntry,
   JsonValue,
   PlanStep,
   PromptContext,
   QuestionItem,
+  SubAgentActivityKind,
   ToolAutoReview,
   UsageReport,
 } from "@/generated/protocol";
@@ -65,7 +68,14 @@ export type ToolCallKind =
   | "search"
   | "fetch"
   | "think"
+  | "sub_agent"
+  | "image_generation"
   | "generic";
+
+export interface ParsedAgentActivity {
+  activityId: string;
+  activity: AgentActivity;
+}
 
 export type CommandAction =
   | { kind: "read"; name?: string; path: string; command?: string }
@@ -81,12 +91,21 @@ export interface ParsedToolCall {
   description?: string;
   actions?: CommandAction[];
   title?: string;
+  arguments?: JsonValue;
   changes?: FileChangeEntry[];
 }
 
 export interface ParsedToolResult {
   autoReview?: ToolAutoReview;
   toolCallId: string;
+  kind?: ToolCallKind;
+  hasInput: boolean;
+  command?: string;
+  cwd?: string | null;
+  description?: string;
+  actions?: CommandAction[];
+  title?: string;
+  arguments?: JsonValue;
   isDelta: boolean;
   delta?: string;
   status?: "completed" | "declined" | "cancelled" | "failed";
@@ -233,29 +252,45 @@ function parseCommandActions(raw: JsonValue | undefined): CommandAction[] | unde
   return out.length > 0 ? out : undefined;
 }
 
-export function parseToolCall(payload: JsonValue): ParsedToolCall {
-  const rec = asRecord(payload);
-  const kindRaw = asString(rec?.kind);
-  const kind: ToolCallKind =
-    kindRaw === "command_execution" ||
-    kindRaw === "file_change" ||
-    kindRaw === "read" ||
-    kindRaw === "search" ||
-    kindRaw === "fetch" ||
-    kindRaw === "think"
-      ? kindRaw
-      : "generic";
-  const inputRec = rec?.input ? asRecord(rec.input) : null;
+function parseToolCallKind(raw: string | null): ToolCallKind | undefined {
+  if (
+    raw === "command_execution" ||
+    raw === "file_change" ||
+    raw === "read" ||
+    raw === "search" ||
+    raw === "fetch" ||
+    raw === "think" ||
+    raw === "sub_agent" ||
+    raw === "image_generation" ||
+    raw === "generic"
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
+function parseToolInputFields(inputRec: Record<string, JsonValue> | null) {
   const rawChanges = inputRec?.changes;
+  const rawArgs = inputRec?.arguments;
   return {
-    toolCallId: asString(rec?.tool_call_id) ?? "tool-call",
-    kind,
     command: asString(inputRec?.command) ?? undefined,
     cwd: asString(inputRec?.cwd),
     description: asString(inputRec?.description) ?? undefined,
     actions: parseCommandActions(inputRec?.actions),
     title: asString(inputRec?.title) ?? undefined,
+    arguments: rawArgs !== undefined && rawArgs !== null ? rawArgs : undefined,
     changes: Array.isArray(rawChanges) ? (rawChanges as unknown as FileChangeEntry[]) : undefined,
+  };
+}
+
+export function parseToolCall(payload: JsonValue): ParsedToolCall {
+  const rec = asRecord(payload);
+  const kind = parseToolCallKind(asString(rec?.kind)) ?? "generic";
+  const inputRec = rec?.input ? asRecord(rec.input) : null;
+  return {
+    toolCallId: asString(rec?.tool_call_id) ?? "tool-call",
+    kind,
+    ...parseToolInputFields(inputRec),
   };
 }
 
@@ -265,7 +300,22 @@ function parseAutoReview(value: JsonValue | undefined): ToolAutoReview | undefin
   if (!mode) return undefined;
   if (review?.decision === "approved") return { decision: "approved", mode };
   if (review?.decision === "escalated") {
-    return { decision: "escalated", mode, trigger: asString(review.trigger) };
+    const rationale = asString(review.rationale);
+    return {
+      decision: "escalated",
+      mode,
+      trigger: asString(review.trigger),
+      ...(rationale ? { rationale } : {}),
+    };
+  }
+  if (review?.decision === "denied") {
+    const rationale = asString(review.rationale);
+    return {
+      decision: "denied",
+      mode,
+      reason: asString(review.reason),
+      ...(rationale ? { rationale } : {}),
+    };
   }
   return undefined;
 }
@@ -281,8 +331,18 @@ export function parseToolResult(payload: JsonValue): ParsedToolResult {
       ? statusRaw
       : undefined;
   const rawChanges = rec?.file_changes;
+  const inputRec = rec?.input ? asRecord(rec.input) : null;
+  const inputFields = parseToolInputFields(inputRec);
   return {
     toolCallId: asString(rec?.tool_call_id) ?? "tool-call",
+    kind: parseToolCallKind(asString(rec?.kind)),
+    hasInput: inputRec !== null,
+    command: inputFields.command,
+    cwd: inputFields.cwd,
+    description: inputFields.description,
+    actions: inputFields.actions,
+    title: inputFields.title,
+    arguments: inputFields.arguments,
     autoReview: parseAutoReview(rec?.auto_review),
     isDelta: asBoolean(rec?.is_delta) ?? false,
     delta: asString(rec?.delta) ?? undefined,
@@ -292,6 +352,46 @@ export function parseToolResult(payload: JsonValue): ParsedToolResult {
     durationMs: asNumber(rec?.duration_ms),
     fileChanges: Array.isArray(rawChanges) ? (rawChanges as unknown as FileChangeEntry[]) : undefined,
   };
+}
+
+export function parseAgentActivity(payload: JsonValue): ParsedAgentActivity | null {
+  const rec = asRecord(payload);
+  const activityId = asString(rec?.activity_id);
+  const actRec = rec?.activity ? asRecord(rec.activity) : null;
+  if (!activityId || !actRec) return null;
+  const kind = asString(actRec.kind);
+  if (kind === "context_compaction") {
+    const phaseRaw = asString(actRec.phase);
+    const phase: ContextCompactionPhase =
+      phaseRaw === "active" || phaseRaw === "completed" || phaseRaw === "interrupted"
+        ? phaseRaw
+        : "completed";
+    return { activityId, activity: { kind: "context_compaction", phase } };
+  }
+  if (kind === "sub_agent") {
+    const actRaw = asString(actRec.activity);
+    if (
+      actRaw !== "started" &&
+      actRaw !== "interacted" &&
+      actRaw !== "interrupted" &&
+      actRaw !== "completed"
+    ) {
+      return null;
+    }
+    const activity: SubAgentActivityKind = actRaw;
+    return {
+      activityId,
+      activity: {
+        kind: "sub_agent",
+        agent_path: asString(actRec.agent_path) ?? "sub-agent",
+        agent_thread_id: asString(actRec.agent_thread_id),
+        activity,
+        model: asString(actRec.model),
+        reasoning_effort: asString(actRec.reasoning_effort),
+      },
+    };
+  }
+  return null;
 }
 
 export function parseApprovalRequested(payload: JsonValue): ParsedApprovalRequested | null {

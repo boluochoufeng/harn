@@ -533,6 +533,7 @@ fn format_human_event(
                     .collect::<Vec<_>>()
                     .join(" ")
             }),
+        EventKind::AgentActivity => format_agent_activity_detail(&event.payload),
         EventKind::ApprovalRequested => {
             let apr_id = event
                 .payload
@@ -577,6 +578,33 @@ fn format_human_event(
     };
 
     Some(format!("#{} [{}] {}", event.seq, event.kind, detail))
+}
+
+fn format_agent_activity_detail(payload: &serde_json::Value) -> String {
+    let Some(activity) = payload.get("activity") else {
+        return payload.to_string();
+    };
+    match activity.get("kind").and_then(serde_json::Value::as_str) {
+        Some("context_compaction") => {
+            let phase = activity
+                .get("phase")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            format!("context_compaction ({phase})")
+        }
+        Some("sub_agent") => {
+            let path = activity
+                .get("agent_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("sub-agent");
+            let state = activity
+                .get("activity")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            format!("sub_agent {path} ({state})")
+        }
+        _ => payload.to_string(),
+    }
 }
 
 fn format_thread_status_short(status: &ThreadStatus) -> String {

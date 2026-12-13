@@ -3,11 +3,12 @@
 //! Designed with zero I/O dependencies so both `A1.1` offline fixture replay tests and `A1.2` live
 //! `codex app-server --stdio` sessions share the exact same deterministic translation logic.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use harn_protocol::{
-    ApprovalAction, ApprovalDecision, ApprovalId, AssistantMessagePhase, FileChangeEntry, PlanStep,
-    PlanStepStatus, QuotaSnapshot, RPC_CODE_METHOD_NOT_FOUND, TurnId,
+    AgentActivity, ApprovalAction, ApprovalDecision, ApprovalId, AssistantMessagePhase,
+    ContextCompactionPhase, FileChangeEntry, PlanStep, PlanStepStatus, QuotaSnapshot,
+    RPC_CODE_METHOD_NOT_FOUND, ToolAutoReview, TurnId,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,6 +16,10 @@ use serde_json::Value;
 use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexRpcError, CodexRpcResponse,
     CodexServerNotification, CodexServerRequest, CodexWireId, decode_inbound_line,
+};
+use crate::codex::items::{
+    Tier1ToolItemKind, decode_context_compaction_id, decode_sub_agent_activity,
+    decode_tier1_tool_item, map_tool_status, non_empty_trimmed_opt,
 };
 use crate::codex::permission::{
     CodexApprovalPolicy, CodexApprovalsReviewer, CodexExpectedPermissions, CodexPermissionMode,
@@ -24,12 +29,13 @@ use crate::codex::protocol::{
     CodexAccountReadResult, CodexInitializeResult, METHOD_ACCOUNT_RATE_LIMITS_READ,
     METHOD_ACCOUNT_READ, METHOD_INITIALIZE, METHOD_THREAD_DELETE, METHOD_THREAD_RESUME,
     METHOD_THREAD_START, METHOD_TURN_INTERRUPT, METHOD_TURN_START, NOTIF_AGENT_MESSAGE_DELTA,
+    NOTIF_AUTO_APPROVAL_REVIEW_COMPLETED, NOTIF_AUTO_APPROVAL_REVIEW_STARTED,
     NOTIF_COMMAND_OUTPUT_DELTA, NOTIF_ERROR, NOTIF_ITEM_COMPLETED, NOTIF_ITEM_STARTED,
-    NOTIF_RATE_LIMITS_UPDATED, NOTIF_REASONING_SUMMARY_PART_ADDED,
-    NOTIF_REASONING_SUMMARY_TEXT_DELTA, NOTIF_SERVER_REQUEST_RESOLVED, NOTIF_THREAD_STARTED,
-    NOTIF_THREAD_STATUS_CHANGED, NOTIF_TOKEN_USAGE_UPDATED, NOTIF_TURN_COMPLETED,
-    NOTIF_TURN_DIFF_UPDATED, NOTIF_TURN_PLAN_UPDATED, NOTIF_TURN_STARTED, RawFileChangeEntry,
-    RawQuestionItem, RawTokenUsage, RawTurnError, SERVER_REQ_COMMAND_APPROVAL,
+    NOTIF_MCP_TOOL_CALL_PROGRESS, NOTIF_RATE_LIMITS_UPDATED, NOTIF_REASONING_SUMMARY_PART_ADDED,
+    NOTIF_REASONING_SUMMARY_TEXT_DELTA, NOTIF_SERVER_REQUEST_RESOLVED, NOTIF_THREAD_COMPACTED,
+    NOTIF_THREAD_STARTED, NOTIF_THREAD_STATUS_CHANGED, NOTIF_TOKEN_USAGE_UPDATED,
+    NOTIF_TURN_COMPLETED, NOTIF_TURN_DIFF_UPDATED, NOTIF_TURN_PLAN_UPDATED, NOTIF_TURN_STARTED,
+    RawFileChangeEntry, RawQuestionItem, RawTokenUsage, RawTurnError, SERVER_REQ_COMMAND_APPROVAL,
     SERVER_REQ_FILE_CHANGE_APPROVAL, SERVER_REQ_PERMISSIONS_APPROVAL, SERVER_REQ_USER_INPUT,
     build_approval_decision_response, build_permissions_approval_response,
     build_user_input_response, parse_message_phase, parse_quota_snapshot,
@@ -38,8 +44,8 @@ use crate::codex::protocol::{
 use crate::driver::AuthStatus;
 use crate::error::DriverError;
 use crate::event::{
-    CommandAction, DriverEvent, ToolCallInput, ToolCallKind, ToolCallResult, ToolCallStatus,
-    TurnFailure, TurnFailureKind,
+    CommandAction, DriverEvent, ToolCallInput, ToolCallKind, ToolCallResult, TurnFailure,
+    TurnFailureKind,
 };
 
 /// Observed Codex thread status from `thread/status/changed` notifications.
@@ -121,6 +127,77 @@ struct PendingServerRequest {
     kind: PendingServerRequestKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DirectAutoReviewScope {
+    Command,
+    ApplyPatch,
+    McpToolCall,
+    RequestPermissions,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedAutoReview {
+    mode: String,
+    status: String,
+    risk_level: Option<String>,
+    rationale: Option<String>,
+    escalated_to_user: bool,
+}
+
+impl RecordedAutoReview {
+    fn risk_token(&self) -> Option<String> {
+        self.risk_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|level| format!("risk_{level}"))
+    }
+
+    fn escalation_trigger(&self) -> Option<String> {
+        match self.status.as_str() {
+            "timedOut" => Some("timed_out".to_owned()),
+            "aborted" => Some("aborted".to_owned()),
+            "denied" => self.risk_token().or_else(|| Some("denied".to_owned())),
+            other => self.risk_token().or_else(|| Some(other.to_owned())),
+        }
+    }
+
+    fn to_escalated_review(&self) -> Option<ToolAutoReview> {
+        if self.status == "approved" {
+            return None;
+        }
+        Some(ToolAutoReview::Escalated {
+            mode: self.mode.clone(),
+            trigger: self.escalation_trigger(),
+            rationale: self.rationale.clone(),
+        })
+    }
+
+    fn into_completed_review(self) -> Option<ToolAutoReview> {
+        if self.status == "approved" {
+            return Some(ToolAutoReview::Approved { mode: self.mode });
+        }
+        if self.escalated_to_user {
+            let trigger = self.escalation_trigger();
+            return Some(ToolAutoReview::Escalated {
+                mode: self.mode,
+                trigger,
+                rationale: self.rationale,
+            });
+        }
+        if self.status == "denied" {
+            let reason = self.risk_token();
+            return Some(ToolAutoReview::Denied {
+                mode: self.mode,
+                reason,
+                rationale: self.rationale,
+            });
+        }
+        // `timedOut` / `aborted` without a user approval request are neither approved, denied, nor escalated.
+        None
+    }
+}
+
 /// Pure synchronous state machine converting Codex wire frames into normalized [`DriverEvent`]s.
 ///
 /// Tracks:
@@ -149,6 +226,13 @@ pub struct CodexTranslator {
     approval_to_server_request: HashMap<ApprovalId, CodexWireId>,
     in_flight_file_changes: HashMap<String, Vec<FileChangeEntry>>,
     in_flight_agent_phases: HashMap<String, AssistantMessagePhase>,
+    in_flight_tool_items: HashMap<String, (ToolCallKind, String, Option<Value>)>,
+    in_flight_compaction_items: Vec<(String, TurnId)>,
+    context_compaction_item_turns: HashSet<String>,
+    emitted_sub_agent_activities: HashMap<String, AgentActivity>,
+    synthetic_compaction_seq: u64,
+    completed_auto_reviews: HashMap<(DirectAutoReviewScope, String), RecordedAutoReview>,
+    completed_stdin_auto_reviews: HashMap<(String, String, String), RecordedAutoReview>,
     pending_terminal_errors: HashMap<String, TurnFailure>,
     outbound_responses: VecDeque<CodexOutboundFrame>,
 }
@@ -668,6 +752,30 @@ impl CodexTranslator {
         let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
         let approval_id = approval_id_for_server_request(&turn_id, &id);
         let command = parsed.display_command();
+        let callback_approval_id = non_empty_trimmed_opt(parsed.approval_id.as_deref());
+        let is_write_stdin = parsed.kind.as_deref() == Some("writeStdin");
+        let (auto_review, tool_call_id) = if is_write_stdin {
+            let review = callback_approval_id
+                .and_then(|cb_id| {
+                    self.completed_stdin_auto_reviews.remove(&(
+                        parsed.turn_id.clone(),
+                        parsed.item_id.clone(),
+                        cb_id.to_owned(),
+                    ))
+                })
+                .and_then(|recorded| recorded.to_escalated_review());
+            // Keep child stdin prompts detached from the parent command item so they neither
+            // mark a running command as Proposed nor overwrite its own auto-review badge.
+            (review, None)
+        } else if callback_approval_id.is_some() {
+            // Child execve / callback prompts do not represent the parent command's own review.
+            (None, None)
+        } else {
+            (
+                self.escalate_auto_review(DirectAutoReviewScope::Command, &parsed.item_id),
+                Some(parsed.item_id),
+            )
+        };
         self.register_pending_server_request(
             id,
             approval_id.clone(),
@@ -675,10 +783,10 @@ impl CodexTranslator {
             PendingServerRequestKind::CommandExecution,
         );
         Ok(vec![DriverEvent::ApprovalRequested {
-            auto_review: None,
+            auto_review,
             turn_id,
             approval_id,
-            tool_call_id: Some(parsed.item_id),
+            tool_call_id,
             action: ApprovalAction::CommandExecution {
                 command,
                 cwd: parsed.cwd,
@@ -707,6 +815,8 @@ impl CodexTranslator {
             .get(&parsed.item_id)
             .cloned()
             .unwrap_or_default();
+        let auto_review =
+            self.escalate_auto_review(DirectAutoReviewScope::ApplyPatch, &parsed.item_id);
         self.register_pending_server_request(
             id,
             approval_id.clone(),
@@ -714,7 +824,7 @@ impl CodexTranslator {
             PendingServerRequestKind::FileChange,
         );
         Ok(vec![DriverEvent::ApprovalRequested {
-            auto_review: None,
+            auto_review,
             turn_id,
             approval_id,
             tool_call_id: Some(parsed.item_id),
@@ -741,6 +851,9 @@ impl CodexTranslator {
             })?;
         let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
         let approval_id = approval_id_for_server_request(&turn_id, &id);
+        let auto_review = parsed.item_id.as_deref().and_then(|item_id| {
+            self.escalate_auto_review(DirectAutoReviewScope::RequestPermissions, item_id)
+        });
         self.register_pending_server_request(
             id,
             approval_id.clone(),
@@ -750,7 +863,7 @@ impl CodexTranslator {
             },
         );
         Ok(vec![DriverEvent::ApprovalRequested {
-            auto_review: None,
+            auto_review,
             turn_id,
             approval_id,
             tool_call_id: parsed.item_id,
@@ -833,6 +946,12 @@ impl CodexTranslator {
             NOTIF_AGENT_MESSAGE_DELTA => self.handle_agent_message_delta(params),
             NOTIF_REASONING_SUMMARY_TEXT_DELTA => self.handle_reasoning_delta(params),
             NOTIF_COMMAND_OUTPUT_DELTA => self.handle_command_output_delta(params),
+            NOTIF_MCP_TOOL_CALL_PROGRESS => self.handle_mcp_tool_call_progress(params),
+            NOTIF_THREAD_COMPACTED => self.handle_thread_compacted(params),
+            NOTIF_AUTO_APPROVAL_REVIEW_STARTED => self.handle_auto_approval_review_started(params),
+            NOTIF_AUTO_APPROVAL_REVIEW_COMPLETED => {
+                self.handle_auto_approval_review_completed(params)
+            }
             NOTIF_ITEM_COMPLETED => self.handle_item_completed(params),
             NOTIF_TURN_PLAN_UPDATED => {
                 let parsed: RawTurnPlan = serde_json::from_value(params).map_err(|err| {
@@ -990,7 +1109,56 @@ impl CodexTranslator {
                     input: ToolCallInput::FileChange { changes },
                 }])
             }
+            "contextCompaction" => {
+                let id = decode_context_compaction_id(parsed.item)?;
+                self.context_compaction_item_turns
+                    .insert(parsed.turn_id.clone());
+                let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+                if !self
+                    .in_flight_compaction_items
+                    .iter()
+                    .any(|(existing, _)| existing == &id)
+                {
+                    self.in_flight_compaction_items
+                        .push((id.clone(), turn_id.clone()));
+                }
+                Ok(vec![DriverEvent::AgentActivity {
+                    turn_id,
+                    activity_id: id,
+                    activity: AgentActivity::ContextCompaction {
+                        phase: ContextCompactionPhase::Active,
+                    },
+                }])
+            }
+            "subAgentActivity" => {
+                let Some((id, activity)) = decode_sub_agent_activity(parsed.item)? else {
+                    return Ok(Vec::new());
+                };
+                let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+                self.emitted_sub_agent_activities
+                    .insert(id.clone(), activity.clone());
+                Ok(vec![DriverEvent::AgentActivity {
+                    turn_id,
+                    activity_id: id,
+                    activity,
+                }])
+            }
             other => {
+                if let Some(tier1_kind) = Tier1ToolItemKind::from_wire_type(other) {
+                    let decoded = decode_tier1_tool_item(tier1_kind, parsed.item)?;
+                    let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+                    let input = decoded.to_generic_input();
+                    self.in_flight_tool_items.insert(
+                        decoded.id.clone(),
+                        (decoded.kind, decoded.title, decoded.arguments),
+                    );
+                    return Ok(vec![DriverEvent::ToolCallStarted {
+                        turn_id,
+                        tool_call_id: decoded.id,
+                        kind: decoded.kind,
+                        input,
+                    }]);
+                }
                 tracing::debug!(
                     item_type = other,
                     "ignoring unrecognized started Codex item"
@@ -1095,7 +1263,72 @@ impl CodexTranslator {
             }
             "commandExecution" => self.complete_command_item(&parsed.turn_id, parsed.item),
             "fileChange" => self.complete_file_change_item(&parsed.turn_id, parsed.item),
+            "contextCompaction" => {
+                let id = decode_context_compaction_id(parsed.item)?;
+                self.context_compaction_item_turns
+                    .insert(parsed.turn_id.clone());
+                self.in_flight_compaction_items
+                    .retain(|(existing_id, _)| existing_id != &id);
+                let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+                Ok(vec![DriverEvent::AgentActivity {
+                    turn_id,
+                    activity_id: id,
+                    activity: AgentActivity::ContextCompaction {
+                        phase: ContextCompactionPhase::Completed,
+                    },
+                }])
+            }
+            "subAgentActivity" => {
+                let Some((id, activity)) = decode_sub_agent_activity(parsed.item)? else {
+                    return Ok(Vec::new());
+                };
+                if self.emitted_sub_agent_activities.remove(&id).as_ref() == Some(&activity) {
+                    return Ok(Vec::new());
+                }
+                let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+                Ok(vec![DriverEvent::AgentActivity {
+                    turn_id,
+                    activity_id: id,
+                    activity,
+                }])
+            }
             other => {
+                if let Some(tier1_kind) = Tier1ToolItemKind::from_wire_type(other) {
+                    let mut decoded = decode_tier1_tool_item(tier1_kind, parsed.item)?;
+                    let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+                    let previous = self.in_flight_tool_items.remove(&decoded.id);
+                    let auto_review = if tier1_kind == Tier1ToolItemKind::McpToolCall {
+                        self.take_auto_review(DirectAutoReviewScope::McpToolCall, &decoded.id)
+                    } else {
+                        None
+                    };
+                    let needs_final_input = match previous {
+                        None => true,
+                        Some((prev_kind, prev_title, prev_args)) => {
+                            // Retain start-time fields omitted from sparser completion payloads.
+                            decoded.arguments =
+                                merge_retained_arguments(prev_args.as_ref(), decoded.arguments);
+                            prev_kind != decoded.kind
+                                || prev_title != decoded.title
+                                || prev_args != decoded.arguments
+                        }
+                    };
+                    let final_input = needs_final_input.then(|| decoded.to_generic_input());
+                    return Ok(vec![DriverEvent::ToolCallCompleted {
+                        turn_id,
+                        tool_call_id: decoded.id,
+                        kind: decoded.kind,
+                        result: ToolCallResult {
+                            auto_review,
+                            final_input,
+                            status: decoded.status,
+                            output: decoded.output,
+                            exit_code: None,
+                            duration_ms: decoded.duration_ms,
+                            file_changes: Vec::new(),
+                        },
+                    }]);
+                }
                 tracing::debug!(
                     item_type = other,
                     "ignoring unrecognized completed Codex item"
@@ -1115,12 +1348,14 @@ impl CodexTranslator {
         })?;
         let turn_id = self.resolve_or_fallback_turn_id(provider_turn_id)?;
         let status = map_tool_status(item.status.as_deref(), item.exit_code);
+        let auto_review = self.take_auto_review(DirectAutoReviewScope::Command, &item.id);
         Ok(vec![DriverEvent::ToolCallCompleted {
             turn_id,
             tool_call_id: item.id,
             kind: ToolCallKind::CommandExecution,
             result: ToolCallResult {
-                auto_review: None,
+                auto_review,
+                final_input: None,
                 status,
                 output: item.aggregated_output,
                 exit_code: item.exit_code,
@@ -1149,12 +1384,14 @@ impl CodexTranslator {
                 .collect()
         };
         let status = map_tool_status(item.status.as_deref(), None);
+        let auto_review = self.take_auto_review(DirectAutoReviewScope::ApplyPatch, &item.id);
         Ok(vec![DriverEvent::ToolCallCompleted {
             turn_id,
             tool_call_id: item.id,
             kind: ToolCallKind::FileChange,
             result: ToolCallResult {
-                auto_review: None,
+                auto_review,
+                final_input: None,
                 status,
                 output: None,
                 exit_code: None,
@@ -1162,6 +1399,163 @@ impl CodexTranslator {
                 file_changes,
             },
         }])
+    }
+
+    fn handle_mcp_tool_call_progress(
+        &mut self,
+        params: Value,
+    ) -> Result<Vec<DriverEvent>, DriverError> {
+        let parsed: RawMcpToolCallProgressParams =
+            serde_json::from_value(params).map_err(|err| {
+                DriverError::protocol_json("failed to decode item/mcpToolCall/progress params", err)
+            })?;
+        if parsed.message.is_empty() {
+            return Ok(Vec::new());
+        }
+        let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+        let delta = if parsed.message.ends_with('\n') {
+            parsed.message
+        } else {
+            format!("{}\n", parsed.message)
+        };
+        Ok(vec![DriverEvent::ToolCallOutputDelta {
+            turn_id,
+            tool_call_id: parsed.item_id,
+            delta,
+        }])
+    }
+
+    fn handle_thread_compacted(&mut self, params: Value) -> Result<Vec<DriverEvent>, DriverError> {
+        let parsed: RawThreadCompactedParams = serde_json::from_value(params).map_err(|err| {
+            DriverError::protocol_json("failed to decode thread/compacted params", err)
+        })?;
+        if self.context_compaction_item_turns.contains(&parsed.turn_id) {
+            return Ok(Vec::new());
+        }
+        let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
+        self.synthetic_compaction_seq += 1;
+        let activity_id = format!(
+            "compaction:{}:{}",
+            parsed.turn_id, self.synthetic_compaction_seq
+        );
+        Ok(vec![DriverEvent::AgentActivity {
+            turn_id,
+            activity_id,
+            activity: AgentActivity::ContextCompaction {
+                phase: ContextCompactionPhase::Completed,
+            },
+        }])
+    }
+
+    fn handle_auto_approval_review_started(
+        &mut self,
+        params: Value,
+    ) -> Result<Vec<DriverEvent>, DriverError> {
+        let _parsed: RawAutoApprovalReviewParams =
+            serde_json::from_value(params).map_err(|err| {
+                DriverError::protocol_json(
+                    "failed to decode item/autoApprovalReview/started params",
+                    err,
+                )
+            })?;
+        Ok(Vec::new())
+    }
+
+    fn handle_auto_approval_review_completed(
+        &mut self,
+        params: Value,
+    ) -> Result<Vec<DriverEvent>, DriverError> {
+        let parsed: RawAutoApprovalReviewParams =
+            serde_json::from_value(params).map_err(|err| {
+                DriverError::protocol_json(
+                    "failed to decode item/autoApprovalReview/completed params",
+                    err,
+                )
+            })?;
+        if parsed.review.status == "inProgress" {
+            return Ok(Vec::new());
+        }
+        let Some(target_item_id) = parsed.target_item_id.filter(|id| !id.trim().is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let Some(action) = parsed.action else {
+            return Ok(Vec::new());
+        };
+        let mode = self.auto_review_mode();
+        let recorded = RecordedAutoReview {
+            mode,
+            status: parsed.review.status,
+            risk_level: parsed.review.risk_level,
+            rationale: non_empty_trimmed_opt(parsed.review.rationale.as_deref()).map(str::to_owned),
+            escalated_to_user: false,
+        };
+
+        let direct_scope = match action.action_type.as_str() {
+            "command" => Some(DirectAutoReviewScope::Command),
+            "applyPatch" => Some(DirectAutoReviewScope::ApplyPatch),
+            "mcpToolCall" => Some(DirectAutoReviewScope::McpToolCall),
+            "requestPermissions" => Some(DirectAutoReviewScope::RequestPermissions),
+            _ => None,
+        };
+        if let Some(scope) = direct_scope {
+            let key = (scope, target_item_id);
+            // Keep an existing human escalation intact if a parent item runs another review.
+            if let Some(existing) = self.completed_auto_reviews.get(&key)
+                && existing.escalated_to_user
+                && recorded.status == "approved"
+            {
+                return Ok(Vec::new());
+            }
+            self.completed_auto_reviews.insert(key, recorded);
+        } else if action.action_type == "writeStdin" {
+            // Child stdin reviews share the parent command's `targetItemId`; scope them by
+            // `(turnId, targetItemId, approvalId)` so they never overwrite parent results.
+            if let (Some(turn_id), Some(cb_id)) = (
+                non_empty_trimmed_opt(parsed.turn_id.as_deref()),
+                non_empty_trimmed_opt(action.approval_id.as_deref()),
+            ) {
+                self.completed_stdin_auto_reviews.insert(
+                    (turn_id.to_owned(), target_item_id, cb_id.to_owned()),
+                    recorded,
+                );
+            }
+        }
+        // Skip `execve` sub-reviews and `networkAccess` (no 1:1 parent item attribution).
+        Ok(Vec::new())
+    }
+
+    fn auto_review_mode(&self) -> String {
+        if let Some(mode) = self.reported_permission_mode() {
+            return mode.mode_id().to_owned();
+        }
+        self.approvals_reviewer
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto_review")
+            .to_owned()
+    }
+
+    fn escalate_auto_review(
+        &mut self,
+        scope: DirectAutoReviewScope,
+        item_id: &str,
+    ) -> Option<ToolAutoReview> {
+        let review = self
+            .completed_auto_reviews
+            .get_mut(&(scope, item_id.to_owned()))?;
+        let escalated = review.to_escalated_review()?;
+        review.escalated_to_user = true;
+        Some(escalated)
+    }
+
+    fn take_auto_review(
+        &mut self,
+        scope: DirectAutoReviewScope,
+        item_id: &str,
+    ) -> Option<ToolAutoReview> {
+        self.completed_auto_reviews
+            .remove(&(scope, item_id.to_owned()))
+            .and_then(RecordedAutoReview::into_completed_review)
     }
 
     fn handle_turn_diff_updated(&mut self, params: Value) -> Result<Vec<DriverEvent>, DriverError> {
@@ -1259,6 +1653,12 @@ impl CodexTranslator {
         // Clean up any leftover in-flight item caches and stale approvals scoped to the finished turn.
         self.in_flight_file_changes.clear();
         self.in_flight_agent_phases.clear();
+        self.in_flight_tool_items.clear();
+        let lingering_compactions = std::mem::take(&mut self.in_flight_compaction_items);
+        self.context_compaction_item_turns.remove(&provider_turn_id);
+        self.emitted_sub_agent_activities.clear();
+        self.completed_auto_reviews.clear();
+        self.completed_stdin_auto_reviews.clear();
         self.pending_server_requests.retain(|_, pending| {
             if pending.turn_id.as_ref() == Some(&turn_id) {
                 self.approval_to_server_request.remove(&pending.approval_id);
@@ -1267,6 +1667,19 @@ impl CodexTranslator {
                 true
             }
         });
+
+        let mut events = Vec::new();
+        if parsed.turn.status == "interrupted" {
+            for (activity_id, compaction_turn_id) in lingering_compactions {
+                events.push(DriverEvent::AgentActivity {
+                    turn_id: compaction_turn_id,
+                    activity_id,
+                    activity: AgentActivity::ContextCompaction {
+                        phase: ContextCompactionPhase::Interrupted,
+                    },
+                });
+            }
+        }
 
         let event = match parsed.turn.status.as_str() {
             "completed" => DriverEvent::TurnCompleted {
@@ -1309,20 +1722,21 @@ impl CodexTranslator {
                 }
             }
         };
-        Ok(vec![event])
+        events.push(event);
+        Ok(events)
     }
 }
 
-fn map_tool_status(status: Option<&str>, exit_code: Option<i32>) -> ToolCallStatus {
-    match status {
-        Some("completed") => ToolCallStatus::Completed,
-        Some("declined") => ToolCallStatus::Declined,
-        Some("failed") => ToolCallStatus::Failed,
-        Some("interrupted" | "cancelled") => ToolCallStatus::Cancelled,
-        _ => match exit_code {
-            Some(code) if code != 0 => ToolCallStatus::Failed,
-            _ => ToolCallStatus::Completed,
-        },
+fn merge_retained_arguments(prev: Option<&Value>, next: Option<Value>) -> Option<Value> {
+    match (prev, next) {
+        (Some(Value::Object(prev_map)), Some(Value::Object(mut next_map))) => {
+            for (key, value) in prev_map {
+                next_map.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            Some(Value::Object(next_map))
+        }
+        (Some(prev_val), None) => Some(prev_val.clone()),
+        (_, next_val) => next_val,
     }
 }
 
@@ -1541,6 +1955,52 @@ struct RawItemDeltaParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawMcpToolCallProgressParams {
+    turn_id: String,
+    item_id: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThreadCompactedParams {
+    turn_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAutoApprovalReviewAction {
+    #[serde(rename = "type")]
+    action_type: String,
+    #[serde(default)]
+    approval_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGuardianApprovalReview {
+    status: String,
+    #[serde(default)]
+    risk_level: Option<String>,
+    #[serde(default)]
+    rationale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAutoApprovalReviewParams {
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    target_item_id: Option<String>,
+    #[serde(default)]
+    action: Option<RawAutoApprovalReviewAction>,
+    review: RawGuardianApprovalReview,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawReasoningDeltaParams {
     turn_id: String,
     item_id: String,
@@ -1607,6 +2067,10 @@ struct RawErrorNotificationParams {
 struct RawCommandApprovalParams {
     turn_id: String,
     item_id: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    approval_id: Option<String>,
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]

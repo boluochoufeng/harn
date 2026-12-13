@@ -1,7 +1,17 @@
 import type { FileChangeEntry } from "@/generated/protocol";
 import type { CommandAction, ToolCallKind } from "@/rpc/eventPayloads";
 
-export type ToolIconKind = "read" | "list" | "search" | "edit" | "fetch" | "think" | "shell" | "tool";
+export type ToolIconKind =
+  | "read"
+  | "list"
+  | "search"
+  | "edit"
+  | "fetch"
+  | "think"
+  | "sub_agent"
+  | "image_generation"
+  | "shell"
+  | "tool";
 
 export interface ToolStepSummary {
   icon: ToolIconKind;
@@ -39,9 +49,9 @@ export function stripShellWrapper(raw: string): string {
 }
 
 function shortPath(rawPath: string): string {
-  const cleaned = rawPath.replace(/\/+$/, "");
+  const cleaned = rawPath.replace(/[/\\]+$/, "");
   if (!cleaned || cleaned === ".") return ".";
-  const parts = cleaned.split("/").filter(Boolean);
+  const parts = cleaned.split(/[/\\]/).filter(Boolean);
   if (parts.length <= 1) return cleaned;
   const base = parts[parts.length - 1]!;
   const parent = parts[parts.length - 2]!;
@@ -120,10 +130,14 @@ export function summarizeToolStep(input: {
   }
 
   if (input.toolKind === "read") {
+    const cleaned = input.title.replace(/^(?:Read|File)\s+/i, "").trim() || input.title;
+    const isPath =
+      /^(?:\/|~\/|\.\.?\/|[A-Za-z]:[/\\])/.test(cleaned) ||
+      (!/\s/.test(cleaned) && /[/\\]/.test(cleaned));
     return {
       icon: "read",
       action: "Read",
-      target: input.title.replace(/^(?:Read|File)\s+/i, "").trim() || input.title,
+      target: isPath ? shortPath(cleaned) : cleaned,
       extraCount: 0,
       fullCommand: null,
     };
@@ -154,6 +168,35 @@ export function summarizeToolStep(input: {
       icon: "think",
       action: "Think",
       target: input.title,
+      extraCount: 0,
+      fullCommand: null,
+    };
+  }
+
+  if (input.toolKind === "sub_agent") {
+    return {
+      icon: "sub_agent",
+      action: "Sub-agent",
+      target: input.title.trim() || "delegate",
+      extraCount: 0,
+      fullCommand: null,
+    };
+  }
+
+  if (input.toolKind === "image_generation") {
+    const cleaned = input.title.trim();
+    const isPath =
+      /^(?:\/|~\/|\.\.?\/|[A-Za-z]:[/\\])/.test(cleaned) ||
+      (!/\s/.test(cleaned) && /[/\\]/.test(cleaned));
+    return {
+      icon: "image_generation",
+      action: "Generate image",
+      target:
+        !cleaned || /^image generation$/i.test(cleaned)
+          ? ""
+          : isPath
+            ? shortPath(cleaned)
+            : cleaned,
       extraCount: 0,
       fullCommand: null,
     };
@@ -223,4 +266,28 @@ export function summarizeToolStep(input: {
     extraCount: 0,
     fullCommand: null,
   };
+}
+
+/**
+ * Formats tool call arguments identically for `WorkRail` display and `ThreadSearch` indexing,
+ * returning `null` when arguments are empty or redundant with the row title (e.g. `read` `{ path }`).
+ */
+export function formatToolArguments(input: {
+  toolKind: ToolCallKind;
+  arguments?: unknown;
+}): string | null {
+  const args = input.arguments;
+  if (args === undefined || args === null) return null;
+  if (Array.isArray(args)) {
+    return args.length > 0 ? JSON.stringify(args, null, 2) : null;
+  }
+  if (typeof args === "object") {
+    const keys = Object.keys(args);
+    if (keys.length === 0) return null;
+    if (input.toolKind === "read" && keys.length === 1 && keys[0] === "path") {
+      return null;
+    }
+    return JSON.stringify(args, null, 2);
+  }
+  return String(args);
 }

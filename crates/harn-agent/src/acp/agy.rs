@@ -28,6 +28,7 @@ pub(super) fn auto_review(meta: Option<&acp::Meta>) -> Option<ToolAutoReview> {
                 .pointer("/trigger/type")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            rationale: None,
         }),
         _ => None,
     }
