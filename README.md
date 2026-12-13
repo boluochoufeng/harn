@@ -1,53 +1,59 @@
 # Harn
 
-**Harn** (`harn` CLI · `harnd` daemon · `~/.harn/`) is an open-source (`MIT OR Apache-2.0`) Rust 2024 + React **Meta-Harness** workbench for running heterogeneous coding agents side by side across Git worktrees, with zero default outbound telemetry.
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-> **Status:** Active pre-release development. The Rust daemon, CLI, storage layer, VCS/diff engine, Codex/ACP drivers, and React web workbench are functional locally; the Tauri desktop shell, embedded PTY, local preview proxy, Tab Hand Off engine, and SSH remote bootstrap are still on the roadmap.
+**A local-first workbench where different coding agents collaborate on the same codebase — human-steered, vendor-neutral, and private by default.**
 
-## Key Capabilities (Implemented)
+> **Pre-release status:** Harn is under active development and currently runs from source (local daemon + Web UI + CLI). One-click cross-agent handoff, built-in terminals, live app preview, SSH remote hosts, and prebuilt desktop installers are on the roadmap.
 
-- **Heterogeneous agent runtimes (`crates/harn-agent`, `crates/harn-ledger`)**
-  - Native `codex app-server` driver with Harn's 4-mode permission model (`own` / `ask` / `auto` / `full-access`), honest policy readback, and Unix PGID process-tree reaping.
-  - Generic ACP driver (`agent-client-protocol`) tested against `agy`, `cursor-agent`, and `qwen`, including per-model reasoning effort probing, subscription tier & quota-pool reporting, per-instance system instructions, and `auto_review` metadata.
-  - Multi-account credential isolation (`CODEX_HOME` / XDG home overrides) and quota/token tracking.
-- **Authoritative daemon & durable state (`crates/harn-daemon`, `crates/harn-store`)**
-  - Local Unix socket + optional loopback-only WebSocket JSON-RPC 2.0 server with code-as-SSOT TypeScript bindings (`crates/harn-protocol` via `ts-rs`).
-  - Embedded Turso single-writer store (`~/.harn/state.db`) with deterministic `ThreadStatus` transitions, monotonic `EventSeq` subscriptions, daemon-owned persisted follow-up queues (`Queue next`), per-turn plans, structured prompt attachments, and secret-answer redaction.
-- **Git worktree lifecycle & precision diff review (`crates/harn-vcs`, `apps/web`)**
-  - Parent/child Git worktree creation, safe/force removal, dirty-workspace and branch-in-use preflight checks, and read-only `WorkingTree` / `AgainstBase` structured diffs.
-  - Dual-side (`Old` / `New`) line and range review annotations with atomic `annotation.send_batch` anchor validation, `Captured patch` & `diff_note` jump-to-hunk navigation, unique shift relocation, staleness/disconnect protection, persisted `sent_turn_id` (`View message`) backlinks, and cross-thread origin/draft restoration.
-- **Web workbench & CLI (`apps/web`, `crates/harn-cli`)**
-  - React 19 + TypeScript workbench featuring a fixed spatial sidebar, unified Settings & Providers onboarding, streaming-isolated turn timeline, GFM/syntax-highlighted code blocks, `WorkRail`, inline approval cards, and in-thread trace search (`Mod+F`).
-  - Scriptable `harn` CLI (`status`, `project`, `ws`, `provider`, `thread`) with `--json` output.
+---
 
-## Roadmap (Not Yet Implemented)
+## Why Harn?
 
-- Embedded human PTY (`harn-shell` / `shell.*`)
-- Deterministic Tab Hand Off engine (`thread.hand_off` + permission downgrade flow)
-- Local reverse-proxy preview & DOM picker (`harn-preview` / `preview.*`)
-- SSH remote `harnd` bootstrap & port tunneling (`A4` / `B5`)
-- Native Tauri v2 desktop wrapper (`apps/desktop`) and Linux cgroups v2 sandboxing (`harn-sandbox`)
+- **No single coding agent is best at everything.** You often want one agent to implement a feature, another to review the changes or hunt edge cases, and a third to try an alternative approach — yet each agent CLI locks its history, approvals, and workflow into its own silo.
+- **Real work happens in parallel.** Running multiple tasks in one checkout causes branch and file collisions, while juggling terminal tabs buries approvals and finished work.
+- **Agents collaborate, while you stay in the driver's seat.** Harn treats coding agents as pluggable collaborators above your Git worktrees — keeping workspaces, conversations, review feedback, and permissions in one local, vendor-neutral workbench with zero default outbound telemetry.
 
-See [docs/design/harn-roadmap-and-agents-guide.md](docs/design/harn-roadmap-and-agents-guide.md) for slice-by-slice status.
+## What You Can Do Today
+
+### Collaborate across different coding agents in one codebase
+- Works today with **Codex** (native `codex app-server`) and **ACP-compatible agents** (tested with **Agy**, **Cursor Agent**, and **Qwen**), and is built to expand to additional coding agents over time.
+- Run multiple independent conversations (`1:N` tabs) from different agents inside the same Git worktree — for example, implement with one agent while reviewing or refining with another.
+- Review changes in one shared Diff view (`Working tree` and `Against base`), leave line or range comments on either side, and batch-send review notes straight to **any** agent thread — with two-way jumps between conversation items and exact diff lines.
+
+### Parallelize tasks cleanly with Git worktrees
+- Organize repositories into Git worktrees — including child worktrees branched from an existing worktree — with preflight checks for dirty trees and branches already in use.
+- Use the top Focus Bar to jump straight to threads waiting for your approval, finished, or errored, while keeping the spatial sidebar stable.
+
+### Stay in control of permissions and execution
+- Choose each agent's permission mode explicitly (for example, Codex's `Use Codex's own settings`, `Ask for approval`, `Approve for me`, or `Full access`, or the modes an ACP agent advertises), and pick model / reasoning effort per thread.
+- Handle inline approval prompts and clarifying questions — including auto-review outcomes and expandable reasons when reported by the agent.
+- Follow live streaming responses alongside collapsible execution details (reasoning summaries, shell commands, web searches, MCP/dynamic tools, sub-agent activity, context compaction, and per-turn plans), queue follow-up instructions (`Queue next`) while a turn is running, view available usage/quota where reported, and search across the thread with `Ctrl+F` / `Cmd+F`.
+
+### Local-first and scriptable
+- All state lives locally on your machine (`~/.harn/`) with zero default outbound telemetry.
+- Inspect or automate workflows from the terminal with the `harn` CLI (`status`, `project`, `ws`, `provider`, `thread`) using `--json` output.
+
+---
 
 ## Quick Start
 
 ### Prerequisites
 
 - **Rust** toolchain supporting Rust Edition 2024
-- **Node.js** & `npm` (for `apps/web`)
-- **Git >= 2.36** (required for `git worktree list --porcelain -z`)
-- Optional local agent CLIs on `PATH`: `codex`, `agy`, `cursor-agent`, or `qwen`
+- **Node.js** & `npm`
+- **Git >= 2.36**
+- Optional: one or more local agent CLIs on `PATH` (for example `codex`, `agy`, `cursor-agent`, or `qwen`)
 
-### 1. Run `harnd` and the Web Workbench
+### 1. Start the local daemon and Web UI
 
-Start the daemon with the loopback WebSocket bridge enabled (default port `4869`):
+Terminal 1 — start `harnd` with the loopback WebSocket bridge:
 
 ```bash
 cargo run -p harn-daemon -- --ws-listen 127.0.0.1:4869
 ```
 
-In a second terminal, install frontend dependencies and launch Vite (proxies `/ws` to `http://127.0.0.1:4869` by default):
+Terminal 2 — install frontend dependencies and start Vite:
 
 ```bash
 cd apps/web
@@ -55,11 +61,19 @@ npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173/` in your browser:
-- Default: connects live to `harnd` via `/ws` (override with `?ws=ws://127.0.0.1:<port>` or `HARN_WS_TARGET`).
-- Offline UI preview without `harnd`: open `http://127.0.0.1:5173/?transport=mock`.
+Open `http://127.0.0.1:5173/` in your browser.
 
-### 2. Use the `harn` CLI
+> **Want to explore the UI first without installing any agent or starting `harnd`?**
+> Run only Terminal 2 and open `http://127.0.0.1:5173/?transport=mock`.
+
+### 2. Your first two minutes in Harn
+
+1. **Add your agents**: Open **Settings** (gear icon or `Ctrl+,` / `Cmd+,`) and register the local coding agents you use (such as Codex or ACP CLIs).
+2. **Add a repository**: Click `+` in the sidebar to add a local Git repository, and optionally create a Git worktree for your task.
+3. **Run agents together**: Open one or more threads in the same worktree (using the same or different agents), pick model / reasoning effort / permission mode, and send prompts — or queue follow-ups while a turn runs.
+4. **Review & hand feedback across threads**: Toggle **Changes** to inspect diffs, leave line comments on specific hunks, and batch-send them to whichever agent thread should address them.
+
+### 3. Using the CLI
 
 ```bash
 cargo run -p harn-cli -- status --json
@@ -69,32 +83,52 @@ cargo run -p harn-cli -- ws ls --json
 cargo run -p harn-cli -- thread ls --json
 ```
 
-Pass `--data-dir` / `--socket` to `harnd` (and `--socket` or `HARN_SOCKET` to `harn`) to run completely isolated test instances without touching `~/.harn`.
+To run an isolated instance without touching `~/.harn/`, pass `--data-dir` and `--socket` to `harnd` (and `--socket` or `HARN_SOCKET` to `harn`).
 
-## Monorepo Layout
+---
+
+## Roadmap
+
+Planned user-facing capabilities not yet implemented:
+
+- **One-click cross-agent handoff**: Pass a task directly from one agent to another in the same or a child worktree, with a deterministic context snapshot and automatic permission downgrade for safety.
+- **More coding agents & richer interactions**: Expand to additional agent runtimes and native capabilities (such as native steer, slash commands, and media attachments).
+- **Built-in terminal**: A collapsible human shell per worktree right inside the workbench.
+- **Live app preview & element picker**: Preview local dev servers beside your chat and click UI elements to attach context directly to a prompt.
+- **Remote Linux hosts over SSH**: Connect to remote workspaces over SSH with automatic daemon setup and reconnection.
+- **Native desktop app**: Thin Tauri v2 desktop wrapper (`apps/desktop`) and optional Linux resource limits.
+
+---
+
+## For Contributors & Architecture
+
+<details>
+<summary>Monorepo layout, verification commands, and design docs</summary>
+
+### Monorepo Layout
 
 ```text
 .
 ├── AGENTS.md                   # Verification commands & Rust design conventions
-├── Cargo.toml                  # Rust 2024 virtual workspace root & shared lints
+├── Cargo.toml                  # Rust 2024 workspace root & shared lints
 ├── clippy.toml                 # Clippy configuration (test-only unwrap allowance)
 ├── crates/
-│   ├── harn-protocol/          # Code-as-SSOT RPC DTOs, NDJSON framing & ts-rs export
-│   ├── harn-store/             # Embedded Turso single-writer persistence & migrations
-│   ├── harn-vcs/               # Git worktree lineage & structured diff engine
-│   ├── harn-ledger/            # Credential isolation, quota snapshots & token ledger
+│   ├── harn-protocol/          # RPC DTOs, NDJSON framing & ts-rs TypeScript export
+│   ├── harn-store/             # Embedded Turso single-writer store & schema
+│   ├── harn-vcs/               # Git worktree lifecycle & structured diff engine
+│   ├── harn-ledger/            # Quota snapshots, token ledger & isolated homes
 │   ├── harn-agent/             # AgentDriver trait, native Codex & generic ACP drivers
 │   ├── harn-daemon/            # Authoritative `harnd` daemon (Unix socket + WS bridge)
 │   └── harn-cli/               # Machine-readable `harn` CLI client
 ├── apps/
 │   ├── web/                    # React 19 + TypeScript + Vite workbench UI
-│   └── desktop/                # Placeholder for future thin Tauri v2 desktop shell
-└── docs/                       # Architecture, MVP & UX specs, and spike reports
+│   └── desktop/                # Placeholder for future Tauri v2 desktop shell
+└── docs/                       # Architecture, product specs, roadmap & spike reports
 ```
 
-## Development & Verification
+### Verification
 
-### Rust Workspace
+Rust workspace:
 
 ```bash
 cargo fmt --check
@@ -103,13 +137,13 @@ cargo doc --workspace --no-deps
 cargo test --workspace
 ```
 
-When protocol DTOs in `crates/harn-protocol` change, regenerate `apps/web/src/generated/protocol.ts`:
+Regenerate `apps/web/src/generated/protocol.ts` whenever `crates/harn-protocol` DTOs change:
 
 ```bash
 HARN_UPDATE_TS=1 cargo test -p harn-protocol
 ```
 
-### Web Frontend
+Web frontend:
 
 ```bash
 cd apps/web
@@ -118,17 +152,12 @@ npm test
 npm run build
 ```
 
-## Documentation
+### Design Documentation
 
-Start at [docs/README.md](docs/README.md) for the full documentation index, including:
+See [docs/README.md](docs/README.md) for architecture, UX specs, roadmap status, and technical spike reports.
 
-- [Architecture Design](docs/design/harn-architecture.md)
-- [MVP Product & Interaction Spec](docs/design/harn-mvp-spec.md)
-- [Conversation UX & Stage Spec](docs/design/harn-conversation-ux-spec.md)
-- [Agy ACP Iteration Plan](docs/design/harn-agy-acp-plan.md)
-- [Vertical Slice Roadmap](docs/design/harn-roadmap-and-agents-guide.md)
-- [Pre-Coding Technical Spikes](docs/README.md#pre-coding-technical-spikes)
+</details>
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** (as declared in [Cargo.toml](Cargo.toml)).
+Dual-licensed under **MIT OR Apache-2.0** (see [Cargo.toml](Cargo.toml)).

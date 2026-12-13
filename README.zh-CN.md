@@ -1,0 +1,163 @@
+# Harn
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+**一个本地优先的多 Coding Agent 协作工作台：让不同的编程助手在同一个代码库中协同完成任务——由你掌舵、不绑定单一厂商、本地隐私零遥测。**
+
+> **当前状态（Pre-release）：** Harn 处于积极开发中，目前通过源码在本地运行（本地守护进程 + Web 工作台 + CLI）。跨 Agent 一键交接、内置终端、本地应用预览、SSH 远端主机与桌面端安装包仍在后续路线图中。
+
+---
+
+## 为什么做 Harn？
+
+- **没有哪一个 Coding Agent 在所有场景下都最强。** 很多时候，你希望让一个 Agent 负责实现功能、另一个 Agent 做代码审阅或排查边界，甚至开多个线程对比不同方案——但各家 CLI 各自为战，上下文、审批和工作流全被锁死在单一工具里。
+- **真实开发往往需要多任务并行。** 多个任务挤在同一个目录容易串分支、改冲突；终端标签页开多之后，待审批和已完成的任务很容易被淹没。
+- **让不同 Agent 协同，但始终由你掌舵。** Harn 把不同厂商的 Coding Agent 作为可插拔的协作角色放在同一套 Git worktree、审阅反馈与权限控制之上，本地运行、无商业云绑定、默认零遥测。
+
+## 当前已可用功能
+
+### 让不同 Coding Agent 在同一代码库中协作
+- 当前已支持 **Codex**（原生 `codex app-server`）以及 **ACP 协议兼容的 Agent**（已实测 **Agy**、**Cursor Agent**、**Qwen**），架构上持续面向更多编程 Agent 扩展。
+- 支持在同一个 Git worktree 下开启多个独立对话标签页（`1:N`），可以混合使用不同 Agent 协同推进——例如一个线程负责写代码，另一个线程换别的 Agent 审阅或补充修改。
+- 通过统一的 Diff 审阅视图（`Working tree` 与 `Against base`）查看改动，支持在旧/新代码侧划行批注，并把审阅意见一键批量发给**任意** Agent 线程（包括交给另一个 Agent 处理），且支持批注、补丁与 Diff 行之间的双向精确跳转。
+
+### 基于 Git Worktree 干净地并行推进多任务
+- 在侧栏按仓库管理多个 Git worktree（支持从已有 worktree 派生子 worktree），创建/删除前自动检查脏工作区与分支占用冲突。
+- 通过顶部 Focus Bar 直接跳转到待审批、已完成或出错的会话，同时保持侧栏空间结构稳定不乱跳。
+
+### 透明可控的权限边界与执行过程
+- 按各 Agent 自身支持的权限模式显式选择交互策略（例如 Codex 提供沿用本机配置 / 询问审批 / 自动审查 / 完全访问四档，ACP Agent 按自身声明的权限模式透出），并支持按线程选择模型与思考强度。
+- 内联处理命令/改文件审批与追问，并在 Agent 上报自动审查结果时展示审查来源与可展开的理由。
+- 实时流式展示回复与可折叠的执行详情（思考摘要、命令输出、网页搜索、MCP/动态工具调用、子 Agent 活动、上下文压缩及每轮计划清单）；支持在运行中 `Queue next` 排队后续指令（由本地守护进程持久化）、查看 Agent 上报的用量/配额，以及 `Ctrl+F` / `Cmd+F` 会话内检索。
+
+### 本地优先且可脚本化
+- 数据全部保存在本机 `~/.harn/`，无默认外发遥测。
+- 提供 `harn` CLI（`status`、`project`、`ws`、`provider`、`thread`），支持 `--json` 输出，便于脚本自动化。
+
+---
+
+## 快速上手
+
+### 环境要求
+
+- **Rust** 工具链（支持 Rust Edition 2024）
+- **Node.js** 与 `npm`
+- **Git >= 2.36**
+- 可选：本机 `PATH` 中已安装的一个或多个编程 Agent CLI（如 `codex`、`agy`、`cursor-agent`、`qwen` 等）
+
+### 1. 启动本地守护进程与 Web 界面
+
+终端 1 — 启动 `harnd`（开启本机回环 WebSocket 桥接）：
+
+```bash
+cargo run -p harn-daemon -- --ws-listen 127.0.0.1:4869
+```
+
+终端 2 — 安装前端依赖并启动 Vite：
+
+```bash
+cd apps/web
+npm install
+npm run dev
+```
+
+浏览器打开 `http://127.0.0.1:5173/`。
+
+> **只想先体验界面，不想装 Agent 或启动后端？**
+> 只运行终端 2，然后访问 `http://127.0.0.1:5173/?transport=mock`。
+
+### 2. 打开后的 2 分钟上手流程
+
+1. **添加你的 Agent**：点开 **Settings**（齿轮图标或 `Ctrl+,` / `Cmd+,`），注册你本机可用的编程 Agent（如 Codex 或 ACP CLI）。
+2. **添加仓库**：在左侧栏添加本地 Git 仓库，可按需为当前任务新建独立 Git worktree。
+3. **让 Agent 协同干活**：在同一个 worktree 里开一个或多个对话线程（可用相同或不同的 Agent），选定模型、思考强度与权限模式后发送需求；运行中也可直接 `Queue next` 排队后续指令。
+4. **统一审阅并分发反馈**：展开右侧 **Changes** 查看 Diff，在具体行或行范围留下批注，批量发送给最适合处理的 Agent 线程继续迭代。
+
+### 3. 使用 CLI
+
+```bash
+cargo run -p harn-cli -- status --json
+cargo run -p harn-cli -- project add /path/to/repo --json
+cargo run -p harn-cli -- provider ls --json
+cargo run -p harn-cli -- ws ls --json
+cargo run -p harn-cli -- thread ls --json
+```
+
+如需隔离测试且不触碰 `~/.harn/`，可给 `harnd` 传入 `--data-dir` 与 `--socket`（对应给 `harn` 传入 `--socket` 或 `HARN_SOCKET`）。
+
+---
+
+## 后续路线图
+
+以下功能规划中，尚未落地：
+
+- **跨 Agent 一键交接（Hand Off）**：在同 worktree 或新建子 worktree 中把任务从 A Agent 直接交接给 B Agent，自动生成确定性上下文快照并强制安全降级权限。
+- **更多 Agent 与原生交互扩展**：持续接入更多 Coding Agent 运行时，并补充原生 Steer、Slash Commands、图片/多媒体附件等能力。
+- **内置终端**：每个 worktree 附带可折叠的人类交互终端。
+- **本地应用预览与页面点选**：在工作台内预览本地开发服务，点选页面元素直接作为上下文发给 Agent。
+- **SSH 远端 Linux 主机**：通过 SSH 自动引导远端守护进程并支持断线重连。
+- **原生桌面客户端**：基于 Tauri v2 的轻量桌面壳（`apps/desktop`）及可选 Linux 资源限制。
+
+---
+
+## 开发者与架构信息
+
+<details>
+<summary>Monorepo 目录、校验命令与设计文档</summary>
+
+### 目录结构
+
+```text
+.
+├── AGENTS.md                   # 校验命令与 Rust 设计约定
+├── Cargo.toml                  # Rust 2024 Workspace 根配置与共享 Lint
+├── clippy.toml                 # Clippy 配置（仅测试允许 unwrap）
+├── crates/
+│   ├── harn-protocol/          # RPC DTO、NDJSON 帧封装与 ts-rs TypeScript 导出
+│   ├── harn-store/             # 嵌入式 Turso 单写存储与 Schema
+│   ├── harn-vcs/               # Git worktree 生命周期与结构化 Diff 引擎
+│   ├── harn-ledger/            # 配额快照、Token 账本与隔离目录辅助
+│   ├── harn-agent/             # AgentDriver 抽象、原生 Codex 与通用 ACP 驱动
+│   ├── harn-daemon/            # 权威守护进程 harnd（Unix Socket + WS 桥接）
+│   └── harn-cli/               # 机器可读的 harn CLI 客户端
+├── apps/
+│   ├── web/                    # React 19 + TypeScript + Vite 工作台前端
+│   └── desktop/                # 预留的 Tauri v2 桌面壳目录
+└── docs/                       # 架构、产品/UX 规格、路线图与技术 Spike 报告
+```
+
+### 校验命令
+
+Rust 工作区：
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo doc --workspace --no-deps
+cargo test --workspace
+```
+
+修改 `crates/harn-protocol` 中的协议类型后，重新生成 `apps/web/src/generated/protocol.ts`：
+
+```bash
+HARN_UPDATE_TS=1 cargo test -p harn-protocol
+```
+
+Web 前端：
+
+```bash
+cd apps/web
+npm run typecheck
+npm test
+npm run build
+```
+
+### 设计文档
+
+完整架构、交互规范、分片进度与 Spike 报告见 [docs/README.md](docs/README.md)。
+
+</details>
+
+## 许可证
+
+采用 **MIT OR Apache-2.0** 双重许可（见 [Cargo.toml](Cargo.toml)）。
