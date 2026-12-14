@@ -258,8 +258,9 @@ impl CodexSession {
     ///
     /// # Errors
     ///
-    /// Returns [`DriverError::SessionClosed`] if the session has terminated, [`DriverError::Runtime`]
-    /// if another turn is already active, or [`DriverError::ProviderRpc`] if Codex rejects `turn/start`.
+    /// Returns [`DriverError::SessionClosed`] if the session has terminated,
+    /// [`DriverError::TurnAlreadyActive`] if another turn is already active, or
+    /// [`DriverError::ProviderRpc`] if Codex rejects `turn/start`.
     pub async fn send_turn_with_options(
         &mut self,
         turn_id: TurnId,
@@ -546,13 +547,8 @@ impl CodexSessionActor {
         summary: Option<String>,
         reply: oneshot::Sender<Result<EventStream, DriverError>>,
     ) -> CommandOutcome {
-        if let Some(active) = &self.active_turn {
-            let _ = reply.send(Err(DriverError::Runtime {
-                message: format!(
-                    "turn `{}` is still active; wait for completion or cancel before starting `{turn_id}`",
-                    active.turn_id
-                ),
-            }));
+        if self.active_turn.is_some() {
+            let _ = reply.send(Err(DriverError::TurnAlreadyActive));
             return CommandOutcome::Continue;
         }
         let Some(provider_thread_id) = self.translator.provider_thread_id().map(str::to_owned)

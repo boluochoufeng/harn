@@ -754,6 +754,134 @@ async fn streaming_approvals_and_cancellation_are_independent_of_stream_consumpt
 }
 
 #[tokio::test]
+async fn stalled_stream_allows_approval_cancel_and_close_while_draining_in_order() {
+    use serde_json::json;
+    use tokio::time::timeout;
+
+    /// Exceeds the event channel capacity while leaving room to read the watch update.
+    const CHUNKS: usize = 350;
+    /// Bounds control requests independently of the paused stream.
+    const WAIT: Duration = Duration::from_secs(3);
+    let root = TempDir::new().unwrap();
+    let fixture = root.path().join("burst.ndjson");
+    let mut lines = Vec::new();
+    let mut frame = |direction: &str, frame: Value| {
+        lines.push(json!({"direction":direction, "frame":frame}).to_string());
+    };
+    let client = "client_to_server";
+    let server = "server_to_client";
+    frame(client, json!({"id":1,"method":"initialize"}));
+    frame(server, json!({"id":1,"result":{"protocolVersion":1}}));
+    frame(client, json!({"id":2,"method":"session/new"}));
+    frame(server, json!({"id":2,"result":{"sessionId":"burst"}}));
+    // Watch notifications prove the actor has read the preceding frames without polling the stream.
+    let marker = |model: &str| {
+        json!({"method":"session/update","params":{"sessionId":"burst",
+        "update":{"sessionUpdate":"config_option_update","configOptions":[
+            {"id":"model","type":"select","name":"Model","currentValue":model,
+             "options":[{"value":model,"name":model}]}]}}})
+    };
+    for id in 3..=5 {
+        frame(
+            client,
+            json!({"id":id,"method":"session/prompt","params":{"sessionId":"burst",
+            "prompt":[{"type":"text","text":"test"}]}}),
+        );
+        if id == 3 {
+            frame(
+                server,
+                json!({"id":7,"method":"session/request_permission","params":{"sessionId":"burst",
+                "toolCall":{"toolCallId":"tool","title":"Read"},
+                "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+            );
+        }
+        for n in 0..CHUNKS {
+            frame(
+                server,
+                json!({"method":"session/update","params":{"sessionId":"burst",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":n.to_string()}}}}),
+            );
+        }
+        frame(server, marker(&id.to_string()));
+        if id == 3 {
+            frame(
+                client,
+                json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"yes"}}}),
+            );
+            frame(server, json!({"id":id,"result":{"stopReason":"end_turn"}}));
+            frame(server, marker("draining"));
+        } else {
+            frame(
+                client,
+                json!({"method":"session/cancel","params":{"sessionId":"burst"}}),
+            );
+            frame(server, json!({"id":id,"result":{"stopReason":"cancelled"}}));
+        }
+    }
+    std::fs::write(&fixture, lines.join("\n")).unwrap();
+    let driver = mock_driver(
+        AcpAgent::Qwen,
+        vec!["--fixture".into(), fixture.display().to_string()],
+    );
+    let mut spec = session_spec(root.path(), "interactive");
+    spec.permission_mode = None;
+    let mut session = driver.start_session(spec).await.unwrap();
+    let mut model = session.model_updates().unwrap();
+    for number in 1..=3 {
+        let id = turn_id(number);
+        let mut stream = session
+            .send_turn(TurnRequest::new(id.clone(), "test"))
+            .await
+            .unwrap();
+        timeout(WAIT, model.changed()).await.unwrap().unwrap();
+        if number == 1 {
+            let approval = loop {
+                if let DriverEvent::ApprovalRequested { approval_id, .. } =
+                    next(&mut stream).await.unwrap()
+                {
+                    break approval_id;
+                }
+            };
+            timeout(
+                WAIT,
+                session.resolve_approval(&approval, ApprovalDecision::AllowOnce),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            timeout(WAIT, model.changed()).await.unwrap().unwrap();
+            assert!(matches!(
+                session
+                    .send_turn(TurnRequest::new(turn_id(99), "overlap"))
+                    .await,
+                Err(DriverError::TurnAlreadyActive)
+            ));
+        } else if number == 2 {
+            timeout(WAIT, session.cancel_turn(&id))
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            timeout(WAIT, session.close()).await.unwrap().unwrap();
+            return;
+        }
+        let mut chunks = 0;
+        loop {
+            match next(&mut stream).await.unwrap() {
+                DriverEvent::AssistantMessageDelta { delta, .. } => {
+                    assert_eq!(delta, chunks.to_string());
+                    chunks += 1;
+                }
+                DriverEvent::TurnCompleted { .. } if number == 1 => break,
+                DriverEvent::TurnInterrupted { .. } if number == 2 => break,
+                _ => {}
+            }
+        }
+        assert_eq!(chunks, CHUNKS);
+    }
+}
+
+#[tokio::test]
 async fn premature_eof_flushes_reasoning_and_fails_turn() {
     let root = TempDir::new().unwrap();
     let (driver, _) = mock(root.path(), AcpAgent::Qwen, "basic");

@@ -1117,7 +1117,6 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "futures-core",
- "harn-ledger",
  "harn-protocol",
  "rustix 1.1.6",
  "serde",
@@ -1172,6 +1171,7 @@ name = "harn-ledger"
 version = "0.1.0"
 dependencies = [
  "harn-protocol",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror",

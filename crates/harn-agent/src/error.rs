@@ -56,6 +56,9 @@ pub enum DriverError {
         /// Reason the approval operation was rejected.
         reason: String,
     },
+    /// A new prompt arrived before the active turn finished delivering events.
+    #[error("session already has an active turn")]
+    TurnAlreadyActive,
     /// Referenced turn identifier is unknown or no longer active in the session.
     #[error("unknown or inactive turn `{turn_id}`")]
     UnknownTurn {

@@ -3,13 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harn_ledger::{
-    ACCOUNTS_DIR_NAME, AccountHomes, CODEX_FILE_CREDENTIAL_STORE_OVERRIDE, ENV_CODEX_HOME,
-    IsolatedLaunchSpec, LedgerError, ModelPricing, PricingTable, QuotaAvailability, QuotaTracker,
-    UsageLedger, UsageTotals,
+    ACCOUNTS_DIR_NAME, AccountHomes, LedgerError, ModelPricing, PricingTable, QuotaAvailability,
+    QuotaTracker, UsageLedger, UsageTotals,
 };
 use harn_protocol::{
-    DriverKind, ProviderInstanceId, QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow,
-    ThreadId, UsageReport, UsageScope,
+    DriverKind, HomeIsolation, ProviderInstanceId, QuotaBucket, QuotaCredits, QuotaSnapshot,
+    QuotaWindow, ThreadId, UsageReport, UsageScope,
 };
 
 struct TempDir {
@@ -91,51 +90,19 @@ fn isolated_home_creation_sets_private_permissions_and_preserves_host_codex_dir(
     assert_eq!(homes.accounts_root(), data_dir.join(ACCOUNTS_DIR_NAME));
 
     let acct_a = instance_id("codex-acct-a");
-    let launch_a = homes.prepare_launch(DriverKind::Codex, &acct_a).unwrap();
-    assert_eq!(launch_a.driver(), DriverKind::Codex);
     assert_eq!(
-        launch_a.home_dir(),
-        data_dir.join("accounts").join("codex-acct-a")
+        homes
+            .prepare_isolation(&HomeIsolation::HostDefault, &acct_a)
+            .unwrap(),
+        None
     );
-    assert!(launch_a.home_dir().is_dir());
-
-    assert_eq!(launch_a.env_vars().len(), 1);
-    assert_eq!(launch_a.env_vars()[0].name(), ENV_CODEX_HOME);
-    assert_eq!(
-        launch_a.env_vars()[0].value(),
-        launch_a.home_dir().as_os_str()
-    );
-    assert_eq!(
-        launch_a.extra_args(),
-        &[
-            "-c".to_owned(),
-            CODEX_FILE_CREDENTIAL_STORE_OVERRIDE.to_owned()
-        ]
-    );
-
-    for driver in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
-        let launch = homes
-            .prepare_launch(driver, &instance_id(driver.as_str()))
-            .unwrap();
-        assert_eq!(launch.driver(), driver);
-        let env: Vec<_> = launch
-            .env_vars()
-            .iter()
-            .map(|var| (var.name(), PathBuf::from(var.value())))
-            .collect();
-        assert_eq!(
-            env,
-            vec![
-                ("HOME", launch.home_dir().to_path_buf()),
-                ("XDG_CONFIG_HOME", launch.home_dir().join(".config")),
-                ("XDG_DATA_HOME", launch.home_dir().join(".local/share")),
-                ("XDG_CACHE_HOME", launch.home_dir().join(".cache")),
-                ("XDG_STATE_HOME", launch.home_dir().join(".local/state")),
-            ]
-        );
-        assert_eq!(launch.extra_args(), Vec::<String>::new());
-        assert!(launch.home_dir().is_dir());
-    }
+    assert!(!homes.accounts_root().exists());
+    let home = homes
+        .prepare_isolation(&HomeIsolation::Managed, &acct_a)
+        .unwrap()
+        .unwrap();
+    assert_eq!(home, data_dir.join("accounts").join("codex-acct-a"));
+    assert!(home.is_dir());
 
     #[cfg(unix)]
     {
@@ -146,21 +113,13 @@ fn isolated_home_creation_sets_private_permissions_and_preserves_host_codex_dir(
             .permissions()
             .mode()
             & 0o777;
-        let acct_mode = fs::metadata(launch_a.home_dir())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let acct_mode = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(root_mode, 0o700, "accounts root must be 0o700");
         assert_eq!(acct_mode, 0o700, "account home must be 0o700");
 
-        fs::set_permissions(launch_a.home_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
         homes.ensure_home_dir(&acct_a).unwrap();
-        let tightened = fs::metadata(launch_a.home_dir())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let tightened = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(tightened, 0o700);
     }
 
@@ -246,10 +205,55 @@ fn rejects_non_directory_and_symlink_account_targets() {
             LedgerError::UnsafePath { .. }
         ));
     }
+}
 
-    let spec = IsolatedLaunchSpec::for_driver(DriverKind::Codex, PathBuf::from("/tmp/example"));
-    assert_eq!(spec.home_dir(), Path::new("/tmp/example"));
-    assert_eq!(spec.env_vars()[0].name(), ENV_CODEX_HOME);
+#[test]
+fn custom_home_is_created_and_hardened_outside_the_accounts_root() {
+    let sandbox = TempDir::new("custom");
+    let homes = AccountHomes::from_data_dir(sandbox.path());
+    let id = instance_id("custom");
+    let path = sandbox.path().join("nested/home");
+    let isolation = HomeIsolation::Custom {
+        path: format!(" {} ", path.display()),
+    };
+    let home = homes.prepare_isolation(&isolation, &id).unwrap();
+    assert_eq!(home, Some(path.canonicalize().unwrap()));
+    assert!(path.is_dir());
+    assert!(!homes.accounts_root().exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        homes.prepare_isolation(&isolation, &id).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn custom_home_rejects_empty_relative_file_and_symlink_paths() {
+    let sandbox = TempDir::new("custom-invalid");
+    let homes = AccountHomes::from_data_dir(sandbox.path());
+    let id = instance_id("custom");
+    let reject = |path: String| {
+        assert!(matches!(
+            homes.prepare_isolation(&HomeIsolation::Custom { path }, &id),
+            Err(LedgerError::UnsafePath { .. })
+        ));
+    };
+    reject(" ".to_owned());
+    reject("relative".to_owned());
+    let file = sandbox.path().join("file");
+    fs::write(&file, "").unwrap();
+    reject(file.display().to_string());
+    #[cfg(unix)]
+    {
+        let link = sandbox.path().join("link");
+        std::os::unix::fs::symlink(sandbox.path(), &link).unwrap();
+        reject(link.display().to_string());
+        reject(format!("{}/", link.display()));
+    }
 }
 
 #[test]

@@ -1,135 +1,18 @@
-//! Per-account isolated credential home directories and driver launch specifications.
-//!
-//! Keeps each [`ProviderInstanceId`] in its own `0o700` directory under `<data_dir>/accounts/`
-//! without ever reading or mutating host global directories such as `~/.codex`.
+//! Prepares private managed and custom account home directories.
 
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use harn_protocol::{DriverKind, ProviderInstanceId};
+use harn_protocol::{HomeIsolation, ProviderInstanceId};
 
 use crate::error::LedgerError;
 
 /// Default subdirectory under Harn's data directory holding isolated account homes.
 pub const ACCOUNTS_DIR_NAME: &str = "accounts";
 
-/// Environment variable selecting Codex's isolated configuration and credential directory.
-pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
-
-/// Defensive Codex `-c` override ensuring isolated accounts store tokens in files instead of
-/// sharing a system keychain across accounts.
-pub const CODEX_FILE_CREDENTIAL_STORE_OVERRIDE: &str = "cli_auth_credentials_store=\"file\"";
-
 /// Maximum byte length allowed for a single `ProviderInstanceId` directory segment.
 const MAX_INSTANCE_SEGMENT_BYTES: usize = 128;
-
-/// Non-secret environment variable injected into a spawned agent subprocess for account isolation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchEnvVar {
-    name: String,
-    value: OsString,
-}
-
-impl LaunchEnvVar {
-    /// Creates an environment variable entry.
-    #[must_use]
-    pub fn new(name: impl Into<String>, value: impl Into<OsString>) -> Self {
-        Self {
-            name: name.into(),
-            value: value.into(),
-        }
-    }
-
-    /// Returns the environment variable name.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Returns the environment variable value.
-    #[must_use]
-    pub fn value(&self) -> &OsStr {
-        &self.value
-    }
-}
-
-/// Driver-specific environment variables and CLI arguments required to run an isolated account.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IsolatedLaunchSpec {
-    driver: DriverKind,
-    home_dir: PathBuf,
-    env_vars: Vec<LaunchEnvVar>,
-    extra_args: Vec<String>,
-}
-
-impl IsolatedLaunchSpec {
-    /// Builds the isolation launch descriptor for `driver` backed by `home_dir`.
-    ///
-    /// For [`DriverKind::Codex`], sets `CODEX_HOME=<home_dir>` and appends
-    /// `-c cli_auth_credentials_store="file"`.
-    /// For Antigravity, Qwen Code and Cursor Agent, scopes `HOME` and XDG directories to the isolated account.
-    #[must_use]
-    pub fn for_driver(driver: DriverKind, home_dir: PathBuf) -> Self {
-        match driver {
-            DriverKind::Codex => {
-                let codex_home = home_dir.as_os_str().to_os_string();
-                Self {
-                    driver,
-                    home_dir,
-                    env_vars: vec![LaunchEnvVar::new(ENV_CODEX_HOME, codex_home)],
-                    extra_args: vec![
-                        "-c".to_owned(),
-                        CODEX_FILE_CREDENTIAL_STORE_OVERRIDE.to_owned(),
-                    ],
-                }
-            }
-            DriverKind::Agy | DriverKind::Qwen | DriverKind::Cursor => Self {
-                driver,
-                env_vars: vec![
-                    LaunchEnvVar::new("HOME", home_dir.as_os_str()),
-                    LaunchEnvVar::new("XDG_CONFIG_HOME", home_dir.join(".config")),
-                    LaunchEnvVar::new("XDG_DATA_HOME", home_dir.join(".local/share")),
-                    LaunchEnvVar::new("XDG_CACHE_HOME", home_dir.join(".cache")),
-                    LaunchEnvVar::new("XDG_STATE_HOME", home_dir.join(".local/state")),
-                ],
-                home_dir,
-                extra_args: Vec::new(),
-            },
-            _ => Self {
-                driver,
-                home_dir,
-                env_vars: Vec::new(),
-                extra_args: Vec::new(),
-            },
-        }
-    }
-
-    /// Returns the target driver kind.
-    #[must_use]
-    pub const fn driver(&self) -> DriverKind {
-        self.driver
-    }
-
-    /// Returns the isolated home directory path.
-    #[must_use]
-    pub fn home_dir(&self) -> &Path {
-        &self.home_dir
-    }
-
-    /// Returns child-process environment variables required for account isolation.
-    #[must_use]
-    pub fn env_vars(&self) -> &[LaunchEnvVar] {
-        &self.env_vars
-    }
-
-    /// Returns extra CLI arguments required for account isolation.
-    #[must_use]
-    pub fn extra_args(&self) -> &[String] {
-        &self.extra_args
-    }
-}
 
 /// Manages per-account isolated home directories under a dedicated root directory.
 ///
@@ -267,18 +150,40 @@ impl AccountHomes {
         Ok(target_dir)
     }
 
-    /// Prepares the isolated home directory on disk and builds its [`IsolatedLaunchSpec`].
+    /// Prepares the requested account home, leaving host defaults untouched.
     ///
     /// # Errors
     ///
-    /// Returns any [`LedgerError`] produced by [`Self::ensure_home_dir`].
-    pub fn prepare_launch(
+    /// Returns [`LedgerError`] for invalid managed IDs, unsafe paths, unsupported modes,
+    /// or filesystem failures while preparing the directory.
+    pub fn prepare_isolation(
         &self,
-        driver: DriverKind,
+        isolation: &HomeIsolation,
         instance_id: &ProviderInstanceId,
-    ) -> Result<IsolatedLaunchSpec, LedgerError> {
-        let home_dir = self.ensure_home_dir(instance_id)?;
-        Ok(IsolatedLaunchSpec::for_driver(driver, home_dir))
+    ) -> Result<Option<PathBuf>, LedgerError> {
+        match isolation {
+            HomeIsolation::HostDefault => Ok(None),
+            HomeIsolation::Managed => self.ensure_home_dir(instance_id).map(Some),
+            HomeIsolation::Custom { path } => {
+                // A trailing slash would force the OS to follow a leaf symlink even with NOFOLLOW.
+                let path: PathBuf = Path::new(path.trim()).components().collect();
+                if !path.is_absolute() {
+                    return Err(LedgerError::UnsafePath {
+                        path,
+                        reason: "custom isolated home path must be non-empty and absolute"
+                            .to_owned(),
+                    });
+                }
+                ensure_private_directory(&path, true, "custom isolated home")?;
+                fs::canonicalize(&path)
+                    .map(Some)
+                    .map_err(|err| LedgerError::io("canonicalize custom isolated home", path, err))
+            }
+            _ => Err(LedgerError::UnsafePath {
+                path: PathBuf::new(),
+                reason: "unsupported home isolation mode".to_owned(),
+            }),
+        }
     }
 }
 
@@ -341,12 +246,26 @@ fn ensure_private_directory(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        use rustix::fs::{Mode, OFlags, fchmod, open};
+        use rustix::io::Errno;
+        // Pin the directory so a leaf replacement cannot redirect chmod to a symlink target.
+        let dir_fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| match err {
+            Errno::LOOP | Errno::NOTDIR => LedgerError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: format!("{label} must be a real directory"),
+            },
+            _ => LedgerError::io("open isolated directory", path.to_path_buf(), err.into()),
+        })?;
+        fchmod(&dir_fd, Mode::RWXU).map_err(|err| {
             LedgerError::io(
                 "set isolated directory permissions",
                 path.to_path_buf(),
-                err,
+                err.into(),
             )
         })?;
     }
@@ -357,6 +276,4 @@ fn ensure_private_directory(
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<AccountHomes>();
-    assert_send_sync::<IsolatedLaunchSpec>();
-    assert_send_sync::<LaunchEnvVar>();
 };

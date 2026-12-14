@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）全部完成；Tier 2 推进中（`T2.1` `307a7b8`、`T2.2` 随本提交合入）
+> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）全部完成；Tier 2 推进中（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` 随本提交合入）
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -10,7 +10,7 @@
 
 ### 1.1 轻量领域建模准则（Rust 风格）
 
-当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）、`harn-daemon/src/{workspace,annotations}/` 与 Web `catalogReducer.ts` 封装质量良好；剩余 Tier 2 技术债集中在账号隔离归位、底层通道/队列/CLI 卫生收口与前端视图大文件（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,619 行 / 13 字段，R2 前为 4,445 行 / 25 字段、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427 行）。
+当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）、`harn-daemon/src/{workspace,annotations}/`、`harn-cli` 与 Web `catalogReducer.ts` 封装质量良好；剩余 Tier 2 技术债已收口至前端状态与视图大文件（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,551 行 / 13 字段，R2 前为 4,445 行 / 25 字段；前端待瘦身：[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427 行）。
 
 本次重构遵循 Rust 社区共识的**轻量领域建模**（对齐 *Effective Rust*、*Rust API Guidelines*、*Microsoft Pragmatic Rust Guidelines* 与 [AGENTS.md](../../AGENTS.md)），**拒绝 Java 式的 OOP 抽象膨胀**：
 
@@ -24,16 +24,13 @@
 当前 Cargo workspace 的 7 个 crate 依赖图扁平且无循环：
 
 ```text
-                       harn-protocol (纯线协议 DTO / 值类型 / opt-in framing)
-            ┌──────────────┬──────────────┬──────────────┬──────────────┐
-            ▼              ▼              ▼              ▼              ▼
-       harn-ledger     harn-store     harn-vcs       harn-cli       apps/web (ts-rs)
-            │              │              │
-            ▼              │              │
-        harn-agent         │              │
-            └──────┬───────┴──────┬───────┘
-                   ▼              ▼
-                  harn-daemon (组合根与运行时编排)
+                           harn-protocol (纯线协议 DTO / 值类型 / opt-in framing)
+            ┌──────────────┬──────────────┬──────────────┬──────────────┬──────────────┐
+            ▼              ▼              ▼              ▼              ▼              ▼
+       harn-ledger     harn-store     harn-vcs      harn-agent      harn-cli     apps/web (ts-rs)
+            └──────────────┴──────┬───────┴──────────────┘
+                                  ▼
+                             harn-daemon (组合根与运行时编排)
 ```
 
 - **保持 7 个 crate 不增不减**：底层能力 crate 职责清晰且编译快；直到未来引入独立外部子系统（如 `harn-preview` 预览进程管理或独立 SSH 隧道传输）前，不再拆分新 crate。
@@ -42,7 +39,7 @@
   - `runtime/`（`thread_runtime.rs`、`projection_hub.rs`、`quotas.rs`、`health_cache.rs`、`queue.rs`）—— R2 ✅ 已落地；
   - `workspace/`（`paths.rs`、`removal.rs`、`guards.rs`、`fs.rs` + `workspace.rs`）—— R4 ✅ 已落地（**不单拆 `harn-workspace` crate**，避免跨 `store`/`vcs`/`agent`/`EventBus` 强造回调 Trait）；
   - `annotations/`（`anchor.rs`、`batch_prompt.rs` + `annotations.rs`）—— T2.1 ✅ 已落地。
-- **已知轻量 crate 错位（留到 Tier 2 顺手收口）**：`harn-ledger/src/isolation.rs` 使 `harn-agent` 仅为了 `IsolatedLaunchSpec` 依赖整个 `harn-ledger`；后续统一账号隔离实现时将其归位以切断该边。
+- **底层能力 crate 已彻底平级**：T2.3 已将 `IsolatedLaunchSpec` 归位至 [crates/harn-agent/src/isolation.rs](../../crates/harn-agent/src/isolation.rs)，切断了 `harn-agent -> harn-ledger` 单点依赖边，四个底层能力 crate 现仅依赖 `harn-protocol`。
 
 ---
 
@@ -107,8 +104,8 @@
 | 批次 | 主题 | 状态 | 基线提交 |
 | --- | --- | --- | --- |
 | **T2.1** | 批注领域模块收口（`annotations/` 拆分、值类型、状态机 SSOT 与存储层校验） | ✅ 已完成 | `307a7b8` |
-| **T2.2** | 协议 DTO 强类型化 & 配额可用性 SSOT（集中一次全栈 Breaking Wire 批次） | ✅ 已完成 | 随本提交合入 |
-| **T2.3** | Rust 底层硬化与卫生收口（账号隔离归位与 TOCTOU 修复、`AcpSession` 有界通道、`ThreadQueue`、`harn-cli`） | ⏳ 待实施 | — |
+| **T2.2** | 协议 DTO 强类型化 & 配额可用性 SSOT（集中一次全栈 Breaking Wire 批次） | ✅ 已完成 | `1c1a638` |
+| **T2.3** | Rust 底层硬化与卫生收口（账号隔离归位与 TOCTOU 修复、`AcpSession` 有界通道、`ThreadQueue`、`harn-cli`） | ✅ 已完成 | 随本提交合入 |
 | **T2.4** | Web 客户端大文件瘦身（`catalogReducer`、`workbenchController`、`DiffAnnotationsStore`、`DiffPane`、`WorkspaceStage`） | ⏳ 待实施 | — |
 
 1. **T2.1 ✅ · 批注模块收口（已完成）**：
@@ -120,10 +117,10 @@
    - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`（同步 `0001_init.sql` 不可为空串的 `CHECK` 约束、`harn-store`、`SessionStartSpec`、`harn-cli` 与 `apps/web`），ACP 在 agent 未声明任何权限模式时对显式 `permission_mode: Some(...)` fail-closed 拒绝；
    - `PromptAttachment` 收敛为带 `kind` tag 的枚举（`file` / `snippet` / `annotation`），前端直接消费 `PromptAttachment` 并退役 `ComposerChip` 镜像层；
    - 将 `QuotaAvailability`（含 `earliest_reset_at_ms`）提升至 `harn-protocol` 并随快照/事件下发，`Quotas::mark_rate_limited` 实时记录限流状态并广播 `ProviderQuotaUpdated`，退役 `apps/web/src/lib/quota.ts`。
-3. **T2.3 ⏳ · Rust 底层硬化与卫生收口**：
-   - 统一账号目录隔离（`IsolatedLaunchSpec` 归位 `harn-agent` 切断 `harn-agent -> harn-ledger` 单点依赖、合并 `prepare_custom_account_home` 至 `AccountHomes`、Unix 下用 `O_DIRECTORY | O_NOFOLLOW` + `fchmod` 修复 symlink `chmod` TOCTOU）；
-   - 给 `AcpSession` 事件通道加界（对齐 `CodexSession` 的有界通道 + `VecDeque` + `biased;` `select!`）；
-   - 抽出纯函数 `ThreadQueue` 状态转移与校验逻辑；按领域嵌套 `harn-cli` 的 `Command` 静态消除 `main.rs` 4 处 `unreachable!()`。
+3. **T2.3 ✅ · Rust 底层硬化与卫生收口（已完成）**：
+   - 账号隔离归位与安全硬化：将 `IsolatedLaunchSpec` / `LaunchEnvVar` 迁入 [crates/harn-agent/src/isolation.rs](../../crates/harn-agent/src/isolation.rs) 并由 ACP 与 Codex 共用，彻底切断 `harn-agent -> harn-ledger` 依赖；将 `runtime.rs` 的 `prepare_custom_account_home` 合并为 [AccountHomes::prepare_isolation](../../crates/harn-ledger/src/isolation.rs#L159-L187)（去除尾随 `/` 防绕过 `O_NOFOLLOW`），Unix 下改用 `rustix` `O_DIRECTORY | O_NOFOLLOW` + `fchmod` 零 `unsafe` 修复 symlink `chmod` TOCTOU；
+   - 有界 `AcpSession` 背压：在 [crates/harn-agent/src/acp/session.rs](../../crates/harn-agent/src/acp/session.rs) 与 [turn.rs](../../crates/harn-agent/src/acp/turn.rs) 对齐 `CodexSession` 的有界通道（`256`）+ `VecDeque` 缓冲上限（`1024`）+ `biased;` `select!`，并统一 `DriverError::TurnAlreadyActive`；
+   - 纯函数 `ThreadQueue` 与嵌套 `harn-cli`：在 [crates/harn-daemon/src/runtime/queue.rs](../../crates/harn-daemon/src/runtime/queue.rs) 抽出 `apply_queue_action` / `QueueMutationOutcome` 并修复 4 个校验/幂等/错误码 Bug；在 [crates/harn-cli/src/cli.rs](../../crates/harn-cli/src/cli.rs) 与 [main.rs](../../crates/harn-cli/src/main.rs) 将扁平 21-variant `Command` 嵌套为 `Command::Run(RunCommand { format, socket, action })`，静态清零 `main.rs` 4 处 `unreachable!()`。
    - *已评估跳过*：`ProjectSharedConfig`（无配置写入 RPC 前不值得跨 crate 升格）与 `KeyedAsyncLocks<K>`（仅 3 处且 prune 语义不同，收益不足以抵消抽象间接）。
 4. **T2.4 ⏳ · Web 客户端剩余大文件瘦身**：
    - 由 `catalogReducer` 直接返回被删 ID 集合消除双份计算；从 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)（2,155 行）抽离 `ProviderHealthStore` 并将乐观发消息状态机归还 `ThreadStreamStore`；

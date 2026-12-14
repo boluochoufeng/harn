@@ -7,9 +7,8 @@ mod quotas;
 mod thread_runtime;
 
 use std::collections::HashSet;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::future::Future;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +18,7 @@ use harn_agent::{
     AgentSession, DriverError, DriverEvent, DriverInstanceProfile, DriverProbeSpec, EventStream,
     SandboxLaunchPolicy, SessionStartSpec, TurnFailure, TurnFailureKind, TurnRequest,
 };
-use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger, UsageTotals};
+use harn_ledger::{AccountHomes, LedgerError, QuotaAvailability, UsageLedger, UsageTotals};
 use harn_protocol::{
     AgentActivityEvent, ApprovalId, ApprovalRequestedEvent, ApprovalResolution,
     ApprovalResolvedEvent, AssistantMessageEvent, AuthStatus, CatalogChangedNotification,
@@ -341,29 +340,24 @@ impl DaemonRuntime {
         self.run_owned(move |runtime| async move {
             let instance_id = next_provider_instance_id();
 
-            let isolated_home_dir = match isolation {
-                HomeIsolation::Managed => {
-                    let dir = runtime
-                        .account_homes
-                        .ensure_home_dir(&instance_id)
-                        .map_err(|err| {
-                            RpcErrorObject::internal_error(format!(
-                                "failed to allocate isolated account home: {err}"
-                            ))
-                        })?;
-                    Some(path_to_utf8(&dir, "isolated_home_dir")?)
-                }
-                HomeIsolation::Custom { path } => {
-                    let dir = prepare_custom_account_home(&path)?;
-                    Some(path_to_utf8(&dir, "isolated_home_dir")?)
-                }
-                HomeIsolation::HostDefault => None,
-                _ => {
-                    return Err(RpcErrorObject::invalid_params(
-                        "unsupported provider home isolation mode",
-                    ));
-                }
-            };
+            let isolated_home_dir = runtime
+                .account_homes
+                .prepare_isolation(&isolation, &instance_id)
+                .map_err(|err| match (&isolation, &err) {
+                    (HomeIsolation::Managed, _) => RpcErrorObject::internal_error(format!(
+                        "failed to allocate isolated account home: {err}"
+                    )),
+                    (
+                        HomeIsolation::Custom { .. },
+                        LedgerError::Io {
+                            operation: "set isolated directory permissions",
+                            ..
+                        },
+                    ) => RpcErrorObject::internal_error(err.to_string()),
+                    _ => RpcErrorObject::invalid_params(err.to_string()),
+                })?
+                .map(|dir| path_to_utf8(&dir, "isolated_home_dir"))
+                .transpose()?;
 
             let catalog = runtime.lock_catalog_mutation().await;
             let record = runtime
@@ -2899,68 +2893,6 @@ pub(crate) fn validate_existing_directory(
     }
     fs::canonicalize(path).map_err(|err| {
         RpcErrorObject::invalid_params(format!("failed to canonicalize {field} ({trimmed}): {err}"))
-    })
-}
-
-fn prepare_custom_account_home(raw: &str) -> Result<PathBuf, RpcErrorObject> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(RpcErrorObject::invalid_params(
-            "custom isolated home path must not be empty",
-        ));
-    }
-    let path = Path::new(trimmed);
-    if !path.is_absolute() {
-        return Err(RpcErrorObject::invalid_params(format!(
-            "custom isolated home path must be an absolute path: {trimmed}"
-        )));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(RpcErrorObject::invalid_params(
-                    "custom isolated home path must not be a symlink",
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(RpcErrorObject::invalid_params(
-                    "custom isolated home path must be a directory",
-                ));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            builder.create(path).map_err(|create_err| {
-                RpcErrorObject::invalid_params(format!(
-                    "failed to create custom isolated home directory: {create_err}"
-                ))
-            })?;
-        }
-        Err(err) => {
-            return Err(RpcErrorObject::invalid_params(format!(
-                "failed to inspect custom isolated home path: {err}"
-            )));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            RpcErrorObject::internal_error(format!(
-                "failed to set 0700 permissions on custom isolated home: {err}"
-            ))
-        })?;
-    }
-    fs::canonicalize(path).map_err(|err| {
-        RpcErrorObject::invalid_params(format!(
-            "failed to canonicalize custom isolated home path: {err}"
-        ))
     })
 }
 

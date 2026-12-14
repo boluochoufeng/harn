@@ -195,7 +195,8 @@ pub trait AgentSession: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`DriverError::SessionClosed`] if the session has terminated, or another
+    /// Returns [`DriverError::SessionClosed`] if the session has terminated,
+    /// [`DriverError::TurnAlreadyActive`] if another turn is still active, or another
     /// [`DriverError`] if starting the turn fails.
     fn send_turn(
         &mut self,

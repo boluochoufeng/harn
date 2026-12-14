@@ -22,7 +22,12 @@ use super::transport::{Connection, Frame, response_id, runtime};
 use super::turn::Turn;
 
 type Reply = oneshot::Sender<Result<(), DriverError>>;
-type EventSender = mpsc::UnboundedSender<Result<DriverEvent, DriverError>>;
+type EventSender = mpsc::Sender<Result<DriverEvent, DriverError>>;
+
+/// Matches the Codex stream capacity for bursts of driver events.
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+/// Stops reading agent stdout at the Codex backlog threshold until the consumer catches up.
+const MAX_BUFFERED_EVENTS: usize = 1024;
 
 enum Command {
     Prompt {
@@ -42,7 +47,7 @@ enum Command {
     Close,
 }
 
-struct TurnStream(mpsc::UnboundedReceiver<Result<DriverEvent, DriverError>>);
+struct TurnStream(mpsc::Receiver<Result<DriverEvent, DriverError>>);
 
 impl Stream for TurnStream {
     type Item = Result<DriverEvent, DriverError>;
@@ -112,8 +117,7 @@ impl AgentSession for AcpSession {
         request: TurnRequest,
     ) -> BoxFuture<'_, Result<EventStream, DriverError>> {
         Box::pin(async move {
-            // Unbounded events keep cancel and approval commands responsive when the consumer stalls.
-            let (events, receiver) = mpsc::unbounded_channel();
+            let (events, receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
             self.request(|reply| Command::Prompt {
                 request,
                 events,
@@ -167,7 +171,18 @@ impl SessionActor {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) -> Result<(), DriverError> {
         let mut failed_reply = None;
         let result = loop {
+            let can_read_stdout = self
+                .turn
+                .as_ref()
+                .is_none_or(|turn| turn.outbound.len() < MAX_BUFFERED_EVENTS);
+            let pump_tx = self
+                .turn
+                .as_ref()
+                .filter(|turn| !turn.outbound.is_empty())
+                .and_then(|turn| turn.event_tx.clone());
+            let can_pump_event = pump_tx.is_some();
             let result = tokio::select! {
+                biased;
                 command = commands.recv() => match command {
                     Some(Command::Close) => break self.close().await,
                     Some(command) => self.command(command).await.map_err(|(reply, err)| {
@@ -176,11 +191,23 @@ impl SessionActor {
                     }),
                     None => break Err(DriverError::SessionClosed),
                 },
-                frame = self.connection.read() => match frame {
+                permit = reserve_active_event_slot(pump_tx), if can_pump_event => {
+                    let turn = self.turn.as_mut().expect("only an active turn can reserve an event slot");
+                    if let Ok(slot) = permit {
+                        slot.send(turn.outbound.pop_front().expect("a reserved slot has a queued event"));
+                    } else {
+                        turn.discard_events();
+                    }
+                    Ok(())
+                }
+                frame = self.connection.read(), if can_read_stdout => match frame {
                     Ok(frame) => self.frame(frame).await,
                     Err(err) => Err(err),
                 }
             };
+            if self.turn.as_ref().is_some_and(Turn::is_finished) {
+                self.turn = None;
+            }
             if result.is_err() {
                 break result;
             }
@@ -196,9 +223,18 @@ impl SessionActor {
                     .expect_err("failed command terminates the session"),
             );
         }
-        if let Some(turn) = self.turn.take() {
-            let error = result.as_ref().err().unwrap_or(&DriverError::SessionClosed);
-            turn.finish(Err(error));
+        if let Some(mut turn) = self.turn.take() {
+            if !turn.terminal_queued {
+                let error = result.as_ref().err().unwrap_or(&DriverError::SessionClosed);
+                turn.finish(Err(error));
+            }
+            if let Some(tx) = turn.event_tx {
+                for event in turn.outbound {
+                    if tx.try_send(event).is_err() {
+                        break;
+                    }
+                }
+            }
         }
         result
     }
@@ -222,7 +258,7 @@ impl SessionActor {
                 reply,
             } => {
                 if self.turn.is_some() {
-                    let _ = reply.send(Err(runtime("ACP session already has an active turn")));
+                    let _ = reply.send(Err(DriverError::TurnAlreadyActive));
                     return Ok(());
                 }
                 let TurnRequest {
@@ -322,13 +358,16 @@ impl SessionActor {
                 ) {
                     self.publish_model();
                 }
-                if let Some(turn) = &mut self.turn {
+                if let Some(turn) = &mut self.turn
+                    && !turn.terminal_queued
+                {
                     turn.update(notification.update);
                 }
             }
             Frame::Permission(id, request) => {
                 if let Some(turn) = &mut self.turn
                     && request.session_id == self.id
+                    && !turn.terminal_queued
                     && !turn.cancelled
                 {
                     turn.request_permission(id, request)?;
@@ -339,14 +378,13 @@ impl SessionActor {
                 }
             }
             Frame::Response(response)
-                if self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| &turn.request_id == response_id(&response)) =>
+                if self.turn.as_ref().is_some_and(|turn| {
+                    !turn.terminal_queued && &turn.request_id == response_id(&response)
+                }) =>
             {
                 let turn = self
                     .turn
-                    .take()
+                    .as_mut()
                     .expect("ACP prompt response matched active turn");
                 let result = self.connection.prompt_response(response);
                 turn.finish(result.as_ref());
@@ -361,7 +399,7 @@ impl SessionActor {
         let Some(turn) = &mut self.turn else {
             return Ok(());
         };
-        if turn.cancelled {
+        if turn.cancelled || turn.terminal_queued {
             return Ok(());
         }
         self.connection
@@ -383,8 +421,11 @@ impl SessionActor {
 
     async fn close(&mut self) -> Result<(), DriverError> {
         timeout(self.shutdown_timeout, async {
+            if let Some(turn) = &mut self.turn {
+                turn.discard_events();
+            }
             self.cancel().await?;
-            while self.turn.is_some() {
+            while self.turn.as_ref().is_some_and(|turn| !turn.terminal_queued) {
                 let frame = self.connection.read().await?;
                 self.frame(frame).await?;
             }
@@ -402,6 +443,14 @@ impl SessionActor {
         .map_err(|_| runtime("ACP session close timed out"))
         .and_then(|result| result)
     }
+}
+
+async fn reserve_active_event_slot(
+    tx: Option<EventSender>,
+) -> Result<mpsc::OwnedPermit<Result<DriverEvent, DriverError>>, mpsc::error::SendError<()>> {
+    tx.expect("the pump branch is enabled only with a sender")
+        .reserve_owned()
+        .await
 }
 
 fn send_failure(reply: Reply, error: &DriverError) {

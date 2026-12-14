@@ -6,6 +6,7 @@ mod driver;
 mod error;
 mod event;
 mod io;
+mod isolation;
 mod mcp;
 mod redaction;
 
@@ -17,4 +18,7 @@ pub use error::DriverError;
 pub use event::{
     CommandAction, DriverEvent, QuestionItem, QuestionOption, ToolCallInput, ToolCallKind,
     ToolCallResult, ToolCallStatus, TurnFailure, TurnFailureKind,
+};
+pub use isolation::{
+    CODEX_FILE_CREDENTIAL_STORE_OVERRIDE, ENV_CODEX_HOME, IsolatedLaunchSpec, LaunchEnvVar,
 };

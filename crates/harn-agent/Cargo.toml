@@ -10,7 +10,6 @@ agent-client-protocol-schema.workspace = true
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
 futures-core.workspace = true
-harn-ledger = { path = "../harn-ledger" }
 harn-protocol = { path = "../harn-protocol", features = ["framing"] }
 serde.workspace = true
 serde_json.workspace = true

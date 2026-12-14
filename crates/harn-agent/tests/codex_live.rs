@@ -573,7 +573,7 @@ async fn cancel_turn_interrupts_active_turn_and_rejects_overlap_or_unknown_turn(
         .await
         .err()
         .expect("overlapping send_turn must be rejected");
-    assert!(matches!(overlap_err, DriverError::Runtime { .. }));
+    assert!(matches!(overlap_err, DriverError::TurnAlreadyActive));
 
     // Cancelling an unknown turn returns UnknownTurn.
     let unknown_id = TurnId::try_new("trn_unknown").unwrap();

@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use harn_ledger::IsolatedLaunchSpec;
 use harn_protocol::{DriverKind, ProviderQuotaSupport};
 use tokio::process::Command;
 
 use super::transport::PromptAccounting;
 use crate::DriverError;
+use crate::isolation::IsolatedLaunchSpec;
 
 /// Identifies an agent supported by the shared ACP transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

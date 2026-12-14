@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use harn_protocol::McpServerSpec;
+use crate::isolation::{ENV_CODEX_HOME, IsolatedLaunchSpec};
+use harn_protocol::{DriverKind, McpServerSpec};
 
 use crate::codex::protocol::CodexClientInfo;
 use crate::error::DriverError;
@@ -14,13 +15,6 @@ pub(crate) use crate::redaction::SecretRedactor;
 
 /// Default Codex CLI executable name resolved via `PATH`.
 pub const DEFAULT_CODEX_EXECUTABLE: &str = "codex";
-
-/// Environment variable selecting an isolated Codex home directory for a child process.
-pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
-
-/// Defensive `-c` override ensuring isolated Codex accounts persist credentials in files instead
-/// of sharing a host OS keychain across `CODEX_HOME` directories.
-pub const CODEX_FILE_CREDENTIAL_STORE_OVERRIDE: &str = "cli_auth_credentials_store=\"file\"";
 
 /// Default timeout for startup/health-probe handshake RPC sequences.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,6 +143,8 @@ impl CodexDriverConfig {
 pub(crate) struct CodexLaunchArgs {
     args: Vec<String>,
     redacted_indices: BTreeSet<usize>,
+    /// Supplies the same isolation settings used for the mandatory CLI overrides.
+    pub(super) isolation: Option<IsolatedLaunchSpec>,
     /// Carries stdio credentials only in the spawned child's environment.
     pub(super) mcp_env: BTreeMap<String, String>,
 }
@@ -180,9 +176,10 @@ impl CodexLaunchArgs {
             args.push(mcp_override);
         }
 
-        if isolated_home.is_some() {
-            args.push("-c".to_owned());
-            args.push(CODEX_FILE_CREDENTIAL_STORE_OVERRIDE.to_owned());
+        let isolation = isolated_home
+            .map(|home| IsolatedLaunchSpec::for_driver(DriverKind::Codex, home.to_path_buf()));
+        if let Some(spec) = &isolation {
+            args.extend_from_slice(spec.extra_args());
         }
 
         let mut mcp_env = BTreeMap::new();
@@ -209,6 +206,7 @@ impl CodexLaunchArgs {
         Ok(Self {
             args,
             redacted_indices,
+            isolation,
             mcp_env,
         })
     }
@@ -414,7 +412,7 @@ mod tests {
         );
         assert_eq!(
             slice.last().map(String::as_str),
-            Some(CODEX_FILE_CREDENTIAL_STORE_OVERRIDE),
+            Some(crate::CODEX_FILE_CREDENTIAL_STORE_OVERRIDE),
             "mandatory file credential store override must come after extra_args"
         );
 

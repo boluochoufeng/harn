@@ -36,127 +36,125 @@ pub(crate) enum FollowMode {
 pub(crate) enum Command {
     Help(String),
     Version,
-    Status {
-        format: OutputFormat,
-        socket: Option<PathBuf>,
-    },
-    ProjectList {
-        format: OutputFormat,
-        socket: Option<PathBuf>,
-    },
-    ProjectAdd {
+    Run(RunCommand),
+}
+
+/// Carries the shared options for a daemon request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RunCommand {
+    /// Selects human-readable or JSON output.
+    pub(crate) format: OutputFormat,
+    /// Overrides the socket resolved from the environment.
+    pub(crate) socket: Option<PathBuf>,
+    /// Identifies the operation to dispatch.
+    pub(crate) action: Action,
+}
+
+/// Selects the daemon domain for a parsed request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Status,
+    Project(ProjectCommand),
+    Workspace(WorkspaceCommand),
+    Provider(ProviderCommand),
+    Thread(ThreadCommand),
+}
+
+/// Groups the parsed project operations.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProjectCommand {
+    List,
+    Add {
         root_path: String,
         name: Option<String>,
         default_base_ref: Option<String>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ProjectRemove {
+    Remove {
         project_id: ProjectId,
         remove_mode: RemoveMode,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    WorkspaceList {
+}
+
+/// Groups the parsed workspace operations.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceCommand {
+    List {
         project_id: Option<ProjectId>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    WorkspaceCreate {
+    Create {
         project_id: ProjectId,
         name: Option<String>,
         mode: WorkspaceCreateMode,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    WorkspaceRemove {
+    Remove {
         workspace_id: WorkspaceId,
         remove_mode: RemoveMode,
         child_policy: WorkspaceChildPolicy,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    WorkspaceRegister {
+    Register {
         project_id: ProjectId,
         path: String,
         name: Option<String>,
         branch_or_change: Option<String>,
         base_ref: Option<String>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ProviderList {
-        format: OutputFormat,
-        socket: Option<PathBuf>,
-    },
-    ProviderAdd {
+}
+
+/// Groups the parsed provider operations.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProviderCommand {
+    List,
+    Add {
         driver_kind: DriverKind,
         label: String,
         isolation: HomeIsolation,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ProviderProbe {
+    Probe {
         instance_id: Option<ProviderInstanceId>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ProviderQuota {
+    Quota {
         instance_id: Option<ProviderInstanceId>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadList {
+}
+
+/// Groups the parsed thread operations.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ThreadCommand {
+    List {
         workspace_id: Option<WorkspaceId>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadNew {
+    New {
         workspace_id: WorkspaceId,
         provider_instance_id: ProviderInstanceId,
         model_id: Option<String>,
         permission_mode: Option<String>,
         title: Option<String>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadSend {
+    Send {
         thread_id: ThreadId,
         message: String,
         follow: FollowMode,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadRead {
+    Read {
         thread_id: ThreadId,
         after_seq: Option<EventSeq>,
         limit: Option<u32>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadApprove {
+    Approve {
         thread_id: ThreadId,
         approval_id: ApprovalId,
         decision: ApprovalDecision,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadAnswer {
+    Answer {
         thread_id: ThreadId,
         approval_id: ApprovalId,
         answers: BTreeMap<String, Vec<String>>,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadCancel {
+    Cancel {
         thread_id: ThreadId,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
-    ThreadMarkRead {
+    MarkRead {
         thread_id: ThreadId,
-        format: OutputFormat,
-        socket: Option<PathBuf>,
     },
 }
 
@@ -186,17 +184,17 @@ enum TopSubcommand {
     #[command(about = "Show harnd status, Focus Bar counts, and host metrics")]
     Status(StatusArgs),
     #[command(about = "List, register, or remove local projects")]
-    Project(ProjectCommand),
+    Project(ProjectArgs),
     #[command(
         name = "ws",
         visible_alias = "workspace",
         about = "Manage local workspaces and Git worktrees"
     )]
-    Ws(WorkspaceCommand),
+    Ws(WorkspaceArgs),
     #[command(about = "Manage provider account instances, health probes, and quota")]
-    Provider(ProviderCommand),
+    Provider(ProviderArgs),
     #[command(about = "Create, inspect, message, approve, and cancel agent threads")]
-    Thread(ThreadCommand),
+    Thread(ThreadArgs),
 }
 
 #[derive(Debug, Args)]
@@ -222,7 +220,7 @@ struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
-struct ProjectCommand {
+struct ProjectArgs {
     #[command(subcommand)]
     command: ProjectSubcommand,
 }
@@ -279,7 +277,7 @@ struct ProjectRemoveArgs {
 }
 
 #[derive(Debug, Args)]
-struct WorkspaceCommand {
+struct WorkspaceArgs {
     #[command(subcommand)]
     command: WorkspaceSubcommand,
 }
@@ -444,7 +442,7 @@ struct WorkspaceRegisterArgs {
 }
 
 #[derive(Debug, Args)]
-struct ProviderCommand {
+struct ProviderArgs {
     #[command(subcommand)]
     command: ProviderSubcommand,
 }
@@ -522,7 +520,7 @@ struct ProviderTargetArgs {
 }
 
 #[derive(Debug, Args)]
-struct ThreadCommand {
+struct ThreadArgs {
     #[command(subcommand)]
     command: ThreadSubcommand,
 }
@@ -753,57 +751,73 @@ where
 
 impl Cli {
     fn into_command(self) -> Command {
-        let socket = self.socket;
-        match self.command {
-            TopSubcommand::Status(args) => Command::Status {
-                format: if args.json {
+        let (format, action) = match self.command {
+            TopSubcommand::Status(args) => (
+                if args.json {
                     OutputFormat::Json
                 } else {
                     OutputFormat::Human
                 },
-                socket,
-            },
-            TopSubcommand::Project(cmd) => into_project_command(cmd.command, socket),
-            TopSubcommand::Ws(cmd) => into_workspace_command(cmd.command, socket),
-            TopSubcommand::Provider(cmd) => into_provider_command(cmd.command, socket),
-            TopSubcommand::Thread(cmd) => into_thread_command(cmd.command, socket),
-        }
+                Action::Status,
+            ),
+            TopSubcommand::Project(cmd) => {
+                let (format, command) = into_project_command(cmd.command);
+                (format, Action::Project(command))
+            }
+            TopSubcommand::Ws(cmd) => {
+                let (format, command) = into_workspace_command(cmd.command);
+                (format, Action::Workspace(command))
+            }
+            TopSubcommand::Provider(cmd) => {
+                let (format, command) = into_provider_command(cmd.command);
+                (format, Action::Provider(command))
+            }
+            TopSubcommand::Thread(cmd) => {
+                let (format, command) = into_thread_command(cmd.command);
+                (format, Action::Thread(command))
+            }
+        };
+        Command::Run(RunCommand {
+            format,
+            socket: self.socket,
+            action,
+        })
     }
 }
 
-fn into_project_command(command: ProjectSubcommand, socket: Option<PathBuf>) -> Command {
+fn into_project_command(command: ProjectSubcommand) -> (OutputFormat, ProjectCommand) {
     match command {
-        ProjectSubcommand::Ls(output) => Command::ProjectList {
-            format: output.format(),
-            socket,
-        },
-        ProjectSubcommand::Add(args) => Command::ProjectAdd {
-            root_path: args.path,
-            name: args.name,
-            default_base_ref: args.base_ref,
-            format: args.output.format(),
-            socket,
-        },
-        ProjectSubcommand::Rm(args) => Command::ProjectRemove {
-            project_id: args.project_id,
-            remove_mode: if args.force {
-                RemoveMode::Force
-            } else {
-                RemoveMode::Safe
+        ProjectSubcommand::Ls(output) => (output.format(), ProjectCommand::List),
+        ProjectSubcommand::Add(args) => (
+            args.output.format(),
+            ProjectCommand::Add {
+                root_path: args.path,
+                name: args.name,
+                default_base_ref: args.base_ref,
             },
-            format: args.output.format(),
-            socket,
-        },
+        ),
+        ProjectSubcommand::Rm(args) => (
+            args.output.format(),
+            ProjectCommand::Remove {
+                project_id: args.project_id,
+                remove_mode: if args.force {
+                    RemoveMode::Force
+                } else {
+                    RemoveMode::Safe
+                },
+            },
+        ),
     }
 }
 
-fn into_workspace_command(command: WorkspaceSubcommand, socket: Option<PathBuf>) -> Command {
+fn into_workspace_command(command: WorkspaceSubcommand) -> (OutputFormat, WorkspaceCommand) {
     match command {
-        WorkspaceSubcommand::Ls(args) => Command::WorkspaceList {
-            project_id: args.project,
-            format: args.output.format(),
-            socket,
-        },
+        WorkspaceSubcommand::Ls(args) => (
+            args.output.format(),
+            WorkspaceCommand::List {
+                project_id: args.project,
+            },
+        ),
         WorkspaceSubcommand::Create(args) => {
             let mode = match (args.no_worktree, args.parent) {
                 (false, parent_workspace_id) => WorkspaceCreateMode::NewWorktree {
@@ -821,104 +835,112 @@ fn into_workspace_command(command: WorkspaceSubcommand, socket: Option<PathBuf>)
                     )
                 }
             };
-            Command::WorkspaceCreate {
-                project_id: args.project_id,
-                name: args.name,
-                mode,
-                format: args.output.format(),
-                socket,
-            }
+            (
+                args.output.format(),
+                WorkspaceCommand::Create {
+                    project_id: args.project_id,
+                    name: args.name,
+                    mode,
+                },
+            )
         }
-        WorkspaceSubcommand::Rm(args) => Command::WorkspaceRemove {
-            workspace_id: args.workspace_id,
-            remove_mode: if args.force {
-                RemoveMode::Force
-            } else {
-                RemoveMode::Safe
+        WorkspaceSubcommand::Rm(args) => (
+            args.output.format(),
+            WorkspaceCommand::Remove {
+                workspace_id: args.workspace_id,
+                remove_mode: if args.force {
+                    RemoveMode::Force
+                } else {
+                    RemoveMode::Safe
+                },
+                child_policy: args.child_policy.into_policy(),
             },
-            child_policy: args.child_policy.into_policy(),
-            format: args.output.format(),
-            socket,
-        },
-        WorkspaceSubcommand::Register(args) => Command::WorkspaceRegister {
-            project_id: args.project_id,
-            path: args.path,
-            name: args.name,
-            branch_or_change: args.branch,
-            base_ref: args.base_ref,
-            format: args.output.format(),
-            socket,
-        },
+        ),
+        WorkspaceSubcommand::Register(args) => (
+            args.output.format(),
+            WorkspaceCommand::Register {
+                project_id: args.project_id,
+                path: args.path,
+                name: args.name,
+                branch_or_change: args.branch,
+                base_ref: args.base_ref,
+            },
+        ),
     }
 }
 
-fn into_provider_command(command: ProviderSubcommand, socket: Option<PathBuf>) -> Command {
+fn into_provider_command(command: ProviderSubcommand) -> (OutputFormat, ProviderCommand) {
     match command {
-        ProviderSubcommand::Ls(output) => Command::ProviderList {
-            format: output.format(),
-            socket,
-        },
-        ProviderSubcommand::Add(args) => Command::ProviderAdd {
-            driver_kind: args.driver_kind,
-            label: args.label,
-            isolation: args.isolation.into_isolation(),
-            format: args.output.format(),
-            socket,
-        },
-        ProviderSubcommand::Probe(args) => Command::ProviderProbe {
-            instance_id: args.instance_id,
-            format: args.output.format(),
-            socket,
-        },
-        ProviderSubcommand::Quota(args) => Command::ProviderQuota {
-            instance_id: args.instance_id,
-            format: args.output.format(),
-            socket,
-        },
+        ProviderSubcommand::Ls(output) => (output.format(), ProviderCommand::List),
+        ProviderSubcommand::Add(args) => (
+            args.output.format(),
+            ProviderCommand::Add {
+                driver_kind: args.driver_kind,
+                label: args.label,
+                isolation: args.isolation.into_isolation(),
+            },
+        ),
+        ProviderSubcommand::Probe(args) => (
+            args.output.format(),
+            ProviderCommand::Probe {
+                instance_id: args.instance_id,
+            },
+        ),
+        ProviderSubcommand::Quota(args) => (
+            args.output.format(),
+            ProviderCommand::Quota {
+                instance_id: args.instance_id,
+            },
+        ),
     }
 }
 
-fn into_thread_command(command: ThreadSubcommand, socket: Option<PathBuf>) -> Command {
+fn into_thread_command(command: ThreadSubcommand) -> (OutputFormat, ThreadCommand) {
     match command {
-        ThreadSubcommand::Ls(args) => Command::ThreadList {
-            workspace_id: args.workspace,
-            format: args.output.format(),
-            socket,
-        },
-        ThreadSubcommand::New(args) => Command::ThreadNew {
-            workspace_id: args.workspace,
-            provider_instance_id: args.provider,
-            model_id: args.model,
-            permission_mode: args.mode,
-            title: args.title,
-            format: args.output.format(),
-            socket,
-        },
-        ThreadSubcommand::Send(args) => Command::ThreadSend {
-            thread_id: args.thread_id,
-            message: args.message,
-            follow: if args.follow {
-                FollowMode::Follow
-            } else {
-                FollowMode::Immediate
+        ThreadSubcommand::Ls(args) => (
+            args.output.format(),
+            ThreadCommand::List {
+                workspace_id: args.workspace,
             },
-            format: args.output.format(),
-            socket,
-        },
-        ThreadSubcommand::Read(args) => Command::ThreadRead {
-            thread_id: args.thread_id,
-            after_seq: args.after.map(EventSeq::new),
-            limit: args.limit,
-            format: args.output.format(),
-            socket,
-        },
-        ThreadSubcommand::Approve(args) => Command::ThreadApprove {
-            thread_id: args.thread_id,
-            approval_id: args.approval_id,
-            decision: args.decision.into_decision(),
-            format: args.output.format(),
-            socket,
-        },
+        ),
+        ThreadSubcommand::New(args) => (
+            args.output.format(),
+            ThreadCommand::New {
+                workspace_id: args.workspace,
+                provider_instance_id: args.provider,
+                model_id: args.model,
+                permission_mode: args.mode,
+                title: args.title,
+            },
+        ),
+        ThreadSubcommand::Send(args) => (
+            args.output.format(),
+            ThreadCommand::Send {
+                thread_id: args.thread_id,
+                message: args.message,
+                follow: if args.follow {
+                    FollowMode::Follow
+                } else {
+                    FollowMode::Immediate
+                },
+            },
+        ),
+        ThreadSubcommand::Read(args) => (
+            args.output.format(),
+            ThreadCommand::Read {
+                thread_id: args.thread_id,
+                after_seq: args.after.map(EventSeq::new),
+                limit: args.limit,
+            },
+        ),
+        ThreadSubcommand::Approve(args) => (
+            args.output.format(),
+            ThreadCommand::Approve {
+                thread_id: args.thread_id,
+                approval_id: args.approval_id,
+                decision: args.decision.into_decision(),
+            },
+        ),
         ThreadSubcommand::Answer(args) => {
             let mut answers: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for pair in args.answers {
@@ -927,24 +949,27 @@ fn into_thread_command(command: ThreadSubcommand, socket: Option<PathBuf>) -> Co
                     .or_default()
                     .push(pair.value);
             }
-            Command::ThreadAnswer {
-                thread_id: args.thread_id,
-                approval_id: args.approval_id,
-                answers,
-                format: args.output.format(),
-                socket,
-            }
+            (
+                args.output.format(),
+                ThreadCommand::Answer {
+                    thread_id: args.thread_id,
+                    approval_id: args.approval_id,
+                    answers,
+                },
+            )
         }
-        ThreadSubcommand::Cancel(args) => Command::ThreadCancel {
-            thread_id: args.thread_id,
-            format: args.output.format(),
-            socket,
-        },
-        ThreadSubcommand::MarkRead(args) => Command::ThreadMarkRead {
-            thread_id: args.thread_id,
-            format: args.output.format(),
-            socket,
-        },
+        ThreadSubcommand::Cancel(args) => (
+            args.output.format(),
+            ThreadCommand::Cancel {
+                thread_id: args.thread_id,
+            },
+        ),
+        ThreadSubcommand::MarkRead(args) => (
+            args.output.format(),
+            ThreadCommand::MarkRead {
+                thread_id: args.thread_id,
+            },
+        ),
     }
 }
 
@@ -1023,24 +1048,27 @@ mod tests {
     fn parses_status_options_before_and_after_subcommand() {
         assert_eq!(
             parse_args(os_args(&["status"])).unwrap(),
-            Command::Status {
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Status,
+            })
         );
         assert_eq!(
             parse_args(os_args(&["status", "--json", "--socket", "/tmp/a.sock"])).unwrap(),
-            Command::Status {
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: Some(PathBuf::from("/tmp/a.sock")),
-            }
+                action: Action::Status,
+            })
         );
         assert_eq!(
             parse_args(os_args(&["--socket=/tmp/b.sock", "status", "--json"])).unwrap(),
-            Command::Status {
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: Some(PathBuf::from("/tmp/b.sock")),
-            }
+                action: Action::Status,
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -1049,10 +1077,11 @@ mod tests {
                 "--socket=/tmp/b.sock",
             ]))
             .unwrap(),
-            Command::Status {
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: Some(PathBuf::from("/tmp/b.sock")),
-            }
+                action: Action::Status,
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -1062,10 +1091,11 @@ mod tests {
                 "--socket=/tmp/b.sock",
             ]))
             .unwrap(),
-            Command::Status {
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: Some(PathBuf::from("/tmp/b.sock")),
-            }
+                action: Action::Status,
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -1077,11 +1107,11 @@ mod tests {
                 "/tmp/b.sock",
             ]))
             .unwrap(),
-            Command::WorkspaceList {
-                project_id: None,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: Some(PathBuf::from("/tmp/b.sock")),
-            }
+                action: Action::Workspace(WorkspaceCommand::List { project_id: None }),
+            })
         );
     }
 
@@ -1109,10 +1139,11 @@ mod tests {
     fn parses_project_ws_and_provider_commands() {
         assert_eq!(
             parse_args(os_args(&["project", "list", "--json"])).unwrap(),
-            Command::ProjectList {
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Project(ProjectCommand::List),
+            })
         );
 
         assert_eq!(
@@ -1127,13 +1158,15 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ProjectAdd {
-                root_path: "/tmp/repo".to_owned(),
-                name: Some("demo".to_owned()),
-                default_base_ref: Some("main".to_owned()),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Project(ProjectCommand::Add {
+                    root_path: "/tmp/repo".to_owned(),
+                    name: Some("demo".to_owned()),
+                    default_base_ref: Some("main".to_owned()),
+                }),
+            })
         );
 
         assert_eq!(
@@ -1145,24 +1178,28 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::WorkspaceList {
-                project_id: Some(ProjectId::try_new("prj_1").unwrap()),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::List {
+                    project_id: Some(ProjectId::try_new("prj_1").unwrap()),
+                }),
+            })
         );
 
         assert_eq!(
             parse_args(os_args(&["ws", "register", "prj_1", "/tmp/repo", "--json"])).unwrap(),
-            Command::WorkspaceRegister {
-                project_id: ProjectId::try_new("prj_1").unwrap(),
-                path: "/tmp/repo".to_owned(),
-                name: None,
-                branch_or_change: None,
-                base_ref: None,
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::Register {
+                    project_id: ProjectId::try_new("prj_1").unwrap(),
+                    path: "/tmp/repo".to_owned(),
+                    name: None,
+                    branch_or_change: None,
+                    base_ref: None,
+                }),
+            })
         );
 
         assert_eq!(
@@ -1176,13 +1213,15 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ProviderAdd {
-                driver_kind: DriverKind::Codex,
-                label: "Work".to_owned(),
-                isolation: HomeIsolation::HostDefault,
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Provider(ProviderCommand::Add {
+                    driver_kind: DriverKind::Codex,
+                    label: "Work".to_owned(),
+                    isolation: HomeIsolation::HostDefault,
+                }),
+            })
         );
 
         for driver_kind in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
@@ -1197,33 +1236,37 @@ mod tests {
                     "/tmp/home",
                 ]))
                 .unwrap(),
-                Command::ProviderAdd {
-                    driver_kind,
-                    label: "Work".to_owned(),
-                    isolation: HomeIsolation::Custom {
-                        path: "/tmp/home".to_owned()
-                    },
+                Command::Run(RunCommand {
                     format: OutputFormat::Human,
                     socket: None,
-                }
+                    action: Action::Provider(ProviderCommand::Add {
+                        driver_kind,
+                        label: "Work".to_owned(),
+                        isolation: HomeIsolation::Custom {
+                            path: "/tmp/home".to_owned()
+                        },
+                    }),
+                })
             );
         }
 
         assert_eq!(
             parse_args(os_args(&["provider", "probe"])).unwrap(),
-            Command::ProviderProbe {
-                instance_id: None,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Provider(ProviderCommand::Probe { instance_id: None }),
+            })
         );
         assert_eq!(
             parse_args(os_args(&["provider", "quota", "prv_1", "--json"])).unwrap(),
-            Command::ProviderQuota {
-                instance_id: Some(ProviderInstanceId::try_new("prv_1").unwrap()),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Provider(ProviderCommand::Quota {
+                    instance_id: Some(ProviderInstanceId::try_new("prv_1").unwrap()),
+                }),
+            })
         );
     }
 
@@ -1246,37 +1289,43 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ThreadNew {
-                workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
-                provider_instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
-                model_id: Some("gpt-5-codex".to_owned()),
-                permission_mode: Some("ask".to_owned()),
-                title: Some("Fix bug".to_owned()),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::New {
+                    workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
+                    provider_instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+                    model_id: Some("gpt-5-codex".to_owned()),
+                    permission_mode: Some("ask".to_owned()),
+                    title: Some("Fix bug".to_owned()),
+                }),
+            })
         );
 
         assert_eq!(
             parse_args(os_args(&["thread", "send", "thr_1", "hello", "-f"])).unwrap(),
-            Command::ThreadSend {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                message: "hello".to_owned(),
-                follow: FollowMode::Follow,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Send {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    message: "hello".to_owned(),
+                    follow: FollowMode::Follow,
+                }),
+            })
         );
 
         assert_eq!(
             parse_args(os_args(&["thread", "send", "thr_1", "--", "- fix lint"])).unwrap(),
-            Command::ThreadSend {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                message: "- fix lint".to_owned(),
-                follow: FollowMode::Immediate,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Send {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    message: "- fix lint".to_owned(),
+                    follow: FollowMode::Immediate,
+                }),
+            })
         );
 
         assert_eq!(
@@ -1284,30 +1333,36 @@ mod tests {
                 "thread", "read", "thr_1", "--after", "42", "--limit", "10", "--json"
             ]))
             .unwrap(),
-            Command::ThreadRead {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                after_seq: Some(EventSeq::new(42)),
-                limit: Some(10),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Read {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    after_seq: Some(EventSeq::new(42)),
+                    limit: Some(10),
+                }),
+            })
         );
 
         assert_eq!(
             parse_args(os_args(&["thread", "cancel", "thr_1"])).unwrap(),
-            Command::ThreadCancel {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Cancel {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                }),
+            })
         );
         assert_eq!(
             parse_args(os_args(&["thread", "mark-read", "thr_1", "--json"])).unwrap(),
-            Command::ThreadMarkRead {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::MarkRead {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                }),
+            })
         );
     }
 
@@ -1322,13 +1377,15 @@ mod tests {
                 "--allow-once"
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::AllowOnce,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::AllowOnce,
+                }),
+            })
         );
 
         assert_eq!(
@@ -1341,13 +1398,15 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::AllowSession,
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::AllowSession,
+                }),
+            })
         );
 
         assert_eq!(
@@ -1361,15 +1420,17 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::Deny {
-                    reason: Some("too risky".to_owned()),
-                },
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::Deny {
+                        reason: Some("too risky".to_owned()),
+                    },
+                }),
+            })
         );
 
         assert_eq!(
@@ -1382,15 +1443,17 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::Deny {
-                    reason: Some("too risky".to_owned()),
-                },
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::Deny {
+                        reason: Some("too risky".to_owned()),
+                    },
+                }),
+            })
         );
 
         assert_eq!(
@@ -1398,24 +1461,28 @@ mod tests {
                 "thread", "approve", "thr_1", "apr_1", "--deny", "--json"
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::Deny { reason: None },
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::Deny { reason: None },
+                }),
+            })
         );
 
         assert_eq!(
             parse_args(os_args(&["thread", "approve", "thr_1", "apr_1", "--deny"])).unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::Deny { reason: None },
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::Deny { reason: None },
+                }),
+            })
         );
 
         assert_eq!(
@@ -1423,13 +1490,15 @@ mod tests {
                 "thread", "approve", "--deny", "--", "thr_1", "apr_1",
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::Deny { reason: None },
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::Deny { reason: None },
+                }),
+            })
         );
 
         assert!(
@@ -1447,15 +1516,17 @@ mod tests {
                 "acceptForSession"
             ]))
             .unwrap(),
-            Command::ThreadApprove {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_1").unwrap(),
-                decision: ApprovalDecision::SelectOption {
-                    option_id: "acceptForSession".to_owned(),
-                },
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Approve {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_1").unwrap(),
+                    decision: ApprovalDecision::SelectOption {
+                        option_id: "acceptForSession".to_owned(),
+                    },
+                }),
+            })
         );
 
         assert_eq!(
@@ -1472,19 +1543,21 @@ mod tests {
                 "--json"
             ]))
             .unwrap(),
-            Command::ThreadAnswer {
-                thread_id: ThreadId::try_new("thr_1").unwrap(),
-                approval_id: ApprovalId::try_new("apr_q").unwrap(),
-                answers: BTreeMap::from([
-                    (
-                        "env".to_owned(),
-                        vec!["staging".to_owned(), "prod".to_owned()],
-                    ),
-                    ("region".to_owned(), vec!["us-west".to_owned()]),
-                ]),
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Thread(ThreadCommand::Answer {
+                    thread_id: ThreadId::try_new("thr_1").unwrap(),
+                    approval_id: ApprovalId::try_new("apr_q").unwrap(),
+                    answers: BTreeMap::from([
+                        (
+                            "env".to_owned(),
+                            vec!["staging".to_owned(), "prod".to_owned()],
+                        ),
+                        ("region".to_owned(), vec!["us-west".to_owned()]),
+                    ]),
+                }),
+            })
         );
     }
 
@@ -1582,12 +1655,14 @@ mod tests {
     fn parses_project_rm_and_ws_create_rm_commands() {
         assert_eq!(
             parse_args(os_args(&["project", "rm", "prj_1"])).unwrap(),
-            Command::ProjectRemove {
-                project_id: ProjectId::try_new("prj_1").unwrap(),
-                remove_mode: RemoveMode::Safe,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Project(ProjectCommand::Remove {
+                    project_id: ProjectId::try_new("prj_1").unwrap(),
+                    remove_mode: RemoveMode::Safe,
+                }),
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -1600,12 +1675,14 @@ mod tests {
                 "prj_2",
             ]))
             .unwrap(),
-            Command::ProjectRemove {
-                project_id: ProjectId::try_new("prj_2").unwrap(),
-                remove_mode: RemoveMode::Force,
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: Some(PathBuf::from("/tmp/p.sock")),
-            }
+                action: Action::Project(ProjectCommand::Remove {
+                    project_id: ProjectId::try_new("prj_2").unwrap(),
+                    remove_mode: RemoveMode::Force,
+                }),
+            })
         );
 
         assert_eq!(
@@ -1624,17 +1701,19 @@ mod tests {
                 "--json",
             ]))
             .unwrap(),
-            Command::WorkspaceCreate {
-                project_id: ProjectId::try_new("prj_1").unwrap(),
-                name: Some("Auth".to_owned()),
-                mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/auth".to_owned(),
-                    base_ref: Some("main".to_owned()),
-                    parent_workspace_id: Some(WorkspaceId::try_new("ws_parent").unwrap()),
-                },
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::Create {
+                    project_id: ProjectId::try_new("prj_1").unwrap(),
+                    name: Some("Auth".to_owned()),
+                    mode: WorkspaceCreateMode::NewWorktree {
+                        branch_name: "feat/auth".to_owned(),
+                        base_ref: Some("main".to_owned()),
+                        parent_workspace_id: Some(WorkspaceId::try_new("ws_parent").unwrap()),
+                    },
+                }),
+            })
         );
 
         assert_eq!(
@@ -1650,27 +1729,31 @@ mod tests {
                 "prj_1",
             ]))
             .unwrap(),
-            Command::WorkspaceCreate {
-                project_id: ProjectId::try_new("prj_1").unwrap(),
-                name: Some("Token".to_owned()),
-                mode: WorkspaceCreateMode::ExistingBranch {
-                    branch_name: "fix/token".to_owned(),
-                    base_ref: Some("develop".to_owned()),
-                },
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: Some(PathBuf::from("/tmp/w.sock")),
-            }
+                action: Action::Workspace(WorkspaceCommand::Create {
+                    project_id: ProjectId::try_new("prj_1").unwrap(),
+                    name: Some("Token".to_owned()),
+                    mode: WorkspaceCreateMode::ExistingBranch {
+                        branch_name: "fix/token".to_owned(),
+                        base_ref: Some("develop".to_owned()),
+                    },
+                }),
+            })
         );
 
         assert_eq!(
             parse_args(os_args(&["ws", "rm", "ws_1"])).unwrap(),
-            Command::WorkspaceRemove {
-                workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
-                remove_mode: RemoveMode::Safe,
-                child_policy: WorkspaceChildPolicy::KeepChildren,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::Remove {
+                    workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
+                    remove_mode: RemoveMode::Safe,
+                    child_policy: WorkspaceChildPolicy::KeepChildren,
+                }),
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -1682,23 +1765,27 @@ mod tests {
                 "--json",
             ]))
             .unwrap(),
-            Command::WorkspaceRemove {
-                workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
-                remove_mode: RemoveMode::Force,
-                child_policy: WorkspaceChildPolicy::RemoveChildren,
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::Remove {
+                    workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
+                    remove_mode: RemoveMode::Force,
+                    child_policy: WorkspaceChildPolicy::RemoveChildren,
+                }),
+            })
         );
         assert_eq!(
             parse_args(os_args(&["ws", "rm", "--keep-children", "--", "ws_2"])).unwrap(),
-            Command::WorkspaceRemove {
-                workspace_id: WorkspaceId::try_new("ws_2").unwrap(),
-                remove_mode: RemoveMode::Safe,
-                child_policy: WorkspaceChildPolicy::KeepChildren,
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::Remove {
+                    workspace_id: WorkspaceId::try_new("ws_2").unwrap(),
+                    remove_mode: RemoveMode::Safe,
+                    child_policy: WorkspaceChildPolicy::KeepChildren,
+                }),
+            })
         );
 
         let Command::Help(project_rm_help) =
@@ -1819,10 +1906,11 @@ mod tests {
         );
         assert_eq!(
             parse_args(os_args(&["--socket=--json", "status"])).unwrap(),
-            Command::Status {
+            Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: Some(PathBuf::from("--json")),
-            }
+                action: Action::Status,
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -1835,17 +1923,19 @@ mod tests {
                 "--json",
             ]))
             .unwrap(),
-            Command::WorkspaceCreate {
-                project_id: ProjectId::try_new("prj_1").unwrap(),
-                name: Some("--json".to_owned()),
-                mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/dash".to_owned(),
-                    base_ref: None,
-                    parent_workspace_id: None,
-                },
+            Command::Run(RunCommand {
                 format: OutputFormat::Json,
                 socket: None,
-            }
+                action: Action::Workspace(WorkspaceCommand::Create {
+                    project_id: ProjectId::try_new("prj_1").unwrap(),
+                    name: Some("--json".to_owned()),
+                    mode: WorkspaceCreateMode::NewWorktree {
+                        branch_name: "feat/dash".to_owned(),
+                        base_ref: None,
+                        parent_workspace_id: None,
+                    },
+                }),
+            })
         );
 
         for invalid in [

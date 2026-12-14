@@ -11,10 +11,10 @@ mod protocol;
 mod session;
 mod translator;
 
+pub use crate::isolation::{CODEX_FILE_CREDENTIAL_STORE_OVERRIDE, ENV_CODEX_HOME};
 pub use config::{
-    CODEX_FILE_CREDENTIAL_STORE_OVERRIDE, CodexDriverConfig, DEFAULT_CODEX_EXECUTABLE,
-    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WRITE_TIMEOUT, ENV_CODEX_HOME,
-    encode_mcp_servers_override,
+    CodexDriverConfig, DEFAULT_CODEX_EXECUTABLE, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WRITE_TIMEOUT, encode_mcp_servers_override,
 };
 pub use driver::CodexDriver;
 pub use frame::{

@@ -4,7 +4,7 @@ mod cli;
 mod client;
 mod format;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
@@ -17,7 +17,10 @@ use harn_protocol::{
     WorkspaceRegisterLocalParams, WorkspaceRemoveParams,
 };
 
-use crate::cli::{Command, FollowMode, OutputFormat, parse_args, resolve_socket_path};
+use crate::cli::{
+    Action, Command, FollowMode, OutputFormat, ProjectCommand, ProviderCommand, RunCommand,
+    ThreadCommand, WorkspaceCommand, parse_args, resolve_socket_path,
+};
 use crate::client::DaemonClient;
 use crate::format::{
     format_agent_activity_detail, format_approval_action_summary, format_questions_summary,
@@ -39,29 +42,27 @@ async fn main() -> Result<()> {
             println!("harn {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Command::Status { format, socket } => {
-            let socket_path = resolve_socket_path(socket)?;
-            let (mut client, hello) = DaemonClient::connect(&socket_path).await?;
-            let status = client.status().await?;
-            println!("{}", render_status(format, &socket_path, &hello, &status)?);
-            Ok(())
-        }
-        cmd @ (Command::ProjectList { .. }
-        | Command::ProjectAdd { .. }
-        | Command::ProjectRemove { .. }) => run_project(cmd).await,
-        cmd @ (Command::WorkspaceList { .. }
-        | Command::WorkspaceCreate { .. }
-        | Command::WorkspaceRemove { .. }
-        | Command::WorkspaceRegister { .. }) => run_workspace(cmd).await,
-        cmd @ (Command::ProviderList { .. }
-        | Command::ProviderAdd { .. }
-        | Command::ProviderProbe { .. }
-        | Command::ProviderQuota { .. }) => run_provider(cmd).await,
-        cmd => run_thread(cmd).await,
+        Command::Run(RunCommand {
+            action,
+            format,
+            socket,
+        }) => match action {
+            Action::Status => {
+                let socket_path = resolve_socket_path(socket)?;
+                let (mut client, hello) = DaemonClient::connect(&socket_path).await?;
+                let status = client.status().await?;
+                println!("{}", render_status(format, &socket_path, &hello, &status)?);
+                Ok(())
+            }
+            Action::Project(cmd) => run_project(cmd, format, socket).await,
+            Action::Workspace(cmd) => run_workspace(cmd, format, socket).await,
+            Action::Provider(cmd) => run_provider(cmd, format, socket).await,
+            Action::Thread(cmd) => run_thread(cmd, format, socket).await,
+        },
     }
 }
 
-async fn connect_for_socket(socket: Option<std::path::PathBuf>) -> Result<DaemonClient> {
+async fn connect_for_socket(socket: Option<PathBuf>) -> Result<DaemonClient> {
     let socket_path = resolve_socket_path(socket)?;
     let (client, _) = DaemonClient::connect(&socket_path).await?;
     Ok(client)
@@ -84,19 +85,21 @@ fn resolve_local_path(raw: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("resolved path is not valid utf-8: {}", joined.display()))
 }
 
-async fn run_project(command: Command) -> Result<()> {
+async fn run_project(
+    command: ProjectCommand,
+    format: OutputFormat,
+    socket: Option<PathBuf>,
+) -> Result<()> {
     match command {
-        Command::ProjectList { format, socket } => {
+        ProjectCommand::List => {
             let mut client = connect_for_socket(socket).await?;
             let res = client.project_list(&ProjectListParams::default()).await?;
             println!("{}", render_project_list(format, &res)?);
         }
-        Command::ProjectAdd {
+        ProjectCommand::Add {
             root_path,
             name,
             default_base_ref,
-            format,
-            socket,
         } => {
             let root_path = resolve_local_path(&root_path)?;
             let mut client = connect_for_socket(socket).await?;
@@ -109,11 +112,9 @@ async fn run_project(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_project_added(format, &res)?);
         }
-        Command::ProjectRemove {
+        ProjectCommand::Remove {
             project_id,
             remove_mode,
-            format,
-            socket,
         } => {
             let mut client = connect_for_socket(socket).await?;
             let res = client
@@ -124,30 +125,27 @@ async fn run_project(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_project_removed(format, &res)?);
         }
-        _ => unreachable!("dispatched only for project commands"),
     }
     Ok(())
 }
 
-async fn run_workspace(command: Command) -> Result<()> {
+async fn run_workspace(
+    command: WorkspaceCommand,
+    format: OutputFormat,
+    socket: Option<PathBuf>,
+) -> Result<()> {
     match command {
-        Command::WorkspaceList {
-            project_id,
-            format,
-            socket,
-        } => {
+        WorkspaceCommand::List { project_id } => {
             let mut client = connect_for_socket(socket).await?;
             let res = client
                 .workspace_list(&WorkspaceListParams { project_id })
                 .await?;
             println!("{}", render_workspace_list(format, &res)?);
         }
-        Command::WorkspaceCreate {
+        WorkspaceCommand::Create {
             project_id,
             name,
             mode,
-            format,
-            socket,
         } => {
             let mut client = connect_for_socket(socket).await?;
             let res = client
@@ -159,12 +157,10 @@ async fn run_workspace(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_workspace_created(format, &res)?);
         }
-        Command::WorkspaceRemove {
+        WorkspaceCommand::Remove {
             workspace_id,
             remove_mode,
             child_policy,
-            format,
-            socket,
         } => {
             let mut client = connect_for_socket(socket).await?;
             let res = client
@@ -176,14 +172,12 @@ async fn run_workspace(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_workspace_removed(format, &res)?);
         }
-        Command::WorkspaceRegister {
+        WorkspaceCommand::Register {
             project_id,
             path,
             name,
             branch_or_change,
             base_ref,
-            format,
-            socket,
         } => {
             let path = resolve_local_path(&path)?;
             let mut client = connect_for_socket(socket).await?;
@@ -198,24 +192,25 @@ async fn run_workspace(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_workspace_registered(format, &res)?);
         }
-        _ => unreachable!("dispatched only for workspace commands"),
     }
     Ok(())
 }
 
-async fn run_provider(command: Command) -> Result<()> {
+async fn run_provider(
+    command: ProviderCommand,
+    format: OutputFormat,
+    socket: Option<PathBuf>,
+) -> Result<()> {
     match command {
-        Command::ProviderList { format, socket } => {
+        ProviderCommand::List => {
             let mut client = connect_for_socket(socket).await?;
             let res = client.provider_list_instances().await?;
             println!("{}", render_provider_list(format, &res)?);
         }
-        Command::ProviderAdd {
+        ProviderCommand::Add {
             driver_kind,
             label,
             isolation,
-            format,
-            socket,
         } => {
             let isolation = match isolation {
                 HomeIsolation::Custom { path } => HomeIsolation::Custom {
@@ -233,11 +228,7 @@ async fn run_provider(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_provider_added(format, &res)?);
         }
-        Command::ProviderProbe {
-            instance_id,
-            format,
-            socket,
-        } => {
+        ProviderCommand::Probe { instance_id } => {
             let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_probe_health(&ProviderProbeHealthParams {
@@ -248,45 +239,37 @@ async fn run_provider(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_provider_probe(format, &res)?);
         }
-        Command::ProviderQuota {
-            instance_id,
-            format,
-            socket,
-        } => {
+        ProviderCommand::Quota { instance_id } => {
             let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_refresh_quota(&ProviderRefreshQuotaParams { instance_id })
                 .await?;
             println!("{}", render_provider_quota(format, &res)?);
         }
-        _ => unreachable!("dispatched only for provider commands"),
     }
     Ok(())
 }
 
-async fn run_thread(command: Command) -> Result<()> {
+async fn run_thread(
+    command: ThreadCommand,
+    format: OutputFormat,
+    socket: Option<PathBuf>,
+) -> Result<()> {
+    let mut client = connect_for_socket(socket).await?;
     match command {
-        Command::ThreadList {
-            workspace_id,
-            format,
-            socket,
-        } => {
-            let mut client = connect_for_socket(socket).await?;
+        ThreadCommand::List { workspace_id } => {
             let res = client
                 .thread_list(&ThreadListParams { workspace_id })
                 .await?;
             println!("{}", render_thread_list(format, &res)?);
         }
-        Command::ThreadNew {
+        ThreadCommand::New {
             workspace_id,
             provider_instance_id,
             model_id,
             permission_mode,
             title,
-            format,
-            socket,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .thread_create(&ThreadCreateParams {
                     workspace_id,
@@ -298,14 +281,11 @@ async fn run_thread(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_thread_created(format, &res)?);
         }
-        Command::ThreadSend {
+        ThreadCommand::Send {
             thread_id,
             message,
             follow,
-            format,
-            socket,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .thread_send_message(&ThreadSendMessageParams {
                     thread_id: thread_id.clone(),
@@ -322,14 +302,11 @@ async fn run_thread(command: Command) -> Result<()> {
                 }
             }
         }
-        Command::ThreadRead {
+        ThreadCommand::Read {
             thread_id,
             after_seq,
             limit,
-            format,
-            socket,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .thread_events(&ThreadEventsParams {
                     thread_id,
@@ -339,21 +316,11 @@ async fn run_thread(command: Command) -> Result<()> {
                 .await?;
             println!("{}", render_thread_events(format, &res)?);
         }
-        cmd => run_thread_mutation(cmd).await?,
-    }
-    Ok(())
-}
-
-async fn run_thread_mutation(command: Command) -> Result<()> {
-    match command {
-        Command::ThreadApprove {
+        ThreadCommand::Approve {
             thread_id,
             approval_id,
             decision,
-            format,
-            socket,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .thread_resolve_approval(&ThreadResolveApprovalParams {
                     thread_id,
@@ -363,14 +330,11 @@ async fn run_thread_mutation(command: Command) -> Result<()> {
                 .await?;
             print_ok_or_json(format, &res, "approval resolved")?;
         }
-        Command::ThreadAnswer {
+        ThreadCommand::Answer {
             thread_id,
             approval_id,
             answers,
-            format,
-            socket,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .thread_answer_question(&ThreadAnswerQuestionParams {
                     thread_id,
@@ -380,29 +344,18 @@ async fn run_thread_mutation(command: Command) -> Result<()> {
                 .await?;
             print_ok_or_json(format, &res, "question answered")?;
         }
-        Command::ThreadCancel {
-            thread_id,
-            format,
-            socket,
-        } => {
-            let mut client = connect_for_socket(socket).await?;
+        ThreadCommand::Cancel { thread_id } => {
             let res = client
                 .thread_cancel_turn(&ThreadCancelTurnParams { thread_id })
                 .await?;
             print_ok_or_json(format, &res, "turn cancel requested")?;
         }
-        Command::ThreadMarkRead {
-            thread_id,
-            format,
-            socket,
-        } => {
-            let mut client = connect_for_socket(socket).await?;
+        ThreadCommand::MarkRead { thread_id } => {
             let res = client
                 .thread_mark_read(&ThreadMarkReadParams { thread_id })
                 .await?;
             print_ok_or_json(format, &res, "thread marked read")?;
         }
-        _ => unreachable!("dispatched only for thread mutation commands"),
     }
     Ok(())
 }

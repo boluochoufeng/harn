@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-use crate::codex::config::{CodexDriverConfig, CodexLaunchArgs, ENV_CODEX_HOME, SecretRedactor};
+use crate::codex::config::{CodexDriverConfig, CodexLaunchArgs, SecretRedactor};
 use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexRpcError, CodexRpcResponse, CodexWireId,
     decode_inbound_line,
@@ -93,7 +93,7 @@ impl CodexDriver {
         read: impl AsyncFnOnce(&mut SpawnedCodex, CodexInitializeResult) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         let launch_args = CodexLaunchArgs::build(&self.config, isolated_home, &[])?;
-        let mut proc = spawn_codex_process(&self.config, &launch_args, isolated_home)?;
+        let mut proc = spawn_codex_process(&self.config, &launch_args)?;
 
         let probe_res = tokio::time::timeout(self.config.handshake_timeout(), async {
             let init = initialize_probe(&mut proc, &self.config).await?;
@@ -147,11 +147,7 @@ impl CodexDriver {
             &spec.shared_mcp_servers,
         )?;
 
-        let mut proc = spawn_codex_process(
-            &self.config,
-            &launch_args,
-            spec.isolated_home_dir.as_deref(),
-        )?;
+        let mut proc = spawn_codex_process(&self.config, &launch_args)?;
 
         let mut translator = CodexTranslator::new();
         let startup_res = tokio::time::timeout(
@@ -362,7 +358,6 @@ impl SpawnedCodex {
 fn spawn_codex_process(
     config: &CodexDriverConfig,
     launch_args: &CodexLaunchArgs,
-    isolated_home: Option<&Path>,
 ) -> Result<SpawnedCodex, DriverError> {
     let mut cmd = Command::new(config.executable());
     cmd.args(launch_args.as_slice())
@@ -373,15 +368,16 @@ fn spawn_codex_process(
     for (name, value) in &launch_args.mcp_env {
         cmd.env(name, value);
     }
-    // Inject CODEX_HOME strictly into the child process; never mutate parent process env.
-    if let Some(home) = isolated_home {
-        cmd.env(ENV_CODEX_HOME, home);
+    if let Some(spec) = &launch_args.isolation {
+        for var in spec.env_vars() {
+            cmd.env(var.name(), var.value());
+        }
     }
 
     tracing::debug!(
         executable = %config.executable().display(),
         args = ?launch_args,
-        isolated_home = isolated_home.is_some(),
+        isolated_home = launch_args.isolation.is_some(),
         "spawning codex app-server subprocess"
     );
 

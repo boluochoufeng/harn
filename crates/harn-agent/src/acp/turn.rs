@@ -1,6 +1,6 @@
 //! ACP turn state and translation to normalized driver events.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use agent_client_protocol::v1::schema as acp;
@@ -103,7 +103,12 @@ impl Tool {
 pub(super) struct Turn {
     pub id: TurnId,
     pub request_id: acp::RequestId,
-    events: mpsc::UnboundedSender<Result<DriverEvent, DriverError>>,
+    /// Keeps control commands responsive while the receiver is stalled.
+    pub(super) outbound: VecDeque<Result<DriverEvent, DriverError>>,
+    /// Remains available until the consumer disconnects or the session closes.
+    pub(super) event_tx: Option<mpsc::Sender<Result<DriverEvent, DriverError>>>,
+    /// Distinguishes a draining turn from one still awaiting its prompt response.
+    pub(super) terminal_queued: bool,
     text: Option<TextItem>,
     visible_plan: Option<acp::PlanId>,
     cursor_todos: Vec<(String, PlanStep)>,
@@ -120,12 +125,14 @@ impl Turn {
     pub fn new(
         id: TurnId,
         request_id: acp::RequestId,
-        events: mpsc::UnboundedSender<Result<DriverEvent, DriverError>>,
+        events: mpsc::Sender<Result<DriverEvent, DriverError>>,
     ) -> Self {
-        let turn = Self {
+        let mut turn = Self {
             id,
             request_id,
-            events,
+            event_tx: Some(events),
+            outbound: VecDeque::new(),
+            terminal_queued: false,
             text: None,
             visible_plan: None,
             cursor_todos: Vec::new(),
@@ -143,8 +150,21 @@ impl Turn {
         turn
     }
 
-    fn emit(&self, event: DriverEvent) {
-        let _ = self.events.send(Ok(event));
+    fn emit(&mut self, event: DriverEvent) {
+        if self.event_tx.is_some() {
+            self.outbound.push_back(Ok(event));
+        }
+    }
+
+    /// Discards pending output while the actor drains the prompt response.
+    pub(super) fn discard_events(&mut self) {
+        self.event_tx = None;
+        self.outbound.clear();
+    }
+
+    /// Releases the turn only after both the prompt and event delivery have ended.
+    pub(super) fn is_finished(&self) -> bool {
+        self.terminal_queued && self.outbound.is_empty()
     }
 
     pub fn update(&mut self, update: acp::SessionUpdate) {
@@ -233,7 +253,7 @@ impl Turn {
         });
     }
 
-    fn usage(&self, usage: UsageReport) {
+    fn usage(&mut self, usage: UsageReport) {
         self.emit(DriverEvent::UsageReported {
             turn_id: Some(self.id.clone()),
             usage,
@@ -339,7 +359,7 @@ impl Turn {
         self.update_tool(&id, output_changed);
     }
 
-    fn start_tool(&self, id: &str) {
+    fn start_tool(&mut self, id: &str) {
         let call = &self.tools[id].call;
         self.emit(DriverEvent::ToolCallStarted {
             turn_id: self.id.clone(),
@@ -550,7 +570,7 @@ impl Turn {
         }
     }
 
-    pub fn finish(mut self, response: Result<&PromptOutcome, &DriverError>) {
+    pub fn finish(&mut self, response: Result<&PromptOutcome, &DriverError>) {
         self.flush_text();
         for approval_id in self.permissions.keys().cloned().collect::<Vec<_>>() {
             self.resolve_permission(&approval_id, Some(ToolCallStatus::Cancelled));
@@ -588,6 +608,7 @@ impl Turn {
                 duration_ms: None,
             },
         });
+        self.terminal_queued = true;
     }
 }
 
@@ -773,7 +794,7 @@ mod tests {
 
     #[test]
     fn cursor_todos_merge_by_id_only_after_success() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(1);
         let mut turn = Turn::new(
             TurnId::try_new("turn").unwrap(),
             acp::RequestId::Number(1),
@@ -803,7 +824,7 @@ mod tests {
             }
         }
         let mut plans = Vec::new();
-        while let Ok(event) = rx.try_recv() {
+        for event in turn.outbound {
             if let DriverEvent::PlanUpdated { steps, .. } = event.unwrap() {
                 plans.push(steps);
             }
@@ -817,13 +838,13 @@ mod tests {
 
     #[test]
     fn replaces_legacy_and_named_plans_and_honors_removal_id() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(1);
         let mut turn = Turn::new(
             TurnId::try_new("turn").unwrap(),
             acp::RequestId::Number(1),
             tx,
         );
-        let _started = rx.try_recv().unwrap().unwrap();
+        let _started = turn.outbound.pop_front().unwrap().unwrap();
         let entry = acp::PlanEntry::new(
             "Review",
             acp::PlanEntryPriority::High,
@@ -833,24 +854,24 @@ mod tests {
             entry.clone(),
         ])));
         assert!(
-            matches!(rx.try_recv().unwrap().unwrap(), DriverEvent::PlanUpdated {steps, ..}
+            matches!(turn.outbound.pop_front().unwrap().unwrap(), DriverEvent::PlanUpdated {steps, ..}
             if steps.len() == 1 && steps[0].status == PlanStepStatus::InProgress)
         );
         turn.update(acp::SessionUpdate::PlanUpdate(acp::PlanUpdate::new(
             acp::PlanUpdateContent::items("current", vec![entry]),
         )));
         assert!(
-            matches!(rx.try_recv().unwrap().unwrap(), DriverEvent::PlanUpdated {steps, ..} if steps[0].step == "Review")
+            matches!(turn.outbound.pop_front().unwrap().unwrap(), DriverEvent::PlanUpdated {steps, ..} if steps[0].step == "Review")
         );
         turn.update(acp::SessionUpdate::PlanRemoved(acp::PlanRemoved::new(
             "other",
         )));
-        assert!(rx.try_recv().is_err());
+        assert!(turn.outbound.is_empty());
         turn.update(acp::SessionUpdate::PlanRemoved(acp::PlanRemoved::new(
             "current",
         )));
         assert!(
-            matches!(rx.try_recv().unwrap().unwrap(), DriverEvent::PlanUpdated { steps, explanation: None, .. } if steps.is_empty())
+            matches!(turn.outbound.pop_front().unwrap().unwrap(), DriverEvent::PlanUpdated { steps, explanation: None, .. } if steps.is_empty())
         );
     }
 
