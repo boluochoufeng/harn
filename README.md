@@ -4,7 +4,7 @@
 
 **A local-first workbench where different coding agents collaborate on the same codebase — human-steered, vendor-neutral, and private by default.**
 
-> **Pre-release status:** Harn is under active development and currently runs from source (local daemon + Web UI + CLI). One-click cross-agent handoff, built-in terminals, live app preview, SSH remote hosts, and prebuilt desktop installers are on the roadmap.
+> **Pre-release status:** Harn is under active development and currently runs from source (local daemon + Web UI + CLI). Cross-agent async worker dispatch, one-click handoff, built-in terminals, live app preview, SSH remote hosts, and prebuilt desktop installers are on the roadmap.
 
 ---
 
@@ -17,18 +17,19 @@
 ## What You Can Do Today
 
 ### Collaborate across different coding agents in one codebase
-- Works today with **Codex** (native `codex app-server`) and **ACP-compatible agents** (tested with **Agy**, **Cursor Agent**, and **Qwen**), and is built to expand to additional coding agents over time.
+- Works today with **Codex** (native `codex app-server`) as well as **Antigravity** (`agy`), **Qwen Code** (`qwen`), and **Cursor Agent** (`cursor-agent`) over the shared ACP v1 transport, and is built to expand to additional coding agents over time.
 - Run multiple independent conversations (`1:N` tabs) from different agents inside the same Git worktree — for example, implement with one agent while reviewing or refining with another.
 - Review changes in one shared Diff view (`Working tree` and `Against base`), leave line or range comments on either side, and batch-send review notes straight to **any** agent thread — with two-way jumps between conversation items and exact diff lines.
 
 ### Parallelize tasks cleanly with Git worktrees
 - Organize repositories into Git worktrees — including child worktrees branched from an existing worktree — with preflight checks for dirty trees and branches already in use.
-- Use the top Focus Bar to jump straight to threads waiting for your approval, finished, or errored, while keeping the spatial sidebar stable.
+- Jump straight to threads waiting for your approval, finished, or errored via `Ctrl+J` / `Cmd+J` (and `Ctrl+[` / `Cmd+[` to return) or Search & Jump (`Ctrl+K` / `Cmd+K`), while keeping the spatial sidebar stable.
 
 ### Stay in control of permissions and execution
-- Choose each agent's permission mode explicitly (for example, Codex's `Use Codex's own settings`, `Ask for approval`, `Approve for me`, or `Full access`, or the modes an ACP agent advertises), and pick model / reasoning effort per thread.
+- Choose each agent's permission mode explicitly (for example, Codex's `Use Codex's own settings`, `Ask for approval`, `Approve for me`, or `Full access`, or the modes advertised by Antigravity, Qwen Code, and Cursor Agent), and pick model / reasoning effort per thread.
+- Configure multiple isolated accounts per agent (`Host default`, Harn-managed isolated homes, or custom credential directories), view per-account quota and rate-limit status where reported, and append per-account system instructions where supported (such as Antigravity).
 - Handle inline approval prompts and clarifying questions — including auto-review outcomes and expandable reasons when reported by the agent.
-- Follow live streaming responses alongside collapsible execution details (reasoning summaries, shell commands, web searches, MCP/dynamic tools, sub-agent activity, context compaction, and per-turn plans), queue follow-up instructions (`Queue next`) while a turn is running, view available usage/quota where reported, and search across the thread with `Ctrl+F` / `Cmd+F`.
+- Follow live streaming responses alongside collapsible execution details (reasoning summaries, shell commands, web searches, MCP/dynamic tools, sub-agent activity, context compaction, and per-turn plans), queue follow-up instructions (`Queue next`) while a turn is running, monitor per-thread token/context usage where reported, and search across the thread with `Ctrl+F` / `Cmd+F`.
 
 ### Local-first and scriptable
 - All state lives locally on your machine (`~/.harn/`) with zero default outbound telemetry.
@@ -43,7 +44,7 @@
 - **Rust** toolchain supporting Rust Edition 2024
 - **Node.js** & `npm`
 - **Git >= 2.36**
-- Optional: one or more local agent CLIs on `PATH` (for example `codex`, `agy`, `cursor-agent`, or `qwen`)
+- Optional: one or more supported local agent CLIs on `PATH` (`codex`, `agy`, `qwen`, or `cursor-agent`)
 
 ### 1. Start the local daemon and Web UI
 
@@ -68,10 +69,10 @@ Open `http://127.0.0.1:5173/` in your browser.
 
 ### 2. Your first two minutes in Harn
 
-1. **Add your agents**: Open **Settings** (gear icon or `Ctrl+,` / `Cmd+,`) and register the local coding agents you use (such as Codex or ACP CLIs).
+1. **Add your agents**: Open **Settings** (gear icon or `Ctrl+,` / `Cmd+,`) and add the local coding agents you use (**Codex**, **Antigravity**, **Qwen Code**, or **Cursor Agent**).
 2. **Add a repository**: Click `+` in the sidebar to add a local Git repository, and optionally create a Git worktree for your task.
 3. **Run agents together**: Open one or more threads in the same worktree (using the same or different agents), pick model / reasoning effort / permission mode, and send prompts — or queue follow-ups while a turn runs.
-4. **Review & hand feedback across threads**: Toggle **Changes** to inspect diffs, leave line comments on specific hunks, and batch-send them to whichever agent thread should address them.
+4. **Review & hand feedback across threads**: Click **Diff** (or press `Ctrl+Shift+D` / `Cmd+Shift+D`) to open the **Changes** panel, leave line comments on specific hunks, and batch-send them to whichever agent thread should address them.
 
 ### 3. Using the CLI
 
@@ -91,6 +92,7 @@ To run an isolated instance without touching `~/.harn/`, pass `--data-dir` and `
 
 Planned user-facing capabilities not yet implemented:
 
+- **Cross-agent async worker dispatch**: Let a primary agent dispatch parallel worker threads across other configured agents in the same or child worktrees, with automatic aggregated wakeups and live human oversight and approvals.
 - **One-click cross-agent handoff**: Pass a task directly from one agent to another in the same or a child worktree, with a deterministic context snapshot and automatic permission downgrade for safety.
 - **More coding agents & richer interactions**: Expand to additional agent runtimes and native capabilities (such as native steer, slash commands, and media attachments).
 - **Built-in terminal**: A collapsible human shell per worktree right inside the workbench.
@@ -117,7 +119,7 @@ Planned user-facing capabilities not yet implemented:
 │   ├── harn-store/             # Embedded Turso single-writer store & schema
 │   ├── harn-vcs/               # Git worktree lifecycle & structured diff engine
 │   ├── harn-ledger/            # Quota snapshots, token ledger & isolated homes
-│   ├── harn-agent/             # AgentDriver trait, native Codex & generic ACP drivers
+│   ├── harn-agent/             # AgentDriver trait, native Codex & shared ACP driver (Agy/Qwen/Cursor)
 │   ├── harn-daemon/            # Authoritative `harnd` daemon (Unix socket + WS bridge)
 │   └── harn-cli/               # Machine-readable `harn` CLI client
 ├── apps/

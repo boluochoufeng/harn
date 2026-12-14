@@ -1,8 +1,14 @@
 # Harn MVP 产品与交互规格书（MVP Spec）
 
 > **关联架构基线**：[harn-architecture.md](harn-architecture.md)
-> **版本**：v1.0（Phase 0 MVP 范围锁定 · 2026-12-03）
+> **版本**：v1.0（初始 Phase 0 MVP 规格基线 · 2026-12-03）
 > **读者**：前端/桌面开发、Rust 后端开发与辅助开发 Agent
+>
+> **演进说明（2026-12-14）**：本文保留最初的 MVP 产品与异常态契约参考；以下 4 项已随迭代演进，实施时一律以最新架构/专题文档和当前代码为准：
+> 1. **驱动模型（F3）**：已移除通用 `Custom ACP` 与 OpenCode 预设，收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`（见 [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) `R3.5`）。
+> 2. **注意力导航（F4）**：Web UI 已取消顶部 Focus Bar 导航栏，改为 `Mod+J` / `Mod+[` 轮询跳转与 `Mod+K`（Search & Jump）置顶检索（保留后端 `FocusCounts` 与侧栏状态点）。
+> 3. **跨 Agent 异步 Worker 派发（§1.3）**：已提前至当前最优先推进阶段，排在 Hand Off / Shell / Preview / SSH 之前（见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md) 与 [harn-roadmap-and-agents-guide.md](harn-roadmap-and-agents-guide.md)）。
+> 4. **客户端形态与对话舞台（§1.3）**：当前优先以本地浏览器 Web 工作台（`apps/web` + 回环 `/ws`）迭代，`apps/desktop`（Tauri v2）、Checkpoint 与 Linux `cgroups v2` 延后；对话舞台交互细节以 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 为准。
 
 ---
 

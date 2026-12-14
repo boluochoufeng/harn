@@ -1,7 +1,8 @@
 # Harn 架构设计文档（Architecture Design Document）
 
 > **项目名称**：**Harn**（CLI：`harn`｜常驻守护进程：`harnd`｜数据目录：`~/.harn/`）
-> **版本**：v1.0（设计冻结基线 · 2026-12-03）
+> **版本**：v1.1（演进中架构总览 · 2026-12-14；对齐代码基线 `8b69d8b`、一等 `DriverKind`、Web 工作台优先与跨 Agent Worker Dispatch 前置）
+> **关联文档**：[垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 > **开源与隐私宪章**：MIT / Apache-2.0 开源 · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
 
 ---
@@ -14,7 +15,7 @@
 > **把各家 Coding Agent 视为可热插拔的异构执行单元（Compute Units），将原本耦合在单 Agent 内部的上下文、执行环境、控制面与编排能力外化到单文件静态 Rust 守护进程 `harnd` 中。**
 
 这一哲学沉淀为 **4 根正交底座支柱**：
-1. **异构算力抽象（Compute Units）**：通过统一的 `AgentDriver` Trait（原生 Codex Rust 驱动 + 通用 ACP 驱动；V1 按需扩展原生 Claude Code），按账号实例隔离并统一驱动异构 Agent。
+1. **异构算力抽象（Compute Units）**：通过统一的 `AgentDriver` Trait（原生 Codex Rust 驱动 + 共享 ACP v1 驱动），以一等 `DriverKind::{Codex, Agy, Qwen, Cursor}` 按账号实例隔离并统一驱动异构 Agent（后续按需扩展更多原生或 ACP 驱动）。
 2. **外化状态与上下文（Externalized State）**：规范事件流、行级 Diff 批注、只读会话快照与共享产物均归 `harnd` 内嵌的 **Turso（纯 Rust SQLite 兼容数据库）** 与文件系统持有，不锁死在任何一家 Agent 的上下文窗口内。
 3. **外化执行环境与隔离（Externalized Runtime）**：Worktree（含父子谱系）、VCS 抽象（`WorkspaceVcs`）、Linux `cgroups v2` 进程树内存封顶、SSH 远端静态 `harnd` 自动下发、轻量反代预览环境全部由外层统一供给与回收。
 4. **外化确定性控制面（Deterministic Control Plane）**：把**必须确定**的事情交给 Rust——诚实权限拦截、多账号凭据隔离与额度账本、确定性交接快照采集、人类审阅断点与资源回收。
@@ -22,7 +23,7 @@
 在此 4 根底座之上，所有协作模式统一退化为**顶层可插拔执行拓扑（Execution Topologies）**：
 - **单节点**：普通单线程结构化 Chat；
 - **同工作区并行**：`1 Worktree : N Threads`（同一工作目录多标签协作，如 Claude 写码 + Codex 审阅）；
-- **1 层轻量父子（V1）**：跨模型父子 Worker（严格禁止递归嵌套）；
+- **1 层轻量父子（Phase 0 下一优先落地，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：跨模型异步 Worker 派发（硬锁深度 1，数据模型与调度状态机按任意深度同构预留）；
 - **人机共编 DAG（V1）**：AI 生成任务图草案 → 人类审改与设断点 → `harnd` 按拓扑序确定性调度，支持单节点换模型重跑。
 
 ### 1.2 明确非目标（Explicit Anti-Goals）
@@ -43,25 +44,25 @@
 ```mermaid
 flowchart TB
     subgraph CLIENTS["Thin Clients (Stateless Projections)"]
-        C1["Desktop App (Tauri v2 + Shared React/TS UI)"]
+        C1["Web Workbench (React 19 + TS + Vite; Tauri v2 Desktop Planned)"]
         C2["Machine CLI (harn --json)"]
-        C3["V1 Clients (Web / iOS & Android Approval App)"]
+        C3["V1 Clients (Remote Web / iOS & Android Approval App)"]
     end
 
     subgraph TRANSPORT["Location-Transparent Typed RPC"]
-        T1["Local: Unix Domain Socket"]
-        T2["Remote Linux MVP: ~/.ssh/config -> Static harnd -> SSH Forwarded Socket"]
+        T1["Local: Unix Domain Socket (CLI) + Loopback WebSocket /ws (Web UI)"]
+        T2["Remote Linux Planned: ~/.ssh/config -> Static harnd -> SSH Forwarded Socket"]
         T3["V1 Remote: iroh 1.6 QUIC P2P + Self-Hostable iroh-relay"]
     end
 
     subgraph DAEMON["Authoritative Rust Meta-Harness Daemon (harnd)"]
         direction TB
-        TOP["Execution Topologies (MVP: Single / 1:N / Tab Hand Off | V1: 1-Level Workers / Human-Steered DAG)"]
+        TOP["Execution Topologies (Single / 1:N / Next: 1-Level Async Workers / Tab Hand Off | V1: Human-Steered DAG)"]
 
         subgraph PILLARS["Four Orthogonal Pillars"]
-            P1["1. Compute Units (harn-agent): Native Codex (app-server) + ACP 5.6.1 (V1: Claude)"]
-            P2["2. Externalized State (harn-store): Embedded Turso 0.8.4 Event Log + Disk Snapshot Handoff + Artifacts"]
-            P3["3. Externalized Runtime (harn-vcs / sandbox / preview / shell): GitVcs (V1 JjVcs) + Linux cgroups v2 + Reverse-Proxy DOM Picker + Aux Shell"]
+            P1["1. Compute Units (harn-agent): First-Class DriverKind (Native Codex + Shared ACP v1 for Agy/Qwen/Cursor)"]
+            P2["2. Externalized State (harn-store): Embedded Turso 0.8.4 Event Log + Queues + Diff Annotations"]
+            P3["3. Externalized Runtime (harn-vcs + Planned sandbox/preview/shell): GitVcs (V1 JjVcs) + PGID Cleanup (cgroups v2 Deferred)"]
             P4["4. Deterministic Control (harn-ledger): Honest Permissions + Multi-Account Isolation + Quota & Token HUD"]
         end
 
@@ -121,7 +122,7 @@ erDiagram
     }
     PROVIDER_INSTANCE {
         text id PK
-        text driver_kind "codex | acp"
+        text driver_kind "codex | agy | qwen | cursor"
         text label
         text isolated_home_dir
         text quota_snapshot_json
@@ -129,16 +130,16 @@ erDiagram
     THREAD {
         text id PK
         text workspace_id FK
-        text parent_thread_id FK "nullable, worker lineage"
+        text parent_thread_id FK "nullable, worker/handoff lineage"
         text provider_instance_id FK
-        text model_id
+        text model_id "nullable"
         text provider_session_id "scoped ref, decoupled for future in-place switch"
         text status "idle | running | needs_decision | ready | error"
     }
     EVENT {
         integer seq PK
         text thread_id FK
-        text kind "user_msg | assistant_msg | tool | approval | error | handoff"
+        text kind "user_message | assistant_message | tool_call | approval_requested | ..."
         text payload_json
         integer created_at_ms
     }
@@ -150,7 +151,7 @@ erDiagram
         integer end_line
         text hunk_fingerprint
         text body_md
-        text status "open | sent | resolved"
+        text status "open | sent | detached | resolved"
     }
     ARTIFACT {
         text id PK
@@ -162,7 +163,7 @@ erDiagram
 
 **关键数据不变量与 Turso 工程约束**：
 1. **App ID 为主，Provider Session ID 为外键**：`threads.id` 是系统内唯一主键，`provider_session_id` 仅是作用域引用；未来若启用“同线程原地切换 Agent”，只需替换 `provider_instance_id` / `provider_session_id` 并写入一条 `handoff` 事件，无需改动表结构。
-2. **语义状态机严分两类结束**：协议 Turn 结束时必须区分 **`needs_decision`**（存在待答澄清提问或待批权限卡片 → 弹入顶部聚焦栏，绝不触发下游交接）与 **`ready`**（无阻塞正常完成 → 通知审阅或供下游交接）。
+2. **语义状态机严分两类结束**：协议 Turn 结束时必须区分 **`needs_decision`**（存在待答澄清提问或待批权限卡片 → 计入 `FocusCounts` 并冒泡至 `Mod+J` / `Mod+K` 注意力跳转，绝不触发下游交接）与 **`ready`**（无阻塞正常完成 → 通知审阅或供下游交接）。
 3. **单进程独占所有权（契合 Turso `COMPAT.md` 边界）**：Turso 不支持与原生 SQLite 在多进程间混合同时读写同一文件；Harn 架构中仅由唯一的 `harnd` 守护进程独占打开 `~/.harn/state.db`，`harn` CLI 与桌面端一律经 RPC 访问。
 4. **严格 UTF-8 与标准 SQL 子集**：Turso 文本列强制合法 UTF-8，原始命令输出在落盘 `TEXT` 前统一清洗（或二进制内容存 `BLOB`）；MVP 坚持标准 SQLite 兼容 SQL 并将访问收敛在 `harn-store` Trait 后，保留按需零改动切换回 SQLite 的退路。
 
@@ -172,14 +173,16 @@ erDiagram
 
 ### 4.1 异构计算单元层（`harn-agent`）
 定义统一的异步 Trait `AgentDriver`：
-- **能力声明（`DriverCapabilities`）**：显式声明支持的原生权限模式列表、是否支持 Plan Mode、是否支持思考流、是否支持用量上报。上层 UI 与编排**只读能力标志，绝不硬编码 Provider 名称**。
-- **诚实权限铁律**：仅暴露该 Provider 原生强制执行的权限模式（Codex 采用四档模式：默认 `own` 透传用户 `~/.codex/config.toml` 并诚实回读生效策略，显式档位按 `approvalPolicy × sandbox × approvalsReviewer` 映射为 `ask` / `auto` / `full-access`；ACP 由 `session/new` 返回的 `modes` / `config_options` 动态发现），**绝不靠自动回复“同意”去伪造缺失权限模式**；未识别模式自动降级为目标驱动的交互确认模式（Codex 为 `ask`，ACP 经 `session/set_mode` 切至交互确认模式如 `default`），且每张审批卡片必须允许拒绝。
-- **两类 MVP 内置驱动**（原生 Claude Code 驱动暂延后至 V1）：
-  1. **原生 Codex 驱动**：Rust 直接拉起 `codex app-server`，经 stdio JSON-RPC 双向通信，原生支持结构化会话与额度信息；通过 `CODEX_HOME` 实现多账号隔离。
-  2. **通用 ACP 驱动**：基于官方 Rust SDK `agent-client-protocol`（`5.6.1`，Edition 2024）与 `agent-client-protocol-conductor` / `agent-client-protocol-rmcp`，标准接入 ACP Registry（46+ 个 Agent，含原生 ACP 的 Gemini CLI、OpenCode、Cursor CLI 等），严守 ACP 规范不做脆弱的厂商特判。
+- **能力单一真相源**：驱动通过静态 `DriverInstanceProfile` 与健康探测 `DriverHealth`（`ProviderQuotaSupport`、`ReasoningEffortCatalog`、`supports_system_prompt_append`、动态 `allowed_permission_modes` / `default_permission_mode`）声明能力。上层 Daemon 与 UI 只读能力字段，不在业务层硬编码厂商分支。
+- **诚实权限铁律**：仅暴露该 Provider 原生强制执行的权限模式（Codex 采用四档模式：默认 `own` 透传用户 `~/.codex/config.toml` 并诚实回读生效策略，显式档位按 `approvalPolicy × sandbox × approvalsReviewer` 映射为 `ask` / `auto` / `full-access`；ACP 由会话握手返回的 `modes` / `config_options` 动态发现），**绝不靠自动回复“同意”去伪造缺失权限模式**；ACP 切换权限优先使用同步确认的 `session/set_config_option(Mode)`（未声明时回退 `session/set_mode`），新建与恢复会话均校验生效模式，且每张审批卡片必须允许拒绝。
+- **两类底座、四个一等 `DriverKind` 驱动**（取消通用 `Custom ACP` 逃生舱，每个受支持 Agent 经实测显式纳入；后续按需扩展更多原生或 ACP 驱动）：
+  1. **原生 Codex 驱动（`DriverKind::Codex`）**：Rust 直接拉起 `codex app-server --stdio`，经 stdio JSON-RPC 双向通信，原生支持结构化会话与额度信息；通过 `CODEX_HOME` 实现多账号隔离。
+  2. **共享 ACP v1 驱动（`AcpAgent::{Agy, Qwen, Cursor}`）**：基于官方 Rust SDK `agent-client-protocol`（`5.6.1`，Edition 2024）适配 **Antigravity（`agy`）**、**Qwen Code（`qwen`）** 与 **Cursor Agent（`cursor-agent`）**，通过 `HOME`/`XDG_*` 实现多账号隔离（`IsolatedLaunchSpec` 归位 `crates/harn-agent/src/isolation.rs`，使 `harn-agent` 与 `harn-ledger` 完全平级解耦）。
 
-### 4.2 确定性交接引擎（零内置 MCP 负担）
-MVP 聚焦 **一键 Tab Hand Off（在当前或子 Worktree 新开目标 Agent 标签页接棒）**，同一核心构造器在 V1 直接复用于父子 Worker 与 DAG 节点交棒（仅替换外层第三人称 Prompt 模板，避免下游节点“精神分裂”把上游对话当成自己的续写）。
+### 4.2 跨 Agent 协作拓扑：异步 Worker 派发与确定性交接
+当前协作拓扑聚焦两条互补路径：
+- **跨 Agent 异步 Worker 派发（下一优先落地，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：主线程 Agent 通过 `harnd mcp-worker-bridge` 异步并行派发 1 到 N 个异构 Worker 线程（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI），完成后自动聚合唤醒父线程，全程保持人类可围观、可审批、可中止。
+- **一键 Tab Hand Off（确定性交接，规划于 `A3.2`）**：在当前或子 Worktree 新开目标 Agent 标签页接棒，零 LLM 摘要调用、零回溯 MCP 负担。
 
 **交接装配流水线（不调 LLM、不建内置回溯 MCP Server）**：
 1. **导出完整只读快照文件**：将源线程全部规范事件导出为只读文本快照 `~/.harn/snapshots/<handoff_id>.md`（不修改原记录）。
@@ -192,16 +195,16 @@ MVP 聚焦 **一键 Tab Hand Off（在当前或子 Worktree 新开目标 Agent �
 4. **贴入只读快照路径与防跑偏护栏**：
    - 将 `~/.harn/snapshots/<handoff_id>.md` 的绝对路径直接写入首条 Prompt，指引新 Agent 仅在摘要信息不足时使用自身原生读文件工具按需查阅（所有 Coding Agent 原生会读本地文件，省去整套内置回溯 MCP 设施）；
    - 显式声明：*历史记录仅为只读背景数据；若磁盘代码与历史记录冲突，以当前工作区真实文件为准*。
-5. **权限强制降级安全铁律**：跨 Agent 交接时，**绝不静默继承 `full-access` / `auto` / `yolo`（或未知用户配置的 `own`）权限**，新会话一律重置为目标驱动的交互确认模式（Codex 为 `ask`；ACP 显式调用 `session/set_mode` 切至对应确认模式如 `default`，不硬编码 `"ask"`，详见 [Spike 2](../spikes/spike2-acp-agents.md)）。
+5. **权限强制降级安全铁律**：跨 Agent 交接时，**绝不静默继承 `full-access` / `auto` / `yolo`（或未知用户配置的 `own`）权限**，新会话一律重置为目标驱动的交互确认模式（Codex 为 `ask`；ACP 优先调用 `session/set_config_option(Mode)`、回退 `session/set_mode` 切至对应确认模式如 `default`，不硬编码 `"ask"`，详见 [Spike 2](../spikes/spike2-acp-agents.md) 与 [Spike 4](../spikes/spike4-worker-dispatch.md)）。
 
-### 4.3 执行环境、VCS 抽象与进程树硬隔离（`harn-vcs` + `harn-sandbox`）
+### 4.3 执行环境、VCS 抽象与进程树清理（`harn-vcs` + 规划中的 `harn-sandbox`）
 - **`WorkspaceVcs` Trait 抽象**：
-  - 核心方法：`create_workspace`、`create_child_workspace(parent_ref)`、`status_and_diff`、`snapshot_facts`、`create_checkpoint`、`restore_checkpoint`、`remove_workspace`。
-  - **MVP 实现 `GitVcs`**：支持新建 `git worktree`、支持直接使用现有分支（轻任务不强建 worktree）、支持基于父 Worktree 当前分支/Commit 手动派生子 Worktree、提供基于轻量 Git Tree 快照的 Checkpoint 回滚。
+  - 核心方法：`create_workspace`、`create_child_workspace(parent_ref)`、`ensure_workspace_root`、`status_and_diff`、`snapshot_facts`、`remove_workspace`（Checkpoint 回滚按需延后）。
+  - **已落地实现 `GitVcs`**：支持新建 `git worktree`、直接使用现有分支（轻任务不强建 worktree）、基于父 Worktree 当前分支/Commit 派生子 Worktree，以及结构化 `WorkingTree` / `AgainstBase` Diff 与懒加载 summary diff。
   - **V1 可选实现 `JjVcs`（`jj-lib` `0.47.1`）**：仅对已启用 `.jj` 或用户显式开启的仓库激活（避免在普通 Git 仓库静默制造 detached HEAD 惊吓与 Hook 兼容坑），解锁 `jj op log` 原子撤销与无冲突卡死的多 Worktree 合并/Stacked Diff；同步在 macOS APFS / Linux Btrfs 启用 `reflink-copy`（`0.1.33`）只读依赖克隆（显式避开高并发写的 `cargo target/`）。
-- **Linux `cgroups v2` 进程树内存封顶（`harn-sandbox`）**：
-  - 在 Linux 本地与 SSH 远端宿主机，通过无 root 权限的 **`systemd-run --user --scope -p MemoryMax=<quota> -p TasksMax=<n> --collect`** 为每个工作区派生的 Agent 进程树套上独立 cgroup scope（若无 systemd user session 则优雅降级为进程组 `PGID` 级联终止）。
-  - 保证任一工作区内失控的编译/测试进程树触发 OOM 时仅回收该工作区，绝不拖死 SSH 远端主机；停止任务或清理工作区时原子清扫全部后代进程，杜绝僵尸进程。
+- **进程组回收（已落地）与 Linux `cgroups v2` 内存封顶（按需延后）**：
+  - **已落地**：`crates/harn-agent/src/io.rs` 中的 `ProcessGroupChild` 为 Codex 与 ACP 共同提供 Unix `PGID` 级联清扫（`WNOWAIT` 锁定进程组 + 非阻塞 `Drop`），防止停止任务或异常退出残留子孙进程。
+  - **规划中的 `harn-sandbox`**：待后续按需启用时，在 Linux 本地与 SSH 远端通过无 root 权限的 **`systemd-run --user --scope -p MemoryMax=<quota> -p TasksMax=<n> --collect`** 为每个工作区进程树套上独立 cgroup scope，避免单工作区 OOM 拖垮宿主机或断 SSH。
 
 ### 4.4 SSH 远端静态 `harnd` 自动下发与隧道（VS Code Remote SSH 模式）
 MVP 零公网端口、零外部 Relay 依赖，直接复用用户本机 `~/.ssh/config` 与 SSH Agent：
@@ -220,64 +223,64 @@ sequenceDiagram
     end
     SSH->>HARND: Start or attach daemon on ~/.harn/run/harnd.sock
     SSH->>UI: Forward remote Unix socket to local temp socket (-L)
-    UI->>HARND: Typed RPC (Chat / Diff / Annotations / Focus Bar)
+    UI->>HARND: Typed RPC (Chat / Diff / Annotations / Catalog & FocusCounts)
     opt User opens Preview iframe for remote port P
         SSH->>UI: On-demand local port forward for harnd reverse-proxy
     end
 ```
 
-### 4.5 轻量反代预览（Design Mode）、多账号账本与附属 Shell
-- **`harn-preview`（0 额外 Chromium 内存）**：
+### 4.5 多账号账本（已落地）与规划中的轻量反代预览 / 附属 Shell
+- **`harn-ledger`（已落地，与通信协议解耦的账本层）**：
+  - `AccountHomes` 负责私有 `0700` 隔离账号目录制备与 symlink/TOCTOU 防护，配合 `harn-agent` 的 `IsolatedLaunchSpec` 支持同一 Agent 多账号免登出切换；
+  - `QuotaTracker`（含提升至 `harn-protocol` 的 `QuotaAvailability` SSOT）与 `UsageLedger` 采集各账号配额、限流状态与跨驱动 Token/估算成本，驱动侧栏左下角配额 HUD 与设置页展示。
+- **`harn-preview`（规划于 `A3.3`，0 额外 Chromium 内存）**：
   - 在 `harnd` 侧运行轻量本地 HTTP 反向代理（远端 SSH 经隧道映射到本地），响应头自动剥离 `X-Frame-Options` 与 `CSP frame-ancestors`，并在 `text/html` 响应尾注入极薄 DOM Picker 脚本；
-  - Tauri WebView 内用标准 `<iframe>` 渲染目标 Dev Server，用户点选任意元素即可抓取 `outerHTML`、关键计算样式、CSS Selector 与可选源码定位属性，一键附入当前 Chat 输入框（通过 `postMessage` 与宿主通信）。
-- **`harn-ledger`（与通信协议解耦的账本层）**：
-  - 管理多套 `ProviderInstance` 隔离凭据目录，支持 Codex 多账号免登出切换与多组 ACP 实例隔离；
-  - 采集各账号订阅额度、窗口重置倒计时与跨驱动 Token/估算成本，以轻量 HUD 常驻状态栏。
-- **`harn-shell`**：
+  - 用标准 `<iframe>` 渲染目标 Dev Server，用户点选任意元素即可抓取 `outerHTML`、关键计算样式、CSS Selector 与可选源码定位属性，一键附入当前 Chat 输入框（通过 `postMessage` 与宿主通信）。
+- **`harn-shell`（规划于 `A3.1`）**：
   - 基于 `portable-pty`（`0.9.0`）的独立普通人类 Shell 面板，按工作区目录启动，与任何 Agent 状态机完全零耦合。
 
-### 4.6 客户端 UI 与交互骨架（Tauri v2 + `apps/web`）
-采用 **空间优先 + 极简聚焦** 布局：
-- **顶部轻量聚焦栏（Focus Bar）**：仅显示全局 `Needs Decision`（权限/提问）与 `Ready`（完成待审）计数芯片，点击秒跳对应 Workspace 与 Thread，不打乱左侧顺序。
-- **左侧空间侧栏（Spatial Sidebar）**：按 `Environment → Project → Workspace`（支持 `parent_workspace_id` 树形缩进）固定排布，保住空间肌肉记忆；每个工作区仅展示极简状态点与一键派生子 Worktree / 清理入口。
+### 4.6 客户端 UI 与交互骨架（`apps/web` + 规划中的 Tauri v2 桌面壳）
+当前优先以本地浏览器 Web 工作台（`apps/web` 通过回环 `/ws` 连接 `harnd`）迭代，`apps/desktop`（Tauri v2 极薄桌面壳）待后续补齐。布局采用 **空间优先 + 键盘聚焦**：
+- **注意力跳转（无顶部 Focus Bar 导航栏）**：保留后端 `FocusCounts` 统计与侧栏工作区聚合状态点，不设冗余的顶部 Focus Bar；用户通过 **`Mod+J` / `Mod+[`** 在待审批/出错/已完成线程间循环跳转与原位返回，或通过 **`Mod+K`（Search & Jump）** 置顶检索待处理线程，绝不打乱左侧空间顺序。
+- **左侧空间侧栏（Spatial Sidebar）**：按 `Environment → Project → Workspace`（支持 `parent_workspace_id` 树形缩进）固定排布，保住空间肌肉记忆；左下角常驻多账号配额 HUD 与 Settings 入口。
 - **主工作区（Workspace Stage）**：
-  - 顶部 `1:N` Thread 标签栏（含一键 **Hand Off 到新标签**、账号/额度 HUD、一键外跳 `$EDITOR`、切换附属 Shell）；
-  - 双视图协同：**结构化 Chat 流** + **行级/多行 Diff 审阅面板**（支持行号/范围批注锚定，勾选多条一键拼装带行号上下文的修订 Prompt 发回任意 Thread）+ 可选右栏 **反代预览 iframe（Design Mode）**。
+  - 顶部 `1:N` Thread 标签栏（支持多 Agent 混排、Turn 索引跳转、Diff 面板开关与后续 Hand Off 入口）；
+  - 双视图协同：**结构化 Chat 流**（左对齐 Turn 文档流、`WorkRail` 轨迹、内联审批/追问、`Queue next` 持久化排队、`Mod+F` 会话内检索）+ **右侧 Changes / Diff 审阅面板**（`Working tree` / `Against base`、双侧行级/范围批注与批量发回任意 Thread，含双向精确跳转）+ 后续接入的附属 Shell 与反代预览面板。
 
 ---
 
 ## 5. Cargo Workspace 工程组织与依赖基线
 
-项目按 **10 个高内聚 Rust Crate + 2 个前端/桌面 App** 组织（Rust 2024 edition，严格单向依赖、零循环引用）：
+遵循 [harn-domain-refactor-plan.md §1.2](harn-domain-refactor-plan.md#12-crate-边界结论保持当前-7-个-crate重整-harn-daemon-内部模块) 的边界共识，当前仓库保持 **7 个平级/单向依赖的 Rust Crate + `apps/web`**（不提前创建空壳 crate），`harn-shell` / `harn-preview` / `harn-sandbox` 与 `apps/desktop` 待对应 Gate 正式开工时再按需落位：
 
 ```text
 harn/
 ├── Cargo.toml                     # Workspace root (edition = "2024")
 ├── crates/
-│   ├── harn-protocol/             # 底层无依赖 & 唯一协议真相源 (SSOT)：Typed RPC 契约 (ts-rs 导出 TS)、Canonical Event、HandoffPacket
-│   ├── harn-store/                # 嵌入式纯 Rust Turso 存储 (turso 0.8.4) + 迁移 + 投影查询 + Snapshot/Artifact 文件管理
-│   ├── harn-vcs/                  # WorkspaceVcs Trait + MVP GitVcs (worktree / branch / diff / checkpoint) [V1: JjVcs]
-│   ├── harn-sandbox/              # Linux cgroups v2 (systemd-run --user --scope) + 跨平台进程树清理
-│   ├── harn-ledger/               # ProviderInstance 凭据隔离 + Codex/ACP 配额追踪 + Token 成本账本
-│   ├── harn-agent/                # AgentDriver Trait + 原生 Codex (app-server) + ACP (agent-client-protocol 5.6.1) + 确定性 Handoff 装配器
-│   ├── harn-preview/              # 本地 HTTP 反代 + 注入式 DOM Picker (Design Mode)
-│   ├── harn-shell/                # 独立解耦的附属人类 Shell (portable-pty)
-│   ├── harn-daemon/               # 单文件静态常驻二进制 `harnd`（组合上述 crate，提供 Unix Socket RPC）
-│   └── harn-cli/                  # 机器可读 CLI `harn`（`--json` 查环境/工作区/线程状态与发消息）
+│   ├── harn-protocol/             # 唯一协议真相源 (SSOT)：Typed RPC 契约、强类型 EventPayload、opt-in framing 与 ts-rs 导出
+│   ├── harn-store/                # 嵌入式纯 Rust Turso 存储 (turso 0.8.4) + 0001_init.sql + Single Writer Actor
+│   ├── harn-vcs/                  # WorkspaceVcs Trait + GitVcs (worktree / branch / diff) [V1: JjVcs]
+│   ├── harn-ledger/               # AccountHomes 私有隔离目录 + QuotaTracker + UsageLedger
+│   ├── harn-agent/                # AgentDriver Trait + 原生 Codex + 共享 ACP v1 (Agy/Qwen/Cursor) + PGID 回收与隔离启动
+│   ├── harn-daemon/               # 常驻守护进程 harnd（Unix Socket + 回环 WS + runtime/workspace/annotations 领域模块）
+│   ├── harn-cli/                  # 机器可读 CLI `harn`（status / project / ws / provider / thread，支持 --json）
+│   ├── [harn-shell/]              # 规划中 (A3.1)：独立解耦的附属人类 Shell (portable-pty)
+│   ├── [harn-preview/]            # 规划中 (A3.3)：本地 HTTP 反代 + 注入式 DOM Picker (Design Mode)
+│   └── [harn-sandbox/]            # 规划中 (按需延后)：Linux cgroups v2 (systemd-run --user --scope)
 └── apps/
-    ├── web/                       # React + TypeScript 共享前端（桌面端与 V1 Web 端共用）
-    └── desktop/                   # Tauri v2 极薄桌面壳 + 本地 harnd 托管 + SSH 远端自动下发与隧道管理
+    ├── web/                       # React 19 + TypeScript + Vite 工作台（纯 TS 外部 Store + Catalog 同步）
+    └── desktop/                   # 占位目录：后续 Tauri v2 极薄桌面壳与 SSH 远端引导
 ```
 
-### 核心依赖核验清单（`crates.io` · 2026-12-03 实测）
+### 核心依赖核验清单
 
 | 模块 | Crate | 核验版本 | 阶段 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
-| 桌面壳 | `tauri` | `2.13.0`（稳定版） | MVP | 极薄跨平台桌面容器 |
-| 持久化 | `turso` | `0.8.4`（`default-features = false, features = ["pure-rust-crypto"]`） | MVP | 嵌入式 SQLite 兼容数据库（运行期零 `libsqlite3.so`、原生异步；构建期需 `clang`/`libclang`） |
-| 通用 Agent 协议 | `agent-client-protocol` | `5.6.1`（Edition 2024） | MVP | ACP Client / Proxy / Conductor |
-| ACP 协议类型 | `agent-client-protocol-schema` | `1.22.0` | MVP | ACP Wire Schema |
-| 附属人类终端 | `portable-pty` | `0.9.0` | MVP | 独立人类辅助 Shell |
+| 持久化 | `turso` | `0.8.4`（`default-features = false, features = ["pure-rust-crypto"]`） | 已接入 | 嵌入式 SQLite 兼容数据库（运行期零 `libsqlite3.so`、原生异步；构建期需 `clang`/`libclang`） |
+| ACP 协议底座 | `agent-client-protocol` | `5.6.1`（Edition 2024） | 已接入 | 共享 ACP v1 stdio 传输与会话客户端 |
+| ACP 协议类型 | `agent-client-protocol-schema` | `1.22.0` | 已接入 | ACP Wire Schema |
+| 桌面壳 | `tauri` | `2.13.0`（稳定版） | Phase 0 后续 | 极薄跨平台桌面容器（`apps/desktop`） |
+| 附属人类终端 | `portable-pty` | `0.9.0` | Phase 0 后续 | 独立人类辅助 Shell（`harn-shell`） |
 | P2P 远控与 RPC | `iroh` / `irpc` | `1.6.0` / `1.0.0` | V1 | QUIC P2P E2EE 与类型化远程 RPC |
 | 高阶 VCS 后端 | `jj-lib` / `reflink-copy` | `0.47.1` / `0.1.33` | V1 | `JjVcs` 原子撤销与 APFS/Btrfs CoW 克隆 |
 
@@ -285,21 +288,25 @@ harn/
 
 ## 6. 分阶段演进路线图与验收标准
 
-### Phase 0 — MVP（4–6 周 · 跑通日常高频自用闭环）
-- **交付范围**：
-  1. `harn-protocol` + `harn-store`（完整表结构含父子谱系与解耦扩展口）+ `harnd` + `harn --json`。
-  2. `harn-agent` 跑通 **原生 Codex（`app-server`）** 与 **ACP 通用驱动**；落地分层共存配置、**确定性 Tab Hand Off（摘要 + 磁盘只读快照路径 + 真实 Git 快照 + 权限降级）**、`harn-ledger` 多账号切换与额度 HUD（原生 Claude Code 驱动留至 V1）。
-  3. `GitVcs`（worktree / 普通分支 / 手动派生子 Worktree / Diff / 轻量 Checkpoint）+ Linux `cgroups v2` 内存封顶 + 桌面端 **SSH 自动上传并拉起静态 `harnd`**。
-  4. Tauri v2 桌面端：空间侧栏 + 顶部 Focus Bar + `1:N` 多标签 Chat + **行级/多行 Diff 批注批量发回** + **轻量反代 iframe Design Mode** + 一键外跳 `$EDITOR` + 附属人类 Shell。
-- **验收标准**：本地/SSH 远端各并行 5 个活跃 Worktree 时，`harnd` 自身常驻内存 < 50 MB，整机桌面端远轻于 Electron 竞品；任一远端 Worktree 内存超限触发 cgroup OOM 不影响 SSH 连接与其他工作区；SSH 远端与本地功能 100% 一致。
+### Phase 0 — MVP（跑通日常高频自用与多 Agent 协作闭环）
+- **已完成交付（基线 `8b69d8b`）**：
+  1. `harn-protocol`（强类型 `EventPayload`、`QuotaAvailability`、`ts-rs` 自动导出）+ `harn-store`（嵌入式 Turso 单写存储）+ `harnd`（Unix Socket + 回环 WS 并发 RPC + Catalog 快照/增量同步）+ `harn --json` CLI。
+  2. `harn-agent` 四个一等 `DriverKind`（原生 **Codex** + 共享 ACP v1 **Antigravity / Qwen Code / Cursor Agent**）、`harn-ledger` 多账号隔离与配额/限流追踪、共享 Unix PGID 进程组回收。
+  3. `GitVcs`（worktree / 已有分支 / 子 Worktree / 结构化 Diff）与双侧行级/范围批注持久化、重锚定与批量发送。
+  4. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、可折叠 `WorkRail`、`Queue next` 持久化排队、`Ctrl+F` 检索、Diff 审阅与双向跳转），并完成全栈领域重构 Tier 1/2。
+- **下一优先阶段**：
+  - **跨 Agent 异步 Worker 派发（`W1` / `W2`，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：1 层跨模型父子 Worker（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI）。
+- **后续 Phase 0 收口**：
+  - 确定性 Tab Hand Off（`A3.2`）、附属人类 Shell（`A3.1`）、轻量反代预览与元素点选（`A3.3`）、SSH 远端静态 `harnd` 自动下发与重连（`A4` / `B5`）、Tauri v2 桌面壳（`apps/desktop`），以及按需启用的 Linux `cgroups v2` 内存封顶与轻量 Checkpoint。
+- **验收标准**：本地/SSH 远端各并行 5 个活跃 Worktree 时，`harnd` 自身常驻内存 < 50 MB；SSH 远端与本地功能一致；启用 cgroup 封顶后单工作区 OOM 不影响 SSH 连接与其他工作区。
 
-### Phase 1 — V1（+6–8 周 · 释放 Meta-Harness 上层拓扑与跨设备能力）
+### Phase 1 — V1（释放 Meta-Harness 高阶拓扑与跨设备能力）
 - **顶层执行拓扑**：
-  - **1 层轻量跨模型父子 Worker**（禁递归、权限单调不增、父停子必停、子成本归集到父任务）；
+  - **多层 Worker 树治理（深度 ≥ 2）**：在同构数据模型基础上补齐整树预算护栏、递归级联取消与多层审批面包屑；
   - **人机共编确定性 DAG 调度器**（AI 产草案 → 人类审改与设断点 → `harnd` 拓扑推进、支持单节点换模型重跑、遇 Git 冲突一键指派 Agent 解冲突）；
-  - **同线程原地切 Agent**（基于已预留的 `threads.provider_session_id` 解耦入口按需补齐）。
+  - **同线程原地切 Agent**（基于已预留的 `threads.provider_session_id` 解耦入口按需补齐）与更多原生驱动（如按需接入原生 Claude Code）。
 - **跨设备与高阶运行时**：
-  - `iroh`（`1.6.0`）+ `irpc`（`1.0.0`）P2P E2EE 组网与自托管 Relay + 浏览器 Web 端 + iOS/Android 审批端；
+  - `iroh`（`1.6.0`）+ `irpc`（`1.0.0`）P2P E2EE 组网与自托管 Relay + 远端 Web / iOS & Android 审批端；
   - `JjVcs`（`jj workspace`）高阶可选后端 + APFS/Btrfs CoW Reflink；
   - Agent 自动休眠（Hibernation）+ 按需懒加载 Headless Chromium CDP Sidecar（覆盖反代 iframe 无法处理的复杂鉴权/录屏场景）+ 对外 OAuth MCP Server。
 

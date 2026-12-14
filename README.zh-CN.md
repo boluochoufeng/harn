@@ -4,7 +4,7 @@
 
 **一个本地优先的多 Coding Agent 协作工作台：让不同的编程助手在同一个代码库中协同完成任务——由你掌舵、不绑定单一厂商、本地隐私零遥测。**
 
-> **当前状态（Pre-release）：** Harn 处于积极开发中，目前通过源码在本地运行（本地守护进程 + Web 工作台 + CLI）。跨 Agent 一键交接、内置终端、本地应用预览、SSH 远端主机与桌面端安装包仍在后续路线图中。
+> **当前状态（Pre-release）：** Harn 处于积极开发中，目前通过源码在本地运行（本地守护进程 + Web 工作台 + CLI）。跨 Agent 异步 Worker 派发、一键交接、内置终端、本地应用预览、SSH 远端主机与桌面端安装包仍在后续路线图中。
 
 ---
 
@@ -17,18 +17,19 @@
 ## 当前已可用功能
 
 ### 让不同 Coding Agent 在同一代码库中协作
-- 当前已支持 **Codex**（原生 `codex app-server`）以及 **ACP 协议兼容的 Agent**（已实测 **Agy**、**Cursor Agent**、**Qwen**），架构上持续面向更多编程 Agent 扩展。
+- 当前已支持 **Codex**（原生 `codex app-server`）以及基于共享 ACP v1 驱动的 **Antigravity**（`agy`）、**Qwen Code**（`qwen`）和 **Cursor Agent**（`cursor-agent`），架构上持续面向更多编程 Agent 扩展。
 - 支持在同一个 Git worktree 下开启多个独立对话标签页（`1:N`），可以混合使用不同 Agent 协同推进——例如一个线程负责写代码，另一个线程换别的 Agent 审阅或补充修改。
 - 通过统一的 Diff 审阅视图（`Working tree` 与 `Against base`）查看改动，支持在旧/新代码侧划行批注，并把审阅意见一键批量发给**任意** Agent 线程（包括交给另一个 Agent 处理），且支持批注、补丁与 Diff 行之间的双向精确跳转。
 
 ### 基于 Git Worktree 干净地并行推进多任务
 - 在侧栏按仓库管理多个 Git worktree（支持从已有 worktree 派生子 worktree），创建/删除前自动检查脏工作区与分支占用冲突。
-- 通过顶部 Focus Bar 直接跳转到待审批、已完成或出错的会话，同时保持侧栏空间结构稳定不乱跳。
+- 通过 `Ctrl+J` / `Cmd+J` 循环跳转到待审批、已完成或出错的会话（`Ctrl+[` / `Cmd+[` 返回原位置），或使用 `Ctrl+K` / `Cmd+K`（Search & Jump）置顶检索待处理线程，同时保持侧栏空间结构稳定不乱跳。
 
 ### 透明可控的权限边界与执行过程
-- 按各 Agent 自身支持的权限模式显式选择交互策略（例如 Codex 提供沿用本机配置 / 询问审批 / 自动审查 / 完全访问四档，ACP Agent 按自身声明的权限模式透出），并支持按线程选择模型与思考强度。
+- 按各 Agent 自身支持的权限模式显式选择交互策略（例如 Codex 提供沿用本机配置 / 询问审批 / 自动审查 / 完全访问四档，Antigravity / Qwen Code / Cursor Agent 按自身声明的权限模式透出），并支持按线程选择模型与思考强度。
+- 支持为同一 Agent 配置多个凭据隔离账号（沿用本机默认登录、Harn 托管隔离目录或自定义目录），查看 Agent 上报的账号配额与限流状态，并在支持的 Agent（如 Antigravity）中配置账号级附加系统指令。
 - 内联处理命令/改文件审批与追问，并在 Agent 上报自动审查结果时展示审查来源与可展开的理由。
-- 实时流式展示回复与可折叠的执行详情（思考摘要、命令输出、网页搜索、MCP/动态工具调用、子 Agent 活动、上下文压缩及每轮计划清单）；支持在运行中 `Queue next` 排队后续指令（由本地守护进程持久化）、查看 Agent 上报的用量/配额，以及 `Ctrl+F` / `Cmd+F` 会话内检索。
+- 实时流式展示回复与可折叠的执行详情（思考摘要、命令输出、网页搜索、MCP/动态工具调用、子 Agent 活动、上下文压缩及每轮计划清单）；支持在运行中 `Queue next` 排队后续指令（由本地守护进程持久化）、查看已上报的线程 Token 与上下文用量，以及 `Ctrl+F` / `Cmd+F` 会话内检索。
 
 ### 本地优先且可脚本化
 - 数据全部保存在本机 `~/.harn/`，无默认外发遥测。
@@ -43,7 +44,7 @@
 - **Rust** 工具链（支持 Rust Edition 2024）
 - **Node.js** 与 `npm`
 - **Git >= 2.36**
-- 可选：本机 `PATH` 中已安装的一个或多个编程 Agent CLI（如 `codex`、`agy`、`cursor-agent`、`qwen` 等）
+- 可选：本机 `PATH` 中已安装的一个或多个受支持的编程 Agent CLI（`codex`、`agy`、`qwen` 或 `cursor-agent`）
 
 ### 1. 启动本地守护进程与 Web 界面
 
@@ -68,10 +69,10 @@ npm run dev
 
 ### 2. 打开后的 2 分钟上手流程
 
-1. **添加你的 Agent**：点开 **Settings**（齿轮图标或 `Ctrl+,` / `Cmd+,`），注册你本机可用的编程 Agent（如 Codex 或 ACP CLI）。
+1. **添加你的 Agent**：点开 **Settings**（齿轮图标或 `Ctrl+,` / `Cmd+,`），添加本机已安装的编程 Agent（**Codex**、**Antigravity**、**Qwen Code** 或 **Cursor Agent**）。
 2. **添加仓库**：在左侧栏添加本地 Git 仓库，可按需为当前任务新建独立 Git worktree。
 3. **让 Agent 协同干活**：在同一个 worktree 里开一个或多个对话线程（可用相同或不同的 Agent），选定模型、思考强度与权限模式后发送需求；运行中也可直接 `Queue next` 排队后续指令。
-4. **统一审阅并分发反馈**：展开右侧 **Changes** 查看 Diff，在具体行或行范围留下批注，批量发送给最适合处理的 Agent 线程继续迭代。
+4. **统一审阅并分发反馈**：点击右上角 **Diff**（或按 `Ctrl+Shift+D` / `Cmd+Shift+D`）打开右侧 **Changes** 面板查看改动，在具体行或行范围留下批注，批量发送给最适合处理的 Agent 线程继续迭代。
 
 ### 3. 使用 CLI
 
@@ -91,6 +92,7 @@ cargo run -p harn-cli -- thread ls --json
 
 以下功能规划中，尚未落地：
 
+- **跨 Agent 异步 Worker 派发（Worker Dispatch）**：允许主线程 Agent 在同 worktree 或子 worktree 中并行派发其他 Agent 线程执行审查或开发任务，全部完成后自动聚合唤醒主线程，过程中随时支持人工围观与审批介入。
 - **跨 Agent 一键交接（Hand Off）**：在同 worktree 或新建子 worktree 中把任务从 A Agent 直接交接给 B Agent，自动生成确定性上下文快照并强制安全降级权限。
 - **更多 Agent 与原生交互扩展**：持续接入更多 Coding Agent 运行时，并补充原生 Steer、Slash Commands、图片/多媒体附件等能力。
 - **内置终端**：每个 worktree 附带可折叠的人类交互终端。
@@ -117,7 +119,7 @@ cargo run -p harn-cli -- thread ls --json
 │   ├── harn-store/             # 嵌入式 Turso 单写存储与 Schema
 │   ├── harn-vcs/               # Git worktree 生命周期与结构化 Diff 引擎
 │   ├── harn-ledger/            # 配额快照、Token 账本与隔离目录辅助
-│   ├── harn-agent/             # AgentDriver 抽象、原生 Codex 与通用 ACP 驱动
+│   ├── harn-agent/             # AgentDriver 抽象、原生 Codex 与共享 ACP 驱动（Agy/Qwen/Cursor）
 │   ├── harn-daemon/            # 权威守护进程 harnd（Unix Socket + WS 桥接）
 │   └── harn-cli/               # 机器可读的 harn CLI 客户端
 ├── apps/

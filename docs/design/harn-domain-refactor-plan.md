@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` 随本提交合入）全部完成
+> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` `8b69d8b`）全部完成
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -73,9 +73,9 @@
 - **5 个线上 Bug 全部修复并补齐回归测试**：
   1. [crates/harn-agent/src/acp/driver.rs](../../crates/harn-agent/src/acp/driver.rs)：优先调用同步确认的 ACP v1 `session/set_config_option(Mode)`（响应缺失 `configOptions` 时 fail-closed），未声明时回退 `session/set_mode`，`SessionStartKind::Resumed`（`resume`/`load`）后无条件重设并验证模式；
   2. [crates/harn-agent/src/acp/turn.rs](../../crates/harn-agent/src/acp/turn.rs#L42-L43)：`ApprovalDecision::AllowSession` 仅匹配 `AllowSession` → `AllowOnce`，绝不提权映射到持久化 `AllowAlways`；
-  3. [WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx#L225-L226) 与 [HandOffModal.tsx](../../apps/web/src/components/modals/HandOffModal.tsx#L44-L49)：移除前端对 Codex 默认模式硬改 `"ask"` 的覆盖，统一以 driver 声明的 `default_permission_mode` 为准；
+  3. [useStageComposerConfig.ts](../../apps/web/src/components/stage/useStageComposerConfig.ts#L121-L125)（原 `WorkspaceStage.tsx`）与 [HandOffModal.tsx](../../apps/web/src/components/modals/HandOffModal.tsx#L44-L49)：移除前端对 Codex 默认模式硬改 `"ask"` 的覆盖，统一以 driver 声明的 `default_permission_mode` 为准；
   4. [InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx#L29-L36)、[timelineProjection.ts](../../apps/web/src/state/timelineProjection.ts#L383-L388)、[WorkRail.tsx](../../apps/web/src/components/stage/WorkRail.tsx#L587) 与 [approval.ts](../../apps/web/src/lib/approval.ts)：`deny_always` / `cancel_turn` 保留原 `option_id`，依据 `ApprovalOption.kind` + `label` 归类审计结果与拒绝提示（跨分页缺失原请求时诚实显示 `unknown`）；
-  5. [threadAttention.ts](../../apps/web/src/lib/threadAttention.ts) 与 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts#L454-L461)：抽离纯函数 `nextAttentionThread` 修复 `Mod+J` 仅在 2 个线程间乒乓循环的 Bug。
+  5. [threadAttention.ts](../../apps/web/src/lib/threadAttention.ts) 与 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts#L468-L475)：抽离纯函数 `nextAttentionThread` 修复 `Mod+J` 仅在 2 个线程间乒乓循环的 Bug。
 - **进程组、Translator 与 MCP 凭据硬化**：
   - 将 `ProcessGroupChild`（`WNOWAIT` PGID 锁定 + 子孙进程清扫）提升至 [crates/harn-agent/src/io.rs](../../crates/harn-agent/src/io.rs) 并由 ACP [transport.rs](../../crates/harn-agent/src/acp/transport.rs) 复用（补齐 Linux 子进程清扫测试）；
   - 将 `CodexTranslator` 9 个单回合字段归组为 `TurnTranslationState`（随 `turn/completed` 重置，保留会话级 `synthetic_compaction_seq`）；
@@ -106,12 +106,12 @@
 | **T2.1** | 批注领域模块收口（`annotations/` 拆分、值类型、状态机 SSOT 与存储层校验） | ✅ 已完成 | `307a7b8` |
 | **T2.2** | 协议 DTO 强类型化 & 配额可用性 SSOT（集中一次全栈 Breaking Wire 批次） | ✅ 已完成 | `1c1a638` |
 | **T2.3** | Rust 底层硬化与卫生收口（账号隔离归位与 TOCTOU 修复、`AcpSession` 有界通道、`ThreadQueue`、`harn-cli`） | ✅ 已完成 | `5c39c69` |
-| **T2.4** | Web 客户端大文件瘦身（`catalogReducer`、`workbenchController`、`DiffAnnotationsStore`、`DiffPane`、`WorkspaceStage`） | ✅ 已完成 | 随本提交合入 |
+| **T2.4** | Web 客户端大文件瘦身（`catalogReducer`、`workbenchController`、`DiffAnnotationsStore`、`DiffPane`、`WorkspaceStage`） | ✅ 已完成 | `8b69d8b` |
 
 1. **T2.1 ✅ · 批注模块收口（已完成）**：
    - 删除 `diff_annotations.rs`，拆为 [annotations.rs](../../crates/harn-daemon/src/annotations.rs)（659 行）+ [annotations/anchor.rs](../../crates/harn-daemon/src/annotations/anchor.rs)（`ReconcileCache<'a>` 直接持 `&dyn WorkspaceVcs` 脱离 `DaemonRuntime`）+ [annotations/batch_prompt.rs](../../crates/harn-daemon/src/annotations/batch_prompt.rs)（158 行）；
    - 引入 `LineRange` / `RepoRelativePath` / `AnchorTarget` 与具名 `OldSideCandidate`，全库清零 `#[expect(clippy::too_many_arguments)]` 与 5 元组，并删除只写不读的 `AnnotationAnchor.scope`；
-   - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L44-L137) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [writer.rs](../../crates/harn-store/src/writer.rs#L1334-L1358) 事务内兜底校验。
+   - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L44-L137) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [writer.rs](../../crates/harn-store/src/writer.rs#L1325-L1369) 事务内兜底校验。
 2. **T2.2 ✅ · 协议 DTO 强类型化 & 配额可用性 SSOT（已完成）**：
    - `ModelInfo` 三个松散 effort 字段收口为 `ReasoningEffortCatalog::{RequiresModelProbe, Unsupported, Supported { supported, default }}`，同步删除冗余布尔 `supports_per_model_effort_probe`；
    - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`（同步 `0001_init.sql` 不可为空串的 `CHECK` 约束、`harn-store`、`SessionStartSpec`、`harn-cli` 与 `apps/web`），ACP 在 agent 未声明任何权限模式时对显式 `permission_mode: Some(...)` fail-closed 拒绝；
