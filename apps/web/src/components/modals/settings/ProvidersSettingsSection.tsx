@@ -10,6 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
+import { driverDisplayName, usesXdgIsolation } from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
 import { isQuotaSnapshotRateLimited } from "@/lib/quota";
 import { useWorkbench } from "@/state/workbenchStore";
@@ -48,11 +49,8 @@ function buildCodexLoginCommand(isolatedHomeDir?: string | null): string {
   return "codex login";
 }
 
-/**
- * Builds the exact 5-variable env prefix applied by `IsolatedLaunchSpec::for_driver(Acp, home)`
- * in `crates/harn-ledger/src/isolation.rs` and `crates/harn-agent/src/acp/config.rs`.
- */
-function buildAcpIsolatedEnvPrefix(isolatedHomeDir: string): string {
+/** Matches the HOME and XDG paths set by IsolatedLaunchSpec::for_driver. */
+function buildXdgIsolatedEnvPrefix(isolatedHomeDir: string): string {
   const base = isolatedHomeDir.endsWith("/") ? isolatedHomeDir.slice(0, -1) : isolatedHomeDir;
   return [
     `HOME=${formatShellArg(isolatedHomeDir)}`,
@@ -237,7 +235,7 @@ export function ProvidersSettingsSection({
             Providers
           </h3>
           <p className="mt-0.5 text-[12.5px]" style={{ color: "var(--harn-fg-muted)" }}>
-            Manage Codex and ACP agent accounts, sign-in status, and quota windows.
+            Manage agent accounts, sign-in status, and quota windows.
           </p>
         </div>
 
@@ -286,8 +284,7 @@ export function ProvidersSettingsSection({
               No providers configured
             </div>
             <p className="mt-1 max-w-[38ch] text-[12.5px]" style={{ color: "var(--harn-fg-muted)" }}>
-              Connect Codex or an ACP agent CLI (Antigravity, Qwen Code, Cursor Agent, OpenCode) to
-              start live agent threads.
+              Connect Codex, Antigravity, Qwen Code, or Cursor Agent to start live agent threads.
             </p>
           </div>
           <button
@@ -358,9 +355,9 @@ export function ProvidersSettingsSection({
               isUnauth && inst.driver_kind === "codex"
                 ? buildCodexLoginCommand(inst.isolated_home_dir)
                 : null;
-            const acpIsolatedEnv =
-              isUnauth && inst.driver_kind === "acp" && inst.isolated_home_dir
-                ? buildAcpIsolatedEnvPrefix(inst.isolated_home_dir)
+            const xdgIsolatedEnv =
+              isUnauth && usesXdgIsolation(inst.driver_kind) && inst.isolated_home_dir
+                ? buildXdgIsolatedEnvPrefix(inst.isolated_home_dir)
                 : null;
             const installHint =
               isUnavailable && health.state === "unavailable"
@@ -413,9 +410,7 @@ export function ProvidersSettingsSection({
                             color: "var(--harn-fg-muted)",
                           }}
                         >
-                          {inst.driver_kind === "codex"
-                            ? "Codex"
-                            : `ACP · ${inst.acp_registry_id ?? "custom"}`}
+                          {driverDisplayName(inst.driver_kind)}
                         </span>
                         {plan && (
                           <span
@@ -509,11 +504,10 @@ export function ProvidersSettingsSection({
                     ) : (
                       <>
                         <div>{loginHint}</div>
-                        {acpIsolatedEnv && (
+                        {xdgIsolatedEnv && (
                           <div className="flex flex-col gap-1.5">
                             <div className="text-[11.5px] opacity-90">
-                              Prefix your ACP CLI login with the same isolated environment used by
-                              harnd:
+                              Prefix your login command with the same environment that harnd uses.
                             </div>
                             <div className="flex items-center justify-between gap-2">
                               <code
@@ -523,11 +517,11 @@ export function ProvidersSettingsSection({
                                   color: "var(--harn-fg)",
                                 }}
                               >
-                                {acpIsolatedEnv}
+                                {xdgIsolatedEnv}
                               </code>
                               <button
                                 type="button"
-                                onClick={() => void copyText(`acp-env:${inst.id}`, acpIsolatedEnv)}
+                                onClick={() => void copyText(`xdg-env:${inst.id}`, xdgIsolatedEnv)}
                                 aria-label={`Copy isolated env for ${inst.label}`}
                                 className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium"
                                 style={{
@@ -536,12 +530,12 @@ export function ProvidersSettingsSection({
                                   color: "var(--harn-fg)",
                                 }}
                               >
-                                {copiedKey === `acp-env:${inst.id}` ? (
+                                {copiedKey === `xdg-env:${inst.id}` ? (
                                   <Check size={11} />
                                 ) : (
                                   <Copy size={11} />
                                 )}
-                                <span>{copiedKey === `acp-env:${inst.id}` ? "Copied" : "Copy"}</span>
+                                <span>{copiedKey === `xdg-env:${inst.id}` ? "Copied" : "Copy"}</span>
                               </button>
                             </div>
                           </div>
@@ -694,7 +688,7 @@ export function ProvidersSettingsSection({
                   }}
                 >
                   <span className="harn-mono">
-                    {cliVersion ?? (inst.driver_kind === "codex" ? "codex" : "acp")}
+                    {cliVersion ?? inst.driver_kind}
                   </span>
 
                   <div className="flex min-w-0 items-center gap-1.5">

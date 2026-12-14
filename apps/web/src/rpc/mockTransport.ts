@@ -73,6 +73,7 @@ import {
   type WorkspaceId,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
+import { driverDisplayName } from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
 import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
 import {
@@ -1125,7 +1126,6 @@ export class MockTransport implements RpcTransport {
         const inst: ProviderInstance = {
           id,
           driver_kind: p.driver_kind,
-          acp_registry_id: p.acp_registry_id ?? null,
           label: p.label.trim(),
           isolated_home_dir: isolatedHome,
           quota_snapshot:
@@ -1151,19 +1151,19 @@ export class MockTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.providerInstances.push(inst);
-        const agy = p.driver_kind === "acp" && p.acp_registry_id === "agy";
+        const agy = p.driver_kind === "agy";
         this.providerHealth.set(id, {
           state: "healthy",
           quota_support: p.driver_kind === "codex" ? "included_in_health_probe" : agy ? "independent" : "none",
           supports_system_prompt_append: agy ? true : undefined,
           supports_per_model_effort_probe: agy,
-          cli_version: p.driver_kind === "codex" ? "codex-cli 0.173.0" : "acp 1.4.0",
+          cli_version: p.driver_kind === "codex" ? "codex-cli 0.173.0" : `${p.driver_kind} 1.4.0`,
           auth: {
             state: "unauthenticated",
             login_hint:
               p.driver_kind === "codex"
                 ? `Run CODEX_HOME=${isolatedHome ?? "~/.codex"} codex login in Terminal`
-                : `Run ${p.acp_registry_id ?? "agent"} login in Terminal`,
+                : `Sign in using the ${driverDisplayName(p.driver_kind)} CLI in Terminal`,
           },
           models:
             p.driver_kind === "codex"
@@ -1179,7 +1179,7 @@ export class MockTransport implements RpcTransport {
               : [
                   {
                     id: "default",
-                    display_name: "ACP Default",
+                    display_name: `${driverDisplayName(p.driver_kind)} Default`,
                     is_default: true,
                   },
                 ],
@@ -1295,7 +1295,7 @@ export class MockTransport implements RpcTransport {
           model_id: p.model_id ?? "",
           permission_mode: p.permission_mode ?? this.defaultPermissionMode(inst.id),
           provider_session_id: null,
-          title: p.title?.trim() || `${inst.driver_kind === "codex" ? "Codex" : "ACP"} session`,
+          title: p.title?.trim() || `${driverDisplayName(inst.driver_kind)} session`,
           status: { state: "idle" },
           total_input_tokens: 0,
           total_output_tokens: 0,
@@ -2225,6 +2225,8 @@ export class MockTransport implements RpcTransport {
 
         // Strict permission safety invariant: NEVER inherit elevated/unknown modes on handoff
         const effectivePermissionMode = this.defaultPermissionMode(targetProvider.id);
+        const health = this.providerHealth.get(targetProvider.id);
+        const defaultModel = health?.state === "healthy" ? health.models.find((m) => m.is_default) : undefined;
         const downgradedFrom =
           src.permission_mode !== effectivePermissionMode ? src.permission_mode : undefined;
 
@@ -2236,7 +2238,7 @@ export class MockTransport implements RpcTransport {
           workspace_id: targetWs.id,
           parent_thread_id: src.id,
           provider_instance_id: targetProvider.id,
-          model_id: req.targetModelId ?? (targetProvider.driver_kind === "codex" ? "gpt-5.4" : "gemini-2.5-pro"),
+          model_id: req.targetModelId ?? defaultModel?.id ?? "",
           permission_mode: effectivePermissionMode,
           provider_session_id: null,
           title: `Hand Off · ${src.title}`,

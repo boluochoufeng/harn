@@ -399,7 +399,6 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
         .create_provider_instance(NewProviderInstance {
             id: provider_id.clone(),
             driver_kind: DriverKind::Codex,
-            acp_registry_id: None,
             label: "Codex Seed".to_owned(),
             isolated_home_dir: None,
             created_at_ms: 1_200,
@@ -564,7 +563,6 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Codex · Live Test".to_owned(),
-                acp_registry_id: None,
                 isolation: harn_protocol::HomeIsolation::Managed,
             }),
         )
@@ -635,8 +633,8 @@ impl AgentDriver for BlockingProbeDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -708,7 +706,6 @@ async fn ws_concurrent_rpc_dispatch_unblocks_fast_queries_and_shuts_down_cleanly
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Slow Codex".to_owned(),
-                acp_registry_id: None,
                 isolation: harn_protocol::HomeIsolation::Managed,
             }),
         )

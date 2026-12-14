@@ -1,7 +1,9 @@
+//! Exercises ACP session lifecycles, agent capabilities and account isolation.
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harn_agent::acp::AcpDriver;
+use harn_agent::acp::{AcpAgent, AcpDriver};
 use harn_agent::{AgentDriver, AuthStatus, DriverError, DriverEvent, TurnFailureKind, TurnRequest};
 use harn_protocol::{
     ApprovalDecision, ApprovalOptionKind, EnvVar, HttpHeader, McpServerSpec, ToolAutoReview,
@@ -13,14 +15,17 @@ use tempfile::TempDir;
 mod support;
 use support::{collect, mock_config, mock_driver, next, probe_spec, session_spec, turn_id};
 
-fn mock(root: &Path, scenario: &str) -> (harn_agent::acp::AcpDriver, PathBuf) {
+fn mock(root: &Path, agent: AcpAgent, scenario: &str) -> (AcpDriver, PathBuf) {
     let record = root.join("record.json");
-    let driver = mock_driver(vec![
-        "--scenario".into(),
-        scenario.into(),
-        "--record".into(),
-        record.to_string_lossy().into_owned(),
-    ]);
+    let driver = mock_driver(
+        agent,
+        vec![
+            "--scenario".into(),
+            scenario.into(),
+            "--record".into(),
+            record.to_string_lossy().into_owned(),
+        ],
+    );
     (driver, record)
 }
 
@@ -34,11 +39,8 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let (driver, record) = mock(root.path(), "basic");
-    let health = driver
-        .probe_health(probe_spec(&home, "mock"))
-        .await
-        .unwrap();
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let health = driver.probe_health(probe_spec(&home)).await.unwrap();
     assert_eq!(health.agent_name.as_deref(), Some("Mock ACP"));
     assert_eq!(health.cli_version.as_deref(), Some("1.2.3"));
     assert_eq!(health.models.len(), 2);
@@ -75,19 +77,13 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
     let frames = rec["inbound"].as_array().unwrap();
     assert_eq!(frames.last().unwrap()["method"], "session/close");
 
-    let (driver, _) = mock(root.path(), "no-info");
-    let health = driver
-        .probe_health(probe_spec(&home, "fallback-id"))
-        .await
-        .unwrap();
-    assert_eq!(health.agent_name.as_deref(), Some("fallback-id"));
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "no-info");
+    let health = driver.probe_health(probe_spec(&home)).await.unwrap();
+    assert_eq!(health.agent_name.as_deref(), Some("Qwen Code"));
     assert_eq!(health.cli_version, None);
 
-    let (driver, _) = mock(root.path(), "auth-required");
-    let health = driver
-        .probe_health(probe_spec(&home, "mock"))
-        .await
-        .unwrap();
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "auth-required");
+    let health = driver.probe_health(probe_spec(&home)).await.unwrap();
     assert_eq!(
         health.auth,
         AuthStatus::Unauthenticated {
@@ -95,25 +91,24 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
         }
     );
 
-    for id in ["", "/definitely-missing-harn-acp-executable"] {
-        assert!(matches!(
-            AcpDriver::new().probe_health(probe_spec(&home, id)).await,
-            Err(DriverError::CliNotInstalled {
-                install_hint: Some(_),
-                ..
-            })
-        ));
-    }
+    let mut config = mock_config(vec![]);
+    config.launch_override.as_mut().unwrap().executable = home.join("missing-binary");
+    let driver = AcpDriver::with_config(AcpAgent::Qwen, config);
+    assert!(matches!(
+        driver.probe_health(probe_spec(&home)).await,
+        Err(DriverError::CliNotInstalled {
+            driver: harn_protocol::DriverKind::Qwen,
+            install_hint: Some(_),
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
 async fn subscription_is_independent_of_auth_and_quota() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "tier");
-    let health = driver
-        .probe_health(probe_spec(root.path(), "agy"))
-        .await
-        .unwrap();
+    let (driver, _) = mock(root.path(), AcpAgent::Agy, "tier");
+    let health = driver.probe_health(probe_spec(root.path())).await.unwrap();
     assert_eq!(health.auth, AuthStatus::Unknown);
     assert!(health.quota.is_none());
     let tier = health.tier.unwrap();
@@ -139,15 +134,15 @@ cat "$HOME/usage.json"
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = mock_config(vec![]);
     config.launch_override.as_mut().unwrap().executable = script;
-    let driver = AcpDriver::with_config(config);
+    let driver = AcpDriver::with_config(AcpAgent::Agy, config.clone());
     assert!(
-        driver
-            .refresh_quota(probe_spec(home, "qwen"))
+        AcpDriver::with_config(AcpAgent::Qwen, config)
+            .refresh_quota(probe_spec(home))
             .await
             .unwrap()
             .is_none()
     );
-    assert!(driver.refresh_quota(probe_spec(home, "agy")).await.is_err());
+    assert!(driver.refresh_quota(probe_spec(home)).await.is_err());
     std::fs::write(home.join("usage.json"), r#"{"command":{"data":{"groups":[
         {"name":"Gemini","buckets":[
             {"id":"week","name":"Weekly","remaining_fraction":0.25,"reset_time":"2026-12-13T08:02:05.123Z"},
@@ -155,7 +150,7 @@ cat "$HOME/usage.json"
         {"name":"Other","buckets":[{"id":"other","name":"Weekly","reset_time":"2026-12-13T09:02:05+01:00"}]}
     ]}}}"#).unwrap();
     let quota = driver
-        .refresh_quota(probe_spec(home, "agy"))
+        .refresh_quota(probe_spec(home))
         .await
         .unwrap()
         .unwrap();
@@ -168,14 +163,14 @@ cat "$HOME/usage.json"
     assert_eq!(groups[1].pools[0].remaining_basis_points, None);
     assert_eq!(groups[1].pools[0].resets_at_ms, Some(1_797_148_925_000));
     std::fs::write(home.join("usage.json"), r#"{"command":"invalid"}"#).unwrap();
-    assert!(driver.refresh_quota(probe_spec(home, "agy")).await.is_err());
+    assert!(driver.refresh_quota(probe_spec(home)).await.is_err());
 }
 
 #[tokio::test]
 async fn model_probe_preserves_default_and_scopes_effort_to_the_requested_model() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "effort");
-    let mut spec = probe_spec(root.path(), "mock");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "effort");
+    let mut spec = probe_spec(root.path());
     spec.model_id = Some("model-b".into());
     let health = driver.probe_health(spec).await.unwrap();
     assert!(health.supports_per_model_effort_probe);
@@ -189,8 +184,8 @@ async fn model_probe_preserves_default_and_scopes_effort_to_the_requested_model(
 #[tokio::test]
 async fn resumed_session_applies_each_effort_before_prompt_and_tracks_config_updates() {
     let root = TempDir::new().unwrap();
-    let (driver, record) = mock(root.path(), "effort");
-    let mut spec = session_spec(root.path(), "agy", "interactive");
+    let (driver, record) = mock(root.path(), AcpAgent::Agy, "effort");
+    let mut spec = session_spec(root.path(), "interactive");
     spec.system_prompt_append = Some("Session only".into());
     spec.existing_session_id = Some("saved".into());
     let mut session = driver.start_session(spec).await.unwrap();
@@ -264,8 +259,8 @@ async fn resumed_session_applies_each_effort_before_prompt_and_tracks_config_upd
 async fn missing_or_stale_effort_rejects_the_turn_before_sending() {
     let root = TempDir::new().unwrap();
     for scenario in ["basic", "effort"] {
-        let (driver, record) = mock(root.path(), scenario);
-        let mut spec = session_spec(root.path(), "agy", "interactive");
+        let (driver, record) = mock(root.path(), AcpAgent::Agy, scenario);
+        let mut spec = session_spec(root.path(), "interactive");
         spec.model_id = Some("model-b".into());
         let mut session = driver.start_session(spec).await.unwrap();
         let request = TurnRequest::new(turn_id(1), "must not be sent")
@@ -288,8 +283,8 @@ async fn missing_or_stale_effort_rejects_the_turn_before_sending() {
 #[tokio::test]
 async fn rejects_invalid_remote_mcp_before_spawning_even_without_transport_support() {
     let root = TempDir::new().unwrap();
-    let (driver, record) = mock(root.path(), "basic");
-    let mut spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let mut spec = session_spec(root.path(), "interactive");
     spec.shared_mcp_servers.push(McpServerSpec::Sse {
         name: "remote".into(),
         url: "https://example.invalid".into(),
@@ -308,8 +303,8 @@ async fn rejects_invalid_remote_mcp_before_spawning_even_without_transport_suppo
 #[tokio::test]
 async fn session_enforces_mode_model_and_mcp_capabilities() {
     let root = TempDir::new().unwrap();
-    let (driver, record) = mock(root.path(), "basic");
-    let mut spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let mut spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     spec.model_id = Some("model-b".to_owned());
     spec.shared_mcp_servers = vec![
@@ -358,7 +353,7 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
     assert_eq!(frames[3]["params"]["value"], "interactive");
     assert_eq!(frames[4]["method"], "session/close");
 
-    let (driver, record) = mock(root.path(), "remote-mcp");
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "remote-mcp");
     driver
         .start_session(spec.clone())
         .await
@@ -393,7 +388,7 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
     ));
     spec.model_id = None;
     for scenario in ["mode-mismatch", "missing-mode-readback"] {
-        let (driver, _) = mock(root.path(), scenario);
+        let (driver, _) = mock(root.path(), AcpAgent::Qwen, scenario);
         assert!(matches!(
             driver.start_session(spec.clone()).await,
             Err(DriverError::UnsupportedPermissionMode { .. })
@@ -404,17 +399,17 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
 #[tokio::test]
 async fn requested_model_requires_selector_and_mode_rpc_follows_advertised_choices() {
     let root = TempDir::new().unwrap();
-    let mut spec = session_spec(root.path(), "mock", "interactive");
+    let mut spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     spec.model_id = Some("model-a".to_owned());
-    let (driver, _) = mock(root.path(), "no-model-selector");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "no-model-selector");
     assert!(matches!(
         driver.start_session(spec.clone()).await,
         Err(DriverError::Protocol { message, .. }) if message.contains("model selector")
     ));
 
     spec.model_id = None;
-    let (driver, record) = mock(root.path(), "legacy-mode");
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "legacy-mode");
     driver
         .start_session(spec.clone())
         .await
@@ -426,7 +421,7 @@ async fn requested_model_requires_selector_and_mode_rpc_follows_advertised_choic
     assert_eq!(rec["inbound"][2]["method"], "session/set_mode");
     assert_eq!(rec["inbound"][2]["params"]["modeId"], "interactive");
 
-    let (driver, record) = mock(root.path(), "config-only-mode");
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "config-only-mode");
     driver
         .start_session(spec)
         .await
@@ -446,16 +441,16 @@ async fn requested_model_requires_selector_and_mode_rpc_follows_advertised_choic
 async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
     let root = TempDir::new().unwrap();
     let text = "Keep answers \"brief\".\nUse Chinese.";
-    for (scenario, registry, append, expected) in [
-        ("append", "agy", Some(text), Some("session/new")),
-        ("resume", "agy", Some(text), Some("session/resume")),
-        ("load", "agy", Some(text), Some("session/load")),
-        ("append", "agy", None, None),
-        ("basic", "agy", Some(text), None),
-        ("append", "other", Some(text), None),
+    for (scenario, agent, append, expected) in [
+        ("append", AcpAgent::Agy, Some(text), Some("session/new")),
+        ("resume", AcpAgent::Agy, Some(text), Some("session/resume")),
+        ("load", AcpAgent::Agy, Some(text), Some("session/load")),
+        ("append", AcpAgent::Agy, None, None),
+        ("basic", AcpAgent::Agy, Some(text), None),
+        ("append", AcpAgent::Qwen, Some(text), None),
     ] {
-        let (driver, record) = mock(root.path(), scenario);
-        let mut spec = session_spec(root.path(), registry, "interactive");
+        let (driver, record) = mock(root.path(), agent, scenario);
+        let mut spec = session_spec(root.path(), "interactive");
         spec.system_prompt_append = append.map(str::to_owned);
         spec.existing_session_id = Some("saved".into());
         let session = driver.start_session(spec).await.unwrap();
@@ -472,11 +467,8 @@ async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
             assert!(setup["params"].get("_meta").is_none());
         }
     }
-    let (driver, record) = mock(root.path(), "append");
-    let health = driver
-        .probe_health(probe_spec(root.path(), "agy"))
-        .await
-        .unwrap();
+    let (driver, record) = mock(root.path(), AcpAgent::Agy, "append");
+    let health = driver.probe_health(probe_spec(root.path())).await.unwrap();
     assert_eq!(health.supports_system_prompt_append, Some(true));
     assert!(health.supports_per_model_effort_probe);
     assert_eq!(
@@ -489,14 +481,14 @@ async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
             .is_none()
     );
 
-    let (driver, _) = mock(root.path(), "append-error");
-    let mut spec = session_spec(root.path(), "agy", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Agy, "append-error");
+    let mut spec = session_spec(root.path(), "interactive");
     spec.system_prompt_append = Some(text.into());
     assert!(matches!(driver.start_session(spec).await,
         Err(DriverError::ProviderRpc {message, ..}) if message == "rejected [REDACTED]"));
 
-    let (driver, _) = mock(root.path(), "append-stderr");
-    let mut spec = session_spec(root.path(), "agy", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Agy, "append-stderr");
+    let mut spec = session_spec(root.path(), "interactive");
     spec.system_prompt_append = Some(text.into());
     assert!(matches!(driver.start_session(spec).await,
         Err(DriverError::Runtime {message}) if message.contains("[REDACTED]") && !message.contains("brief")));
@@ -505,8 +497,8 @@ async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
 #[tokio::test]
 async fn short_instructions_do_not_rewrite_unrelated_prompt_errors() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "append");
-    let mut spec = session_spec(root.path(), "agy", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Agy, "append");
+    let mut spec = session_spec(root.path(), "interactive");
     spec.system_prompt_append = Some("prompt".into());
     let mut session = driver.start_session(spec).await.unwrap();
     let mut stream = session
@@ -524,7 +516,7 @@ async fn short_instructions_do_not_rewrite_unrelated_prompt_errors() {
 #[tokio::test]
 async fn resumes_or_loads_existing_sessions_when_advertised() {
     let root = TempDir::new().unwrap();
-    let mut spec = session_spec(root.path(), "mock", "interactive");
+    let mut spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     spec.existing_session_id = Some("prior-session".to_owned());
     for (scenario, method, native_id) in [
@@ -532,7 +524,7 @@ async fn resumes_or_loads_existing_sessions_when_advertised() {
         ("load", "session/load", "prior-session"),
         ("basic", "session/new", "mock-session"),
     ] {
-        let (driver, record) = mock(root.path(), scenario);
+        let (driver, record) = mock(root.path(), AcpAgent::Qwen, scenario);
         let session = driver.start_session(spec.clone()).await.unwrap();
         assert_eq!(session.provider_session_id(), Some(native_id));
         session.close().await.unwrap();
@@ -547,8 +539,8 @@ async fn resumes_or_loads_existing_sessions_when_advertised() {
 #[tokio::test]
 async fn agy_reviews_follow_tool_ids_and_do_not_create_permission_requests() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "auto-review");
-    let spec = session_spec(root.path(), "agy", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Agy, "auto-review");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     let mut session = driver.start_session(spec).await.unwrap();
     let mut stream = session
@@ -612,8 +604,8 @@ async fn agy_reviews_follow_tool_ids_and_do_not_create_permission_requests() {
 #[tokio::test]
 async fn streaming_approvals_and_cancellation_are_independent_of_stream_consumption() {
     let root = TempDir::new().unwrap();
-    let (driver, record) = mock(root.path(), "basic");
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     let mut session = driver.start_session(spec).await.unwrap();
     let mut approval_ids = Vec::new();
@@ -723,8 +715,8 @@ async fn streaming_approvals_and_cancellation_are_independent_of_stream_consumpt
 #[tokio::test]
 async fn premature_eof_flushes_reasoning_and_fails_turn() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "basic");
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     let mut session = driver.start_session(spec).await.unwrap();
     let mut stream = session
@@ -756,12 +748,12 @@ async fn premature_eof_flushes_reasoning_and_fails_turn() {
 #[tokio::test]
 async fn broken_pipe_preserves_session_closed_for_prompt_and_cancel() {
     let root = TempDir::new().unwrap();
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
 
     // The child closes stdin but keeps stdout open, forcing the request write failure
     // rather than the actor's normal EOF path.
-    let (driver, _) = mock(root.path(), "closed-stdin");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "closed-stdin");
     let mut session = driver.start_session(spec.clone()).await.unwrap();
     assert!(matches!(
         session
@@ -774,7 +766,7 @@ async fn broken_pipe_preserves_session_closed_for_prompt_and_cancel() {
         Err(DriverError::SessionClosed)
     ));
 
-    let (driver, _) = mock(root.path(), "basic");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "basic");
     let mut session = driver.start_session(spec).await.unwrap();
     let id = turn_id(1);
     let mut stream = session
@@ -808,8 +800,8 @@ async fn broken_pipe_preserves_session_closed_for_prompt_and_cancel() {
 #[tokio::test]
 async fn prompt_rpc_errors_keep_authentication_and_numeric_code_classification() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "basic");
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     let mut session = driver.start_session(spec).await.unwrap();
     for (number, prompt, expected) in [
@@ -846,8 +838,8 @@ async fn oversized_frame_is_rejected_before_newline() {
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let (driver, _) = mock(root.path(), "oversized-frame");
-    let result = driver.probe_health(probe_spec(&home, "mock")).await;
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "oversized-frame");
+    let result = driver.probe_health(probe_spec(&home)).await;
     assert!(matches!(result, Err(DriverError::Protocol { message, .. })
         if message.contains("exceeds maximum size")));
 }
@@ -855,8 +847,8 @@ async fn oversized_frame_is_rejected_before_newline() {
 #[tokio::test]
 async fn unknown_updates_are_ignored_but_malformed_known_updates_fail() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "basic");
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     let mut session = driver.start_session(spec.clone()).await.unwrap();
     let mut stream = session
@@ -903,7 +895,7 @@ async fn startup_errors_preserve_json_sources_and_redact_stderr() {
     const SECRET: &str = "source-secret";
 
     let root = TempDir::new().unwrap();
-    let mut spec = session_spec(root.path(), "mock", "interactive");
+    let mut spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     spec.shared_mcp_servers = vec![McpServerSpec::Stdio {
         name: "local".into(),
@@ -914,7 +906,7 @@ async fn startup_errors_preserve_json_sources_and_redact_stderr() {
             value: SECRET.into(),
         }],
     }];
-    let (driver, _) = mock(root.path(), "startup-stderr");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "startup-stderr");
     let err = driver
         .start_session(spec.clone())
         .await
@@ -926,7 +918,7 @@ async fn startup_errors_preserve_json_sources_and_redact_stderr() {
 
     let mut config = mock_config(vec!["--scenario".into(), "startup-timeout".into()]);
     config.handshake_timeout = Duration::from_secs(1);
-    let driver = AcpDriver::with_config(config);
+    let driver = AcpDriver::with_config(AcpAgent::Qwen, config);
     let err = driver
         .start_session(spec.clone())
         .await
@@ -939,7 +931,7 @@ async fn startup_errors_preserve_json_sources_and_redact_stderr() {
     assert!(!format!("{err:?}").contains(SECRET));
 
     for scenario in ["malformed-json", "malformed-schema"] {
-        let (driver, _) = mock(root.path(), scenario);
+        let (driver, _) = mock(root.path(), AcpAgent::Qwen, scenario);
         let err = driver
             .start_session(spec.clone())
             .await
@@ -961,8 +953,8 @@ async fn startup_errors_preserve_json_sources_and_redact_stderr() {
 #[tokio::test]
 async fn malformed_optional_end_turn_usage_does_not_fabricate_counts() {
     let root = TempDir::new().unwrap();
-    let (driver, _) = mock(root.path(), "partial-end-usage");
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let (driver, _) = mock(root.path(), AcpAgent::Qwen, "partial-end-usage");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     let mut session = driver.start_session(spec).await.unwrap();
     let mut stream = session
@@ -1004,9 +996,9 @@ async fn malformed_optional_end_turn_usage_does_not_fabricate_counts() {
 async fn close_and_drop_sweep_descendants() {
     let root = TempDir::new().unwrap();
     for close in [true, false] {
-        let (driver, record) = mock(root.path(), "descendant");
+        let (driver, record) = mock(root.path(), AcpAgent::Qwen, "descendant");
         let session = driver
-            .start_session(session_spec(root.path(), "mock", "interactive"))
+            .start_session(session_spec(root.path(), "interactive"))
             .await
             .unwrap();
         let pid = recorded(&record)["child"].as_u64().unwrap();
@@ -1035,10 +1027,10 @@ async fn close_and_drop_sweep_descendants() {
 #[tokio::test]
 async fn close_and_drop_reap_processes() {
     let root = TempDir::new().unwrap();
-    let spec = session_spec(root.path(), "mock", "interactive");
+    let spec = session_spec(root.path(), "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
     for close in [true, false] {
-        let (driver, record) = mock(root.path(), "ignore-eof");
+        let (driver, record) = mock(root.path(), AcpAgent::Qwen, "ignore-eof");
         let session = driver.start_session(spec.clone()).await.unwrap();
         let pid = recorded(&record)["pid"].as_u64().unwrap();
         let start = Instant::now();
@@ -1062,16 +1054,13 @@ async fn close_and_drop_reap_processes() {
 #[tokio::test]
 #[ignore = "requires locally installed ACP CLI; uses a fresh isolated account home"]
 async fn isolated_local_acp_smoke() {
-    let driver = AcpDriver::new();
-    for registry in ["agy", "qwen", "cursor-agent"] {
+    for agent in [AcpAgent::Agy, AcpAgent::Qwen, AcpAgent::Cursor] {
+        let driver = AcpDriver::new(agent);
         let root = TempDir::new().unwrap();
         let home = root.path().join("home");
         std::fs::create_dir(&home).unwrap();
-        let health = driver
-            .probe_health(probe_spec(&home, registry))
-            .await
-            .unwrap();
-        assert_eq!(health.kind, harn_protocol::DriverKind::Acp);
+        let health = driver.probe_health(probe_spec(&home)).await.unwrap();
+        assert_eq!(health.kind, agent.driver_kind());
         assert!(health.agent_name.is_some());
     }
 }

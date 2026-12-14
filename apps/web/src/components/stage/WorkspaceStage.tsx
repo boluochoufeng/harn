@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, CornerLeftUp, FolderPlus, KeyRound, RefreshCw } from "lucide-react";
 import type { ModelInfo, PermissionModeOption, ProbeFreshness } from "@/generated/protocol";
+import { driverDisplayName, usesSessionScopedEffort } from "@/lib/driver";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import {
@@ -194,15 +195,17 @@ export function WorkspaceStage() {
   }, [probeModel, needsProbe, effectiveProviderId, catalogModel, probeError, retryProbeModel]);
 
   const reasoningEfforts = effectiveModelInfo?.supported_reasoning_efforts ?? EMPTY_EFFORTS;
-  const isAcp = effectiveProvider?.driver_kind === "acp";
+  const sessionScopedEffort = Boolean(
+    effectiveProvider && usesSessionScopedEffort(effectiveProvider.driver_kind),
+  );
   useEffect(() => {
     if (effortChoice && !reasoningEfforts.includes(effortChoice.value)) setEffortChoice(null);
   }, [reasoningEfforts, effortChoice]);
   useEffect(() => {
-    if (isAcp) setEffortChoice(null);
-  }, [activeThreadId, effectiveProviderId, effectiveModelId, isAcp]);
+    if (sessionScopedEffort) setEffortChoice(null);
+  }, [activeThreadId, effectiveProviderId, effectiveModelId, sessionScopedEffort]);
   // A new thread can appear while its first message is still in flight.
-  const selectedEffort = effortChoice?.value ?? (isAcp ? wb.pendingSend?.reasoningEffort : undefined) ?? "";
+  const selectedEffort = effortChoice?.value ?? (sessionScopedEffort ? wb.pendingSend?.reasoningEffort : undefined) ?? "";
   const effectiveEffort =
     reasoningEfforts.length === 0
       ? undefined
@@ -213,9 +216,9 @@ export function WorkspaceStage() {
           ? effectiveModelInfo.default_reasoning_effort
           : reasoningEfforts[0];
   const queueForTurn = activeThread?.status.state === "running" ? activeThread.status.turn_id : undefined;
-  // Queue the displayed choice. A direct ACP turn without an override inherits the live session.
+  // Queued turns keep the displayed choice. Direct turns can inherit effort from the live session.
   const effortOverride =
-    isAcp && !effortChoice && !queueForTurn
+    sessionScopedEffort && !effortChoice && !queueForTurn
       ? undefined
       : effectiveEffort;
   const explicitDraftMode =
@@ -229,11 +232,7 @@ export function WorkspaceStage() {
     : activeThread?.permission_mode ?? resolvedDefaultMode ?? "";
   const effectiveModeObj = nativeModes.find((m) => m.id === effectiveModeId);
 
-  const driverDisplayLabel = useMemo(() => {
-    if (!effectiveProvider) return "agent";
-    if (effectiveProvider.driver_kind === "codex") return "Codex";
-    return effectiveProvider.acp_registry_id ?? effectiveProvider.label;
-  }, [effectiveProvider]);
+  const driverDisplayLabel = effectiveProvider ? driverDisplayName(effectiveProvider.driver_kind) : "agent";
 
   const projection = useMemo(() => {
     if (!activeThread) return EMPTY_PROJECTION;
@@ -985,7 +984,7 @@ export function WorkspaceStage() {
     } else {
       return;
     }
-    if (sent && isAcp && effortChoice) {
+    if (sent && sessionScopedEffort && effortChoice) {
       // A later pick, even of the same level, belongs to the next message.
       setEffortChoice((current) => current === effortChoice ? null : current);
     }
@@ -1005,7 +1004,7 @@ export function WorkspaceStage() {
     effectiveModeId,
     effortOverride,
     effortChoice,
-    isAcp,
+    sessionScopedEffort,
     setComposerDraft,
     setActiveModal,
     updateFollowingState,

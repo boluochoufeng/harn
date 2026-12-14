@@ -149,13 +149,17 @@ fn event_seq_ordering_and_transparent_json() {
 
 #[test]
 fn domain_enums_and_structs_match_exact_wire_shapes() {
-    assert_eq!(
-        serde_json::to_value(DriverKind::Codex).unwrap(),
-        json!("codex")
-    );
-    assert_eq!(serde_json::to_value(DriverKind::Acp).unwrap(), json!("acp"));
-    assert_eq!(DriverKind::Codex.to_string(), "codex");
-    assert_eq!(DriverKind::Acp.as_str(), "acp");
+    for (driver, name) in [
+        (DriverKind::Codex, "codex"),
+        (DriverKind::Agy, "agy"),
+        (DriverKind::Qwen, "qwen"),
+        (DriverKind::Cursor, "cursor"),
+    ] {
+        assert_eq!(serde_json::to_value(driver).unwrap(), json!(name));
+        assert_eq!(driver.to_string(), name);
+        assert_eq!(driver.as_str(), name);
+        assert_eq!(name.parse::<DriverKind>().unwrap(), driver);
+    }
 
     let status_cases = [
         (ThreadStatus::Idle, json!({"state": "idle"})),
@@ -1101,11 +1105,10 @@ fn domain_enums_and_method_constants_round_trip() {
     assert_eq!(NOTIF_FOCUS_COUNTS_CHANGED, "focus.counts_changed");
     assert_eq!(NOTIF_QUOTA_UPDATED, "quota.updated");
 
-    for driver in [DriverKind::Codex, DriverKind::Acp] {
-        let parsed: DriverKind = driver.as_str().parse().unwrap();
-        assert_eq!(parsed, driver);
+    for unsupported in ["acp", "opencode", "claude"] {
+        assert!(unsupported.parse::<DriverKind>().is_err());
+        assert!(serde_json::from_value::<DriverKind>(json!(unsupported)).is_err());
     }
-    assert!("claude".parse::<DriverKind>().is_err());
 
     for vcs in [
         VcsKind::GitWorktree,
@@ -1257,7 +1260,6 @@ fn provider_dtos_round_trip() {
         system_prompt_append: None,
         id: instance_id.clone(),
         driver_kind: DriverKind::Codex,
-        acp_registry_id: None,
         label: "Work Account".to_owned(),
         isolated_home_dir: Some("/home/u/.harn/accounts/prv_1".to_owned()),
         quota_snapshot: Some(quota.clone()),
@@ -1273,13 +1275,24 @@ fn provider_dtos_round_trip() {
     assert_json_round_trip(&ProviderListInstancesResult {
         instances: vec![instance.clone()],
     });
-    assert_json_round_trip(&ProviderAddInstanceParams {
-        driver_kind: DriverKind::Codex,
-        label: "Work Account".to_owned(),
-        acp_registry_id: None,
-        isolation: HomeIsolation::Managed,
-    });
-    assert_json_round_trip(&ProviderAddInstanceResult { instance });
+    for driver_kind in [
+        DriverKind::Codex,
+        DriverKind::Agy,
+        DriverKind::Qwen,
+        DriverKind::Cursor,
+    ] {
+        assert_json_round_trip(&ProviderAddInstanceParams {
+            driver_kind,
+            label: "Work Account".to_owned(),
+            isolation: HomeIsolation::Managed,
+        });
+        assert_json_round_trip(&ProviderAddInstanceResult {
+            instance: ProviderInstance {
+                driver_kind,
+                ..instance.clone()
+            },
+        });
+    }
     assert_json_round_trip(&ProviderProbeHealthParams {
         instance_id: Some(instance_id.clone()),
         model_id: Some("model-a".into()),
@@ -1322,7 +1335,7 @@ fn provider_dtos_round_trip() {
             },
             ProviderInstanceHealth {
                 instance_id: ProviderInstanceId::try_new("prv_2").unwrap(),
-                driver_kind: DriverKind::Acp,
+                driver_kind: DriverKind::Agy,
                 label: "Missing".to_owned(),
                 health: ProviderHealthStatus::Unavailable {
                     error: RpcErrorObject::from_kind(

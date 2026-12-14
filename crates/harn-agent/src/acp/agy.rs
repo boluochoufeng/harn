@@ -13,7 +13,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::config::AcpVendorPreset;
 use super::transport::runtime;
 use crate::DriverError;
 
@@ -50,11 +49,10 @@ pub(super) fn supports_append(capabilities: &acp::AgentCapabilities) -> bool {
 pub(super) fn session_meta(
     spec: &crate::SessionStartSpec,
     capabilities: &acp::AgentCapabilities,
+    accepts_system_prompt_append: bool,
 ) -> Option<acp::Meta> {
     let append = spec.system_prompt_append.as_deref()?;
-    if !AcpVendorPreset::lookup(spec.acp_registry_id.as_deref()).accepts_system_prompt_append
-        || append.trim().is_empty()
-    {
+    if !accepts_system_prompt_append || append.trim().is_empty() {
         return None;
     }
     if !supports_append(capabilities) {

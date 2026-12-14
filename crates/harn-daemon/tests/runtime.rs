@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_core::Stream;
+use harn_agent::acp::{AcpAgent, AcpDriver, AcpDriverConfig, AcpLaunch};
 use harn_agent::{
     AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverError, DriverEvent, DriverHealth,
     DriverInstanceProfile, DriverProbeSpec, EventStream, ModelInfo, QuestionItem, QuestionOption,
@@ -307,8 +308,8 @@ impl AgentDriver for ScriptedFakeDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -954,7 +955,6 @@ async fn seed_project_ws_provider(
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Codex Work".to_owned(),
-                acp_registry_id: None,
                 isolation,
             }),
         )
@@ -1430,15 +1430,14 @@ async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
     let config = DaemonConfig::from_data_dir(temp.data_dir());
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
-    for registry in ["agy", "qwen"] {
+    for driver_kind in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
         let created: ProviderAddInstanceResult = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
                 Some(ProviderAddInstanceParams {
-                    driver_kind: DriverKind::Acp,
+                    driver_kind,
                     isolation: HomeIsolation::Managed,
-                    label: registry.into(),
-                    acp_registry_id: Some(registry.into()),
+                    label: driver_kind.to_string(),
                 }),
             )
             .await;
@@ -1446,7 +1445,7 @@ async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
             instance_id: created.instance.id,
             system_prompt_append: "Keep answers brief.".into(),
         };
-        if registry == "agy" {
+        if driver_kind == DriverKind::Agy {
             let updated: ProviderInstance = client
                 .call(METHOD_PROVIDER_SET_SYSTEM_PROMPT, Some(params))
                 .await;
@@ -1488,18 +1487,32 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
     let temp = ShortTempDir::new("acp");
     let repo = temp.make_dir("repo");
     let config = DaemonConfig::from_data_dir(temp.data_dir());
-    let server = DaemonServer::start(&config).await.unwrap();
-    let mut client = RpcClient::connect(server.socket_path()).await;
     let mock = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../harn-agent/tests/mock_acp_agent.py")
         .canonicalize()
         .unwrap();
     let record = temp.root.join("acp-record.json");
-    let registry = format!(
-        "python3 '{}' --record '{}'",
-        mock.display(),
-        record.display()
+    let driver = AcpDriver::with_config(
+        AcpAgent::Agy,
+        AcpDriverConfig {
+            launch_override: Some(AcpLaunch {
+                executable: "python3".into(),
+                args: vec![
+                    mock.display().to_string(),
+                    "--record".into(),
+                    record.display().to_string(),
+                ],
+            }),
+            ..AcpDriverConfig::default()
+        },
     );
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(driver)),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
     let project: ProjectAddResult = client
         .call(
             METHOD_PROJECT_ADD,
@@ -1526,17 +1539,13 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
-                driver_kind: DriverKind::Acp,
+                driver_kind: DriverKind::Agy,
                 isolation: HomeIsolation::Managed,
                 label: "Mock ACP".into(),
-                acp_registry_id: Some(registry.clone()),
             }),
         )
         .await;
-    assert_eq!(
-        provider.instance.acp_registry_id.as_deref(),
-        Some(registry.as_str())
-    );
+    assert_eq!(provider.instance.driver_kind, DriverKind::Agy);
     let health: ProviderProbeHealthResult = client
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
@@ -2772,7 +2781,6 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Isolated Codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -3135,11 +3143,11 @@ impl AgentDriver for BarrierProbeDriver {
         self.kind
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        if self.kind == DriverKind::Acp {
-            harn_agent::acp::AcpDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        if self.kind == DriverKind::Agy {
+            AcpDriver::new(AcpAgent::Agy).instance_profile()
         } else {
-            harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+            harn_agent::codex::CodexDriver::new().instance_profile()
         }
     }
 
@@ -3275,7 +3283,7 @@ async fn provider_probe_health_caches_deduplicates_singleflight_and_probes_insta
 {
     let temp = ShortTempDir::new("hcache");
     let codex_driver = Arc::new(BarrierProbeDriver::new(DriverKind::Codex, "codex-1.0"));
-    let acp_driver = Arc::new(BarrierProbeDriver::new(DriverKind::Acp, "acp-1.0"));
+    let acp_driver = Arc::new(BarrierProbeDriver::new(DriverKind::Agy, "acp-1.0"));
 
     let mut registry = DriverRegistry::empty();
     registry.register(Arc::clone(&codex_driver) as Arc<dyn AgentDriver>);
@@ -3295,7 +3303,6 @@ async fn provider_probe_health_caches_deduplicates_singleflight_and_probes_insta
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Codex A".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -3304,9 +3311,8 @@ async fn provider_probe_health_caches_deduplicates_singleflight_and_probes_insta
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
-                driver_kind: DriverKind::Acp,
+                driver_kind: DriverKind::Agy,
                 label: "ACP B".to_owned(),
-                acp_registry_id: Some("agy".to_owned()),
                 isolation: HomeIsolation::HostDefault,
             }),
         )
@@ -3511,11 +3517,11 @@ impl ConfigurableAcpProbeDriver {
 
 impl AgentDriver for ConfigurableAcpProbeDriver {
     fn kind(&self) -> DriverKind {
-        DriverKind::Acp
+        DriverKind::Cursor
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::acp::AcpDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        AcpDriver::new(AcpAgent::Cursor).instance_profile()
     }
 
     fn probe_health(
@@ -3546,7 +3552,7 @@ impl AgentDriver for ConfigurableAcpProbeDriver {
     ) -> BoxFuture<'_, Result<Box<dyn AgentSession>, DriverError>> {
         Box::pin(async {
             Err(DriverError::CliNotInstalled {
-                driver: DriverKind::Acp,
+                driver: DriverKind::Cursor,
                 detail: "unused in thread_create probe test".to_owned(),
                 install_hint: None,
             })
@@ -3594,7 +3600,6 @@ async fn stale_slow_probe_cannot_rollback_newer_force_refresh_or_refresh_quota()
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Codex Race".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -3781,7 +3786,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
     let temp = ShortTempDir::new("acp2b");
     let repo = temp.make_dir("repo");
     let driver = Arc::new(ConfigurableAcpProbeDriver::new(DriverHealth {
-        kind: DriverKind::Acp,
+        kind: DriverKind::Cursor,
         agent_name: Some("Cursor".to_owned()),
         cli_version: Some("1.0".to_owned()),
         supports_system_prompt_append: None,
@@ -3849,9 +3854,8 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call::<_, ProviderAddInstanceResult>(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
-                driver_kind: DriverKind::Acp,
+                driver_kind: DriverKind::Cursor,
                 label: "Cursor ACP".to_owned(),
-                acp_registry_id: Some("cursor-agent".to_owned()),
                 isolation: HomeIsolation::HostDefault,
             }),
         )
@@ -3938,9 +3942,8 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call::<_, ProviderAddInstanceResult>(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
-                driver_kind: DriverKind::Acp,
+                driver_kind: DriverKind::Cursor,
                 label: "AutoOnly ACP".to_owned(),
-                acp_registry_id: Some("custom".to_owned()),
                 isolation: HomeIsolation::HostDefault,
             }),
         )
@@ -3995,9 +3998,8 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call::<_, ProviderAddInstanceResult>(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
-                driver_kind: DriverKind::Acp,
+                driver_kind: DriverKind::Cursor,
                 label: "Unauth ACP".to_owned(),
-                acp_registry_id: Some("cursor-agent".to_owned()),
                 isolation: HomeIsolation::HostDefault,
             }),
         )
@@ -4175,8 +4177,8 @@ impl AgentDriver for ScriptedShutdownDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -4336,7 +4338,6 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 Some(ProviderAddInstanceParams {
                     driver_kind: DriverKind::Codex,
                     label: "Codex".to_owned(),
-                    acp_registry_id: None,
                     isolation: HomeIsolation::HostDefault,
                 }),
             )
@@ -4448,7 +4449,6 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 Some(ProviderAddInstanceParams {
                     driver_kind: DriverKind::Codex,
                     label: "Codex".to_owned(),
-                    acp_registry_id: None,
                     isolation: HomeIsolation::HostDefault,
                 }),
             )
@@ -4563,7 +4563,6 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::HostDefault,
             }),
         )

@@ -391,7 +391,6 @@ export interface WorkbenchContextValue {
   addProviderAccount: (params: {
     driverKind: DriverKind;
     label: string;
-    acpRegistryId?: string;
     isolation: HomeIsolation;
   }) => Promise<ProviderInstance>;
   setProviderSystemPrompt: (instanceId: ProviderInstanceId, append: string) => Promise<void>;

@@ -1,80 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
 import type { DriverKind, HomeIsolation, ProviderInstance } from "@/generated/protocol";
+import { driverDisplayName } from "@/lib/driver";
 import { DirectoryPicker } from "@/components/ui/DirectoryPicker";
 import { useWorkbench } from "@/state/workbenchStore";
 
 interface AgentPreset {
-  id: string;
-  name: string;
   driverKind: DriverKind;
-  acpRegistryId?: string;
   description: string;
 }
 
-/**
- * Presets strictly aligned with `AcpDriverConfig::resolve` (`crates/harn-agent/src/acp/config.rs`)
- * plus native Codex and Custom ACP (which accepts any full shell-split CLI command).
- */
 const AGENT_PRESETS: readonly AgentPreset[] = [
-  {
-    id: "codex",
-    name: "Codex",
-    driverKind: "codex",
-    description: "OpenAI Codex app-server with quota tracking",
-  },
-  {
-    id: "agy",
-    name: "Antigravity",
-    driverKind: "acp",
-    acpRegistryId: "agy",
-    description: "Antigravity CLI via ACP (agy)",
-  },
-  {
-    id: "qwen",
-    name: "Qwen Code",
-    driverKind: "acp",
-    acpRegistryId: "qwen",
-    description: "Qwen Code CLI via ACP (qwen)",
-  },
-  {
-    id: "cursor-agent",
-    name: "Cursor Agent",
-    driverKind: "acp",
-    acpRegistryId: "cursor-agent",
-    description: "Cursor Agent CLI via ACP (cursor-agent)",
-  },
-  {
-    id: "opencode",
-    name: "OpenCode",
-    driverKind: "acp",
-    acpRegistryId: "opencode",
-    description: "OpenCode agent via ACP (opencode)",
-  },
-  {
-    id: "custom-acp",
-    name: "Custom ACP",
-    driverKind: "acp",
-    acpRegistryId: "",
-    description: "Any ACP-compatible CLI command + flags",
-  },
+  { driverKind: "codex", description: "OpenAI Codex app-server with quota tracking" },
+  { driverKind: "agy", description: "Antigravity CLI with quota tracking" },
+  { driverKind: "qwen", description: "Qwen Code CLI" },
+  { driverKind: "cursor", description: "Cursor Agent CLI (cursor-agent)" },
 ];
 
 type IsolationMode = "host_default" | "managed" | "custom";
 
 function countMatchingInstances(instances: readonly ProviderInstance[], preset: AgentPreset): number {
-  return instances.filter((inst) => {
-    if (inst.driver_kind !== preset.driverKind) return false;
-    if (preset.driverKind === "codex") return true;
-    if (!preset.acpRegistryId) return false;
-    return inst.acp_registry_id === preset.acpRegistryId;
-  }).length;
+  return instances.filter((inst) => inst.driver_kind === preset.driverKind).length;
 }
 
 function defaultLabelForPreset(instances: readonly ProviderInstance[], preset: AgentPreset): string {
-  if (preset.id === "custom-acp") return "Custom ACP";
+  const name = driverDisplayName(preset.driverKind);
   const existingCount = countMatchingInstances(instances, preset);
-  return existingCount === 0 ? preset.name : `${preset.name} #${existingCount + 1}`;
+  return existingCount === 0 ? name : `${name} #${existingCount + 1}`;
 }
 
 function defaultIsolationForPreset(
@@ -105,12 +57,11 @@ export function AddProviderView({
   const wb = useWorkbench();
   const initialPreset = AGENT_PRESETS[0]!;
 
-  const [presetId, setPresetId] = useState<string>(initialPreset.id);
+  const [selectedPreset, setSelectedPreset] = useState(initialPreset);
   const [label, setLabel] = useState(() =>
     defaultLabelForPreset(wb.providerInstances, initialPreset),
   );
   const [labelTouched, setLabelTouched] = useState(false);
-  const [acpCommand, setAcpCommand] = useState("");
   const [isolationMode, setIsolationMode] = useState<IsolationMode>(() =>
     defaultIsolationForPreset(wb.providerInstances, initialPreset),
   );
@@ -129,16 +80,12 @@ export function AddProviderView({
     };
   }, []);
 
-  const selectedPreset = AGENT_PRESETS.find((p) => p.id === presetId) ?? initialPreset;
-  const isAcp = selectedPreset.driverKind === "acp";
-
   const selectPreset = (preset: AgentPreset) => {
     if (isSubmitting) return;
-    setPresetId(preset.id);
+    setSelectedPreset(preset);
     if (!labelTouched) {
       setLabel(defaultLabelForPreset(wb.providerInstances, preset));
     }
-    setAcpCommand(preset.acpRegistryId ?? "");
     if (!isolationTouched) {
       setIsolationMode(defaultIsolationForPreset(wb.providerInstances, preset));
     }
@@ -153,12 +100,6 @@ export function AddProviderView({
     const trimmedLabel = label.trim();
     if (!trimmedLabel) {
       setError("Enter a display name for this provider.");
-      return;
-    }
-
-    const trimmedAcp = acpCommand.trim();
-    if (isAcp && !trimmedAcp) {
-      setError("Enter an ACP command or registry ID.");
       return;
     }
 
@@ -178,7 +119,6 @@ export function AddProviderView({
       const created = await wb.addProviderAccount({
         driverKind: selectedPreset.driverKind,
         label: trimmedLabel,
-        acpRegistryId: isAcp ? trimmedAcp : undefined,
         isolation,
       });
       if (mountedRef.current) {
@@ -235,10 +175,10 @@ export function AddProviderView({
           </div>
           <div className="grid grid-cols-2 gap-2">
             {AGENT_PRESETS.map((preset) => {
-              const active = preset.id === selectedPreset.id;
+              const active = preset.driverKind === selectedPreset.driverKind;
               return (
                 <button
-                  key={preset.id}
+                  key={preset.driverKind}
                   type="button"
                   aria-pressed={active}
                   onClick={() => selectPreset(preset)}
@@ -254,7 +194,7 @@ export function AddProviderView({
                         className="text-[13px] font-medium"
                         style={{ color: "var(--harn-fg)" }}
                       >
-                        {preset.name}
+                        {driverDisplayName(preset.driverKind)}
                       </span>
                       <span
                         className="harn-mono rounded-[4px] px-1 py-0.5 text-[10px]"
@@ -287,49 +227,26 @@ export function AddProviderView({
         </div>
 
         {/* Step 2: Core fields */}
-        <div className={isAcp ? "grid grid-cols-2 gap-3" : ""}>
-          <div>
-            <label
-              htmlFor="provider-display-name"
-              className="mb-1 block text-[12px]"
-              style={{ color: "var(--harn-fg-2)" }}
-            >
-              Display name
-            </label>
-            <input
-              id="provider-display-name"
-              type="text"
-              value={label}
-              onChange={(e) => {
-                setLabelTouched(true);
-                setLabel(e.target.value);
-              }}
-              placeholder="e.g. Codex · Work"
-              className="h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-              style={inputStyle}
-            />
-          </div>
-
-          {isAcp && (
-            <div>
-              <label
-                htmlFor="provider-acp-command"
-                className="mb-1 block text-[12px]"
-                style={{ color: "var(--harn-fg-2)" }}
-              >
-                ACP command or registry ID
-              </label>
-              <input
-                id="provider-acp-command"
-                type="text"
-                value={acpCommand}
-                onChange={(e) => setAcpCommand(e.target.value)}
-                placeholder="e.g. agy, qwen, or my-agent --acp"
-                className="harn-mono h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-                style={inputStyle}
-              />
-            </div>
-          )}
+        <div>
+          <label
+            htmlFor="provider-display-name"
+            className="mb-1 block text-[12px]"
+            style={{ color: "var(--harn-fg-2)" }}
+          >
+            Display name
+          </label>
+          <input
+            id="provider-display-name"
+            type="text"
+            value={label}
+            onChange={(e) => {
+              setLabelTouched(true);
+              setLabel(e.target.value);
+            }}
+            placeholder="e.g. Codex · Work"
+            className="h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
         </div>
 
         {/* Step 3: Collapsible Advanced isolation */}

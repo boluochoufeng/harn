@@ -182,8 +182,6 @@ pub struct NewProviderInstance {
     pub id: ProviderInstanceId,
     /// Agent runtime driver backend.
     pub driver_kind: DriverKind,
-    /// Optional ACP registry identifier or local command name when `driver_kind` is ACP.
-    pub acp_registry_id: Option<String>,
     /// Human-readable account label.
     pub label: String,
     /// Optional isolated credential home directory (`None` uses the host default).
@@ -199,8 +197,6 @@ pub struct ProviderInstanceRecord {
     pub id: ProviderInstanceId,
     /// Agent runtime driver backend.
     pub driver_kind: DriverKind,
-    /// Optional ACP registry identifier or local command name.
-    pub acp_registry_id: Option<String>,
     /// Human-readable account label.
     pub label: String,
     /// Optional isolated credential home directory.

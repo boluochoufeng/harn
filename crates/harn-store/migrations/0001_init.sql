@@ -49,11 +49,10 @@ CREATE TABLE IF NOT EXISTS workspaces (
     UNIQUE (project_id, path)
 ) STRICT;
 
--- 4. Provider 账号实例（按实例隔离凭据目录，与协议解耦；MVP 仅启用 codex / acp，V1 扩展 claude 等）
+-- 4. Provider 账号实例（按实例隔离凭据目录，驱动类型标识具体代理）
 CREATE TABLE IF NOT EXISTS provider_instances (
     id                    TEXT PRIMARY KEY,
-    driver_kind           TEXT NOT NULL CHECK (driver_kind IN ('codex', 'acp')),
-    acp_registry_id       TEXT,                -- driver_kind='acp' 时记录 Registry ID 或本地命令名
+    driver_kind           TEXT NOT NULL CHECK (driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
     label                 TEXT NOT NULL,
     isolated_home_dir     TEXT,                -- NULL 表示沿用宿主默认配置目录
     system_prompt_append  TEXT,                -- NULL 表示保留驱动原生系统提示词

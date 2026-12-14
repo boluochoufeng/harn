@@ -124,8 +124,8 @@ impl AgentDriver for FakeDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -218,7 +218,7 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
 
     assert_eq!(driver.kind(), DriverKind::Codex);
     assert_eq!(
-        driver.instance_profile(None).static_default_permission_mode,
+        driver.instance_profile().static_default_permission_mode,
         Some("own")
     );
 
@@ -232,7 +232,6 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
         model_id: Some("gpt-6.2-sol".to_owned()),
         permission_mode: "own".to_owned(),
         isolated_home_dir: None,
-        acp_registry_id: None,
         system_prompt_append: None,
         existing_session_id: None,
         shared_mcp_servers: vec![McpServerSpec::Stdio {

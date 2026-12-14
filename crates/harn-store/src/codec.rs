@@ -175,14 +175,11 @@ where
 }
 
 fn decode_driver_kind(raw: &str) -> Result<DriverKind, StoreError> {
-    match raw {
-        "codex" => Ok(DriverKind::Codex),
-        "acp" => Ok(DriverKind::Acp),
-        other => Err(StoreError::CorruptedData {
+    raw.parse::<DriverKind>()
+        .map_err(|err| StoreError::CorruptedData {
             location: "provider_instances.driver_kind",
-            detail: format!("unknown driver_kind: {other:?}"),
-        }),
-    }
+            detail: err.to_string(),
+        })
 }
 
 pub(crate) fn decode_environment_row(row: &Row) -> Result<EnvironmentRecord, StoreError> {
@@ -280,14 +277,13 @@ pub(crate) fn decode_provider_instance_row(
             ProviderInstanceId::try_new,
         )?,
         driver_kind: decode_driver_kind(&driver_raw)?,
-        acp_registry_id: opt_text(row, 2, "provider_instances.acp_registry_id")?,
-        label: req_text(row, 3, "provider_instances.label")?,
-        isolated_home_dir: opt_text(row, 4, "provider_instances.isolated_home_dir")?,
-        quota_snapshot_json: opt_text(row, 5, "provider_instances.quota_snapshot_json")?,
-        quota_updated_at_ms: opt_i64(row, 6, "provider_instances.quota_updated_at_ms")?,
-        created_at_ms: req_i64(row, 7, "provider_instances.created_at_ms")?,
-        updated_at_ms: req_i64(row, 8, "provider_instances.updated_at_ms")?,
-        system_prompt_append: opt_text(row, 9, "provider_instances.system_prompt_append")?,
+        label: req_text(row, 2, "provider_instances.label")?,
+        isolated_home_dir: opt_text(row, 3, "provider_instances.isolated_home_dir")?,
+        quota_snapshot_json: opt_text(row, 4, "provider_instances.quota_snapshot_json")?,
+        quota_updated_at_ms: opt_i64(row, 5, "provider_instances.quota_updated_at_ms")?,
+        created_at_ms: req_i64(row, 6, "provider_instances.created_at_ms")?,
+        updated_at_ms: req_i64(row, 7, "provider_instances.updated_at_ms")?,
+        system_prompt_append: opt_text(row, 8, "provider_instances.system_prompt_append")?,
     })
 }
 

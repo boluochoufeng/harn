@@ -11,35 +11,38 @@ use crate::{
     DriverInstanceProfile, DriverProbeSpec, SessionStartSpec,
 };
 
-use super::config::{AcpDriverConfig, AcpLaunch, AcpVendorPreset};
+use super::config::{AcpAgent, AcpDriverConfig, AcpVendorPreset};
 use super::session::AcpSession;
 use super::state::{SessionState, mcp_servers};
 use super::transport::{ACP_ERR_AUTH_REQUIRED, Connection, runtime};
 
 /// Live stdio driver for per-instance ACP v1 agents.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpDriver {
+    agent: AcpAgent,
     config: AcpDriverConfig,
 }
 
 impl AcpDriver {
-    /// Creates a driver that resolves each configured ACP registry identifier.
+    /// Creates a driver for the selected agent using its built-in command.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(agent: AcpAgent) -> Self {
+        Self::with_config(agent, AcpDriverConfig::default())
     }
 
     /// Creates a driver with a custom launch override or timeouts.
     #[must_use]
-    pub fn with_config(config: AcpDriverConfig) -> Self {
-        Self { config }
+    pub const fn with_config(agent: AcpAgent, config: AcpDriverConfig) -> Self {
+        Self { agent, config }
     }
 
     async fn probe(&self, spec: DriverProbeSpec) -> Result<DriverHealth, DriverError> {
-        let launch = self.config.resolve(spec.acp_registry_id.as_deref())?;
+        let launch = self.config.resolve(self.agent);
         let workspace = tempfile::tempdir()
             .map_err(|err| runtime(format!("could not create ACP probe directory: {err}")))?;
+        let preset = AcpVendorPreset::for_agent(self.agent);
         let mut connection = Connection::spawn(
+            self.kind(),
             &launch,
             &self.config,
             workspace.path(),
@@ -49,7 +52,7 @@ impl AcpDriver {
         let result = timeout(self.config.handshake_timeout, async {
             let mut state = SessionState::default();
             let init = initialize(&mut connection, &mut state).await?;
-            let name = agent_name(&init, &launch, spec.acp_registry_id.as_deref());
+            let name = agent_name(&init, preset.display_name);
             let response = connection
                 .call(acp::NewSessionRequest::new(workspace.path()), &mut state)
                 .await;
@@ -95,10 +98,9 @@ impl AcpDriver {
                 },
                 Err(err) => return Err(err),
             };
-            let preset = AcpVendorPreset::lookup(spec.acp_registry_id.as_deref());
             let models = state.models();
             Ok(DriverHealth {
-                kind: DriverKind::Acp,
+                kind: self.kind(),
                 agent_name: Some(name),
                 cli_version: init.agent_info.map(|info| info.version),
                 supports_system_prompt_append: preset
@@ -125,29 +127,37 @@ impl AcpDriver {
 
     async fn start(&self, spec: SessionStartSpec) -> Result<AcpSession, DriverError> {
         crate::mcp::validate_mcp_servers(&spec.shared_mcp_servers)?;
-        let launch = self.config.resolve(spec.acp_registry_id.as_deref())?;
+        let launch = self.config.resolve(self.agent);
+        let preset = AcpVendorPreset::for_agent(self.agent);
         let mut connection = Connection::spawn(
+            self.kind(),
             &launch,
             &self.config,
             &spec.workspace_path,
             spec.isolated_home_dir.as_deref(),
             SecretRedactor::from_mcp_servers(&spec.shared_mcp_servers),
         )?;
-        connection.accounting =
-            AcpVendorPreset::lookup(spec.acp_registry_id.as_deref()).prompt_accounting;
+        connection.accounting = preset.prompt_accounting;
         let mut state = SessionState::default();
         let handshake = timeout(self.config.handshake_timeout, async {
             let init = initialize(&mut connection, &mut state).await?;
             let capabilities = init.agent_capabilities.clone();
-            let session = setup_session(&mut connection, &mut state, &spec, &capabilities).await;
+            let session = setup_session(
+                &mut connection,
+                &mut state,
+                &spec,
+                &capabilities,
+                preset.accepts_system_prompt_append,
+            )
+            .await;
             let (id, start_kind) = match session {
                 Err(DriverError::ProviderRpc {
                     code: ACP_ERR_AUTH_REQUIRED,
                     message,
                 }) => {
-                    let name = agent_name(&init, &launch, spec.acp_registry_id.as_deref());
+                    let name = agent_name(&init, preset.display_name);
                     return Err(DriverError::Unauthenticated {
-                        driver: DriverKind::Acp,
+                        driver: self.kind(),
                         detail: message,
                         login_hint: Some(login_hint(&init, &name)),
                     });
@@ -182,12 +192,12 @@ impl AcpDriver {
 
 impl AgentDriver for AcpDriver {
     fn kind(&self) -> DriverKind {
-        DriverKind::Acp
+        self.agent.driver_kind()
     }
 
-    fn instance_profile(&self, acp_registry_id: Option<&str>) -> DriverInstanceProfile {
+    fn instance_profile(&self) -> DriverInstanceProfile {
         DriverInstanceProfile {
-            accepts_system_prompt_append: AcpVendorPreset::lookup(acp_registry_id)
+            accepts_system_prompt_append: AcpVendorPreset::for_agent(self.agent)
                 .accepts_system_prompt_append,
             supports_model_scoped_probe: true,
             static_default_permission_mode: None,
@@ -206,13 +216,13 @@ impl AgentDriver for AcpDriver {
         spec: DriverProbeSpec,
     ) -> BoxFuture<'_, Result<Option<QuotaSnapshot>, DriverError>> {
         Box::pin(async move {
-            if AcpVendorPreset::lookup(spec.acp_registry_id.as_deref()).quota_support
+            if AcpVendorPreset::for_agent(self.agent).quota_support
                 != ProviderQuotaSupport::Independent
             {
                 return Ok(None);
             }
-            let launch = self.config.resolve(spec.acp_registry_id.as_deref())?;
-            let command = launch.command(spec.isolated_home_dir.as_deref());
+            let launch = self.config.resolve(self.agent);
+            let command = launch.command(self.kind(), spec.isolated_home_dir.as_deref());
             super::agy::usage(command, self.config.handshake_timeout)
                 .await
                 .map(Some)
@@ -252,22 +262,11 @@ async fn initialize(
     Ok(response)
 }
 
-fn agent_name(init: &acp::InitializeResponse, launch: &AcpLaunch, id: Option<&str>) -> String {
-    init.agent_info
-        .as_ref()
-        .map(|info| info.title.as_ref().unwrap_or(&info.name).clone())
-        .or_else(|| {
-            id.filter(|id| !id.chars().any(char::is_whitespace))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| {
-            launch
-                .executable
-                .file_name()
-                .unwrap_or(launch.executable.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        })
+fn agent_name(init: &acp::InitializeResponse, display_name: &str) -> String {
+    init.agent_info.as_ref().map_or_else(
+        || display_name.to_owned(),
+        |info| info.title.as_ref().unwrap_or(&info.name).clone(),
+    )
 }
 
 fn login_hint(init: &acp::InitializeResponse, name: &str) -> String {
@@ -294,9 +293,10 @@ async fn setup_session(
     state: &mut SessionState,
     spec: &SessionStartSpec,
     capabilities: &acp::AgentCapabilities,
+    accepts_system_prompt_append: bool,
 ) -> Result<(acp::SessionId, SessionStartKind), DriverError> {
     let servers = mcp_servers(&spec.shared_mcp_servers, &capabilities.mcp_capabilities);
-    let meta = super::agy::session_meta(spec, capabilities);
+    let meta = super::agy::session_meta(spec, capabilities, accepts_system_prompt_append);
     if meta.is_some() {
         connection.redactor = SecretRedactor::for_session(
             &spec.shared_mcp_servers,

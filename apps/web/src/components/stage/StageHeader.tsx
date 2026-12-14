@@ -13,6 +13,7 @@ import {
 import { StatusGlyph } from "@/components/ui/StatusGlyph";
 import type { Thread } from "@/generated/protocol";
 import { useClickOutside } from "@/hooks/useClickOutside";
+import { driverDisplayName } from "@/lib/driver";
 import { formatClock } from "@/lib/format";
 import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import type { ProjectedTurn } from "@/state/timelineProjection";
@@ -191,7 +192,7 @@ export function StageHeader({
                       className="hidden text-[11px] font-normal xl:inline"
                       style={{ color: "var(--harn-fg-muted)" }}
                     >
-                      {prov.driver_kind === "codex" ? "Codex" : prov.acp_registry_id ?? "ACP"}
+                      {driverDisplayName(prov.driver_kind)}
                     </span>
                   )}
                   {wsThreads.length > 1 && idx < 9 && (

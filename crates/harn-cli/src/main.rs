@@ -213,7 +213,6 @@ async fn run_provider(command: Command) -> Result<()> {
         Command::ProviderAdd {
             driver_kind,
             label,
-            acp_registry_id,
             isolation,
             format,
             socket,
@@ -229,7 +228,6 @@ async fn run_provider(command: Command) -> Result<()> {
                 .provider_add_instance(&ProviderAddInstanceParams {
                     driver_kind,
                     label,
-                    acp_registry_id,
                     isolation,
                 })
                 .await?;

@@ -57,7 +57,7 @@ export const ACP_PERMISSION_MODES: PermissionModeOption[] = [
   {
     id: "default",
     label: "Default (Ask)",
-    description: "ACP interactive confirmation mode via session/set_mode.",
+    description: "Ask for confirmation before running actions.",
     is_read_only_hint: false,
   },
   {

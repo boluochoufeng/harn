@@ -439,7 +439,6 @@ impl DaemonRuntime {
         let label = resolve_optional_label(Some(&params.label)).ok_or_else(|| {
             RpcErrorObject::invalid_params("provider instance label must not be empty")
         })?;
-        let acp_registry_id = resolve_optional_label(params.acp_registry_id.as_deref());
         let driver_kind = params.driver_kind;
         let isolation = params.isolation;
 
@@ -476,7 +475,6 @@ impl DaemonRuntime {
                 .create_provider_instance(NewProviderInstance {
                     id: instance_id.clone(),
                     driver_kind,
-                    acp_registry_id,
                     label,
                     isolated_home_dir,
                     created_at_ms: now_unix_ms(),
@@ -508,7 +506,7 @@ impl DaemonRuntime {
                 ),
             )
         })?;
-        Ok(driver.instance_profile(instance.acp_registry_id.as_deref()))
+        Ok(driver.instance_profile())
     }
 
     pub(crate) async fn provider_set_system_prompt(
@@ -648,7 +646,6 @@ impl DaemonRuntime {
 
         let spec = DriverProbeSpec {
             isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
-            acp_registry_id: inst.acp_registry_id.clone(),
             model_id,
         };
         match driver.probe_health(spec).await {
@@ -706,7 +703,6 @@ impl DaemonRuntime {
             let quota_ticket = self.quotas.allocate_ticket();
             let spec = DriverProbeSpec {
                 isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
-                acp_registry_id: inst.acp_registry_id.clone(),
                 model_id: None,
             };
             let quota = match driver.refresh_quota(spec).await {
@@ -2964,7 +2960,6 @@ fn build_session_start_spec(
         model_id,
         permission_mode: thread.permission_mode.clone(),
         isolated_home_dir: provider.isolated_home_dir.as_deref().map(PathBuf::from),
-        acp_registry_id: provider.acp_registry_id.clone(),
         system_prompt_append: provider.system_prompt_append.clone(),
         existing_session_id,
         shared_mcp_servers: shared_mcp_servers.clone(),
@@ -3125,7 +3120,6 @@ fn provider_to_dto(record: ProviderInstanceRecord) -> ProviderInstance {
     ProviderInstance {
         id: record.id,
         driver_kind: record.driver_kind,
-        acp_registry_id: record.acp_registry_id,
         label: record.label,
         isolated_home_dir: record.isolated_home_dir,
         system_prompt_append: record.system_prompt_append,
@@ -3500,7 +3494,6 @@ mod tests {
             .provider_add_instance(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: tag.to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::HostDefault,
             })
             .await

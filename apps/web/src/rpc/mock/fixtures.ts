@@ -131,7 +131,6 @@ export function createInitialMockState(): InitialMockState {
     {
       id: "prov_codex_work",
       driver_kind: "codex",
-      acp_registry_id: null,
       label: "Codex · Work",
       isolated_home_dir: "~/.harn/homes/codex-work",
       quota_snapshot: workQuota,
@@ -142,7 +141,6 @@ export function createInitialMockState(): InitialMockState {
     {
       id: "prov_codex_backup",
       driver_kind: "codex",
-      acp_registry_id: null,
       label: "Codex · Backup",
       isolated_home_dir: "~/.harn/homes/codex-backup",
       quota_snapshot: backupQuota,
@@ -151,10 +149,9 @@ export function createInitialMockState(): InitialMockState {
       updated_at_ms: now - 5 * min,
     },
     {
-      id: "prov_acp_gemini",
-      driver_kind: "acp",
-      acp_registry_id: "gemini-cli",
-      label: "ACP · Gemini CLI",
+      id: "prov_agy",
+      driver_kind: "agy",
+      label: "Antigravity · Personal",
       isolated_home_dir: null,
       quota_snapshot: null,
       quota_updated_at_ms: null,
@@ -162,10 +159,9 @@ export function createInitialMockState(): InitialMockState {
       updated_at_ms: now - 10 * min,
     },
     {
-      id: "prov_acp_opencode",
-      driver_kind: "acp",
-      acp_registry_id: "opencode",
-      label: "ACP · OpenCode",
+      id: "prov_qwen",
+      driver_kind: "qwen",
+      label: "Qwen Code · Personal",
       isolated_home_dir: null,
       quota_snapshot: null,
       quota_updated_at_ms: null,
@@ -225,12 +221,13 @@ export function createInitialMockState(): InitialMockState {
       },
     ],
     [
-      "prov_acp_gemini",
+      "prov_agy",
       {
         state: "healthy",
-        quota_support: "none",
-        supports_per_model_effort_probe: false,
-        cli_version: "acp-agent 1.5.23",
+        quota_support: "independent",
+        supports_system_prompt_append: true,
+        supports_per_model_effort_probe: true,
+        cli_version: "agy 1.5.23",
         auth: { state: "authenticated", auth_mode: "oauth-personal", plan_type: null },
         models: [{ id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro", is_default: true }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
@@ -238,17 +235,17 @@ export function createInitialMockState(): InitialMockState {
       },
     ],
     [
-      "prov_acp_opencode",
+      "prov_qwen",
       {
         state: "healthy",
         quota_support: "none",
         supports_per_model_effort_probe: false,
-        cli_version: "opencode 0.9.4",
+        cli_version: "qwen 1.0.0-preview.2",
         auth: {
           state: "unauthenticated",
-          login_hint: "Run `opencode auth login` in Terminal before starting a session.",
+          login_hint: "Run `qwen auth login` in Terminal before starting a session.",
         },
-        models: [{ id: "opencode-default", display_name: "OpenCode Default", is_default: true }],
+        models: [{ id: "default", display_name: "Qwen Code Default", is_default: true }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
         default_permission_mode: "default",
       },
@@ -394,14 +391,14 @@ export function createInitialMockState(): InitialMockState {
     updated_at_ms: now - 2 * min,
   };
 
-  const thrAuthAcp: Thread = {
-    id: "thr_auth_acp",
+  const thrAuthAgy: Thread = {
+    id: "thr_auth_agy",
     workspace_id: "ws_feat_auth",
     parent_thread_id: null,
-    provider_instance_id: "prov_acp_gemini",
+    provider_instance_id: "prov_agy",
     model_id: "gemini-2.5-pro",
     permission_mode: "default",
-    provider_session_id: "acp-sess-review",
+    provider_session_id: "agy-sess-review",
     title: "Diff Review",
     status: { state: "running", turn_id: "turn_review_1" },
     total_input_tokens: 7400,
@@ -434,10 +431,10 @@ export function createInitialMockState(): InitialMockState {
     id: "thr_chore_docs",
     workspace_id: "ws_chore_docs",
     parent_thread_id: null,
-    provider_instance_id: "prov_acp_gemini",
+    provider_instance_id: "prov_agy",
     model_id: "gemini-2.5-pro",
     permission_mode: "default",
-    provider_session_id: "acp-sess-docs",
+    provider_session_id: "agy-sess-docs",
     title: "CLI Spec sync",
     status: { state: "ready" },
     total_input_tokens: 3120,
@@ -485,7 +482,7 @@ export function createInitialMockState(): InitialMockState {
   const threads: Thread[] = [
     thrMain,
     thrAuthCodex,
-    thrAuthAcp,
+    thrAuthAgy,
     thrFixToken,
     thrChoreDocs,
     thrBilling,
@@ -673,7 +670,7 @@ export function createInitialMockState(): InitialMockState {
   );
 
   seedEv(
-    thrAuthAcp,
+    thrAuthAgy,
     "turn_review_1",
     {
       kind: "user_message",
@@ -684,7 +681,7 @@ export function createInitialMockState(): InitialMockState {
     5 * min,
   );
   seedEv(
-    thrAuthAcp,
+    thrAuthAgy,
     "turn_review_1",
     {
       kind: "tool_call",
@@ -697,7 +694,7 @@ export function createInitialMockState(): InitialMockState {
     4 * min,
   );
   seedEv(
-    thrAuthAcp,
+    thrAuthAgy,
     "turn_review_1",
     {
       kind: "tool_result",
@@ -711,7 +708,7 @@ export function createInitialMockState(): InitialMockState {
     3 * min,
   );
   seedEv(
-    thrAuthAcp,
+    thrAuthAgy,
     "turn_review_1",
     {
       kind: "assistant_message",

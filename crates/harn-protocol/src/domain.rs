@@ -16,8 +16,12 @@ use crate::ids::{ApprovalId, TurnId};
 pub enum DriverKind {
     /// Native Codex `app-server --stdio` driver.
     Codex,
-    /// Generic Agent Client Protocol (ACP) driver.
-    Acp,
+    /// Antigravity CLI driver.
+    Agy,
+    /// Qwen Code CLI driver.
+    Qwen,
+    /// Cursor Agent CLI driver.
+    Cursor,
 }
 
 impl DriverKind {
@@ -26,7 +30,9 @@ impl DriverKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
-            Self::Acp => "acp",
+            Self::Agy => "agy",
+            Self::Qwen => "qwen",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -43,7 +49,9 @@ impl FromStr for DriverKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "codex" => Ok(Self::Codex),
-            "acp" => Ok(Self::Acp),
+            "agy" => Ok(Self::Agy),
+            "qwen" => Ok(Self::Qwen),
+            "cursor" => Ok(Self::Cursor),
             other => Err(ParseKindError::new("DriverKind", other)),
         }
     }

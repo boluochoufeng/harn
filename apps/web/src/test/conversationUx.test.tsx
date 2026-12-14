@@ -588,7 +588,6 @@ function makeSeed() {
   const instance: ProviderInstance = {
     id: "prov_codex",
     driver_kind: "codex",
-    acp_registry_id: null,
     label: "Codex · Work",
     isolated_home_dir: "~/.harn/homes/codex-work",
     quota_snapshot: null,
@@ -1097,7 +1096,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     await waitFor(() => {
       expect(screen.getByText(/Updated the README CLI section/i)).toBeInTheDocument();
     });
-    const composer = screen.getByPlaceholderText(/Ask ACP/i) as HTMLTextAreaElement;
+    const composer = screen.getByPlaceholderText(/Ask Antigravity/i) as HTMLTextAreaElement;
     fireEvent.change(composer, { target: { value: "Keep this draft during jump" } });
 
     fireEvent.keyDown(window, { key: "j", ctrlKey: true });
@@ -1112,7 +1111,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     await waitFor(() => {
       expect(screen.getByText(/Updated the README CLI section/i)).toBeInTheDocument();
     });
-    expect((screen.getByPlaceholderText(/Ask ACP/i) as HTMLTextAreaElement).value).toBe(
+    expect((screen.getByPlaceholderText(/Ask Antigravity/i) as HTMLTextAreaElement).value).toBe(
       "Keep this draft during jump",
     );
 

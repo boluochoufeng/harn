@@ -825,7 +825,7 @@ export type DiffSide = "old" | "new";
 /**
  * Supported agent runtime driver backend.
  */
-export type DriverKind = "codex" | "acp";
+export type DriverKind = "codex" | "agy" | "qwen" | "cursor";
 
 /**
  * Environment variable assignment for a stdio MCP server.
@@ -1465,10 +1465,6 @@ driver_kind: DriverKind,
  */
 label: string,
 /**
- * Optional ACP registry identifier or command name (relevant for `DriverKind::Acp`).
- */
-acp_registry_id?: string | null,
-/**
  * Credential home directory isolation policy (defaults to [`HomeIsolation::Managed`]).
  */
 isolation: HomeIsolation, };
@@ -1539,10 +1535,6 @@ id: ProviderInstanceId,
  * Agent runtime driver backend kind.
  */
 driver_kind: DriverKind,
-/**
- * Optional ACP registry identifier or local command name when `driver_kind` is ACP.
- */
-acp_registry_id?: string | null,
 /**
  * Human-readable account display label.
  */

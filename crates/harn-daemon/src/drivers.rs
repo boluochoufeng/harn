@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use harn_agent::AgentDriver;
-use harn_agent::acp::AcpDriver;
+use harn_agent::acp::{AcpAgent, AcpDriver};
 use harn_agent::codex::CodexDriver;
 use harn_protocol::DriverKind;
 
@@ -34,12 +34,14 @@ impl DriverRegistry {
         Self::default()
     }
 
-    /// Creates the default live registry mounting native [`CodexDriver`] and universal [`AcpDriver`].
+    /// Registers a live driver for each supported agent.
     #[must_use]
     pub fn default_live() -> Self {
         Self::empty()
             .with_driver(Arc::new(CodexDriver::new()))
-            .with_driver(Arc::new(AcpDriver::new()))
+            .with_driver(Arc::new(AcpDriver::new(AcpAgent::Agy)))
+            .with_driver(Arc::new(AcpDriver::new(AcpAgent::Qwen)))
+            .with_driver(Arc::new(AcpDriver::new(AcpAgent::Cursor)))
     }
 
     /// Registers `driver` under `driver.kind()`, replacing any existing entry for that kind.

@@ -8,7 +8,7 @@ use std::time::Duration;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::{JsonRpcMessage, JsonRpcRequest, JsonRpcResponse};
 use agent_client_protocol_schema::v1::Response;
-use harn_protocol::{MAX_FRAME_BYTES, UsageReport, UsageScope};
+use harn_protocol::{DriverKind, MAX_FRAME_BYTES, UsageReport, UsageScope};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -61,14 +61,20 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    /// Starts the agent under its account isolation policy.
+    ///
+    /// # Errors
+    ///
+    /// Reports a missing CLI or a process launch failure.
     pub fn spawn(
+        driver: DriverKind,
         launch: &AcpLaunch,
         config: &AcpDriverConfig,
         cwd: &Path,
         isolated_home: Option<&Path>,
         redactor: SecretRedactor,
     ) -> Result<Self, DriverError> {
-        let mut command = launch.command(isolated_home);
+        let mut command = launch.command(driver, isolated_home);
         command
             .args(&launch.args)
             .current_dir(cwd)
@@ -77,10 +83,13 @@ impl Connection {
             .stderr(Stdio::piped());
         let mut child = ProcessGroupChild::spawn(command).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
-                unavailable(format!(
-                    "could not launch ACP executable {}: {err}",
-                    launch.executable.display()
-                ))
+                unavailable(
+                    driver,
+                    format!(
+                        "could not launch ACP executable {}: {err}",
+                        launch.executable.display()
+                    ),
+                )
             } else {
                 runtime(format!("could not launch ACP process: {err}"))
             }

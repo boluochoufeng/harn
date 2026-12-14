@@ -99,7 +99,6 @@ async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, ProviderInstance
         .create_provider_instance(NewProviderInstance {
             id: provider_id.clone(),
             driver_kind: DriverKind::Codex,
-            acp_registry_id: None,
             label: "Codex".to_owned(),
             isolated_home_dir: None,
             created_at_ms: 1_200,
@@ -354,6 +353,15 @@ fn harn_help_version_and_invalid_args() {
     assert!(status_help.status.success());
     assert!(String::from_utf8_lossy(&status_help.stdout).contains("Usage: harn status"));
 
+    let provider_help = Command::new(harn_bin)
+        .args(["provider", "add", "--help"])
+        .output()
+        .unwrap();
+    assert!(provider_help.status.success());
+    let help_text = String::from_utf8_lossy(&provider_help.stdout);
+    assert!(help_text.contains("codex|agy|qwen|cursor"));
+    assert!(!help_text.contains("--acp-id"));
+
     let version = Command::new(harn_bin).arg("--version").output().unwrap();
     assert!(version.status.success());
     assert!(
@@ -390,8 +398,8 @@ impl AgentDriver for CliFakeDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -989,6 +997,23 @@ async fn harn_cli_rejects_empty_path_and_resolves_relative_provider_home() {
         Some(expected_home.clone())
     );
     assert!(expected_home.is_dir());
+    assert_eq!(prov.instance.driver_kind, DriverKind::Codex);
+
+    for driver in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
+        let added: ProviderAddInstanceResult = run_harn_json(
+            &sock,
+            &[
+                "provider",
+                "add",
+                driver.as_str(),
+                "--label",
+                "Work",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(added.instance.driver_kind, driver);
+    }
 
     server.shutdown().await.unwrap();
 }

@@ -584,13 +584,12 @@ async fn exec_create_provider_instance(
     let updated_at_ms = instance.created_at_ms;
     conn.execute(
         "INSERT INTO provider_instances \
-         (id, driver_kind, acp_registry_id, label, isolated_home_dir, quota_snapshot_json, \
+         (id, driver_kind, label, isolated_home_dir, quota_snapshot_json, \
           quota_updated_at_ms, created_at_ms, updated_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)",
         vec![
             Value::Text(instance.id.as_str().to_owned()),
             Value::Text(instance.driver_kind.as_str().to_owned()),
-            opt_str_value(instance.acp_registry_id.as_deref()),
             Value::Text(instance.label.clone()),
             opt_str_value(instance.isolated_home_dir.as_deref()),
             Value::Integer(instance.created_at_ms),
@@ -603,7 +602,6 @@ async fn exec_create_provider_instance(
     Ok(ProviderInstanceRecord {
         id: instance.id,
         driver_kind: instance.driver_kind,
-        acp_registry_id: instance.acp_registry_id,
         label: instance.label,
         isolated_home_dir: instance.isolated_home_dir,
         system_prompt_append: None,

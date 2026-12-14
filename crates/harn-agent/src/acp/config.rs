@@ -1,4 +1,4 @@
-//! Launch configuration and registry-command resolution for ACP agents.
+//! Launch commands and capabilities for supported ACP agents.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,10 +10,38 @@ use tokio::process::Command;
 use super::transport::PromptAccounting;
 use crate::DriverError;
 
-/// Associates a registry launch command with its ACP extensions.
+/// Identifies an agent supported by the shared ACP transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AcpAgent {
+    /// Runs Antigravity with telemetry disabled.
+    Agy,
+    /// Runs Qwen Code in ACP mode.
+    Qwen,
+    /// Runs Cursor Agent in ACP mode.
+    Cursor,
+}
+
+impl AcpAgent {
+    /// Returns the provider identity used by the daemon and account ledger.
+    #[must_use]
+    pub const fn driver_kind(self) -> DriverKind {
+        match self {
+            Self::Agy => DriverKind::Agy,
+            Self::Qwen => DriverKind::Qwen,
+            Self::Cursor => DriverKind::Cursor,
+        }
+    }
+}
+
+/// Associates an agent's launch command with its ACP extensions.
 pub(super) struct AcpVendorPreset {
-    /// Supplies the built-in command when the registry ID names a known agent.
-    pub(super) command: Option<&'static str>,
+    /// Names the agent CLI on PATH.
+    executable: &'static str,
+    /// Enables ACP over stdio.
+    args: &'static [&'static str],
+    /// Identifies agents that omit implementation metadata during initialization.
+    pub(super) display_name: &'static str,
     /// Defines the scope of token counters reported by the agent.
     pub(super) prompt_accounting: PromptAccounting,
     /// Allows saved instructions to be applied if the CLI advertises support.
@@ -25,30 +53,36 @@ pub(super) struct AcpVendorPreset {
 }
 
 impl AcpVendorPreset {
-    /// Resolves known IDs and treats custom commands as standard ACP agents.
-    pub(super) fn lookup(registry_id: Option<&str>) -> Self {
-        let command = match registry_id.map(str::trim) {
-            Some("agy") => {
-                return Self {
-                    command: Some("agy acp --disable-telemetry"),
-                    prompt_accounting: PromptAccounting::AgyTurn,
-                    accepts_system_prompt_append: true,
-                    quota_support: ProviderQuotaSupport::Independent,
-                    eager_per_model_effort_probe: true,
-                };
-            }
-            // Qwen rejects --experimental-acp.
-            Some("qwen") => Some("qwen --acp"),
-            Some("cursor" | "cursor-agent") => Some("cursor-agent acp"),
-            Some("opencode") => Some("opencode acp"),
-            _ => None,
-        };
-        Self {
-            command,
-            prompt_accounting: PromptAccounting::Session,
-            accepts_system_prompt_append: false,
-            quota_support: ProviderQuotaSupport::None,
-            eager_per_model_effort_probe: false,
+    /// Returns the fixed launch command and capabilities for an adapted agent.
+    pub(super) const fn for_agent(agent: AcpAgent) -> Self {
+        match agent {
+            AcpAgent::Agy => Self {
+                executable: "agy",
+                args: &["acp", "--disable-telemetry"],
+                display_name: "Antigravity",
+                prompt_accounting: PromptAccounting::AgyTurn,
+                accepts_system_prompt_append: true,
+                quota_support: ProviderQuotaSupport::Independent,
+                eager_per_model_effort_probe: true,
+            },
+            AcpAgent::Qwen => Self {
+                executable: "qwen",
+                args: &["--acp"],
+                display_name: "Qwen Code",
+                prompt_accounting: PromptAccounting::Session,
+                accepts_system_prompt_append: false,
+                quota_support: ProviderQuotaSupport::None,
+                eager_per_model_effort_probe: false,
+            },
+            AcpAgent::Cursor => Self {
+                executable: "cursor-agent",
+                args: &["acp"],
+                display_name: "Cursor Agent",
+                prompt_accounting: PromptAccounting::Session,
+                accepts_system_prompt_append: false,
+                quota_support: ProviderQuotaSupport::None,
+                eager_per_model_effort_probe: false,
+            },
         }
     }
 }
@@ -64,11 +98,11 @@ pub struct AcpLaunch {
 
 impl AcpLaunch {
     /// Applies the same account environment to ACP sessions and CLI queries.
-    pub(super) fn command(&self, isolated_home: Option<&Path>) -> Command {
+    pub(super) fn command(&self, driver: DriverKind, isolated_home: Option<&Path>) -> Command {
         let mut command = Command::new(&self.executable);
         command.kill_on_drop(true);
         if let Some(home) = isolated_home {
-            let isolation = IsolatedLaunchSpec::for_driver(DriverKind::Acp, home.to_path_buf());
+            let isolation = IsolatedLaunchSpec::for_driver(driver, home.to_path_buf());
             command.envs(
                 isolation
                     .env_vars()
@@ -83,7 +117,7 @@ impl AcpLaunch {
 /// Launch override and timeouts for ACP subprocesses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpDriverConfig {
-    /// Override the registry command, for example for an embedded test agent.
+    /// Overrides the built-in command, for example for an embedded test agent.
     pub launch_override: Option<AcpLaunch>,
     /// Bound initialization and session setup.
     pub handshake_timeout: Duration,
@@ -105,35 +139,47 @@ impl Default for AcpDriverConfig {
 }
 
 impl AcpDriverConfig {
-    pub(super) fn resolve(&self, registry_id: Option<&str>) -> Result<AcpLaunch, DriverError> {
-        let id = registry_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| unavailable("no ACP registry identifier configured".to_owned()))?;
+    /// Selects the launch override or the built-in agent command.
+    pub(super) fn resolve(&self, agent: AcpAgent) -> AcpLaunch {
         if let Some(launch) = &self.launch_override {
-            return Ok(launch.clone());
+            return launch.clone();
         }
-        let command = AcpVendorPreset::lookup(Some(id)).command.unwrap_or(id);
-        let mut words = shell_words::split(command)
-            .map_err(|_| unavailable("invalid ACP command string".to_owned()))?
-            .into_iter();
-        let executable = words
-            .next()
-            .filter(|word| !word.is_empty())
-            .ok_or_else(|| unavailable("empty ACP command".to_owned()))?;
-        Ok(AcpLaunch {
-            executable: PathBuf::from(executable),
-            args: words.collect(),
-        })
+        let preset = AcpVendorPreset::for_agent(agent);
+        AcpLaunch {
+            executable: preset.executable.into(),
+            args: preset.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        }
     }
 }
 
-pub(super) fn unavailable(detail: String) -> DriverError {
+/// Reports a missing executable for the selected agent.
+pub(super) fn unavailable(driver: DriverKind, detail: String) -> DriverError {
     DriverError::CliNotInstalled {
-        driver: DriverKind::Acp,
+        driver,
         detail,
         install_hint: Some(
-            "Install the configured ACP agent CLI and ensure its executable is on PATH.".to_owned(),
+            "Install the configured agent CLI and ensure its executable is on PATH.".to_owned(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verifies the native commands used without a test launch override.
+
+    use super::*;
+
+    #[test]
+    fn built_in_commands_use_the_agent_cli_and_its_acp_flags() {
+        let config = AcpDriverConfig::default();
+        for (agent, executable, args) in [
+            (AcpAgent::Agy, "agy", &["acp", "--disable-telemetry"][..]),
+            (AcpAgent::Qwen, "qwen", &["--acp"][..]),
+            (AcpAgent::Cursor, "cursor-agent", &["acp"][..]),
+        ] {
+            let launch = config.resolve(agent);
+            assert_eq!(launch.executable, Path::new(executable));
+            assert_eq!(launch.args, args);
+        }
     }
 }

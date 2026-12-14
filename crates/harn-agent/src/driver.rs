@@ -50,8 +50,6 @@ pub struct DriverInstanceProfile {
 pub struct DriverProbeSpec {
     /// Optional isolated account home.
     pub isolated_home_dir: Option<PathBuf>,
-    /// Registry identifier or ACP executable command for this provider instance.
-    pub acp_registry_id: Option<String>,
     /// Selects a model during an ACP probe without modifying a live session.
     pub model_id: Option<String>,
 }
@@ -99,8 +97,6 @@ pub struct SessionStartSpec {
     pub permission_mode: String,
     /// Optional isolated home directory for multi-account credential separation.
     pub isolated_home_dir: Option<PathBuf>,
-    /// Registry identifier or ACP executable command for this provider instance.
-    pub acp_registry_id: Option<String>,
     /// Additional system instructions for the provider's session handshake.
     pub system_prompt_append: Option<String>,
     /// Optional provider-native session/thread identifier to resume across restarts.
@@ -141,13 +137,13 @@ impl TurnRequest {
     }
 }
 
-/// Object-safe runtime boundary implemented by heterogeneous agent drivers (Codex, ACP, etc.).
+/// Object-safe runtime boundary implemented by heterogeneous agent drivers.
 pub trait AgentDriver: Send + Sync {
     /// Returns the driver backend kind.
     fn kind(&self) -> DriverKind;
 
     /// Describes the configured instance without starting a subprocess.
-    fn instance_profile(&self, acp_registry_id: Option<&str>) -> DriverInstanceProfile;
+    fn instance_profile(&self) -> DriverInstanceProfile;
 
     /// Probes CLI availability, version, authentication state, models, and allowed permission modes.
     ///

@@ -92,7 +92,6 @@ pub(crate) enum Command {
     ProviderAdd {
         driver_kind: DriverKind,
         label: String,
-        acp_registry_id: Option<String>,
         isolation: HomeIsolation,
         format: OutputFormat,
         socket: Option<PathBuf>,
@@ -492,10 +491,7 @@ impl ProviderIsolationArgs {
 
 #[derive(Debug, Args)]
 struct ProviderAddArgs {
-    #[arg(
-        value_name = "codex|acp",
-        help = "Agent driver kind (`codex` or `acp`)"
-    )]
+    #[arg(value_name = "codex|agy|qwen|cursor", help = "Agent driver kind")]
     driver_kind: DriverKind,
 
     #[arg(
@@ -508,14 +504,6 @@ struct ProviderAddArgs {
 
     #[command(flatten)]
     isolation: ProviderIsolationArgs,
-
-    #[arg(
-        long = "acp-id",
-        value_name = "ID",
-        value_parser = NonEmptyStringValueParser::new(),
-        help = "Optional ACP registry identifier"
-    )]
-    acp_registry_id: Option<String>,
 
     #[command(flatten)]
     output: OutputArgs,
@@ -873,7 +861,6 @@ fn into_provider_command(command: ProviderSubcommand, socket: Option<PathBuf>) -
         ProviderSubcommand::Add(args) => Command::ProviderAdd {
             driver_kind: args.driver_kind,
             label: args.label,
-            acp_registry_id: args.acp_registry_id,
             isolation: args.isolation.into_isolation(),
             format: args.output.format(),
             socket,
@@ -1192,37 +1179,35 @@ mod tests {
             Command::ProviderAdd {
                 driver_kind: DriverKind::Codex,
                 label: "Work".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::HostDefault,
                 format: OutputFormat::Json,
                 socket: None,
             }
         );
 
-        assert_eq!(
-            parse_args(os_args(&[
-                "provider",
-                "add",
-                "acp",
-                "--label",
-                "Claude",
-                "--home",
-                "/tmp/acp-home",
-                "--acp-id",
-                "claude-code",
-            ]))
-            .unwrap(),
-            Command::ProviderAdd {
-                driver_kind: DriverKind::Acp,
-                label: "Claude".to_owned(),
-                acp_registry_id: Some("claude-code".to_owned()),
-                isolation: HomeIsolation::Custom {
-                    path: "/tmp/acp-home".to_owned(),
-                },
-                format: OutputFormat::Human,
-                socket: None,
-            }
-        );
+        for driver_kind in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
+            assert_eq!(
+                parse_args(os_args(&[
+                    "provider",
+                    "add",
+                    driver_kind.as_str(),
+                    "--label",
+                    "Work",
+                    "--home",
+                    "/tmp/home",
+                ]))
+                .unwrap(),
+                Command::ProviderAdd {
+                    driver_kind,
+                    label: "Work".to_owned(),
+                    isolation: HomeIsolation::Custom {
+                        path: "/tmp/home".to_owned()
+                    },
+                    format: OutputFormat::Human,
+                    socket: None,
+                }
+            );
+        }
 
         assert_eq!(
             parse_args(os_args(&["provider", "probe"])).unwrap(),
@@ -1540,7 +1525,10 @@ mod tests {
                 "--host-default",
             ][..],
             &["provider", "add", "codex", "--label="][..],
-            &["provider", "add", "codex", "--label", "Work", "--acp-id="][..],
+            &["provider", "add", "acp", "--label", "Work"][..],
+            &[
+                "provider", "add", "qwen", "--label", "Work", "--acp-id", "qwen",
+            ][..],
             &["provider", "add", "codex", "--label", "Work", "--home="][..],
             &[
                 "thread",

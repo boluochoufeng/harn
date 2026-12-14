@@ -352,8 +352,8 @@ impl AgentDriver for HoldingFakeDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -758,7 +758,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         .catalog_mutation(
             &mut sibling,
             METHOD_PROVIDER_ADD_INSTANCE,
-            json!({"driver_kind": "acp", "label": "Agy", "acp_registry_id": "agy"}),
+            json!({"driver_kind": "agy", "label": "Agy"}),
             "provider_instance_upserted",
         )
         .await;
@@ -823,7 +823,7 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let account: ProviderAddInstanceResult = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
-            Some(json!({"driver_kind": "acp", "label": "Agy", "acp_registry_id": "agy"})),
+            Some(json!({"driver_kind": "agy", "label": "Agy"})),
         )
         .await;
     client.subscribe_catalog().await;
@@ -1340,7 +1340,6 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Test Codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1718,7 +1717,6 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "Launch Codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )

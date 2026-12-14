@@ -1142,7 +1142,6 @@ class FakeGate1LiveTransport implements RpcTransport {
         const instance: ProviderInstance = {
           id,
           driver_kind: p.driver_kind,
-          acp_registry_id: p.acp_registry_id ?? null,
           label: p.label,
           isolated_home_dir: isolatedHome,
           quota_snapshot: null,
@@ -1161,7 +1160,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
         const index = this.instances.findIndex((item) => item.id === p.instance_id);
         const inst = this.instances[index];
-        if (!inst || inst.driver_kind !== "acp" || inst.acp_registry_id !== "agy") {
+        if (!inst || inst.driver_kind !== "agy") {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
             message: "provider instance does not support additional system instructions",
@@ -1237,9 +1236,9 @@ class FakeGate1LiveTransport implements RpcTransport {
               health: this.healthOverrides[`${inst.id}/${p.model_id}`] ?? this.healthOverrides[inst.id] ?? {
                 state: "healthy" as const,
                 quota_support: inst.driver_kind === "codex" ? "included_in_health_probe"
-                  : inst.acp_registry_id === "agy" ? "independent" : "none",
-                supports_system_prompt_append: inst.acp_registry_id === "agy" ? true : undefined,
-                supports_per_model_effort_probe: inst.driver_kind === "acp",
+                  : inst.driver_kind === "agy" ? "independent" : "none",
+                supports_system_prompt_append: inst.driver_kind === "agy" ? true : undefined,
+                supports_per_model_effort_probe: inst.driver_kind !== "codex",
                 cli_version: "0.118.0",
                 auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
                 models: [
@@ -1306,7 +1305,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         const inst = this.instances.find((i) => i.id === p.provider_instance_id);
         const h = inst ? this.healthOverrides[inst.id] : undefined;
         const resolvedDefault =
-          inst?.driver_kind === "acp"
+          inst && inst.driver_kind !== "codex"
             ? h?.state === "healthy"
               ? h.default_permission_mode ?? "default"
               : "default"
@@ -1425,7 +1424,6 @@ function makeBaseSeed() {
   const instance: ProviderInstance = {
     id: "prv_1",
     driver_kind: "codex",
-    acp_registry_id: null,
     label: "Codex · Live",
     isolated_home_dir: "/tmp/harn-dev/accounts/prv_1",
     quota_snapshot: null,
@@ -1645,7 +1643,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const { now, project, workspace, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
       projects: [project], workspaces: [workspace],
-      instances: [instance, { ...instance, id: "target", driver_kind: "acp", label: "Target" }],
+      instances: [instance, { ...instance, id: "target", driver_kind: "cursor", label: "Target" }],
       healthOverrides: {
         target: {
           state: "healthy", auth: { state: "unknown" }, models: [],
@@ -1717,7 +1715,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     };
     const transport = new FakeGate1LiveTransport({
       projects: [project], workspaces: [workspace],
-      instances: [{ ...instance, driver_kind: "acp", acp_registry_id: "agy" }],
+      instances: [{ ...instance, driver_kind: "agy" }],
       healthOverrides: {
         [instance.id]: health,
         [`${instance.id}/carbon`]: { ...health, models: [{ ...carbon, supported_reasoning_efforts: ["low", "high"] }] },
@@ -2479,10 +2477,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
   });
 
-  it("refreshes only independent quota on mount and after Refresh regardless of registry ID", async () => {
+  it("refreshes only accounts advertising independent quota on mount and after Refresh", async () => {
     const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
-      instances: [instance, { ...instance, id: "other", driver_kind: "acp", acp_registry_id: "custom", label: "Other" }],
+      instances: [instance, { ...instance, id: "other", driver_kind: "qwen", label: "Other" }],
       healthOverrides: {
         other: {
           state: "healthy",
@@ -2507,7 +2505,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
   it("saves and clears Agy instructions and explains missing append support", async () => {
     const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
-      instances: [instance, { ...instance, id: "agy", driver_kind: "acp", acp_registry_id: "agy", label: "Agy" }],
+      instances: [instance, { ...instance, id: "agy", driver_kind: "agy", label: "Agy" }],
       healthOverrides: {
         agy: {
           state: "healthy",
@@ -2544,8 +2542,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const transport = new FakeGate1LiveTransport({
       instances: [{
         ...instance,
-        driver_kind: "acp",
-        acp_registry_id: "agy",
+        driver_kind: "agy",
         label: "Agy",
         quota_updated_at_ms: now,
         quota_snapshot: {
@@ -2724,17 +2721,17 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         expect(transport.probeInstanceIds[transport.probeInstanceIds.length - 1]).toBe(instance.id);
       });
 
-      // 4. Add provider uses verified AcpDriverConfig presets, DirectoryPicker custom home, and preserves payload
+      // 4. Add provider submits the selected driver and custom home.
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
       expect(screen.getByText("Managed isolated home")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Gemini CLI/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Claude Code/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /OpenCode/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Custom ACP/i })).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: /Qwen Code/i }));
       expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Qwen Code");
-      expect((screen.getByLabelText("ACP command or registry ID") as HTMLInputElement).value).toBe(
-        "qwen",
-      );
+      expect(screen.queryByLabelText("ACP command or registry ID")).not.toBeInTheDocument();
       expect(screen.getByText("Host default login")).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: /Advanced · Credential isolation/i }));
@@ -2752,10 +2749,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       await waitFor(() => {
         expect(screen.getByRole("region", { name: "Provider Qwen Code" })).toBeInTheDocument();
       });
-      expect(transport.providerAddParams[0]).toEqual({
-        driver_kind: "acp",
+      expect(transport.providerAddParams[0]).toStrictEqual({
+        driver_kind: "qwen",
         label: "Qwen Code",
-        acp_registry_id: "qwen",
         isolation: { mode: "custom", path: "/home/demo/Code" },
       });
 
@@ -2781,7 +2777,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         }),
       );
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
-      fireEvent.click(screen.getByRole("button", { name: /OpenCode/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Antigravity/i }));
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
       fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
@@ -2791,7 +2787,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       releaseDelayedAddProbe();
       // Wait for the full add + deferred probe completion toast to ensure stale onAdded settled
       await waitFor(() => {
-        expect(screen.getByText(/Added account OpenCode/i)).toBeInTheDocument();
+        expect(screen.getByText(/Added account Antigravity/i)).toBeInTheDocument();
       });
       expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Second Draft");
 
@@ -5629,8 +5625,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const { project, workspace, instance } = makeBaseSeed();
     const acpInstance: ProviderInstance = {
       ...instance,
-      driver_kind: "acp",
-      acp_registry_id: "agy",
+      driver_kind: "agy",
       label: "Agy · Slow Probe",
     };
     let releaseProbe!: () => void;
@@ -5918,14 +5913,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const acpInstance: ProviderInstance = {
       ...instance,
       id: "prv_acp_early",
-      driver_kind: "acp",
-      acp_registry_id: "agy",
+      driver_kind: "agy",
       label: "Agy · Early",
     };
     const codexInstance: ProviderInstance = {
       id: "prv_codex_fast",
       driver_kind: "codex",
-      acp_registry_id: null,
       label: "Codex · Fast",
       isolated_home_dir: null,
       quota_snapshot: null,
@@ -6371,7 +6364,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const instance: ProviderInstance = {
       id: "prv_sync_codex",
       driver_kind: "codex",
-      acp_registry_id: null,
       label: "Codex Sync",
       isolated_home_dir: null,
       quota_snapshot: makeQuota(25, true),
@@ -6381,8 +6373,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     };
     const agyInstance: ProviderInstance = {
       id: "prv_sync_agy",
-      driver_kind: "acp",
-      acp_registry_id: "agy",
+      driver_kind: "agy",
       label: "Agy Sync",
       isolated_home_dir: null,
       system_prompt_append: null,
@@ -6758,8 +6749,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const { now, project, workspace, instance: inst1 } = makeBaseSeed();
     const inst2: ProviderInstance = {
       id: "prv_live_2",
-      driver_kind: "acp",
-      acp_registry_id: "agy",
+      driver_kind: "agy",
       label: "Agy Live",
       isolated_home_dir: null,
       created_at_ms: now,

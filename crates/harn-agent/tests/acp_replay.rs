@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::schema as acp;
+use harn_agent::acp::AcpAgent;
 use harn_agent::{AgentDriver, DriverEvent, ToolCallKind, ToolCallStatus, TurnRequest};
 use harn_protocol::{ApprovalDecision, ApprovalOptionKind, UsageScope};
 use serde::de::DeserializeOwned;
@@ -145,30 +146,31 @@ impl Transcript {
         transcript
     }
 
-    async fn replay(&self, home: &Path, registry: &str, mode: &str) -> Vec<DriverEvent> {
-        let driver = mock_driver(vec![
-            "--fixture".into(),
-            self.path.to_string_lossy().into_owned(),
-        ]);
+    async fn replay(&self, home: &Path, agent: AcpAgent, mode: &str) -> Vec<DriverEvent> {
+        let driver = mock_driver(
+            agent,
+            vec!["--fixture".into(), self.path.to_string_lossy().into_owned()],
+        );
         let health = driver
-            .probe_health(probe_spec(home, registry))
+            .probe_health(probe_spec(home))
             .await
             .expect("fixture initialization and session probe succeed");
-        let expected = match registry {
-            "agy" => (
+        assert_eq!(health.kind, agent.driver_kind());
+        let expected = match agent {
+            AcpAgent::Agy => (
                 Some("1.5.23"),
                 8,
                 vec!["default", "accept-edits", "auto", "plan"],
                 Some("default"),
             ),
-            "qwen" => (
+            AcpAgent::Qwen => (
                 Some("1.0.0-preview.2"),
                 1,
                 vec!["default", "acceptEdits", "auto", "dontAsk", "yolo"],
                 Some("default"),
             ),
-            "cursor-agent" => (None, 56, vec!["agent", "plan", "ask"], Some("agent")),
-            _ => panic!("unknown fixture registry"),
+            AcpAgent::Cursor => (None, 56, vec!["agent", "plan", "ask"], Some("agent")),
+            _ => panic!("unknown fixture agent"),
         };
         assert_eq!(health.cli_version.as_deref(), expected.0);
         assert_eq!(health.models.len(), expected.1);
@@ -182,7 +184,7 @@ impl Transcript {
             expected.2
         );
         assert_eq!(health.default_permission_mode.as_deref(), expected.3);
-        if registry == "agy" {
+        if agent == AcpAgent::Agy {
             let selected = health
                 .models
                 .iter()
@@ -202,8 +204,8 @@ impl Transcript {
                     .all(|model| model.supported_reasoning_efforts.is_empty())
             );
         }
-        if registry == "cursor-agent" {
-            assert_eq!(health.agent_name.as_deref(), Some("cursor-agent"));
+        if agent == AcpAgent::Cursor {
+            assert_eq!(health.agent_name.as_deref(), Some("Cursor Agent"));
             assert!(
                 health
                     .models
@@ -215,7 +217,6 @@ impl Transcript {
             .start_session(session_spec(
                 home.parent()
                     .expect("isolated home sits under fixture workspace"),
-                registry,
                 mode,
             ))
             .await
@@ -242,13 +243,13 @@ impl Transcript {
                 } = &event
                 {
                     approval_count += 1;
-                    if registry == "qwen" {
+                    if agent == AcpAgent::Qwen {
                         assert_eq!(options[0].label, "Always allow \"python3\"");
                         assert_eq!(options[0].kind, ApprovalOptionKind::AllowAlways);
                         assert_eq!(options[0].option_id, "proceed_always_and_save");
                     }
                     let decision = match (
-                        registry,
+                        agent,
                         self.path
                             .file_name()
                             .expect("fixture path names a file")
@@ -256,7 +257,7 @@ impl Transcript {
                             .expect("fixture filename is UTF-8"),
                         approval_count,
                     ) {
-                        ("agy", "acp_agy_deny.ndjson", _) | ("qwen", _, 1) => {
+                        (AcpAgent::Agy, "acp_agy_deny.ndjson", _) | (AcpAgent::Qwen, _, 1) => {
                             ApprovalDecision::Deny { reason: None }
                         }
                         _ => ApprovalDecision::AllowOnce,
@@ -331,13 +332,13 @@ impl Transcript {
     }
 }
 
-async fn fixture(name: &str, registry: &str, mode: &str, frames: usize) -> Vec<DriverEvent> {
+async fn fixture(name: &str, agent: AcpAgent, mode: &str, frames: usize) -> Vec<DriverEvent> {
     let transcript = Transcript::read(name);
     assert_eq!(transcript.frames.len(), frames);
     let root = tempfile::tempdir().expect("fixture workspace temp dir is available");
     let home = root.path().join("home");
     std::fs::create_dir(&home).expect("fixture isolated home is created");
-    transcript.replay(&home, registry, mode).await
+    transcript.replay(&home, agent, mode).await
 }
 
 fn completions(events: &[DriverEvent]) -> Vec<(ToolCallKind, ToolCallStatus, Option<i32>)> {
@@ -354,7 +355,7 @@ fn completions(events: &[DriverEvent]) -> Vec<(ToolCallKind, ToolCallStatus, Opt
 
 #[tokio::test]
 async fn agy_allow_turn_and_cancel_replay() {
-    let events = fixture("acp_agy_turn.ndjson", "agy", "default", 25).await;
+    let events = fixture("acp_agy_turn.ndjson", AcpAgent::Agy, "default", 25).await;
     for event in &events {
         match event {
             DriverEvent::ApprovalRequested { auto_review, .. } => assert!(auto_review.is_none()),
@@ -393,7 +394,7 @@ async fn agy_allow_turn_and_cancel_replay() {
 
 #[tokio::test]
 async fn agy_deny_ends_turn_without_assistant_text() {
-    let events = fixture("acp_agy_deny.ndjson", "agy", "default", 20).await;
+    let events = fixture("acp_agy_deny.ndjson", AcpAgent::Agy, "default", 20).await;
     assert_eq!(
         completions(&events),
         vec![
@@ -414,7 +415,7 @@ async fn agy_deny_ends_turn_without_assistant_text() {
 
 #[tokio::test]
 async fn qwen_explicit_mode_parallel_tools_and_zero_usage() {
-    let events = fixture("acp_qwen_turn.ndjson", "qwen", "default", 101).await;
+    let events = fixture("acp_qwen_turn.ndjson", AcpAgent::Qwen, "default", 101).await;
     assert_eq!(
         completions(&events),
         vec![
@@ -456,7 +457,7 @@ async fn qwen_explicit_mode_parallel_tools_and_zero_usage() {
 
 #[tokio::test]
 async fn cursor_missing_identity_usage_and_newline_tool_ids() {
-    let events = fixture("acp_cursor_turn.ndjson", "cursor-agent", "agent", 57).await;
+    let events = fixture("acp_cursor_turn.ndjson", AcpAgent::Cursor, "agent", 57).await;
     assert_eq!(
         completions(&events),
         vec![

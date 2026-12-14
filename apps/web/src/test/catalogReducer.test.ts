@@ -84,8 +84,7 @@ function makeProvider(
 ): ProviderInstance {
   return {
     id,
-    driver_kind: "acp",
-    acp_registry_id: "agy",
+    driver_kind: "agy",
     label: id,
     isolated_home_dir: null,
     system_prompt_append: null,

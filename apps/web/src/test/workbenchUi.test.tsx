@@ -31,8 +31,8 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     expect(screen.getByRole("dialog", { name: "Quota" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Manage providers/i }));
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Provider ACP · OpenCode" })).toBeInTheDocument();
-    expect(screen.getByText(/opencode auth login/i)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Provider Qwen Code · Personal" })).toBeInTheDocument();
+    expect(screen.getByText(/qwen auth login/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
 
     // Environment "+" opens Add Project modal for Local

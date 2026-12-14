@@ -8,7 +8,7 @@ it("queues follow-ups from the keyboard, edits the FIFO and keeps stopped messag
   const { unmount } = render(<App transport={transport} />);
   const button = (name: string) => screen.getByRole("button", { name });
   fireEvent.click(await screen.findByText(/CLI Spec sync/i));
-  const composer = await screen.findByPlaceholderText(/Ask ACP/i);
+  const composer = await screen.findByPlaceholderText(/Ask Antigravity/i);
   fireEvent.change(composer, { target: { value: "First turn" } });
   fireEvent.keyDown(composer, { key: "Enter" });
   await screen.findByPlaceholderText(/Add another instruction/i);
@@ -49,7 +49,7 @@ it("queues follow-ups from the keyboard, edits the FIFO and keeps stopped messag
   expect(button("Next after this turn · 1")).toHaveTextContent("Updated");
 
   fireEvent.click(button("Stop"));
-  await screen.findByPlaceholderText(/Ask ACP/i);
+  await screen.findByPlaceholderText(/Ask Antigravity/i);
   expect(button("Queue paused · 1")).toHaveTextContent("Updated");
   fireEvent.click(button("Resume queue"));
   await screen.findByPlaceholderText(/Add another instruction/i);
@@ -65,7 +65,7 @@ it("preserves manual diff_note composer chips across queueing, editing, and disp
   const button = (name: string | RegExp) => screen.getByRole("button", { name });
 
   fireEvent.click(await screen.findByText(/CLI Spec sync/i));
-  const composer = await screen.findByPlaceholderText(/Ask ACP/i);
+  const composer = await screen.findByPlaceholderText(/Ask Antigravity/i);
 
   // Start a running turn so the subsequent manual diff_note message enters the FIFO queue.
   fireEvent.change(composer, { target: { value: "Start active turn" } });
@@ -108,7 +108,7 @@ it("preserves manual diff_note composer chips across queueing, editing, and disp
 
   // Stop the active turn and resume the queue to dispatch the edited follow-up.
   fireEvent.click(button("Stop"));
-  await screen.findByPlaceholderText(/Ask ACP/i);
+  await screen.findByPlaceholderText(/Ask Antigravity/i);
   fireEvent.click(button("Resume queue"));
   await screen.findByPlaceholderText(/Add another instruction/i);
 

@@ -607,7 +607,7 @@ impl Store for TursoStore {
             let mut rows = guard
                 .connection()
                 .query(
-                    "SELECT id, driver_kind, acp_registry_id, label, isolated_home_dir, \
+                    "SELECT id, driver_kind, label, isolated_home_dir, \
                             quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append \
                      FROM provider_instances \
                      WHERE id = ?1",
@@ -675,7 +675,7 @@ impl Store for TursoStore {
             let mut rows = guard
                 .connection()
                 .query(
-                    "SELECT id, driver_kind, acp_registry_id, label, isolated_home_dir, \
+                    "SELECT id, driver_kind, label, isolated_home_dir, \
                             quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append \
                      FROM provider_instances \
                      ORDER BY created_at_ms ASC, id ASC",

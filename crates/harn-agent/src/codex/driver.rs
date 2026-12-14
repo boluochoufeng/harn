@@ -211,7 +211,7 @@ impl AgentDriver for CodexDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, _: Option<&str>) -> DriverInstanceProfile {
+    fn instance_profile(&self) -> DriverInstanceProfile {
         DriverInstanceProfile {
             accepts_system_prompt_append: false,
             supports_model_scoped_probe: false,

@@ -69,7 +69,7 @@ impl IsolatedLaunchSpec {
     ///
     /// For [`DriverKind::Codex`], sets `CODEX_HOME=<home_dir>` and appends
     /// `-c cli_auth_credentials_store="file"`.
-    /// For [`DriverKind::Acp`], scopes HOME and XDG directories to the isolated account.
+    /// For Antigravity, Qwen Code and Cursor Agent, scopes `HOME` and XDG directories to the isolated account.
     #[must_use]
     pub fn for_driver(driver: DriverKind, home_dir: PathBuf) -> Self {
         match driver {
@@ -85,7 +85,7 @@ impl IsolatedLaunchSpec {
                     ],
                 }
             }
-            DriverKind::Acp => Self {
+            DriverKind::Agy | DriverKind::Qwen | DriverKind::Cursor => Self {
                 driver,
                 env_vars: vec![
                     LaunchEnvVar::new("HOME", home_dir.as_os_str()),

@@ -103,7 +103,6 @@ async fn seed_minimal_chain(store: &dyn Store) -> SeedFixture {
         .create_provider_instance(NewProviderInstance {
             id: provider.clone(),
             driver_kind: DriverKind::Codex,
-            acp_registry_id: None,
             label: "Codex Primary".to_owned(),
             isolated_home_dir: Some("/home/harn/.harn/homes/codex-1".to_owned()),
             created_at_ms: 1_200,
@@ -425,6 +424,39 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
 }
 
 #[tokio::test]
+async fn provider_drivers_round_trip() {
+    let temp = TempDbDir::new("provider-drivers");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    for driver_kind in [
+        DriverKind::Codex,
+        DriverKind::Agy,
+        DriverKind::Qwen,
+        DriverKind::Cursor,
+    ] {
+        let instance = store
+            .create_provider_instance(NewProviderInstance {
+                id: ProviderInstanceId::try_new(format!("prv_{driver_kind}")).unwrap(),
+                driver_kind,
+                label: driver_kind.to_string(),
+                isolated_home_dir: Some(format!("/home/{driver_kind}")),
+                created_at_ms: 1_200,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_provider_instance(&instance.id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&instance)
+        );
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn schema_strict_and_check_constraints_reject_invalid_writes() {
     let temp = TempDbDir::new("strict-check");
     let db_path = temp.db_path();
@@ -451,18 +483,21 @@ async fn schema_strict_and_check_constraints_reject_invalid_writes() {
     );
 
     // CHECK rejects invalid provider_instances.driver_kind.
-    let bad_driver_err = conn
-        .execute(
-            "INSERT INTO provider_instances (id, driver_kind, label, created_at_ms, updated_at_ms) \
-             VALUES ('prv_bad', 'claude', 'Unsupported', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(bad_driver_err, turso::Error::Constraint(_)),
-        "expected CHECK error on driver_kind, got: {bad_driver_err:?}"
-    );
+    for unsupported in ["acp", "claude"] {
+        let bad_driver_err = conn
+            .execute(
+                "INSERT INTO provider_instances \
+                 (id, driver_kind, label, created_at_ms, updated_at_ms) \
+                 VALUES ('prv_bad', ?1, 'Unsupported', 1, 1)",
+                [unsupported],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bad_driver_err, turso::Error::Constraint(_)),
+            "expected CHECK error on driver_kind, got: {bad_driver_err:?}"
+        );
+    }
 
     // CHECK rejects invalid threads.status.
     let bad_status_err = conn

@@ -1,16 +1,20 @@
+//! Shared mock launches and session fixtures for ACP integration tests.
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use harn_agent::acp::{AcpDriver, AcpDriverConfig, AcpLaunch};
+use harn_agent::acp::{AcpAgent, AcpDriver, AcpDriverConfig, AcpLaunch};
 use harn_agent::{
     DriverEvent, DriverProbeSpec, EventStream, SandboxLaunchPolicy, SessionStartSpec,
 };
 use harn_protocol::{ThreadId, TurnId};
 
-pub fn mock_driver(args: Vec<String>) -> AcpDriver {
-    AcpDriver::with_config(mock_config(args))
+/// Runs the selected agent profile against the Python fixture.
+pub fn mock_driver(agent: AcpAgent, args: Vec<String>) -> AcpDriver {
+    AcpDriver::with_config(agent, mock_config(args))
 }
 
+/// Configures the mock subprocess and bounded test timeouts.
 pub fn mock_config(extra_args: Vec<String>) -> AcpDriverConfig {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_acp_agent.py");
     let mut argv = vec![script.to_string_lossy().into_owned()];
@@ -26,22 +30,22 @@ pub fn mock_config(extra_args: Vec<String>) -> AcpDriverConfig {
     }
 }
 
-pub fn probe_spec(home: &Path, id: &str) -> DriverProbeSpec {
+/// Scopes the health probe to the temporary home.
+pub fn probe_spec(home: &Path) -> DriverProbeSpec {
     DriverProbeSpec {
         isolated_home_dir: Some(home.to_path_buf()),
-        acp_registry_id: Some(id.to_owned()),
         model_id: None,
     }
 }
 
-pub fn session_spec(root: &Path, id: &str, mode: &str) -> SessionStartSpec {
+/// Creates an isolated session for the requested permission mode.
+pub fn session_spec(root: &Path, mode: &str) -> SessionStartSpec {
     SessionStartSpec {
         thread_id: ThreadId::try_new("thread-acp").expect("static ACP thread ID is valid"),
         workspace_path: root.to_path_buf(),
         model_id: None,
         permission_mode: mode.to_owned(),
         isolated_home_dir: Some(root.join("home")),
-        acp_registry_id: Some(id.to_owned()),
         system_prompt_append: None,
         existing_session_id: None,
         shared_mcp_servers: Vec::new(),

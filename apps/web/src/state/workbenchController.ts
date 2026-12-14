@@ -1148,14 +1148,12 @@ export class WorkbenchController {
   readonly addProviderAccount = async (params: {
     driverKind: DriverKind;
     label: string;
-    acpRegistryId?: string;
     isolation: HomeIsolation;
   }): Promise<ProviderInstance> => {
     const callTransport = this.transport;
     const res = await callTransport.call(METHOD_PROVIDER_ADD_INSTANCE, {
       driver_kind: params.driverKind,
       label: params.label.trim(),
-      acp_registry_id: params.acpRegistryId?.trim() || null,
       isolation: params.isolation,
     });
     try {

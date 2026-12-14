@@ -212,7 +212,6 @@ async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, ProviderInstance
         .create_provider_instance(NewProviderInstance {
             id: provider_id.clone(),
             driver_kind: DriverKind::Codex,
-            acp_registry_id: None,
             label: "Codex".to_owned(),
             isolated_home_dir: None,
             created_at_ms: 1_200,

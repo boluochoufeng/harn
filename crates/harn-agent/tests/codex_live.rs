@@ -75,7 +75,6 @@ fn base_spec(sandbox: &Path, permission_mode: &str) -> SessionStartSpec {
         model_id: Some("gpt-6.2-sol".to_owned()),
         permission_mode: permission_mode.to_owned(),
         isolated_home_dir: Some(sandbox.join("isolated-home")),
-        acp_registry_id: None,
         system_prompt_append: None,
         existing_session_id: None,
         shared_mcp_servers: Vec::new(),
@@ -178,16 +177,13 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
     let dyn_driver: &dyn AgentDriver = &driver;
     assert_eq!(dyn_driver.kind(), DriverKind::Codex);
     assert_eq!(
-        dyn_driver
-            .instance_profile(None)
-            .static_default_permission_mode,
+        dyn_driver.instance_profile().static_default_permission_mode,
         Some("own")
     );
 
     let health = dyn_driver
         .probe_health(DriverProbeSpec {
             isolated_home_dir: Some(isolated_home.clone()),
-            acp_registry_id: None,
             model_id: None,
         })
         .await
@@ -234,7 +230,6 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
     let unauth_health = unauth_driver
         .probe_health(DriverProbeSpec {
             isolated_home_dir: Some(isolated_home.clone()),
-            acp_registry_id: None,
             model_id: None,
         })
         .await
@@ -1183,7 +1178,6 @@ async fn live_codex_isolated_probe_and_auth_preflight_smoke() {
     let health = driver
         .probe_health(DriverProbeSpec {
             isolated_home_dir: Some(isolated_home.clone()),
-            acp_registry_id: None,
             model_id: None,
         })
         .await

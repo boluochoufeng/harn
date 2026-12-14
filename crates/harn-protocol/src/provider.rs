@@ -47,9 +47,6 @@ pub struct ProviderInstance {
     pub id: ProviderInstanceId,
     /// Agent runtime driver backend kind.
     pub driver_kind: DriverKind,
-    /// Optional ACP registry identifier or local command name when `driver_kind` is ACP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_registry_id: Option<String>,
     /// Human-readable account display label.
     pub label: String,
     /// Optional isolated credential home directory (`None` inherits the host default).
@@ -84,9 +81,6 @@ pub struct ProviderAddInstanceParams {
     pub driver_kind: DriverKind,
     /// Human-readable account label.
     pub label: String,
-    /// Optional ACP registry identifier or command name (relevant for `DriverKind::Acp`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_registry_id: Option<String>,
     /// Credential home directory isolation policy (defaults to [`HomeIsolation::Managed`]).
     #[serde(default)]
     pub isolation: HomeIsolation,

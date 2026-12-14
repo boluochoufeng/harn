@@ -445,7 +445,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
     const outcome = await transport.extensions.handOffThread({
       sourceThreadId: "thr_billing", // permission_mode: "auto"
-      targetProviderInstanceId: "prov_acp_gemini",
+      targetProviderInstanceId: "prov_agy",
       destination: "current_workspace_tab",
       instruction: "Review webhook deduplication",
     });
@@ -458,7 +458,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     // Child worktree handoff uses workspace.create and creates only the handoff thread
     const childOutcome = await transport.extensions.handOffThread({
       sourceThreadId: "thr_billing",
-      targetProviderInstanceId: "prov_acp_gemini",
+      targetProviderInstanceId: "prov_agy",
       destination: "new_child_worktree",
       childBranchName: "feat/billing-handoff",
       instruction: "Continue in child worktree",
@@ -586,7 +586,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       transport.call(METHOD_ANNOTATION_SEND_BATCH, {
         workspace_id: "ws_feat_auth",
         annotation_ids: ["ann_1"],
-        target_thread_id: "thr_auth_acp", // running
+        target_thread_id: "thr_auth_agy", // running
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
 

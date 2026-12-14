@@ -276,8 +276,8 @@ impl AgentDriver for CapturingFakeDriver {
         DriverKind::Codex
     }
 
-    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
+    fn instance_profile(&self) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile()
     }
 
     fn probe_health(
@@ -1227,7 +1227,6 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "test-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1583,7 +1582,6 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "rename-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1808,7 +1806,6 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "conc-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1997,7 +1994,6 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "unv-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -2178,7 +2174,6 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "p3a-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -2518,7 +2513,6 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "ambig-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -2640,7 +2634,6 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
                 label: "stale-codex".to_owned(),
-                acp_registry_id: None,
                 isolation: HomeIsolation::Managed,
             }),
         )

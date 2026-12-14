@@ -113,26 +113,29 @@ fn isolated_home_creation_sets_private_permissions_and_preserves_host_codex_dir(
         ]
     );
 
-    let acp_acct = instance_id("acp-gemini-1");
-    let launch_acp = homes.prepare_launch(DriverKind::Acp, &acp_acct).unwrap();
-    assert_eq!(launch_acp.driver(), DriverKind::Acp);
-    let env: Vec<_> = launch_acp
-        .env_vars()
-        .iter()
-        .map(|var| (var.name(), PathBuf::from(var.value())))
-        .collect();
-    assert_eq!(
-        env,
-        vec![
-            ("HOME", launch_acp.home_dir().to_path_buf()),
-            ("XDG_CONFIG_HOME", launch_acp.home_dir().join(".config")),
-            ("XDG_DATA_HOME", launch_acp.home_dir().join(".local/share")),
-            ("XDG_CACHE_HOME", launch_acp.home_dir().join(".cache")),
-            ("XDG_STATE_HOME", launch_acp.home_dir().join(".local/state")),
-        ]
-    );
-    assert_eq!(launch_acp.extra_args(), Vec::<String>::new());
-    assert!(launch_acp.home_dir().is_dir());
+    for driver in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
+        let launch = homes
+            .prepare_launch(driver, &instance_id(driver.as_str()))
+            .unwrap();
+        assert_eq!(launch.driver(), driver);
+        let env: Vec<_> = launch
+            .env_vars()
+            .iter()
+            .map(|var| (var.name(), PathBuf::from(var.value())))
+            .collect();
+        assert_eq!(
+            env,
+            vec![
+                ("HOME", launch.home_dir().to_path_buf()),
+                ("XDG_CONFIG_HOME", launch.home_dir().join(".config")),
+                ("XDG_DATA_HOME", launch.home_dir().join(".local/share")),
+                ("XDG_CACHE_HOME", launch.home_dir().join(".cache")),
+                ("XDG_STATE_HOME", launch.home_dir().join(".local/state")),
+            ]
+        );
+        assert_eq!(launch.extra_args(), Vec::<String>::new());
+        assert!(launch.home_dir().is_dir());
+    }
 
     #[cfg(unix)]
     {
@@ -265,7 +268,7 @@ fn exhausted_model_pool_does_not_limit_the_account() {
         }],
         ..Default::default()
     };
-    tracker.replace_snapshot(account.clone(), DriverKind::Acp, snapshot, 100);
+    tracker.replace_snapshot(account.clone(), DriverKind::Agy, snapshot, 100);
     assert_eq!(
         tracker.availability(&account, 101),
         QuotaAvailability::Available
@@ -346,13 +349,18 @@ fn quota_tracker_ranks_same_driver_healthy_failover_candidates() {
     let acct_a = instance_id("codex-a");
     let acct_b = instance_id("codex-b");
     let acct_c = instance_id("codex-c");
-    let acct_acp = instance_id("acp-1");
+    let acct_agy = instance_id("agy-1");
 
     tracker.register_account(acct_a.clone(), DriverKind::Codex);
     tracker.register_account(acct_b.clone(), DriverKind::Codex);
     tracker.register_account(acct_c.clone(), DriverKind::Codex);
-    tracker.register_account(acct_acp.clone(), DriverKind::Acp);
-    assert_eq!(tracker.len(), 4);
+    tracker.register_account(acct_agy.clone(), DriverKind::Agy);
+    tracker.register_account(instance_id("qwen-1"), DriverKind::Qwen);
+    assert_eq!(
+        tracker.healthy_candidates(DriverKind::Agy, None, 5_000),
+        vec![acct_agy.clone()]
+    );
+    assert_eq!(tracker.len(), 5);
     assert!(!tracker.is_empty());
 
     tracker.merge_snapshot(
@@ -368,7 +376,7 @@ fn quota_tracker_ranks_same_driver_healthy_failover_candidates() {
         2_000,
     );
 
-    // Known low-utilization acct_b beats unknown acct_c; rate-limited acct_a and ACP excluded.
+    // Known low-utilization acct_b beats unknown acct_c. Only healthy Codex accounts qualify.
     assert_eq!(
         tracker.healthy_candidates(DriverKind::Codex, Some(&acct_a), 5_000),
         vec![acct_b.clone(), acct_c.clone()]
@@ -402,8 +410,8 @@ fn quota_tracker_ranks_same_driver_healthy_failover_candidates() {
         tracker.availability(&acct_a, 11_000),
         QuotaAvailability::Available
     );
-    assert!(tracker.remove_account(&acct_acp));
-    assert_eq!(tracker.len(), 3);
+    assert!(tracker.remove_account(&acct_agy));
+    assert_eq!(tracker.len(), 4);
 }
 
 #[test]
