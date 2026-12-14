@@ -1,6 +1,6 @@
 //! Typed storage error definitions for `harn-store`.
 
-use harn_protocol::{ProtocolError, ThreadId};
+use harn_protocol::ProtocolError;
 
 /// Typed errors returned by [`crate::Store`] and [`crate::TursoStore`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -14,11 +14,13 @@ pub enum StoreError {
         /// Identifier value that was not found.
         id: String,
     },
-    /// Thread state transition violated the deterministic state machine or failed CAS.
-    #[error("invalid state transition for thread {thread_id}: {reason}")]
+    /// State transition violated the entity's deterministic state machine or failed CAS.
+    #[error("invalid state transition for {entity} {id}: {reason}")]
     InvalidStateTransition {
-        /// Target thread identifier.
-        thread_id: ThreadId,
+        /// Domain entity name (for example, `"thread"` or `"annotation"`).
+        entity: &'static str,
+        /// Target entity identifier.
+        id: String,
         /// Explanation of why the transition was rejected.
         reason: String,
     },

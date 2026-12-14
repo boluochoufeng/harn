@@ -1,7 +1,7 @@
 //! Harn background daemon (`harnd`) Unix socket RPC server, driver orchestration, and lifecycle.
 
+mod annotations;
 mod config;
-mod diff_annotations;
 mod drivers;
 mod error;
 mod events;

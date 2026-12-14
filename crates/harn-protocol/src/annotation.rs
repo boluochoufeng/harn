@@ -41,6 +41,49 @@ pub enum AnnotationStatus {
     Resolved,
 }
 
+/// Indicates whether an update supplies a new line range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnnotationAnchorChange {
+    /// Retains the stored range.
+    Unchanged,
+    /// Explicitly anchors the annotation to a supplied range.
+    Reanchored,
+}
+
+/// Identifies the operation requesting an annotation status change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnnotationTransitionActor {
+    /// Applies an explicit `annotation.update` request.
+    UserUpdate,
+    /// Reconciles open annotations against the current workspace.
+    Reconcile,
+}
+
+/// Describes why an annotation update violates its lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AnnotationTransitionError {
+    /// Rejects a user request to enter a daemon-managed status.
+    #[error("annotation status `{target}` is managed by the daemon and cannot be set via update")]
+    DaemonManagedStatus {
+        /// Status reserved for batch delivery or reconciliation.
+        target: AnnotationStatus,
+    },
+    /// Rejects an edge unavailable to the requesting actor.
+    #[error("annotation status transition `{from}` -> `{to}` is not permitted")]
+    NotPermitted {
+        /// Current annotation status.
+        from: AnnotationStatus,
+        /// Requested annotation status.
+        to: AnnotationStatus,
+    },
+    /// Protects the content and anchor of an already dispatched annotation.
+    #[error("annotation has already been sent and its content or range cannot be edited")]
+    SentImmutable,
+}
+
 impl AnnotationStatus {
     /// Returns the canonical `snake_case` identifier persisted in storage and wire frames.
     #[must_use]
@@ -50,6 +93,41 @@ impl AnnotationStatus {
             Self::Sent => "sent",
             Self::Detached => "detached",
             Self::Resolved => "resolved",
+        }
+    }
+
+    /// Checks whether the actor may apply a status change to this annotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AnnotationTransitionError`] if the actor cannot enter the requested
+    /// status or a detached annotation would reopen without a new range.
+    pub const fn validate_transition(
+        self,
+        next: Self,
+        actor: AnnotationTransitionActor,
+        anchor_change: AnnotationAnchorChange,
+    ) -> Result<(), AnnotationTransitionError> {
+        use AnnotationTransitionActor::{Reconcile, UserUpdate};
+
+        match (actor, self, next) {
+            (UserUpdate, Self::Open | Self::Resolved, Self::Open)
+            | (UserUpdate, Self::Sent, Self::Sent)
+            | (UserUpdate, Self::Detached, Self::Detached)
+            | (UserUpdate, _, Self::Resolved)
+            | (Reconcile, Self::Open, Self::Detached) => Ok(()),
+            (UserUpdate, Self::Detached, Self::Open)
+                if matches!(anchor_change, AnnotationAnchorChange::Reanchored) =>
+            {
+                Ok(())
+            }
+            (UserUpdate, _, Self::Sent | Self::Detached) => {
+                Err(AnnotationTransitionError::DaemonManagedStatus { target: next })
+            }
+            _ => Err(AnnotationTransitionError::NotPermitted {
+                from: self,
+                to: next,
+            }),
         }
     }
 }

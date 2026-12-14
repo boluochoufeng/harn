@@ -447,9 +447,10 @@ pub trait Store: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] if `annotation_id` does not exist, [`StoreError::Json`] if
-    /// `patch.anchor_json` is invalid JSON, or [`StoreError::ConstraintViolation`] if the merged
-    /// line range violates `start_line >= 1 && end_line >= start_line`.
+    /// Returns [`StoreError::NotFound`] if `annotation_id` does not exist,
+    /// [`StoreError::InvalidStateTransition`] if the patch violates the annotation lifecycle,
+    /// [`StoreError::Json`] if `patch.anchor_json` is invalid JSON, or
+    /// [`StoreError::ConstraintViolation`] if the merged range violates `1 <= start_line <= end_line`.
     fn update_annotation(
         &self,
         annotation_id: &AnnotationId,

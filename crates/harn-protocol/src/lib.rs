@@ -28,10 +28,11 @@ pub use agent::{
     ToolCallStatus, UsageReport, UsageScope,
 };
 pub use annotation::{
-    AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
-    AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams, AnnotationListResult,
-    AnnotationReconcileMode, AnnotationSendBatchParams, AnnotationSendBatchResult,
-    AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation,
+    AnnotationAnchorChange, AnnotationAnchorSnapshot, AnnotationCreateParams,
+    AnnotationCreateResult, AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams,
+    AnnotationListResult, AnnotationReconcileMode, AnnotationSendBatchParams,
+    AnnotationSendBatchResult, AnnotationStatus, AnnotationTransitionActor,
+    AnnotationTransitionError, AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation,
     METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
     METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
 };

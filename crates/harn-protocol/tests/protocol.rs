@@ -1821,6 +1821,48 @@ fn diff_and_vcs_snapshot_domain_types_round_trip() {
 }
 
 #[test]
+fn annotation_transitions_cover_every_status_pair() {
+    use harn_protocol::AnnotationAnchorChange::{Reanchored, Unchanged};
+    use harn_protocol::AnnotationStatus::{Detached, Open, Resolved, Sent};
+    use harn_protocol::AnnotationTransitionActor::{Reconcile, UserUpdate};
+    use harn_protocol::AnnotationTransitionError::{DaemonManagedStatus, NotPermitted};
+
+    let statuses = [Open, Sent, Detached, Resolved];
+    for from in statuses {
+        for to in statuses {
+            for change in [Unchanged, Reanchored] {
+                let user_result = if from == to
+                    || to == Resolved
+                    || (from, to) == (Resolved, Open)
+                    || (from, to, change) == (Detached, Open, Reanchored)
+                {
+                    Ok(())
+                } else if matches!(to, Sent | Detached) {
+                    Err(DaemonManagedStatus { target: to })
+                } else {
+                    Err(NotPermitted { from, to })
+                };
+                assert_eq!(
+                    from.validate_transition(to, UserUpdate, change),
+                    user_result,
+                    "user update {from} -> {to} ({change:?})"
+                );
+                let reconcile_result = if (from, to) == (Open, Detached) {
+                    Ok(())
+                } else {
+                    Err(NotPermitted { from, to })
+                };
+                assert_eq!(
+                    from.validate_transition(to, Reconcile, change),
+                    reconcile_result,
+                    "reconcile {from} -> {to} ({change:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
     assert_eq!(METHOD_WORKSPACE_DIFF, "workspace.diff");
     assert_eq!(METHOD_ANNOTATION_LIST, "annotation.list");

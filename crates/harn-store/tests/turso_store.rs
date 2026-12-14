@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harn_protocol::{
-    AgentActivity, AgentActivityEvent, AnnotationId, AnnotationStatus, ApprovalAction, ApprovalId,
-    ApprovalRequestedEvent, AssistantMessageEvent, ContextCompactionPhase, DiffScope, DiffSide,
-    DriverKind, EnvironmentId, ErrorEvent, EventPayload, EventSeq, FocusCounts, PlanUpdatedEvent,
-    ProjectId, ProviderInstanceId, ThreadId, ThreadStatus, ToolCallKind, ToolCallStatus,
-    ToolResultEvent, TurnCompletedEvent, TurnId, UsageReport, UsageReportedEvent, UsageScope,
-    UserMessageEvent, WorkspaceId,
+    AgentActivity, AgentActivityEvent, AnnotationId, AnnotationStatus, AnnotationTransitionActor,
+    ApprovalAction, ApprovalId, ApprovalRequestedEvent, AssistantMessageEvent,
+    ContextCompactionPhase, DiffScope, DiffSide, DriverKind, EnvironmentId, ErrorEvent,
+    EventPayload, EventSeq, FocusCounts, PlanUpdatedEvent, ProjectId, ProviderInstanceId, ThreadId,
+    ThreadStatus, ToolCallKind, ToolCallStatus, ToolResultEvent, TurnCompletedEvent, TurnId,
+    UsageReport, UsageReportedEvent, UsageScope, UserMessageEvent, WorkspaceId,
 };
 use harn_store::{
     AnnotationPatch, EnvironmentKind, EventKind, NewAnnotation, NewEvent, NewProject,
@@ -2225,6 +2225,132 @@ async fn descendant_workspace_query_and_atomic_batch_deletion() {
 }
 
 #[tokio::test]
+async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
+    use AnnotationStatus::{Detached, Open, Resolved, Sent};
+    use AnnotationTransitionActor::{Reconcile, UserUpdate};
+
+    let temp = TempDbDir::new("annotation-transitions");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+    let id = AnnotationId::try_new("ann_lifecycle").unwrap();
+    store
+        .create_annotation(NewAnnotation {
+            id: id.clone(),
+            workspace_id: seed.workspace.clone(),
+            file_path: "src/lib.rs".to_owned(),
+            side: DiffSide::New,
+            scope: DiffScope::WorkingTree,
+            start_line: 1,
+            end_line: 2,
+            hunk_fingerprint: "v1:aaaa".to_owned(),
+            anchor_json: "{}".to_owned(),
+            body_md: "Review this".to_owned(),
+            created_at_ms: 100,
+        })
+        .await
+        .unwrap();
+
+    let patch = |actor, status| AnnotationPatch {
+        actor,
+        start_line: None,
+        end_line: None,
+        hunk_fingerprint: None,
+        anchor_json: None,
+        body_md: None,
+        status,
+        updated_at_ms: 200,
+    };
+    let reject = async |patch| {
+        let err = store.update_annotation(&id, patch).await.unwrap_err();
+        let StoreError::InvalidStateTransition {
+            entity,
+            id: rejected,
+            ..
+        } = err
+        else {
+            panic!("expected a rejected annotation transition, got {err}");
+        };
+        assert_eq!(entity, "annotation");
+        assert_eq!(rejected, id.as_str());
+    };
+    reject(patch(UserUpdate, Some(Sent))).await;
+    reject(patch(UserUpdate, Some(Detached))).await;
+
+    let shift = AnnotationPatch {
+        end_line: Some(3),
+        ..patch(Reconcile, None)
+    };
+    let shifted = store.update_annotation(&id, shift.clone()).await.unwrap();
+    assert_eq!((shifted.status, shifted.end_line), (Open, 3));
+    let detach = patch(Reconcile, Some(Detached));
+    let detached = store.update_annotation(&id, detach.clone()).await.unwrap();
+    assert_eq!(detached.status, Detached);
+    reject(patch(UserUpdate, Some(Open))).await;
+    let reanchored = store
+        .update_annotation(
+            &id,
+            AnnotationPatch {
+                start_line: Some(2),
+                ..patch(UserUpdate, Some(Open))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((reanchored.status, reanchored.start_line), (Open, 2));
+
+    let turn = TurnId::try_new("turn_lifecycle").unwrap();
+    store
+        .mark_annotations_sent(
+            &seed.workspace,
+            std::slice::from_ref(&id),
+            &seed.thread,
+            &turn,
+            200,
+        )
+        .await
+        .unwrap();
+    reject(AnnotationPatch {
+        body_md: Some("Edited".to_owned()),
+        ..patch(UserUpdate, None)
+    })
+    .await;
+    reject(AnnotationPatch {
+        end_line: Some(4),
+        ..patch(UserUpdate, None)
+    })
+    .await;
+    reject(AnnotationPatch {
+        hunk_fingerprint: Some("new".to_owned()),
+        ..patch(UserUpdate, None)
+    })
+    .await;
+    reject(AnnotationPatch {
+        anchor_json: Some("{}".to_owned()),
+        ..patch(UserUpdate, None)
+    })
+    .await;
+    reject(detach.clone()).await;
+    let resolved = store
+        .update_annotation(&id, patch(UserUpdate, Some(Resolved)))
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, Resolved);
+    assert_eq!(resolved.sent_thread_id, Some(seed.thread));
+    assert_eq!(resolved.sent_turn_id, Some(turn));
+    reject(detach).await;
+    reject(shift).await;
+    let reopened = store
+        .update_annotation(&id, patch(UserUpdate, Some(Open)))
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, Open);
+    assert_eq!(reopened.sent_thread_id, None);
+    assert_eq!(reopened.sent_turn_id, None);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
     let temp = TempDbDir::new("annotations-dao");
     let store = TursoStore::open(temp.db_path()).await.unwrap();
@@ -2344,6 +2470,7 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
         .update_annotation(
             &ann_c,
             AnnotationPatch {
+                actor: AnnotationTransitionActor::Reconcile,
                 start_line: Some(15),
                 end_line: Some(16),
                 hunk_fingerprint: Some("v1:cccc2".to_owned()),
@@ -2528,6 +2655,7 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         .update_annotation(
             &ann_id,
             AnnotationPatch {
+                actor: AnnotationTransitionActor::UserUpdate,
                 start_line: None,
                 end_line: None,
                 hunk_fingerprint: None,
@@ -2547,6 +2675,7 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         .update_annotation(
             &ann_id,
             AnnotationPatch {
+                actor: AnnotationTransitionActor::UserUpdate,
                 start_line: None,
                 end_line: None,
                 hunk_fingerprint: None,

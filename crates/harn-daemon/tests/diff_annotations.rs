@@ -1072,6 +1072,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
     assert_eq!(list_resolved.annotations.len(), 1);
     assert_eq!(list_resolved.annotations[0].id, new_ann.annotation.id);
 
+    // Forbidden transitions take precedence over a range absent from the baseline diff.
     for forbidden_status in [AnnotationStatus::Sent, AnnotationStatus::Detached] {
         let err = client
             .call_err(
@@ -1080,8 +1081,8 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                     annotation_id: old_ann.annotation.id.clone(),
                     body_md: None,
                     status: Some(forbidden_status),
-                    start_line: None,
-                    end_line: None,
+                    start_line: Some(999),
+                    end_line: Some(999),
                     hunk_fingerprint: None,
                 }),
             )
@@ -1671,6 +1672,21 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
         )
         .await;
     assert_eq!(edit_sent_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+
+    let move_sent_err = client
+        .call_err(
+            METHOD_ANNOTATION_UPDATE,
+            Some(AnnotationUpdateParams {
+                annotation_id: fence_ann.annotation.id.clone(),
+                body_md: None,
+                status: Some(AnnotationStatus::Resolved),
+                start_line: Some(999),
+                end_line: Some(999),
+                hunk_fingerprint: None,
+            }),
+        )
+        .await;
+    assert_eq!(move_sent_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
 
     let resolve_sent: AnnotationUpdateResult = client
         .call(

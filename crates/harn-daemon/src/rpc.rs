@@ -1174,7 +1174,8 @@ mod tests {
         assert_eq!(mapped_not_found.kind(), Some(&RpcErrorKind::NotFound));
 
         let invalid_transition = StoreError::InvalidStateTransition {
-            thread_id: ThreadId::try_new("thr_1").unwrap(),
+            entity: "thread",
+            id: "thr_1".to_owned(),
             reason: "already running".to_owned(),
         };
         let mapped_transition = map_store_error(&invalid_transition);

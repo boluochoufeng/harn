@@ -3,7 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, EnvironmentId, ErrorEvent, EventPayload, EventSeq, ProjectId,
+    AnnotationAnchorChange, AnnotationId, AnnotationStatus, AnnotationTransitionActor,
+    AnnotationTransitionError, EnvironmentId, ErrorEvent, EventPayload, EventSeq, ProjectId,
     ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -815,7 +816,8 @@ async fn exec_transition_thread_status(
             )
         };
         return Err(StoreError::InvalidStateTransition {
-            thread_id: thread_id.clone(),
+            entity: "thread",
+            id: thread_id.to_string(),
             reason,
         });
     }
@@ -823,7 +825,8 @@ async fn exec_transition_thread_status(
     current
         .validate_transition(next)
         .map_err(|reason| StoreError::InvalidStateTransition {
-            thread_id: thread_id.clone(),
+            entity: "thread",
+            id: thread_id.to_string(),
             reason: reason.to_string(),
         })?;
 
@@ -1330,6 +1333,40 @@ async fn update_annotation_in_tx(
             entity: "annotation",
             id: annotation_id.as_str().to_owned(),
         })?;
+
+    let invalid_transition = |reason| StoreError::InvalidStateTransition {
+        entity: "annotation",
+        id: annotation_id.as_str().to_owned(),
+        reason,
+    };
+    let range_changed = patch.start_line.is_some() || patch.end_line.is_some();
+    let content_or_anchor_changed = patch.body_md.is_some()
+        || range_changed
+        || patch.hunk_fingerprint.is_some()
+        || patch.anchor_json.is_some();
+    if record.status == AnnotationStatus::Sent && content_or_anchor_changed {
+        return Err(invalid_transition(
+            AnnotationTransitionError::SentImmutable.to_string(),
+        ));
+    }
+    if let Some(status) = patch.status {
+        let anchor_change = if range_changed {
+            AnnotationAnchorChange::Reanchored
+        } else {
+            AnnotationAnchorChange::Unchanged
+        };
+        record
+            .status
+            .validate_transition(status, patch.actor, anchor_change)
+            .map_err(|err| invalid_transition(err.to_string()))?;
+    } else if patch.actor == AnnotationTransitionActor::Reconcile
+        && record.status != AnnotationStatus::Open
+    {
+        return Err(invalid_transition(format!(
+            "reconciliation requires an open annotation, found `{}`",
+            record.status
+        )));
+    }
 
     if let Some(start_line) = patch.start_line {
         record.start_line = start_line;

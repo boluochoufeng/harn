@@ -4,9 +4,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, ApprovalId, DiffScope, DiffSide, DriverKind, EnvironmentId,
-    EventKind, EventPayload, EventSeq, ParseKindError, ProjectId, ProviderInstanceId, ThreadId,
-    ThreadQueue, ThreadStatus, TurnId, VcsKind, WorkspaceId,
+    AnnotationId, AnnotationStatus, AnnotationTransitionActor, ApprovalId, DiffScope, DiffSide,
+    DriverKind, EnvironmentId, EventKind, EventPayload, EventSeq, ParseKindError, ProjectId,
+    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, VcsKind, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -422,6 +422,8 @@ pub struct AnnotationRecord {
 /// Partial field update applied atomically by [`crate::Store::update_annotation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationPatch {
+    /// Selects user update or open-only reconciliation rules for the persisted annotation.
+    pub actor: AnnotationTransitionActor,
     /// Updated 1-based inclusive starting line number.
     pub start_line: Option<u32>,
     /// Updated 1-based inclusive ending line number.
