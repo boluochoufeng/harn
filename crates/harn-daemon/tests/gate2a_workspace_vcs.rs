@@ -46,6 +46,7 @@ use harn_vcs::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -169,6 +170,49 @@ impl RpcClient {
                 panic!("unexpected rpc error calling {method}: {error:?}")
             }
         }
+    }
+
+    async fn subscribe_catalog(&mut self) {
+        let _: SystemSubscribeEventsResult =
+            self.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+        assert_eq!(
+            self.next_notification().await.method,
+            harn_protocol::NOTIF_CATALOG_SNAPSHOT
+        );
+        assert_eq!(
+            self.next_notification().await.method,
+            NOTIF_FOCUS_COUNTS_CHANGED
+        );
+    }
+
+    async fn catalog_mutation(
+        &mut self,
+        sibling: &mut Self,
+        method: &str,
+        params: Value,
+        kind: &str,
+    ) -> Value {
+        let result: Value = self.call(method, Some(params)).await;
+        let mut expected = if method == harn_protocol::METHOD_PROVIDER_SET_SYSTEM_PROMPT {
+            json!({
+                "instance_id": result["id"],
+                "system_prompt_append": result["system_prompt_append"],
+                "updated_at_ms": result["updated_at_ms"],
+            })
+        } else {
+            result.clone()
+        };
+        expected["kind"] = json!(kind);
+        let change = RpcNotification::new(harn_protocol::NOTIF_CATALOG_CHANGED, Some(expected));
+        // call_raw buffers only frames read before the matching response.
+        assert_eq!(
+            self.buffered_notifications.first(),
+            Some(&change),
+            "{method}"
+        );
+        self.buffered_notifications.remove(0);
+        assert_eq!(sibling.next_notification().await, change, "{method}");
+        result
     }
 
     async fn call_err<P: Serialize>(&mut self, method: &str, params: Option<P>) -> RpcErrorObject {
@@ -659,6 +703,175 @@ async fn project_add_detects_default_branch_handles_unborn_plain_dirs_and_canoni
 
     drop(client);
     server.shutdown().await.expect("daemon should shut down");
+}
+
+#[tokio::test]
+async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers() {
+    let temp = ShortTempDir::new("catalog");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .unwrap();
+    let mut caller = RpcClient::connect(server.socket_path()).await;
+    let mut sibling = RpcClient::connect(server.socket_path()).await;
+    caller.subscribe_catalog().await;
+    sibling.subscribe_catalog().await;
+
+    let project = caller
+        .catalog_mutation(
+            &mut sibling,
+            METHOD_PROJECT_ADD,
+            json!({"root_path": repo}),
+            "project_upserted",
+        )
+        .await;
+    let project_id = &project["project"]["id"];
+    let local = caller
+        .catalog_mutation(
+            &mut sibling,
+            harn_protocol::METHOD_WORKSPACE_REGISTER_LOCAL,
+            json!({"project_id": project_id, "path": repo}),
+            "workspace_upserted",
+        )
+        .await;
+    let local_id = &local["workspace"]["id"];
+    let mut filtered = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = filtered
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(json!({"workspace_id": local_id})),
+        )
+        .await;
+    assert_eq!(
+        filtered.next_notification().await.method,
+        NOTIF_FOCUS_COUNTS_CHANGED
+    );
+
+    let linked = caller
+        .catalog_mutation(
+            &mut sibling,
+            METHOD_WORKSPACE_CREATE,
+            json!({
+                "project_id": project_id,
+                "mode": {"kind": "new_worktree", "branch_name": "feature"}
+            }),
+            "workspace_upserted",
+        )
+        .await;
+    let account = caller
+        .catalog_mutation(
+            &mut sibling,
+            METHOD_PROVIDER_ADD_INSTANCE,
+            json!({"driver_kind": "acp", "label": "Agy", "acp_registry_id": "agy"}),
+            "provider_instance_upserted",
+        )
+        .await;
+    let account_id = &account["instance"]["id"];
+    caller
+        .catalog_mutation(
+            &mut sibling,
+            harn_protocol::METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+            json!({"instance_id": account_id, "system_prompt_append": "Use Rust."}),
+            "provider_system_prompt_updated",
+        )
+        .await;
+    caller
+        .catalog_mutation(
+            &mut sibling,
+            METHOD_THREAD_CREATE,
+            json!({
+                "workspace_id": local_id,
+                "provider_instance_id": account_id,
+                "permission_mode": "ask"
+            }),
+            "thread_upserted",
+        )
+        .await;
+    caller
+        .catalog_mutation(
+            &mut sibling,
+            METHOD_WORKSPACE_REMOVE,
+            json!({"workspace_id": linked["workspace"]["id"]}),
+            "workspaces_removed",
+        )
+        .await;
+    // Focus counts follow the removal on every subscription, including the filtered one.
+    for client in [&mut caller, &mut sibling, &mut filtered] {
+        assert_eq!(
+            client.next_notification().await.method,
+            NOTIF_FOCUS_COUNTS_CHANGED
+        );
+    }
+    let removed = caller
+        .catalog_mutation(
+            &mut sibling,
+            METHOD_PROJECT_REMOVE,
+            json!({"project_id": project_id}),
+            "project_removed",
+        )
+        .await;
+    assert_eq!(removed["removed_workspace_ids"], json!([local_id]));
+    assert_eq!(
+        filtered.next_notification().await.method,
+        NOTIF_FOCUS_COUNTS_CHANGED
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
+    let temp = ShortTempDir::new("prompts");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let account: ProviderAddInstanceResult = client
+        .call(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(json!({"driver_kind": "acp", "label": "Agy", "acp_registry_id": "agy"})),
+        )
+        .await;
+    client.subscribe_catalog().await;
+
+    let edits = 32;
+    for id in 1..=edits {
+        client
+            .send_request(
+                RequestId::Int(id),
+                harn_protocol::METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+                Some(json!({
+                    "instance_id": account.instance.id,
+                    "system_prompt_append": id.to_string()
+                })),
+            )
+            .await;
+    }
+    let mut prompts = Vec::new();
+    let mut responses = 0;
+    while responses < edits {
+        match client.recv_frame().await {
+            RpcFrame::Notification(change) => {
+                assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
+                prompts.push(change.params.unwrap()["system_prompt_append"].take());
+            }
+            RpcFrame::Response(RpcResponse::Ok { result, .. }) => {
+                assert!(prompts.contains(&result["system_prompt_append"]));
+                responses += 1;
+            }
+            other => panic!("unexpected prompt update frame: {other:?}"),
+        }
+    }
+    let listed: Value = client
+        .call(harn_protocol::METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
+        .await;
+    assert_eq!(prompts.len(), edits as usize);
+    assert_eq!(
+        prompts.last().unwrap(),
+        &listed["instances"][0]["system_prompt_append"]
+    );
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

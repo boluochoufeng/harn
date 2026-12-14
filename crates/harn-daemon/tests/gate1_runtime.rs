@@ -2207,7 +2207,7 @@ async fn resumed_session_after_restart_does_not_double_count_cumulative_usage() 
 }
 
 #[tokio::test]
-async fn lagged_subscriber_resyncs_non_replayable_status_focus_and_quota_projections() {
+async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() {
     let temp = ShortTempDir::new("lag-resync");
     let repo_dir = temp.make_dir("repo");
     let config = DaemonConfig::from_data_dir(temp.data_dir());
@@ -2224,19 +2224,19 @@ async fn lagged_subscriber_resyncs_non_replayable_status_focus_and_quota_project
     let (_prj, ws_id, prov) =
         seed_project_ws_provider(&mut ctrl, &repo_dir, HomeIsolation::HostDefault).await;
     let thr = create_thread(&mut ctrl, &ws_id, &prov.id, Some("Lag test")).await;
-    let _: SystemSubscribeEventsResult = sub
-        .call(
-            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-            Some(SystemSubscribeEventsParams {
-                after_seq: EventSeq::ZERO,
-                workspace_id: Some(ws_id.clone()),
-            }),
-        )
-        .await;
-    // Drain the initial subscribe projection snapshot (Idle + zero focus) so later assertions
-    // strictly test post-lag resync rather than the initial snapshot.
-    let _ = sub.next_notification().await;
-    let _ = sub.next_notification().await;
+    let _: SystemSubscribeEventsResult = sub.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_CATALOG_SNAPSHOT
+    );
+    assert_eq!(
+        sub.next_notification().await.method,
+        NOTIF_THREAD_STATUS_CHANGED
+    );
+    assert_eq!(
+        sub.next_notification().await.method,
+        NOTIF_FOCUS_COUNTS_CHANGED
+    );
 
     // 1. Fill `sub`'s Unix socket send/recv buffer so its writer blocks while `sub` is idle.
     let _ = send_message(&mut ctrl, &thr.id, "lag_fill").await;
@@ -2271,17 +2271,27 @@ async fn lagged_subscriber_resyncs_non_replayable_status_focus_and_quota_project
         )
         .await;
 
+    // This delta is still in the ring but is superseded by the recovery snapshot.
+    let added = create_thread(&mut ctrl, &ws_id, &prov.id, Some("During lag")).await;
+    let mut saw_catalog = false;
     let mut saw_idle = false;
     let mut saw_zero_focus = false;
     let mut saw_quota_35 = false;
     let deadline = time::Instant::now() + Duration::from_secs(10);
-    while !(saw_idle && saw_zero_focus && saw_quota_35) {
+    while !(saw_catalog && saw_idle && saw_zero_focus && saw_quota_35) {
         assert!(
             time::Instant::now() < deadline,
-            "timed out waiting for lag projection resync (idle={saw_idle}, focus={saw_zero_focus}, quota={saw_quota_35})"
+            "timed out waiting for lag projection resync (catalog={saw_catalog}, idle={saw_idle}, focus={saw_zero_focus}, quota={saw_quota_35})"
         );
         let notif = sub.next_notification().await;
         match notif.method.as_str() {
+            harn_protocol::NOTIF_CATALOG_SNAPSHOT => {
+                let catalog: harn_protocol::CatalogSnapshotNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                assert!(catalog.threads.contains(&added));
+                saw_catalog = true;
+            }
+            harn_protocol::NOTIF_CATALOG_CHANGED => panic!("stale catalog delta during recovery"),
             NOTIF_THREAD_STATUS_CHANGED => {
                 let st: ThreadStatusChangedNotification =
                     serde_json::from_value(notif.params.unwrap()).unwrap();
@@ -2312,6 +2322,11 @@ async fn lagged_subscriber_resyncs_non_replayable_status_focus_and_quota_project
             _ => {}
         }
     }
+
+    let fresh = create_thread(&mut ctrl, &ws_id, &prov.id, Some("After recovery")).await;
+    let change = sub.next_notification().await;
+    assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
+    assert_eq!(change.params.unwrap()["thread"]["id"], fresh.id.as_str());
 
     drop(sub);
     drop(ctrl);
@@ -3536,7 +3551,10 @@ async fn stale_slow_probe_cannot_rollback_newer_force_refresh_or_refresh_quota()
             }),
         )
         .await;
-    // Drain the initial projection resync frame (`focus.counts_changed`) emitted on subscribe.
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_CATALOG_SNAPSHOT
+    );
     let initial_focus = time::timeout(Duration::from_secs(2), sub.next_notification())
         .await
         .expect("expected initial focus.counts_changed on subscribe");
@@ -3554,6 +3572,11 @@ async fn stale_slow_probe_cannot_rollback_newer_force_refresh_or_refresh_quota()
         )
         .await
         .instance;
+
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_CATALOG_CHANGED
+    );
 
     // 1. Start slow `CachedOrProbe` (captures 15% quota when it finishes).
     let slow_gate = Arc::new(Notify::new());

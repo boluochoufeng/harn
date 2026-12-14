@@ -67,7 +67,7 @@ pub struct SystemSubscribeEventsParams {
     /// Replay all canonical events with `seq > after_seq` before streaming live notifications.
     #[serde(default)]
     pub after_seq: EventSeq,
-    /// Optional workspace filter applied to `event.appended` and `thread.status_changed` pushes.
+    /// Limits events and thread projections to one workspace and omits global catalog updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<WorkspaceId>,
 }

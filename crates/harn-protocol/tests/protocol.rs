@@ -1440,6 +1440,39 @@ fn gate1_thread_dtos_round_trip() {
 }
 
 #[test]
+fn catalog_notifications_preserve_empty_collections_and_explicit_prompt_reset() {
+    use harn_protocol::{CatalogChangedNotification, CatalogSnapshotNotification};
+
+    let snapshot = CatalogSnapshotNotification {
+        projects: vec![],
+        workspaces: vec![],
+        threads: vec![],
+        provider_instances: vec![],
+    };
+    assert_json_round_trip(&snapshot);
+    assert_eq!(
+        serde_json::to_value(snapshot).unwrap(),
+        json!({
+            "projects": [], "workspaces": [], "threads": [], "provider_instances": []
+        })
+    );
+
+    let change = CatalogChangedNotification::ProviderSystemPromptUpdated {
+        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+        system_prompt_append: None,
+        updated_at_ms: 42,
+    };
+    assert_json_round_trip(&change);
+    assert_eq!(
+        serde_json::to_value(change).unwrap(),
+        json!({
+            "kind": "provider_system_prompt_updated", "instance_id": "prv_1",
+            "system_prompt_append": null, "updated_at_ms": 42
+        })
+    );
+}
+
+#[test]
 fn gate1_notification_dtos_round_trip() {
     let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();

@@ -367,7 +367,7 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
     store
         .create_workspace(NewWorkspace {
             id: workspace_id.clone(),
-            project_id,
+            project_id: project_id.clone(),
             parent_workspace_id: None,
             name: "main".to_owned(),
             vcs_kind: VcsKind::GitBranch,
@@ -397,7 +397,7 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
             id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
             parent_thread_id: None,
-            provider_instance_id: provider_id,
+            provider_instance_id: provider_id.clone(),
             model_id: "gpt-5.4".to_owned(),
             permission_mode: "ask".to_owned(),
             provider_session_id: None,
@@ -462,6 +462,15 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
         replayed_payload.payload,
         serde_json::json!({"text": "hello from store"})
     );
+    let catalog = subscriber.recv_notification().await;
+    assert_eq!(catalog.method, harn_protocol::NOTIF_CATALOG_SNAPSHOT);
+    let snapshot: harn_protocol::CatalogSnapshotNotification =
+        serde_json::from_value(catalog.params.unwrap()).unwrap();
+    assert_eq!(snapshot.projects[0].id, project_id);
+    assert_eq!(snapshot.workspaces[0].id, workspace_id);
+    assert_eq!(snapshot.threads[0].id, thread_id);
+    assert_eq!(snapshot.threads[0].status, ThreadStatus::Ready);
+    assert_eq!(snapshot.provider_instances[0].id, provider_id);
     let initial_status = subscriber.recv_notification().await;
     assert_eq!(initial_status.method, NOTIF_THREAD_STATUS_CHANGED);
     let initial_focus = subscriber.recv_notification().await;
@@ -541,6 +550,16 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
         )
         .await;
     assert_eq!(created.thread.title, "WS Thread");
+    for kind in [
+        "project_upserted",
+        "workspace_upserted",
+        "provider_instance_upserted",
+        "thread_upserted",
+    ] {
+        let change = subscriber.recv_notification().await;
+        assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
+        assert_eq!(change.params.unwrap()["kind"], kind);
+    }
 
     let listed: ThreadListResult = actor
         .call_ok::<serde_json::Value, _>(

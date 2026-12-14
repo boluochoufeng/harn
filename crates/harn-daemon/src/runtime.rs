@@ -19,20 +19,21 @@ use harn_agent::{
 };
 use harn_ledger::{AccountHomes, QuotaAvailability, QuotaTracker, UsageLedger, UsageTotals};
 use harn_protocol::{
-    ApprovalId, AuthStatus, DriverKind, EventAppendedNotification, EventKind, EventSeq,
-    FocusCountsChangedNotification, HomeIsolation, McpServerSpec, ProbeFreshness, Project,
-    ProjectId, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderInstance, ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
-    QueuedMessage, QuotaSnapshot, QuotaUpdatedNotification, RpcErrorKind, RpcErrorObject, Thread,
-    ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
-    ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadEvent,
-    ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadMarkReadParams, ThreadMarkReadResult, ThreadModelChangedNotification, ThreadQueue,
-    ThreadQueueChangedNotification, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
-    ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ThreadStatusChangedNotification, TurnId, UsageReport, UsageScope, Workspace, WorkspaceId,
+    ApprovalId, AuthStatus, CatalogChangedNotification, CatalogSnapshotNotification, DriverKind,
+    EventAppendedNotification, EventKind, EventSeq, FocusCountsChangedNotification, HomeIsolation,
+    McpServerSpec, ProbeFreshness, Project, ProjectId, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
+    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
+    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, QueuedMessage, QuotaSnapshot,
+    QuotaUpdatedNotification, RpcErrorKind, RpcErrorObject, Thread, ThreadAnswerQuestionParams,
+    ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadId,
+    ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
+    ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult, ThreadStatus, ThreadStatusChangedNotification, TurnId, UsageReport,
+    UsageScope, Workspace, WorkspaceId,
 };
 use harn_store::{
     NewEvent, NewProviderInstance, NewThread, ProjectRecord, ProviderInstanceRecord, Store,
@@ -42,7 +43,8 @@ use harn_vcs::WorkspaceVcs;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch,
+    Mutex as AsyncMutex, MutexGuard, Notify, OwnedMutexGuard, RwLock, RwLockReadGuard, broadcast,
+    oneshot, watch,
 };
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
@@ -228,10 +230,13 @@ pub(crate) struct DaemonRuntime {
     /// Serializes `store.focus_counts` + `event_bus.publish_focus_counts` so Focus Bar aggregates
     /// are never published in reverse order.
     focus_publish_lock: AsyncMutex<()>,
+    /// Keeps catalog deltas in commit order when the store wakes concurrent RPC handlers.
+    catalog_publish_lock: AsyncMutex<()>,
     /// Linearizes non-event projection mutations (`.read()`) against subscriber resync snapshots
     /// (`.write()`) so each snapshot pairs cleanly with an exact `EventBus::current_seq()` cut.
     projection_barrier: RwLock<()>,
-    event_bus: EventBus,
+    /// Broadcasts committed events and projections to subscribed connections.
+    pub(crate) event_bus: EventBus,
     shutdown_rx: watch::Receiver<bool>,
     cgroup_available: bool,
 }
@@ -305,6 +310,7 @@ impl DaemonRuntime {
             active_turn_count: Arc::new(AtomicU32::new(0)),
             event_append_lock: AsyncMutex::new(()),
             focus_publish_lock: AsyncMutex::new(()),
+            catalog_publish_lock: AsyncMutex::new(()),
             projection_barrier: RwLock::new(()),
             event_bus: EventBus::new(),
             shutdown_rx,
@@ -341,10 +347,7 @@ impl DaemonRuntime {
         tracker.availability(instance_id, now_unix_ms())
     }
 
-    /// Captures a linearizable point-in-time snapshot of non-event projections
-    /// (`thread.status_changed`, `thread.model_changed`, `thread.queue_changed`, `focus.counts_changed`, `quota.updated`) alongside the exact
-    /// `EventBus` sequence cut under `projection_barrier.write()`. Any live projection with
-    /// `bus_seq <= cut_bus_seq` is already superseded by this snapshot.
+    /// Captures all applicable projections and the last bus sequence they supersede.
     pub(crate) async fn snapshot_projections_at_boundary(
         &self,
         workspace_filter: Option<&WorkspaceId>,
@@ -353,7 +356,7 @@ impl DaemonRuntime {
         let mut out = Vec::new();
         let threads = self.store.list_threads(workspace_filter).await?;
         let mut queues = self.store.thread_queues(None).await?;
-        for thr in threads {
+        for thr in &threads {
             if let Some(slot) = self.get_existing_session_slot(&thr.id).await
                 && let Some(record) = slot.read().await.as_ref()
                 && let Some(rx) = record.session.model_updates()
@@ -378,11 +381,25 @@ impl DaemonRuntime {
             }
             out.push(BroadcastMessage::ThreadStatusChanged(
                 ThreadStatusChangedNotification {
-                    thread_id: thr.id,
-                    workspace_id: thr.workspace_id,
-                    status: thr.status,
+                    thread_id: thr.id.clone(),
+                    workspace_id: thr.workspace_id.clone(),
+                    status: thr.status.clone(),
                 },
             ));
+        }
+        if workspace_filter.is_none() {
+            let projects = self.store.list_projects(None).await?;
+            let workspaces = self.store.list_workspaces(None).await?;
+            let instances = self.store.list_provider_instances().await?;
+            out.insert(
+                0,
+                BroadcastMessage::CatalogSnapshot(CatalogSnapshotNotification {
+                    projects: projects.into_iter().map(project_to_dto).collect(),
+                    workspaces: workspaces.into_iter().map(workspace_to_dto).collect(),
+                    threads: threads.into_iter().map(thread_to_dto).collect(),
+                    provider_instances: instances.into_iter().map(provider_to_dto).collect(),
+                }),
+            );
         }
         let counts = self.store.focus_counts().await?;
         out.push(BroadcastMessage::FocusCountsChanged(
@@ -411,6 +428,14 @@ impl DaemonRuntime {
         }
         let cut_bus_seq = self.event_bus.current_seq();
         Ok((cut_bus_seq, out))
+    }
+
+    /// Serializes catalog writes through publication and excludes snapshots during that interval.
+    pub(crate) async fn lock_catalog_mutation(
+        &self,
+    ) -> (MutexGuard<'_, ()>, RwLockReadGuard<'_, ()>) {
+        let catalog = self.catalog_publish_lock.lock().await;
+        (catalog, self.projection_barrier.read().await)
     }
 
     pub(crate) async fn lock_project(&self, project_id: &ProjectId) -> OwnedMutexGuard<()> {
@@ -657,8 +682,8 @@ impl DaemonRuntime {
         }
     }
 
+    /// Recomputes focus counts while the caller holds the projection barrier.
     pub(crate) async fn publish_focus_counts_now(&self) {
-        let _barrier = self.projection_barrier.read().await;
         let _focus_guard = self.focus_publish_lock.lock().await;
         match self.store.focus_counts().await {
             Ok(counts) => self.event_bus.publish_focus_counts(counts),
@@ -864,6 +889,7 @@ impl DaemonRuntime {
                 }
             };
 
+            let _catalog = runtime.lock_catalog_mutation().await;
             let record = runtime
                 .store
                 .create_provider_instance(NewProviderInstance {
@@ -885,15 +911,19 @@ impl DaemonRuntime {
                 tracker.register_account(instance_id, driver_kind);
             }
 
-            Ok(ProviderAddInstanceResult {
-                instance: provider_to_dto(record),
-            })
+            let instance = provider_to_dto(record);
+            runtime.event_bus.publish_catalog_changed(
+                CatalogChangedNotification::ProviderInstanceUpserted {
+                    instance: instance.clone(),
+                },
+            );
+            Ok(ProviderAddInstanceResult { instance })
         })
         .await
     }
 
     pub(crate) async fn provider_set_system_prompt(
-        &self,
+        self: &Arc<Self>,
         params: ProviderSetSystemPromptParams,
     ) -> Result<ProviderInstance, RpcErrorObject> {
         let mut instance = self.provider_record(&params.instance_id).await?;
@@ -906,16 +936,28 @@ impl DaemonRuntime {
         }
         instance.system_prompt_append =
             Some(params.system_prompt_append).filter(|s| !s.trim().is_empty());
-        instance.updated_at_ms = now_unix_ms();
-        self.store
-            .set_provider_system_prompt(
-                &instance.id,
-                instance.system_prompt_append.clone(),
-                instance.updated_at_ms,
-            )
-            .await
-            .map_err(|err| map_store_error(&err))?;
-        Ok(provider_to_dto(instance))
+        self.run_owned(move |runtime| async move {
+            let _catalog = runtime.lock_catalog_mutation().await;
+            instance.updated_at_ms = now_unix_ms();
+            runtime
+                .store
+                .set_provider_system_prompt(
+                    &instance.id,
+                    instance.system_prompt_append.clone(),
+                    instance.updated_at_ms,
+                )
+                .await
+                .map_err(|err| map_store_error(&err))?;
+            runtime.event_bus.publish_catalog_changed(
+                CatalogChangedNotification::ProviderSystemPromptUpdated {
+                    instance_id: instance.id.clone(),
+                    system_prompt_append: instance.system_prompt_append.clone(),
+                    updated_at_ms: instance.updated_at_ms,
+                },
+            );
+            Ok(provider_to_dto(instance))
+        })
+        .await
     }
 
     pub(crate) async fn provider_probe_health(
@@ -1239,25 +1281,34 @@ impl DaemonRuntime {
         let title = resolve_optional_label(params.title.as_deref())
             .unwrap_or_else(|| "New thread".to_owned());
 
-        let record = self
-            .store
-            .create_thread(NewThread {
-                id: next_thread_id(),
-                workspace_id: params.workspace_id,
-                parent_thread_id: None,
-                provider_instance_id: params.provider_instance_id,
-                model_id,
-                permission_mode,
-                provider_session_id: None,
-                title,
-                created_at_ms: now_unix_ms(),
-            })
-            .await
-            .map_err(|err| map_create_error(&err, "thread"))?;
+        let new = NewThread {
+            id: next_thread_id(),
+            workspace_id: params.workspace_id,
+            parent_thread_id: None,
+            provider_instance_id: params.provider_instance_id,
+            model_id,
+            permission_mode,
+            provider_session_id: None,
+            title,
+            created_at_ms: now_unix_ms(),
+        };
+        self.run_owned(move |runtime| async move {
+            let _catalog = runtime.lock_catalog_mutation().await;
+            let record = runtime
+                .store
+                .create_thread(new)
+                .await
+                .map_err(|err| map_create_error(&err, "thread"))?;
 
-        Ok(ThreadCreateResult {
-            thread: thread_to_dto(record),
+            let thread = thread_to_dto(record);
+            runtime
+                .event_bus
+                .publish_catalog_changed(CatalogChangedNotification::ThreadUpserted {
+                    thread: thread.clone(),
+                });
+            Ok(ThreadCreateResult { thread })
         })
+        .await
     }
 
     async fn resolve_default_permission_mode(

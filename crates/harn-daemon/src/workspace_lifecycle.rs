@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harn_protocol::{
-    EnvironmentId, ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams,
-    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, RemoveMode, RpcErrorKind,
-    RpcErrorObject, ThreadId, VcsKind, WorkspaceChildPolicy, WorkspaceCreateMode,
-    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
-    WorkspaceRemoveParams, WorkspaceRemoveResult,
+    CatalogChangedNotification, EnvironmentId, ProjectAddParams, ProjectAddResult, ProjectId,
+    ProjectListParams, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, RemoveMode,
+    RpcErrorKind, RpcErrorObject, ThreadId, VcsKind, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
+    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use harn_store::{NewProject, NewWorkspace, ProjectRecord, Store, WorkspaceRecord};
 use harn_vcs::{ChildWorktreeSpec, VcsError, WorkspaceCreateSpec, WorktreeBranch, WorktreeInfo};
@@ -50,7 +50,7 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn project_add(
-        &self,
+        self: &Arc<Self>,
         params: ProjectAddParams,
     ) -> Result<ProjectAddResult, RpcErrorObject> {
         let canonical_root = validate_existing_directory(&params.root_path, "root_path")?;
@@ -65,23 +65,32 @@ impl DaemonRuntime {
             }
         };
 
-        let record = self
-            .store
-            .create_project(NewProject {
-                id: next_project_id(),
-                environment_id: EnvironmentId::local(),
-                name,
-                root_path,
-                default_base_ref,
-                shared_config_json: "{}".to_owned(),
-                created_at_ms: now_unix_ms(),
-            })
-            .await
-            .map_err(|err| map_create_error(&err, "project"))?;
+        let new = NewProject {
+            id: next_project_id(),
+            environment_id: EnvironmentId::local(),
+            name,
+            root_path,
+            default_base_ref,
+            shared_config_json: "{}".to_owned(),
+            created_at_ms: now_unix_ms(),
+        };
+        self.run_owned(move |runtime| async move {
+            let _catalog = runtime.lock_catalog_mutation().await;
+            let record = runtime
+                .store
+                .create_project(new)
+                .await
+                .map_err(|err| map_create_error(&err, "project"))?;
 
-        Ok(ProjectAddResult {
-            project: project_to_dto(record),
+            let project = project_to_dto(record);
+            runtime.event_bus.publish_catalog_changed(
+                CatalogChangedNotification::ProjectUpserted {
+                    project: project.clone(),
+                },
+            );
+            Ok(ProjectAddResult { project })
         })
+        .await
     }
 
     pub(crate) async fn project_remove(
@@ -168,14 +177,21 @@ impl DaemonRuntime {
             let _ = tokio::fs::remove_dir(project_wt_dir).await;
         }
 
+        let catalog = self.lock_catalog_mutation().await;
         self.store
             .delete_project(&project.id)
             .await
             .map_err(|err| map_store_error(&err))?;
+        self.event_bus
+            .publish_catalog_changed(CatalogChangedNotification::ProjectRemoved {
+                project_id: project.id.clone(),
+                removed_workspace_ids: removed_workspace_ids.clone(),
+            });
+        self.publish_focus_counts_now().await;
+        drop(catalog);
 
         self.prune_thread_locks(&thread_ids).await;
         self.prune_annotation_locks(&removed_workspace_ids).await;
-        self.publish_focus_counts_now().await;
         self.prune_project_lock(&project.id, project_guard).await;
 
         Ok(ProjectRemoveResult {
@@ -246,9 +262,8 @@ impl DaemonRuntime {
             .map_err(|err| map_store_error(&err))?;
         let sort_order = next_workspace_sort_order(&existing);
 
-        let record = self
-            .store
-            .create_workspace(NewWorkspace {
+        let workspace = self
+            .insert_workspace(NewWorkspace {
                 id: next_workspace_id(),
                 project_id: params.project_id,
                 parent_workspace_id: None,
@@ -262,12 +277,9 @@ impl DaemonRuntime {
                 sort_order,
                 created_at_ms: now_unix_ms(),
             })
-            .await
-            .map_err(|err| map_create_error(&err, "workspace"))?;
+            .await?;
 
-        Ok(WorkspaceRegisterLocalResult {
-            workspace: workspace_to_dto(record),
-        })
+        Ok(WorkspaceRegisterLocalResult { workspace })
     }
 
     pub(crate) async fn workspace_create(
@@ -416,9 +428,8 @@ impl DaemonRuntime {
         let name = resolve_optional_label(params.name.as_deref())
             .unwrap_or_else(|| created.branch_or_change.clone());
 
-        let record = match self
-            .store
-            .create_workspace(NewWorkspace {
+        let workspace = match self
+            .insert_workspace(NewWorkspace {
                 id: workspace_id,
                 project_id: project.id,
                 parent_workspace_id,
@@ -434,19 +445,17 @@ impl DaemonRuntime {
             })
             .await
         {
-            Ok(record) => record,
-            Err(store_err) => {
+            Ok(workspace) => workspace,
+            Err(err) => {
                 if created.vcs_kind == VcsKind::GitWorktree {
                     self.rollback_created_worktree(repo_root, &created.path)
                         .await;
                 }
-                return Err(map_create_error(&store_err, "workspace"));
+                return Err(err);
             }
         };
 
-        Ok(WorkspaceCreateResult {
-            workspace: workspace_to_dto(record),
-        })
+        Ok(WorkspaceCreateResult { workspace })
     }
 
     pub(crate) async fn workspace_remove(
@@ -575,6 +584,7 @@ impl DaemonRuntime {
             }
         }
 
+        let catalog = self.lock_catalog_mutation().await;
         match params.child_policy {
             WorkspaceChildPolicy::KeepChildren => {
                 self.store
@@ -595,9 +605,16 @@ impl DaemonRuntime {
             _ => {}
         }
 
+        self.event_bus
+            .publish_catalog_changed(CatalogChangedNotification::WorkspacesRemoved {
+                removed_workspace_ids: removed_workspace_ids.clone(),
+                detached_child_ids: detached_child_ids.clone(),
+            });
+        self.publish_focus_counts_now().await;
+        drop(catalog);
+
         self.prune_thread_locks(&thread_ids).await;
         self.prune_annotation_locks(&removed_workspace_ids).await;
-        self.publish_focus_counts_now().await;
 
         Ok(WorkspaceRemoveResult {
             removed_workspace_ids,
@@ -608,6 +625,21 @@ impl DaemonRuntime {
     // -------------------------------------------------------------------------
     // Internal lifecycle helpers
     // -------------------------------------------------------------------------
+
+    async fn insert_workspace(&self, new: NewWorkspace) -> Result<Workspace, RpcErrorObject> {
+        let _catalog = self.lock_catalog_mutation().await;
+        let record = self
+            .store
+            .create_workspace(new)
+            .await
+            .map_err(|err| map_create_error(&err, "workspace"))?;
+        let workspace = workspace_to_dto(record);
+        self.event_bus
+            .publish_catalog_changed(CatalogChangedNotification::WorkspaceUpserted {
+                workspace: workspace.clone(),
+            });
+        Ok(workspace)
+    }
 
     async fn detect_project_default_base_ref(
         &self,

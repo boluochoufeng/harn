@@ -6,7 +6,77 @@ use ts_rs::TS;
 
 use crate::agent::{ModelInfo, QuotaSnapshot};
 use crate::domain::{EventKind, FocusCounts, ThreadStatus};
-use crate::ids::{EventSeq, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
+use crate::ids::{EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
+use crate::{Project, ProviderInstance, Thread, Workspace};
+
+/// Replaces the global catalog on subscription or lag recovery.
+pub const NOTIF_CATALOG_SNAPSHOT: &str = "catalog.snapshot";
+
+/// Reports a committed change to the global catalog.
+pub const NOTIF_CATALOG_CHANGED: &str = "catalog.changed";
+
+/// Supplies the catalog underlying the accompanying thread and quota projections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CatalogSnapshotNotification {
+    /// Lists all registered projects.
+    pub projects: Vec<Project>,
+    /// Lists the workspaces belonging to those projects.
+    pub workspaces: Vec<Workspace>,
+    /// Lists conversations across all workspaces.
+    pub threads: Vec<Thread>,
+    /// Lists the provider accounts available to threads.
+    pub provider_instances: Vec<ProviderInstance>,
+}
+
+/// Updates the most recent [`CatalogSnapshotNotification`] on unfiltered subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CatalogChangedNotification {
+    /// Adds or replaces a project by ID.
+    ProjectUpserted {
+        /// Supplies the committed project metadata.
+        project: Project,
+    },
+    /// Removes a project and all its workspaces and threads.
+    ProjectRemoved {
+        /// Identifies the deleted project.
+        project_id: ProjectId,
+        /// Identifies the workspaces deleted with the project.
+        removed_workspace_ids: Vec<WorkspaceId>,
+    },
+    /// Adds or replaces a workspace by ID.
+    WorkspaceUpserted {
+        /// Supplies the committed workspace metadata.
+        workspace: Workspace,
+    },
+    /// Removes workspaces and their threads while retaining detached children.
+    WorkspacesRemoved {
+        /// Identifies all deleted workspaces, including removed descendants.
+        removed_workspace_ids: Vec<WorkspaceId>,
+        /// Identifies surviving children whose parent link was cleared.
+        detached_child_ids: Vec<WorkspaceId>,
+    },
+    /// Adds or replaces a thread by ID.
+    ThreadUpserted {
+        /// Supplies the committed thread state.
+        thread: Thread,
+    },
+    /// Adds or replaces a provider account by ID.
+    ProviderInstanceUpserted {
+        /// Supplies the committed account metadata.
+        instance: ProviderInstance,
+    },
+    /// Changes system instructions independently of live quota updates.
+    ProviderSystemPromptUpdated {
+        /// Identifies the affected provider account.
+        instance_id: ProviderInstanceId,
+        /// Replaces the appended instructions or clears them when null.
+        system_prompt_append: Option<String>,
+        /// Records the change time in Unix epoch milliseconds.
+        updated_at_ms: i64,
+    },
+}
 
 /// Server push notification emitted whenever a canonical event is appended (or replayed).
 pub const NOTIF_EVENT_APPENDED: &str = "event.appended";

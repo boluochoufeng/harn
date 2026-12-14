@@ -35,6 +35,8 @@ export const METHOD_THREAD_MARK_READ = "thread.mark_read";
 export const METHOD_THREAD_RESOLVE_APPROVAL = "thread.resolve_approval";
 export const METHOD_THREAD_ANSWER_QUESTION = "thread.answer_question";
 export const METHOD_THREAD_EVENTS = "thread.events";
+export const NOTIF_CATALOG_SNAPSHOT = "catalog.snapshot";
+export const NOTIF_CATALOG_CHANGED = "catalog.changed";
 export const NOTIF_EVENT_APPENDED = "event.appended";
 export const NOTIF_THREAD_MODEL_CHANGED = "thread.model_changed";
 export const NOTIF_THREAD_QUEUE_CHANGED = "thread.queue_changed";
@@ -413,6 +415,76 @@ plan_type?: string | null, } | { "state": "unauthenticated",
  * Optional user-facing hint explaining how to authenticate.
  */
 login_hint?: string | null, } | { "state": "unknown" };
+
+/**
+ * Updates the most recent [`CatalogSnapshotNotification`] on unfiltered subscriptions.
+ */
+export type CatalogChangedNotification = { "kind": "project_upserted",
+/**
+ * Supplies the committed project metadata.
+ */
+project: Project, } | { "kind": "project_removed",
+/**
+ * Identifies the deleted project.
+ */
+project_id: ProjectId,
+/**
+ * Identifies the workspaces deleted with the project.
+ */
+removed_workspace_ids: Array<WorkspaceId>, } | { "kind": "workspace_upserted",
+/**
+ * Supplies the committed workspace metadata.
+ */
+workspace: Workspace, } | { "kind": "workspaces_removed",
+/**
+ * Identifies all deleted workspaces, including removed descendants.
+ */
+removed_workspace_ids: Array<WorkspaceId>,
+/**
+ * Identifies surviving children whose parent link was cleared.
+ */
+detached_child_ids: Array<WorkspaceId>, } | { "kind": "thread_upserted",
+/**
+ * Supplies the committed thread state.
+ */
+thread: Thread, } | { "kind": "provider_instance_upserted",
+/**
+ * Supplies the committed account metadata.
+ */
+instance: ProviderInstance, } | { "kind": "provider_system_prompt_updated",
+/**
+ * Identifies the affected provider account.
+ */
+instance_id: ProviderInstanceId,
+/**
+ * Replaces the appended instructions or clears them when null.
+ */
+system_prompt_append: string | null,
+/**
+ * Records the change time in Unix epoch milliseconds.
+ */
+updated_at_ms: number, };
+
+/**
+ * Supplies the catalog underlying the accompanying thread and quota projections.
+ */
+export type CatalogSnapshotNotification = {
+/**
+ * Lists all registered projects.
+ */
+projects: Array<Project>,
+/**
+ * Lists the workspaces belonging to those projects.
+ */
+workspaces: Array<Workspace>,
+/**
+ * Lists conversations across all workspaces.
+ */
+threads: Array<Thread>,
+/**
+ * Lists the provider accounts available to threads.
+ */
+provider_instances: Array<ProviderInstance>, };
 
 /**
  * Unique identifier for a lightweight VCS checkpoint.
@@ -1802,7 +1874,7 @@ export type SystemSubscribeEventsParams = {
  */
 after_seq: EventSeq,
 /**
- * Optional workspace filter applied to `event.appended` and `thread.status_changed` pushes.
+ * Limits events and thread projections to one workspace and omits global catalog updates.
  */
 workspace_id?: WorkspaceId | null, };
 

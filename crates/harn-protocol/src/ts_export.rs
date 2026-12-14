@@ -41,10 +41,11 @@ use crate::ids::{
     ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
 };
 use crate::notifications::{
-    EventAppendedNotification, FocusCountsChangedNotification, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED,
-    NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED, QuotaUpdatedNotification,
-    ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
+    FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    QuotaUpdatedNotification, ThreadModelChangedNotification, ThreadQueueChangedNotification,
     ThreadStatusChangedNotification,
 };
 use crate::project::{
@@ -190,6 +191,8 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
         METHOD_THREAD_ANSWER_QUESTION,
     ),
     ("METHOD_THREAD_EVENTS", METHOD_THREAD_EVENTS),
+    ("NOTIF_CATALOG_SNAPSHOT", NOTIF_CATALOG_SNAPSHOT),
+    ("NOTIF_CATALOG_CHANGED", NOTIF_CATALOG_CHANGED),
     ("NOTIF_EVENT_APPENDED", NOTIF_EVENT_APPENDED),
     ("NOTIF_THREAD_MODEL_CHANGED", NOTIF_THREAD_MODEL_CHANGED),
     ("NOTIF_THREAD_QUEUE_CHANGED", NOTIF_THREAD_QUEUE_CHANGED),
@@ -410,6 +413,8 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ThreadEventsResult>();
 
     // Server push notifications
+    collector.collect::<CatalogSnapshotNotification>();
+    collector.collect::<CatalogChangedNotification>();
     collector.collect::<EventAppendedNotification>();
     collector.collect::<ThreadStatusChangedNotification>();
     collector.collect::<FocusCountsChangedNotification>();

@@ -52,10 +52,11 @@ pub use ids::{
     ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
 };
 pub use notifications::{
-    EventAppendedNotification, FocusCountsChangedNotification, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED,
-    NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED, QuotaUpdatedNotification,
-    ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
+    FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    QuotaUpdatedNotification, ThreadModelChangedNotification, ThreadQueueChangedNotification,
     ThreadStatusChangedNotification,
 };
 pub use project::{

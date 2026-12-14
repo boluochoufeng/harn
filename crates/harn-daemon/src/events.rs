@@ -3,11 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use harn_protocol::{
-    EventAppendedNotification, FocusCounts, FocusCountsChangedNotification, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED,
-    NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED, QuotaUpdatedNotification,
-    RpcNotification, ThreadModelChangedNotification, ThreadQueueChangedNotification,
-    ThreadStatusChangedNotification, WorkspaceId,
+    CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
+    FocusCounts, FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    QuotaUpdatedNotification, RpcNotification, ThreadModelChangedNotification,
+    ThreadQueueChangedNotification, ThreadStatusChangedNotification, WorkspaceId,
 };
 use tokio::sync::broadcast;
 
@@ -25,6 +26,10 @@ pub(crate) struct BroadcastEnvelope {
 /// Typed server push notification broadcast across subscribed client connections.
 #[derive(Debug, Clone)]
 pub(crate) enum BroadcastMessage {
+    /// Initializes the global catalog before its dependent projections.
+    CatalogSnapshot(CatalogSnapshotNotification),
+    /// Applies a committed catalog mutation to global subscribers.
+    CatalogChanged(CatalogChangedNotification),
     EventAppended(EventAppendedNotification),
     ThreadModelChanged(ThreadModelChangedNotification),
     ThreadQueueChanged(ThreadQueueChangedNotification),
@@ -42,6 +47,7 @@ impl BroadcastMessage {
             return true;
         };
         match self {
+            Self::CatalogSnapshot(_) | Self::CatalogChanged(_) => false,
             Self::EventAppended(notif) => &notif.workspace_id == target,
             Self::ThreadModelChanged(notif) => &notif.workspace_id == target,
             Self::ThreadQueueChanged(notif) => &notif.workspace_id == target,
@@ -53,6 +59,14 @@ impl BroadcastMessage {
     /// Converts this broadcast message into a wire [`RpcNotification`].
     pub(crate) fn to_notification(&self) -> Result<RpcNotification, serde_json::Error> {
         match self {
+            Self::CatalogSnapshot(notif) => Ok(RpcNotification::new(
+                NOTIF_CATALOG_SNAPSHOT,
+                Some(serde_json::to_value(notif)?),
+            )),
+            Self::CatalogChanged(notif) => Ok(RpcNotification::new(
+                NOTIF_CATALOG_CHANGED,
+                Some(serde_json::to_value(notif)?),
+            )),
             Self::EventAppended(notif) => Ok(RpcNotification::new(
                 NOTIF_EVENT_APPENDED,
                 Some(serde_json::to_value(notif)?),
@@ -126,6 +140,11 @@ impl EventBus {
             bus_seq: *seq,
             message,
         });
+    }
+
+    /// Publishes a committed mutation while the caller holds the projection barrier.
+    pub(crate) fn publish_catalog_changed(&self, notification: CatalogChangedNotification) {
+        self.publish(BroadcastMessage::CatalogChanged(notification));
     }
 
     pub(crate) fn publish_event(&self, notification: EventAppendedNotification) {

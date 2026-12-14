@@ -60,34 +60,55 @@ struct ConnectionSubscription {
     rx: broadcast::Receiver<BroadcastEnvelope>,
     workspace_filter: Option<WorkspaceId>,
     last_sent_seq: EventSeq,
-    /// Minimum `bus_seq` (exclusive) for non-event projections (`thread.status_changed`,
-    /// `thread.model_changed`, `thread.queue_changed`, `focus.counts_changed`, `quota.updated`). Any queued projection with
-    /// `bus_seq <= min_projection_bus_seq` is already superseded by the latest projection snapshot.
+    /// Last bus sequence superseded by the latest non-event projection snapshot.
     min_projection_bus_seq: u64,
 }
 
 impl ConnectionSubscription {
-    fn should_deliver(&mut self, envelope: &BroadcastEnvelope) -> bool {
+    async fn deliver(
+        &mut self,
+        envelope: BroadcastEnvelope,
+        transport: &mut impl RpcFrameTransport,
+    ) -> bool {
         if !envelope
             .message
             .matches_workspace(self.workspace_filter.as_ref())
         {
-            return false;
+            return true;
         }
-        match envelope.message {
-            BroadcastMessage::EventAppended(ref ev) => {
-                if ev.seq <= self.last_sent_seq {
-                    return false;
-                }
-                self.last_sent_seq = ev.seq;
-                true
+        if let BroadcastMessage::EventAppended(ev) = &envelope.message {
+            if ev.seq <= self.last_sent_seq {
+                return true;
             }
-            BroadcastMessage::ThreadModelChanged(_)
-            | BroadcastMessage::ThreadQueueChanged(_)
-            | BroadcastMessage::ThreadStatusChanged(_)
-            | BroadcastMessage::FocusCountsChanged(_)
-            | BroadcastMessage::QuotaUpdated(_) => envelope.bus_seq > self.min_projection_bus_seq,
+            self.last_sent_seq = ev.seq;
+        } else if envelope.bus_seq <= self.min_projection_bus_seq {
+            return true;
         }
+        send_broadcast_message(transport, &envelope.message).await
+    }
+
+    async fn drain_ready(
+        &mut self,
+        transport: &mut impl RpcFrameTransport,
+        runtime: &DaemonRuntime,
+    ) -> bool {
+        use broadcast::error::TryRecvError;
+
+        // Include every publication made by the handler, without chasing later traffic.
+        for _ in 0..self.rx.len() {
+            match self.rx.try_recv() {
+                Ok(envelope) => {
+                    if !self.deliver(envelope, transport).await {
+                        return false;
+                    }
+                }
+                Err(TryRecvError::Lagged(skipped)) => {
+                    return recover_lagged_subscriber(skipped, self, transport, runtime).await;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        true
     }
 }
 
@@ -249,8 +270,7 @@ pub(crate) async fn serve_transport<T>(
                 break;
             }
             ConnLoopEvent::TaskDone(Ok(resp)) => {
-                if let Err(io_err) = transport.send_frame(&RpcFrame::Response(resp)).await {
-                    log_connection_io_error("write", &io_err);
+                if !send_response(resp, subscription.as_mut(), &mut transport, &runtime).await {
                     break;
                 }
             }
@@ -291,6 +311,24 @@ pub(crate) async fn serve_transport<T>(
     while tasks.join_next().await.is_some() {}
 }
 
+async fn send_response(
+    response: RpcResponse,
+    subscription: Option<&mut ConnectionSubscription>,
+    transport: &mut impl RpcFrameTransport,
+    runtime: &DaemonRuntime,
+) -> bool {
+    if let Some(sub) = subscription
+        && !sub.drain_ready(transport, runtime).await
+    {
+        return false;
+    }
+    if let Err(io_err) = transport.send_frame(&RpcFrame::Response(response)).await {
+        log_connection_io_error("write", &io_err);
+        return false;
+    }
+    true
+}
+
 async fn recv_optional_broadcast(
     subscription: Option<&mut ConnectionSubscription>,
 ) -> Result<BroadcastEnvelope, broadcast::error::RecvError> {
@@ -316,10 +354,7 @@ where
             let Some(sub) = subscription.as_mut() else {
                 return true;
             };
-            if !sub.should_deliver(&envelope) {
-                return true;
-            }
-            send_broadcast_message(transport, &envelope.message).await
+            sub.deliver(envelope, transport).await
         }
         Err(broadcast::error::RecvError::Lagged(skipped)) => {
             let Some(sub) = subscription.as_mut() else {
@@ -518,11 +553,7 @@ where
     match action {
         FrameAction::Continue => true,
         FrameAction::Respond(resp) => {
-            if let Err(io_err) = transport.send_frame(&RpcFrame::Response(resp)).await {
-                log_connection_io_error("write", &io_err);
-                return false;
-            }
-            true
+            send_response(resp, subscription.as_mut(), transport, runtime).await
         }
         FrameAction::RespondAndClose(resp) => {
             if let Err(io_err) = transport.send_frame(&RpcFrame::Response(resp)).await {
@@ -1222,12 +1253,12 @@ mod tests {
         };
 
         let bus = EventBus::new();
-        let mut rx = bus.subscribe();
+        let rx = bus.subscribe();
         let ws = WorkspaceId::try_new("ws_cut_1").unwrap();
         let thr = ThreadId::try_new("thr_cut_1").unwrap();
         let turn = TurnId::try_new("trn_cut_1").unwrap();
 
-        // Simulate projections emitted while a subscriber's replay was running (bus_seq 1..=3).
+        // Simulate projections emitted while a subscriber's replay was running.
         bus.publish_thread_status(ThreadStatusChangedNotification {
             thread_id: thr.clone(),
             workspace_id: ws.clone(),
@@ -1248,10 +1279,15 @@ mod tests {
             ready: 0,
             error: 0,
         });
+        bus.publish_catalog_changed(
+            harn_protocol::CatalogChangedNotification::WorkspacesRemoved {
+                removed_workspace_ids: vec![WorkspaceId::try_new("ws_old").unwrap()],
+                detached_child_ids: vec![],
+            },
+        );
         let cut_bus_seq = bus.current_seq();
-        assert_eq!(cut_bus_seq, 3);
 
-        // Emit a post-snapshot canonical event (bus_seq 4) and a newer status (bus_seq 5).
+        // Emit a post-snapshot canonical event and a newer status.
         bus.publish_event(EventAppendedNotification {
             seq: EventSeq::new(10),
             thread_id: thr.clone(),
@@ -1269,18 +1305,14 @@ mod tests {
 
         let mut transport = NdjsonTransport::new(tokio::io::empty(), Vec::<u8>::new());
         let mut sub = ConnectionSubscription {
-            rx: bus.subscribe(),
-            workspace_filter: Some(ws),
+            rx,
+            workspace_filter: None,
             last_sent_seq: EventSeq::new(9),
             min_projection_bus_seq: cut_bus_seq,
         };
 
-        // Drain all 5 envelopes through the real `ConnectionSubscription::should_deliver` filter.
-        for _ in 0..5 {
-            let env = rx.recv().await.unwrap();
-            if sub.should_deliver(&env) {
-                assert!(send_broadcast_message(&mut transport, &env.message).await);
-            }
+        while let Ok(env) = sub.rx.try_recv() {
+            assert!(sub.deliver(env, &mut transport).await);
         }
 
         let output = String::from_utf8(transport.writer).unwrap();
@@ -1288,8 +1320,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        // The 3 stale pre-cut projections (Running, NeedsDecision, FocusCounts) MUST be skipped;
-        // only the canonical event (seq 10) and post-cut Idle status remain.
+        // Only the canonical event and post-cut Idle status remain.
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].method, NOTIF_EVENT_APPENDED);
         assert_eq!(frames[1].method, NOTIF_THREAD_STATUS_CHANGED);
