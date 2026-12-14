@@ -19,21 +19,25 @@ use harn_agent::{
 };
 use harn_ledger::{AccountHomes, QuotaAvailability, QuotaTracker, UsageLedger, UsageTotals};
 use harn_protocol::{
-    ApprovalId, AuthStatus, CatalogChangedNotification, CatalogSnapshotNotification, DriverKind,
-    EventAppendedNotification, EventKind, EventSeq, FocusCountsChangedNotification, HomeIsolation,
-    McpServerSpec, ProbeFreshness, Project, ProjectId, ProviderAddInstanceParams,
+    AgentActivityEvent, ApprovalId, ApprovalRequestedEvent, ApprovalResolution,
+    ApprovalResolvedEvent, AssistantMessageEvent, AuthStatus, CatalogChangedNotification,
+    CatalogSnapshotNotification, DriverKind, ErrorEvent, EventAppendedNotification, EventKind,
+    EventPayload, EventSeq, FocusCountsChangedNotification, HomeIsolation, McpServerSpec,
+    PlanUpdatedEvent, ProbeFreshness, Project, ProjectId, ProviderAddInstanceParams,
     ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
     ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
     ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, QueuedMessage, QuotaSnapshot,
-    QuotaUpdatedNotification, RpcErrorKind, RpcErrorObject, Thread, ThreadAnswerQuestionParams,
-    ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadId,
-    ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
-    ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
-    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, ThreadStatus, ThreadStatusChangedNotification, TurnId, UsageReport,
-    UsageScope, Workspace, WorkspaceId,
+    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, QuestionAnsweredEvent,
+    QuestionAskedEvent, QueuedMessage, QuotaSnapshot, QuotaUpdatedNotification, ReasoningEvent,
+    RpcErrorKind, RpcErrorObject, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
+    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams,
+    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadModelChangedNotification,
+    ThreadQueue, ThreadQueueChangedNotification, ThreadResolveApprovalParams,
+    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
+    ThreadStatusChangedNotification, ToolCallEvent, ToolResultEvent, TurnCancelledEvent,
+    TurnCompletedEvent, TurnId, TurnStartedEvent, UsageReport, UsageReportedEvent, UsageScope,
+    UserMessageEvent, Workspace, WorkspaceId,
 };
 use harn_store::{
     NewEvent, NewProviderInstance, NewThread, ProjectRecord, ProviderInstanceRecord, Store,
@@ -41,7 +45,6 @@ use harn_store::{
 };
 use harn_vcs::WorkspaceVcs;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::sync::{
     Mutex as AsyncMutex, MutexGuard, Notify, OwnedMutexGuard, RwLock, RwLockReadGuard, broadcast,
     oneshot, watch,
@@ -126,8 +129,7 @@ impl OwnedOpsState {
 struct PendingDecisionItem {
     approval_id: ApprovalId,
     secret_ids: HashSet<String>,
-    event_kind: EventKind,
-    event_payload: Value,
+    event_payload: EventPayload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1562,7 +1564,6 @@ impl DaemonRuntime {
                     &current.status,
                     running_status.clone(),
                     Some(turn_id.clone()),
-                    EventKind::UserMessage,
                     user_message_payload(&message),
                     queue,
                 )
@@ -1669,22 +1670,16 @@ impl DaemonRuntime {
             let count = batch.len();
             for row in batch {
                 cursor = Some(row.seq);
-                if row.kind != EventKind::UsageReported {
-                    continue;
-                }
-                let Ok(payload) = serde_json::from_str::<Value>(&row.payload_json) else {
+                let EventPayload::UsageReported(usage_ev) = row.payload else {
                     continue;
                 };
-                if let Some(event_sid) = payload.get("provider_session_id").and_then(Value::as_str)
+                if let Some(event_sid) = usage_ev.provider_session_id.as_deref()
                     && event_sid != provider_session_id
                 {
                     continue;
                 }
-                if let Some(usage_val) = payload.get("usage")
-                    && let Ok(report) = serde_json::from_value::<UsageReport>(usage_val.clone())
-                    && report.scope == UsageScope::Cumulative
-                {
-                    historical_reports.push(report);
+                if usage_ev.usage.scope == UsageScope::Cumulative {
+                    historical_reports.push(usage_ev.usage);
                     seeded_from_events = true;
                 }
             }
@@ -1785,7 +1780,6 @@ impl DaemonRuntime {
                     &thread.id,
                     &thread.workspace_id,
                     Some(turn_id.clone()),
-                    EventKind::UserMessage,
                     user_message_payload(message),
                 )
                 .await
@@ -1813,8 +1807,9 @@ impl DaemonRuntime {
                 &thread.id,
                 &thread.workspace_id,
                 Some(turn_id.clone()),
-                EventKind::TurnStarted,
-                json!({ "turn_id": turn_id.as_str() }),
+                EventPayload::TurnStarted(TurnStartedEvent {
+                    turn_id: turn_id.clone(),
+                }),
             )
             .await
         {
@@ -1944,10 +1939,11 @@ impl DaemonRuntime {
                     &thread,
                     &turn_id,
                     &params.approval_id,
-                    EventKind::ApprovalResolved,
-                    json!({
-                        "approval_id": params.approval_id.as_str(),
-                        "decision": params.decision,
+                    EventPayload::ApprovalResolved(ApprovalResolvedEvent {
+                        approval_id: params.approval_id.clone(),
+                        resolution: ApprovalResolution::User {
+                            decision: params.decision,
+                        },
                     }),
                 )
                 .await?;
@@ -1998,10 +1994,9 @@ impl DaemonRuntime {
                     &thread,
                     &turn_id,
                     &params.approval_id,
-                    EventKind::QuestionAnswered,
-                    json!({
-                        "approval_id": params.approval_id.as_str(),
-                        "answers": answers,
+                    EventPayload::QuestionAnswered(QuestionAnsweredEvent {
+                        approval_id: params.approval_id.clone(),
+                        answers,
                     }),
                 )
                 .await?;
@@ -2055,8 +2050,8 @@ impl DaemonRuntime {
                         "missing pending decision metadata",
                     )
                 })?;
-            if front.event_kind != expected_kind {
-                let message = if front.event_kind == EventKind::QuestionAsked {
+            if front.event_payload.kind() != expected_kind {
+                let message = if front.event_payload.kind() == EventKind::QuestionAsked {
                     "pending decision is a user question; use thread.answer_question"
                 } else {
                     "pending decision is an approval request; use thread.resolve_approval"
@@ -2091,8 +2086,7 @@ impl DaemonRuntime {
         thread: &ThreadRecord,
         turn_id: &TurnId,
         approval_id: &ApprovalId,
-        resolved_event_kind: EventKind,
-        resolved_payload: Value,
+        resolved_payload: EventPayload,
     ) -> Result<(), RpcErrorObject> {
         let next_queued = {
             let mut active = self.active_turns.lock().await;
@@ -2122,7 +2116,6 @@ impl DaemonRuntime {
             &thread.status,
             running.clone(),
             Some(turn_id.clone()),
-            resolved_event_kind,
             resolved_payload,
             None,
         )
@@ -2140,7 +2133,6 @@ impl DaemonRuntime {
                 &running,
                 next_status,
                 Some(turn_id.clone()),
-                next_item.event_kind,
                 next_item.event_payload,
                 None,
             )
@@ -2707,6 +2699,11 @@ impl DaemonRuntime {
         ) {
             self.health_cache.invalidate_instance(&provider.id);
         }
+        let install_hint = match driver_err {
+            DriverError::CliNotInstalled { install_hint, .. } => install_hint.clone(),
+            DriverError::Unauthenticated { login_hint, .. } => login_hint.clone(),
+            _ => None,
+        };
         let message = driver_err.to_string();
         self.cleanup_active_turn(&thread.id, turn_id).await;
         let _ = self
@@ -2719,12 +2716,14 @@ impl DaemonRuntime {
                     message: message.clone(),
                 },
                 Some(turn_id.clone()),
-                EventKind::Error,
-                json!({
-                    "code": error_code,
-                    "message": message,
-                    "reset_at_ms": reset_at_ms,
-                    "transient": false,
+                EventPayload::Error(ErrorEvent {
+                    code: error_code.to_owned(),
+                    message,
+                    transient: false,
+                    additional_details: None,
+                    reset_at_ms,
+                    limit_mb: None,
+                    install_hint,
                 }),
                 None,
             )
@@ -2877,13 +2876,12 @@ impl DaemonRuntime {
         if matches!(&event, DriverEvent::PlanUpdated { turn_id, .. } if turn_id != ctx.turn_id) {
             return false;
         }
-        if let Some((kind, payload)) = map_content_driver_event(&event) {
+        if let Some(payload) = map_content_driver_event(&event) {
             let _ = self
                 .append_and_broadcast_event(
                     ctx.thread_id,
                     ctx.workspace_id,
                     Some(ctx.turn_id.clone()),
-                    kind,
                     payload,
                 )
                 .await;
@@ -3032,10 +3030,9 @@ impl DaemonRuntime {
                     &expected,
                     ThreadStatus::Ready,
                     Some(ctx.turn_id.clone()),
-                    EventKind::TurnCompleted,
-                    json!({
-                        "turn_id": ctx.turn_id.as_str(),
-                        "duration_ms": duration_ms,
+                    EventPayload::TurnCompleted(TurnCompletedEvent {
+                        turn_id: ctx.turn_id.clone(),
+                        duration_ms,
                     }),
                     None,
                 )
@@ -3105,7 +3102,6 @@ impl DaemonRuntime {
                 &expected,
                 next,
                 Some(ctx.turn_id.clone()),
-                item.event_kind,
                 item.event_payload,
                 None,
             )
@@ -3128,19 +3124,16 @@ impl DaemonRuntime {
         action: harn_protocol::ApprovalAction,
         options: Vec<harn_protocol::ApprovalOption>,
     ) {
-        let mut payload = json!({
-            "approval_id": approval_id.as_str(),
-            "tool_call_id": tool_call_id,
-            "action": action,
-            "options": options,
+        let payload = EventPayload::ApprovalRequested(ApprovalRequestedEvent {
+            approval_id: approval_id.clone(),
+            tool_call_id,
+            action,
+            options,
+            auto_review,
         });
-        if let Some(review) = auto_review {
-            payload["auto_review"] = json!(review);
-        }
         let item = PendingDecisionItem {
             approval_id,
             secret_ids: HashSet::new(),
-            event_kind: EventKind::ApprovalRequested,
             event_payload: payload,
         };
         self.enqueue_blocking_decision_locked(ctx, item).await;
@@ -3195,10 +3188,9 @@ impl DaemonRuntime {
                     &expected,
                     running.clone(),
                     Some(ctx.turn_id.clone()),
-                    EventKind::ApprovalResolved,
-                    json!({
-                        "approval_id": approval_id.as_str(),
-                        "resolved_by_provider": true,
+                    EventPayload::ApprovalResolved(ApprovalResolvedEvent {
+                        approval_id,
+                        resolution: ApprovalResolution::Provider,
                     }),
                     None,
                 )
@@ -3217,7 +3209,6 @@ impl DaemonRuntime {
                         &running,
                         next_status,
                         Some(ctx.turn_id.clone()),
-                        next_item.event_kind,
                         next_item.event_payload,
                         None,
                     )
@@ -3234,11 +3225,16 @@ impl DaemonRuntime {
         is_blocking: bool,
         questions: Vec<harn_protocol::QuestionItem>,
     ) {
-        let payload = json!({
-            "approval_id": approval_id.as_str(),
-            "tool_call_id": tool_call_id,
-            "is_blocking": is_blocking,
-            "questions": questions,
+        let secret_ids: HashSet<String> = questions
+            .iter()
+            .filter(|question| question.is_secret)
+            .map(|question| question.id.clone())
+            .collect();
+        let payload = EventPayload::QuestionAsked(QuestionAskedEvent {
+            approval_id: approval_id.clone(),
+            tool_call_id,
+            is_blocking,
+            questions,
         });
 
         if !is_blocking {
@@ -3247,7 +3243,6 @@ impl DaemonRuntime {
                     ctx.thread_id,
                     ctx.workspace_id,
                     Some(ctx.turn_id.clone()),
-                    EventKind::QuestionAsked,
                     payload,
                 )
                 .await;
@@ -3256,12 +3251,7 @@ impl DaemonRuntime {
 
         let item = PendingDecisionItem {
             approval_id,
-            secret_ids: questions
-                .into_iter()
-                .filter(|question| question.is_secret)
-                .map(|question| question.id)
-                .collect(),
-            event_kind: EventKind::QuestionAsked,
+            secret_ids,
             event_payload: payload,
         };
         self.enqueue_blocking_decision_locked(ctx, item).await;
@@ -3279,21 +3269,18 @@ impl DaemonRuntime {
                 .expect("usage ledger mutex poisoned");
             ledger.record_usage(ctx.instance_id, ctx.thread_id, ctx.model_id, &usage)
         };
-        let payload = json!({
-            "provider_session_id": ctx.provider_session_id,
-            "usage": usage,
-            "delta_input_tokens": delta.input_tokens,
-            "delta_output_tokens": delta.output_tokens,
+        let payload = EventPayload::UsageReported(UsageReportedEvent {
+            provider_session_id: ctx.provider_session_id.map(str::to_owned),
+            usage,
+            delta_input_tokens: delta.input_tokens,
+            delta_output_tokens: delta.output_tokens,
         });
         let created_at_ms = now_unix_ms();
-        let Ok(new_event) = NewEvent::from_payload(
-            ctx.thread_id.clone(),
-            Some(ctx.turn_id.clone()),
-            EventKind::UsageReported,
-            &payload,
+        let new_event = NewEvent {
+            thread_id: ctx.thread_id.clone(),
+            turn_id: Some(ctx.turn_id.clone()),
+            payload: payload.clone(),
             created_at_ms,
-        ) else {
-            return;
         };
 
         let _order_guard = self.event_append_lock.lock().await;
@@ -3313,7 +3300,6 @@ impl DaemonRuntime {
                     thread_id: ctx.thread_id.clone(),
                     workspace_id: ctx.workspace_id.clone(),
                     turn_id: Some(ctx.turn_id.clone()),
-                    kind: EventKind::UsageReported,
                     payload,
                     created_at_ms,
                 });
@@ -3411,10 +3397,9 @@ impl DaemonRuntime {
                 &current.status,
                 ThreadStatus::Idle,
                 Some(turn_id.clone()),
-                EventKind::TurnCancelled,
-                json!({
-                    "turn_id": turn_id.as_str(),
-                    "duration_ms": duration_ms,
+                EventPayload::TurnCancelled(TurnCancelledEvent {
+                    turn_id: turn_id.clone(),
+                    duration_ms,
                 }),
                 None,
             )
@@ -3463,13 +3448,14 @@ impl DaemonRuntime {
                     message: message.to_owned(),
                 },
                 Some(turn_id.clone()),
-                EventKind::Error,
-                json!({
-                    "code": code,
-                    "message": message,
-                    "additional_details": additional_details,
-                    "reset_at_ms": reset_at_ms,
-                    "transient": false,
+                EventPayload::Error(ErrorEvent {
+                    code: code.to_owned(),
+                    message: message.to_owned(),
+                    transient: false,
+                    additional_details: additional_details.map(str::to_owned),
+                    reset_at_ms,
+                    limit_mb: None,
+                    install_hint: None,
                 }),
                 None,
             )
@@ -3513,8 +3499,7 @@ impl DaemonRuntime {
         expected: &ThreadStatus,
         next: ThreadStatus,
         turn_id: Option<TurnId>,
-        kind: EventKind,
-        payload: Value,
+        payload: EventPayload,
         queue: Option<ThreadQueue>,
     ) -> Result<EventSeq, StoreError> {
         let queue = if matches!(next, ThreadStatus::Error { .. } | ThreadStatus::Idle) {
@@ -3523,13 +3508,12 @@ impl DaemonRuntime {
             queue
         };
         let created_at_ms = now_unix_ms();
-        let new_event = NewEvent::from_payload(
-            thread_id.clone(),
-            turn_id.clone(),
-            kind,
-            &payload,
+        let new_event = NewEvent {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            payload: payload.clone(),
             created_at_ms,
-        )?;
+        };
 
         let _barrier = self.projection_barrier.read().await;
         let _order_guard = self.event_append_lock.lock().await;
@@ -3553,7 +3537,6 @@ impl DaemonRuntime {
             thread_id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
             turn_id,
-            kind,
             payload,
             created_at_ms,
         });
@@ -3565,17 +3548,15 @@ impl DaemonRuntime {
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
         turn_id: Option<TurnId>,
-        kind: EventKind,
-        payload: Value,
+        payload: EventPayload,
     ) -> Result<EventSeq, StoreError> {
         let created_at_ms = now_unix_ms();
-        let new_event = NewEvent::from_payload(
-            thread_id.clone(),
-            turn_id.clone(),
-            kind,
-            &payload,
+        let new_event = NewEvent {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            payload: payload.clone(),
             created_at_ms,
-        )?;
+        };
 
         // Hold `event_append_lock` across DB commit + broadcast send so `EventAppended` frames
         // always enter the broadcast ring in strictly ascending global `EventSeq` order.
@@ -3586,7 +3567,6 @@ impl DaemonRuntime {
             thread_id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
             turn_id,
-            kind,
             payload,
             created_at_ms,
         });
@@ -4022,21 +4002,14 @@ fn thread_to_dto(record: ThreadRecord) -> Thread {
     }
 }
 
-pub(crate) fn stored_event_to_dto(record: StoredEvent) -> Result<ThreadEvent, RpcErrorObject> {
-    let payload: Value = serde_json::from_str(&record.payload_json).map_err(|err| {
-        RpcErrorObject::internal_error(format!(
-            "persisted event {} has invalid json payload: {err}",
-            record.seq
-        ))
-    })?;
-    Ok(ThreadEvent {
+pub(crate) fn stored_event_to_dto(record: StoredEvent) -> ThreadEvent {
+    ThreadEvent {
         seq: record.seq,
         thread_id: record.thread_id,
         turn_id: record.turn_id,
-        kind: record.kind,
-        payload,
+        payload: record.payload,
         created_at_ms: record.created_at_ms,
-    })
+    }
 }
 
 struct ClaimedTurn {
@@ -4124,158 +4097,128 @@ struct TurnEventContext<'a> {
     turn_id: &'a TurnId,
 }
 
-fn user_message_payload(message: &QueuedMessage) -> Value {
-    match &message.context {
-        Some(context) => json!({ "text": message.text, "context": context }),
-        None => json!({ "text": message.text }),
-    }
+fn user_message_payload(message: &QueuedMessage) -> EventPayload {
+    EventPayload::UserMessage(UserMessageEvent {
+        text: message.text.clone(),
+        context: message.context.clone(),
+    })
 }
 
-fn map_content_driver_event(event: &DriverEvent) -> Option<(EventKind, Value)> {
+fn map_content_driver_event(event: &DriverEvent) -> Option<EventPayload> {
     map_text_driver_event(event).or_else(|| map_tool_driver_event(event))
 }
 
-fn map_text_driver_event(event: &DriverEvent) -> Option<(EventKind, Value)> {
+fn map_text_driver_event(event: &DriverEvent) -> Option<EventPayload> {
     match event {
         DriverEvent::PlanUpdated {
             steps, explanation, ..
-        } => Some((
-            EventKind::PlanUpdated,
-            json!({ "steps": steps, "explanation": explanation }),
-        )),
+        } => Some(EventPayload::PlanUpdated(PlanUpdatedEvent {
+            steps: steps.clone(),
+            explanation: explanation.clone(),
+        })),
         DriverEvent::AssistantMessageDelta {
             item_id,
             delta,
             phase,
             ..
-        } => Some((
-            EventKind::AssistantMessage,
-            json!({
-                "item_id": item_id,
-                "delta": delta,
-                "is_delta": true,
-                "phase": phase,
-            }),
+        } => Some(EventPayload::AssistantMessage(
+            AssistantMessageEvent::Delta {
+                item_id: item_id.clone(),
+                delta: delta.clone(),
+                phase: *phase,
+            },
         )),
         DriverEvent::AssistantMessageCompleted {
             item_id,
             text,
             phase,
             ..
-        } => Some((
-            EventKind::AssistantMessage,
-            json!({
-                "item_id": item_id,
-                "text": text,
-                "is_delta": false,
-                "phase": phase,
-            }),
+        } => Some(EventPayload::AssistantMessage(
+            AssistantMessageEvent::Completed {
+                item_id: item_id.clone(),
+                text: text.clone(),
+                phase: *phase,
+            },
         )),
         DriverEvent::ReasoningDelta {
             item_id,
             summary_index,
             delta,
             ..
-        } => Some((
-            EventKind::Reasoning,
-            json!({
-                "item_id": item_id,
-                "summary_index": summary_index,
-                "delta": delta,
-                "is_delta": true,
-            }),
-        )),
+        } => Some(EventPayload::Reasoning(ReasoningEvent::Delta {
+            item_id: item_id.clone(),
+            summary_index: *summary_index,
+            delta: delta.clone(),
+        })),
         DriverEvent::ReasoningCompleted {
             item_id,
             summary_parts,
             ..
-        } => Some((
-            EventKind::Reasoning,
-            json!({
-                "item_id": item_id,
-                "summary_parts": summary_parts,
-                "is_delta": false,
-            }),
-        )),
+        } => Some(EventPayload::Reasoning(ReasoningEvent::Completed {
+            item_id: item_id.clone(),
+            summary_parts: summary_parts.clone(),
+        })),
         _ => None,
     }
 }
 
-fn map_tool_driver_event(event: &DriverEvent) -> Option<(EventKind, Value)> {
+fn map_tool_driver_event(event: &DriverEvent) -> Option<EventPayload> {
     match event {
         DriverEvent::ToolCallStarted {
             tool_call_id,
             kind,
             input,
             ..
-        } => Some((
-            EventKind::ToolCall,
-            json!({
-                "tool_call_id": tool_call_id,
-                "kind": kind,
-                "input": input,
-            }),
-        )),
+        } => Some(EventPayload::ToolCall(ToolCallEvent {
+            tool_call_id: tool_call_id.clone(),
+            kind: *kind,
+            input: input.clone(),
+        })),
         DriverEvent::ToolCallOutputDelta {
             tool_call_id,
             delta,
             ..
-        } => Some((
-            EventKind::ToolResult,
-            json!({
-                "tool_call_id": tool_call_id,
-                "delta": delta,
-                "is_delta": true,
-            }),
-        )),
+        } => Some(EventPayload::ToolResult(ToolResultEvent::Delta {
+            tool_call_id: tool_call_id.clone(),
+            delta: delta.clone(),
+        })),
         DriverEvent::ToolCallCompleted {
             tool_call_id,
             kind,
             result,
             ..
-        } => {
-            let mut payload = json!({
-                "tool_call_id": tool_call_id,
-                "kind": kind,
-                "is_delta": false,
-                "status": result.status,
-                "output": result.output,
-                "exit_code": result.exit_code,
-                "duration_ms": result.duration_ms,
-                "file_changes": result.file_changes,
-            });
-            if let Some(input) = &result.final_input {
-                payload["input"] = json!(input);
-            }
-            if let Some(review) = &result.auto_review {
-                payload["auto_review"] = json!(review);
-            }
-            Some((EventKind::ToolResult, payload))
-        }
+        } => Some(EventPayload::ToolResult(ToolResultEvent::Completed {
+            tool_call_id: tool_call_id.clone(),
+            kind: *kind,
+            status: result.status,
+            output: result.output.clone(),
+            exit_code: result.exit_code,
+            duration_ms: result.duration_ms,
+            file_changes: result.file_changes.clone(),
+            input: result.final_input.clone().map(Box::new),
+            auto_review: result.auto_review.clone().map(Box::new),
+        })),
         DriverEvent::AgentActivity {
             activity_id,
             activity,
             ..
-        } => Some((
-            EventKind::AgentActivity,
-            json!({
-                "activity_id": activity_id,
-                "activity": activity,
-            }),
-        )),
+        } => Some(EventPayload::AgentActivity(AgentActivityEvent {
+            activity_id: activity_id.clone(),
+            activity: activity.clone(),
+        })),
         DriverEvent::TransientError {
             message,
             additional_details,
             ..
-        } => Some((
-            EventKind::Error,
-            json!({
-                "code": "transient_error",
-                "message": message,
-                "additional_details": additional_details,
-                "transient": true,
-            }),
-        )),
+        } => Some(EventPayload::Error(ErrorEvent {
+            code: "transient_error".to_owned(),
+            message: message.clone(),
+            transient: true,
+            additional_details: additional_details.clone(),
+            reset_at_ms: None,
+            limit_mb: None,
+            install_hint: None,
+        })),
         _ => None,
     }
 }
@@ -4288,7 +4231,7 @@ fn cap_thread_events_by_budget(
     let mut total_bytes: usize = 0;
 
     for row in rows {
-        let dto = stored_event_to_dto(row)?;
+        let dto = stored_event_to_dto(row);
         let encoded_len = serde_json::to_vec(&dto)
             .map_err(|err| {
                 RpcErrorObject::internal_error(format!(
@@ -4331,8 +4274,10 @@ mod tests {
             seq: EventSeq::new(seq),
             thread_id: ThreadId::try_new("thr_budget_1").unwrap(),
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: json!({ "text": text }).to_string(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: text.to_owned(),
+                context: None,
+            }),
             created_at_ms: 1_000 + seq,
         }
     }

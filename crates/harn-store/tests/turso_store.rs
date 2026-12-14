@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, ApprovalId, DiffScope, DiffSide, DriverKind, EnvironmentId,
-    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadStatus, TurnId,
-    WorkspaceId,
+    AgentActivity, AgentActivityEvent, AnnotationId, AnnotationStatus, ApprovalAction, ApprovalId,
+    ApprovalRequestedEvent, AssistantMessageEvent, ContextCompactionPhase, DiffScope, DiffSide,
+    DriverKind, EnvironmentId, ErrorEvent, EventPayload, EventSeq, FocusCounts, PlanUpdatedEvent,
+    ProjectId, ProviderInstanceId, ThreadId, ThreadStatus, ToolCallKind, ToolCallStatus,
+    ToolResultEvent, TurnCompletedEvent, TurnId, UsageReport, UsageReportedEvent, UsageScope,
+    UserMessageEvent, WorkspaceId,
 };
 use harn_store::{
     AnnotationPatch, EnvironmentKind, EventKind, NewAnnotation, NewEvent, NewProject,
     NewProviderInstance, NewThread, NewWorkspace, Store, StoreError, TursoStore, VcsKind,
 };
-use serde::Serialize;
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -354,8 +356,10 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
         .append_event(NewEvent {
             thread_id: seed.thread.clone(),
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"hello"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "hello".to_owned(),
+                context: None,
+            }),
             created_at_ms: 1_500,
         })
         .await
@@ -760,8 +764,10 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
         .append_event(NewEvent {
             thread_id: seed.thread.clone(),
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"first"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "first".to_owned(),
+                context: None,
+            }),
             created_at_ms: 2_000,
         })
         .await
@@ -785,8 +791,15 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
         .append_event(NewEvent {
             thread_id: missing_thread,
             turn_id: None,
-            kind: EventKind::Error,
-            payload_json: r#"{"code":"missing"}"#.to_owned(),
+            payload: EventPayload::Error(ErrorEvent {
+                code: "missing".to_owned(),
+                message: "thread not found".to_owned(),
+                transient: false,
+                additional_details: None,
+                reset_at_ms: None,
+                limit_mb: None,
+                install_hint: None,
+            }),
             created_at_ms: 2_100,
         })
         .await
@@ -814,8 +827,10 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
         .append_event(NewEvent {
             thread_id: thread2.clone(),
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"second"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "second".to_owned(),
+                context: None,
+            }),
             created_at_ms: 2_300,
         })
         .await
@@ -1004,8 +1019,11 @@ async fn concurrent_single_writer_and_eight_readers_zero_busy() {
                     .append_event(NewEvent {
                         thread_id: thread_id.clone(),
                         turn_id: None,
-                        kind: EventKind::AssistantMessage,
-                        payload_json: format!(r#"{{"worker":{worker},"idx":{i}}}"#),
+                        payload: EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
+                            item_id: format!("w{worker}_i{i}"),
+                            text: format!("worker {worker} idx {i}"),
+                            phase: None,
+                        }),
                         created_at_ms: 2_000 + i64::try_from(i).unwrap(),
                     })
                     .await
@@ -1053,13 +1071,6 @@ async fn concurrent_single_writer_and_eight_readers_zero_busy() {
 
 #[tokio::test]
 async fn lossy_utf8_and_typed_payload_round_trip() {
-    #[derive(Serialize)]
-    struct ToolPayload<'a> {
-        tool: &'a str,
-        output: &'a str,
-        exit_code: i32,
-    }
-
     let temp = TempDbDir::new("utf8");
     let db_path = temp.db_path();
 
@@ -1067,87 +1078,65 @@ async fn lossy_utf8_and_typed_payload_round_trip() {
     store.migrate().await.unwrap();
     let seed = seed_minimal_chain(&store).await;
 
-    // 1. Valid JSON bytes containing invalid UTF-8 are sanitized and accepted.
-    let raw_invalid_utf8_json = b"{\"output\":\"before \xff\xfe after\"}";
-    let seq1 = store
-        .append_event(
-            NewEvent::from_lossy_payload(
-                seed.thread.clone(),
-                None,
-                EventKind::ToolResult,
-                raw_invalid_utf8_json,
-                3_000,
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    // 2. Unquoted raw command bytes with invalid UTF-8 / NUL are rejected as malformed JSON.
+    // 1. Raw command bytes sanitized with from_utf8_lossy inside typed ToolResult round-trip cleanly.
     let raw_cmd_output = b"stderr: \xff\x00\n\"quoted\"";
-    let bad_lossy = NewEvent::from_lossy_payload(
-        seed.thread.clone(),
-        None,
-        EventKind::ToolResult,
-        raw_cmd_output,
-        3_001,
-    );
-    assert!(matches!(bad_lossy, Err(StoreError::Json(_))));
-
-    // 3. Direct malformed NewEvent.payload_json is rejected at append_event without advancing seq.
-    let bad_direct = store
+    let sanitized_cmd = String::from_utf8_lossy(raw_cmd_output).into_owned();
+    let expected_payload = EventPayload::ToolResult(ToolResultEvent::Completed {
+        tool_call_id: "tc_utf8".to_owned(),
+        kind: ToolCallKind::CommandExecution,
+        status: ToolCallStatus::Completed,
+        output: Some(sanitized_cmd),
+        exit_code: Some(0),
+        duration_ms: Some(12),
+        file_changes: Vec::new(),
+        input: None,
+        auto_review: None,
+    });
+    let seq1 = store
         .append_event(NewEvent {
             thread_id: seed.thread.clone(),
-            turn_id: None,
-            kind: EventKind::ToolResult,
-            payload_json: "not valid json \0".to_owned(),
-            created_at_ms: 3_002,
+            turn_id: Some(TurnId::try_new("trn_typed").unwrap()),
+            payload: expected_payload.clone(),
+            created_at_ms: 3_003,
         })
-        .await;
-    assert!(matches!(bad_direct, Err(StoreError::Json(_))));
-    assert_eq!(store.latest_event_seq().await.unwrap(), EventSeq::new(1));
-
-    // 4. Raw command bytes sanitized with from_utf8_lossy and serialized via from_payload round-trip cleanly.
-    let sanitized_cmd = String::from_utf8_lossy(raw_cmd_output);
-    let seq2 = store
-        .append_event(
-            NewEvent::from_payload(
-                seed.thread.clone(),
-                Some(TurnId::try_new("trn_typed").unwrap()),
-                EventKind::ToolResult,
-                &ToolPayload {
-                    tool: "cargo test",
-                    output: &sanitized_cmd,
-                    exit_code: 0,
-                },
-                3_003,
-            )
-            .unwrap(),
-        )
         .await
         .unwrap();
 
     assert_eq!(seq1, EventSeq::new(1));
-    assert_eq!(seq2, EventSeq::new(2));
 
     let events = store.list_events_after(EventSeq::ZERO, 10).await.unwrap();
-    assert_eq!(events.len(), 2);
-
+    assert_eq!(events.len(), 1);
     assert_eq!(
-        events[0].payload_json,
-        "{\"output\":\"before \u{FFFD}\u{FFFD} after\"}"
-    );
-    let parsed_lossy: serde_json::Value = serde_json::from_str(&events[0].payload_json).unwrap();
-    assert_eq!(parsed_lossy["output"], "before \u{FFFD}\u{FFFD} after");
-
-    assert_eq!(
-        events[1].turn_id,
+        events[0].turn_id,
         Some(TurnId::try_new("trn_typed").unwrap())
     );
-    let parsed_typed: serde_json::Value = serde_json::from_str(&events[1].payload_json).unwrap();
-    assert_eq!(parsed_typed["tool"], "cargo test");
-    assert_eq!(parsed_typed["output"], "stderr: \u{FFFD}\0\n\"quoted\"");
-    assert_eq!(parsed_typed["exit_code"], 0);
+    assert_eq!(events[0].kind(), EventKind::ToolResult);
+    assert_eq!(events[0].payload, expected_payload);
+
+    // 2. Persisted payload_json violating the EventKind schema fails decoding as CorruptedData.
+    let (_db, raw_conn) = open_raw_turso(&db_path).await;
+    raw_conn
+        .execute(
+            "INSERT INTO events (seq, thread_id, turn_id, kind, payload_json, created_at_ms) \
+             VALUES (2, ?1, NULL, 'question_asked', '{\"approval_id\":\"apr_1\",\"questions\":[]}', 3004)",
+            [seed.thread.as_str()],
+        )
+        .await
+        .unwrap();
+    let corrupt_err = store
+        .list_events_after(EventSeq::new(1), 10)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            corrupt_err,
+            StoreError::CorruptedData {
+                location: "events.payload_json",
+                ..
+            }
+        ),
+        "expected CorruptedData on events.payload_json, got: {corrupt_err:?}"
+    );
 
     store.close().await.unwrap();
 }
@@ -1192,7 +1181,7 @@ async fn reopen_preserves_state_and_unix_file_permissions() {
     };
     let needs_decision = ThreadStatus::NeedsDecision {
         turn_id: turn_id.clone(),
-        approval_id,
+        approval_id: approval_id.clone(),
     };
     store
         .transition_thread_status(&seed.thread, &ThreadStatus::Idle, running.clone())
@@ -1207,8 +1196,17 @@ async fn reopen_preserves_state_and_unix_file_permissions() {
         .append_event(NewEvent {
             thread_id: seed.thread.clone(),
             turn_id: Some(turn_id),
-            kind: EventKind::ApprovalRequested,
-            payload_json: r#"{"action":"git push"}"#.to_owned(),
+            payload: EventPayload::ApprovalRequested(ApprovalRequestedEvent {
+                approval_id: approval_id.clone(),
+                tool_call_id: None,
+                action: ApprovalAction::CommandExecution {
+                    command: "git push".to_owned(),
+                    cwd: None,
+                    reason: None,
+                },
+                options: Vec::new(),
+                auto_review: None,
+            }),
             created_at_ms: 4_000,
         })
         .await
@@ -1257,7 +1255,7 @@ async fn reopen_preserves_state_and_unix_file_permissions() {
         .await
         .unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, EventKind::ApprovalRequested);
+    assert_eq!(events[0].kind(), EventKind::ApprovalRequested);
     reopened.close().await.unwrap();
 }
 
@@ -1295,9 +1293,11 @@ async fn object_safe_arc_dyn_store_and_non_blocking_drop() {
     let seq = store
         .append_event(NewEvent {
             thread_id: seed.thread.clone(),
-            turn_id: Some(turn_id),
-            kind: EventKind::TurnCompleted,
-            payload_json: "{}".to_owned(),
+            turn_id: Some(turn_id.clone()),
+            payload: EventPayload::TurnCompleted(TurnCompletedEvent {
+                turn_id,
+                duration_ms: None,
+            }),
             created_at_ms: 5_000,
         })
         .await
@@ -1444,12 +1444,25 @@ async fn append_text_event(
     text: &str,
     created_at_ms: i64,
 ) -> EventSeq {
+    let payload = match kind {
+        EventKind::UserMessage => EventPayload::UserMessage(UserMessageEvent {
+            text: text.to_owned(),
+            context: None,
+        }),
+        EventKind::AssistantMessage => {
+            EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
+                item_id: format!("msg_{created_at_ms}"),
+                text: text.to_owned(),
+                phase: None,
+            })
+        }
+        other => panic!("unsupported test text event kind: {other:?}"),
+    };
     store
         .append_event(NewEvent {
             thread_id: thread_id.clone(),
             turn_id: None,
-            kind,
-            payload_json: format!(r#"{{"text":"{text}"}}"#),
+            payload,
             created_at_ms,
         })
         .await
@@ -1684,7 +1697,19 @@ async fn reconcile_interrupted_threads_on_boot_recovers_running_and_needs_decisi
         );
         let events = store.list_thread_events(tid, None, 10).await.unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, EventKind::Error);
+        assert_eq!(events[0].kind(), EventKind::Error);
+        assert_eq!(
+            events[0].payload,
+            EventPayload::Error(ErrorEvent {
+                code: "daemon_restarted".to_owned(),
+                message: "daemon restarted mid-turn".to_owned(),
+                transient: false,
+                additional_details: None,
+                reset_at_ms: None,
+                limit_mb: None,
+                install_hint: None,
+            })
+        );
     }
 
     assert_eq!(
@@ -1728,11 +1753,10 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
     let running = ThreadStatus::Running {
         turn_id: turn.clone(),
     };
-    let mk_event = |kind, payload: &str, ts| NewEvent {
+    let mk_event = |payload: EventPayload, ts| NewEvent {
         thread_id: seed.thread.clone(),
         turn_id: Some(turn.clone()),
-        kind,
-        payload_json: payload.to_owned(),
+        payload,
         created_at_ms: ts,
     };
 
@@ -1741,17 +1765,34 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
         .await
         .unwrap();
 
-    // 1. Failed usage event (invalid JSON) must not increment thread totals or advance seq.
+    // 1. Mismatched event thread_id must not increment thread totals or advance seq.
     let bad_usage_err = store
         .record_thread_usage_with_event(
             &seed.thread,
             100,
             25,
-            mk_event(EventKind::UsageReported, "{invalid", 1_000),
+            NewEvent {
+                thread_id: ThreadId::try_new("thr_other").unwrap(),
+                turn_id: Some(turn.clone()),
+                payload: EventPayload::UsageReported(UsageReportedEvent {
+                    provider_session_id: None,
+                    usage: UsageReport {
+                        scope: UsageScope::Cumulative,
+                        input_tokens: Some(100),
+                        ..UsageReport::default()
+                    },
+                    delta_input_tokens: 100,
+                    delta_output_tokens: 25,
+                }),
+                created_at_ms: 1_000,
+            },
         )
         .await
         .unwrap_err();
-    assert!(matches!(bad_usage_err, StoreError::Json(_)));
+    assert!(matches!(
+        bad_usage_err,
+        StoreError::ConstraintViolation { .. }
+    ));
     let before = store.get_thread(&seed.thread).await.unwrap().unwrap();
     assert_eq!(
         (before.total_input_tokens, before.total_output_tokens),
@@ -1766,8 +1807,16 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
             150,
             40,
             mk_event(
-                EventKind::UsageReported,
-                r#"{"usage":{"scope":"cumulative","input_tokens":150}}"#,
+                EventPayload::UsageReported(UsageReportedEvent {
+                    provider_session_id: None,
+                    usage: UsageReport {
+                        scope: UsageScope::Cumulative,
+                        input_tokens: Some(150),
+                        ..UsageReport::default()
+                    },
+                    delta_input_tokens: 150,
+                    delta_output_tokens: 40,
+                }),
                 1_100,
             ),
         )
@@ -1784,8 +1833,10 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
             &ThreadStatus::Idle,
             ThreadStatus::Ready,
             mk_event(
-                EventKind::TurnCompleted,
-                r#"{"turn_id":"trn_atomic_1"}"#,
+                EventPayload::TurnCompleted(TurnCompletedEvent {
+                    turn_id: turn.clone(),
+                    duration_ms: None,
+                }),
                 1_200,
             ),
             None,
@@ -1802,8 +1853,10 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
             &running,
             ThreadStatus::Ready,
             mk_event(
-                EventKind::TurnCompleted,
-                r#"{"turn_id":"trn_atomic_1"}"#,
+                EventPayload::TurnCompleted(TurnCompletedEvent {
+                    turn_id: turn.clone(),
+                    duration_ms: None,
+                }),
                 1_300,
             ),
             None,
@@ -1825,8 +1878,8 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
         .await
         .unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].kind, EventKind::UsageReported);
-    assert_eq!(events[1].kind, EventKind::TurnCompleted);
+    assert_eq!(events[0].kind(), EventKind::UsageReported);
+    assert_eq!(events[1].kind(), EventKind::TurnCompleted);
     store.close().await.unwrap();
 }
 
@@ -1894,8 +1947,10 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .append_event(NewEvent {
             thread_id: seed.thread.clone(),
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"parent msg"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "parent msg".to_owned(),
+                context: None,
+            }),
             created_at_ms: 1_600,
         })
         .await
@@ -1904,8 +1959,10 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .append_event(NewEvent {
             thread_id: child_thr.clone(),
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"child msg"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "child msg".to_owned(),
+                context: None,
+            }),
             created_at_ms: 1_610,
         })
         .await
@@ -2005,8 +2062,10 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .append_event(NewEvent {
             thread_id: other_thr,
             turn_id: None,
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"after project delete"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "after project delete".to_owned(),
+                context: None,
+            }),
             created_at_ms: 1_800,
         })
         .await
@@ -2383,32 +2442,29 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
     assert_eq!(marked[0].sent_turn_id.as_ref(), Some(&turn_id));
 
     let plan_seq = store
-        .append_event(
-            NewEvent::from_payload(
-                seed.thread.clone(),
-                Some(turn_id.clone()),
-                EventKind::PlanUpdated,
-                &serde_json::json!({ "steps": [] }),
-                210,
-            )
-            .unwrap(),
-        )
+        .append_event(NewEvent {
+            thread_id: seed.thread.clone(),
+            turn_id: Some(turn_id.clone()),
+            payload: EventPayload::PlanUpdated(PlanUpdatedEvent {
+                steps: Vec::new(),
+                explanation: None,
+            }),
+            created_at_ms: 210,
+        })
         .await
         .unwrap();
     let activity_seq = store
-        .append_event(
-            NewEvent::from_payload(
-                seed.thread.clone(),
-                Some(turn_id.clone()),
-                EventKind::AgentActivity,
-                &serde_json::json!({
-                    "activity_id": "cmp_1",
-                    "activity": { "kind": "context_compaction", "phase": "completed" }
-                }),
-                220,
-            )
-            .unwrap(),
-        )
+        .append_event(NewEvent {
+            thread_id: seed.thread.clone(),
+            turn_id: Some(turn_id.clone()),
+            payload: EventPayload::AgentActivity(AgentActivityEvent {
+                activity_id: "cmp_1".to_owned(),
+                activity: AgentActivity::ContextCompaction {
+                    phase: ContextCompactionPhase::Completed,
+                },
+            }),
+            created_at_ms: 220,
+        })
         .await
         .unwrap();
     assert_eq!(plan_seq, EventSeq::new(1));
@@ -2428,8 +2484,8 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         .await
         .unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].kind, EventKind::PlanUpdated);
-    assert_eq!(events[1].kind, EventKind::AgentActivity);
+    assert_eq!(events[0].kind(), EventKind::PlanUpdated);
+    assert_eq!(events[1].kind(), EventKind::AgentActivity);
 
     // Reopening a resolved annotation clears stale delivery lineage.
     reopened

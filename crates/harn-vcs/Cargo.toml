@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 harn-protocol = { path = "../harn-protocol" }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 
 [dev-dependencies]

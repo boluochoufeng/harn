@@ -8,7 +8,6 @@ import {
   type WorkspaceId,
 } from "@/generated/protocol";
 import type { RpcTransport } from "@/rpc";
-import { parseErrorEvent, parseUserMessage } from "@/rpc/eventPayloads";
 import type { ComposerChip, PendingTurnSend, ThreadDraftState } from "./types";
 
 export const EMPTY_THREAD_EVENTS: readonly ThreadEvent[] = [];
@@ -26,18 +25,10 @@ export function newThreadDraftKey(workspaceId: WorkspaceId): string {
 }
 
 function isStreamableDelta(ev: ThreadEvent): boolean {
-  if (
-    ev.kind !== "assistant_message" &&
-    ev.kind !== "reasoning" &&
-    ev.kind !== "tool_result"
-  ) {
-    return false;
-  }
-  const payload = ev.payload;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return false;
-  }
-  return (payload as Record<string, unknown>).is_delta === true;
+  return (
+    (ev.kind === "assistant_message" || ev.kind === "reasoning" || ev.kind === "tool_result") &&
+    ev.payload.stage === "delta"
+  );
 }
 
 /** Prepends a failed send's draft back ahead of any follow-up text/chips typed in the meantime. */
@@ -347,14 +338,7 @@ export class ThreadStreamStore {
   }
 
   ingestNotificationEvent(notif: EventAppendedNotification): void {
-    const ev: ThreadEvent = {
-      seq: notif.seq,
-      thread_id: notif.thread_id,
-      turn_id: notif.turn_id,
-      kind: notif.kind,
-      payload: notif.payload,
-      created_at_ms: notif.created_at_ms,
-    };
+    const { workspace_id: _workspaceId, ...ev } = notif;
     if (isStreamableDelta(ev)) {
       const bucket = this.pendingDeltaQueue.get(ev.thread_id);
       if (bucket) {
@@ -402,7 +386,7 @@ export class ThreadStreamStore {
     const prev = this.eventsByThreadId;
     let next: Record<ThreadId, ThreadEvent[]> | null = null;
     const changedThreadIds: ThreadId[] = [];
-    const incomingUserMessages: ThreadEvent[] = [];
+    const incomingUserMessages: Extract<ThreadEvent, { kind: "user_message" }>[] = [];
 
     for (const [threadId, incoming] of updates.entries()) {
       for (const ev of incoming) {
@@ -449,7 +433,7 @@ export class ThreadStreamStore {
           ev.seq > unverified.baselineSeq &&
           (ev.kind === "turn_cancelled" ||
             ev.kind === "turn_completed" ||
-            (ev.kind === "error" && !parseErrorEvent(ev.payload).transient)),
+            (ev.kind === "error" && !ev.payload.transient)),
       );
     if (isStillLaunching) return;
 
@@ -648,7 +632,7 @@ export class ThreadStreamStore {
     }
   }
 
-  private reconcileIncomingUserMessage(ev: ThreadEvent): void {
+  private reconcileIncomingUserMessage(ev: Extract<ThreadEvent, { kind: "user_message" }>): void {
     const pending = this.state.pendingSendsByThreadId[ev.thread_id];
     if (!pending || ev.seq <= pending.baselineSeq) return;
     const hasCanonicalId =
@@ -656,9 +640,7 @@ export class ThreadStreamStore {
     const matchesById =
       (pending.reconciledEventSeq != null && ev.seq === pending.reconciledEventSeq) ||
       (pending.reconciledTurnId != null && ev.turn_id === pending.reconciledTurnId);
-    const matches = hasCanonicalId
-      ? matchesById
-      : parseUserMessage(ev.payload).text === pending.fullText;
+    const matches = hasCanonicalId ? matchesById : ev.payload.text === pending.fullText;
     if (!matches) return;
 
     this.persistedLocalSendIds.add(pending.localId);

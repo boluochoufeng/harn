@@ -7,22 +7,23 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use harn_protocol::{
-    ClientKind, EventSeq, MAX_FRAME_BYTES, METHOD_PROJECT_ADD, METHOD_PROJECT_LIST,
-    METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
-    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION,
-    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
-    METHOD_THREAD_MARK_READ, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
-    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REGISTER_LOCAL,
-    METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
-    ProjectListParams, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, RequestId, RpcErrorKind, RpcErrorObject, RpcFrame, RpcNotification,
-    RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
-    ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    BoundedLineReader, ClientKind, EventSeq, MAX_FRAME_BYTES, METHOD_PROJECT_ADD,
+    METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
+    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
+    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
+    METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE,
+    PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectListParams, ProjectListResult,
+    ProjectRemoveParams, ProjectRemoveResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, RequestId, RpcErrorKind,
+    RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse, SystemHelloParams,
+    SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
+    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
     ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
     ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult,
     WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
@@ -32,7 +33,7 @@ use harn_protocol::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time;
@@ -45,98 +46,6 @@ const DRIVER_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Extended timeout for VCS lifecycle RPCs (`GitVcs` 30s command timeout plus active session teardown).
 const VCS_RPC_TIMEOUT: Duration = Duration::from_secs(60);
-
-struct BoundedLineReader<R> {
-    reader: R,
-    buf: Vec<u8>,
-    max_payload_bytes: usize,
-}
-
-impl<R> BoundedLineReader<R>
-where
-    R: AsyncBufRead + Unpin,
-{
-    const fn new(reader: R, max_payload_bytes: usize) -> Self {
-        Self {
-            reader,
-            buf: Vec::new(),
-            max_payload_bytes,
-        }
-    }
-
-    async fn next_line(&mut self) -> Result<Option<String>> {
-        let max_with_cr = self.max_payload_bytes.saturating_add(1);
-
-        loop {
-            let available = self.reader.fill_buf().await?;
-            if available.is_empty() {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                if self.buf.len() > self.max_payload_bytes {
-                    self.buf.clear();
-                    bail!(
-                        "response frame exceeds maximum size of {} bytes",
-                        self.max_payload_bytes
-                    );
-                }
-                let bytes = std::mem::take(&mut self.buf);
-                return Ok(Some(
-                    String::from_utf8(bytes).context("response frame is not valid utf-8")?,
-                ));
-            }
-
-            if let Some(nl_pos) = available.iter().position(|&byte| byte == b'\n') {
-                let has_cr = if nl_pos > 0 {
-                    available[nl_pos - 1] == b'\r'
-                } else {
-                    self.buf.last().copied() == Some(b'\r')
-                };
-
-                let total_before_nl = self.buf.len().saturating_add(nl_pos);
-                let payload_len = if has_cr {
-                    total_before_nl.saturating_sub(1)
-                } else {
-                    total_before_nl
-                };
-
-                if payload_len > self.max_payload_bytes {
-                    self.reader.consume(nl_pos + 1);
-                    self.buf.clear();
-                    bail!(
-                        "response frame exceeds maximum size of {} bytes",
-                        self.max_payload_bytes
-                    );
-                }
-
-                self.buf.extend_from_slice(&available[..nl_pos]);
-                self.reader.consume(nl_pos + 1);
-                if has_cr {
-                    self.buf.pop();
-                }
-                let bytes = std::mem::take(&mut self.buf);
-                return Ok(Some(
-                    String::from_utf8(bytes).context("response frame is not valid utf-8")?,
-                ));
-            }
-
-            let new_len = self.buf.len().saturating_add(available.len());
-            let trailing_cr_only =
-                new_len == max_with_cr && available.last().copied() == Some(b'\r');
-            if new_len > self.max_payload_bytes && !trailing_cr_only {
-                self.buf.clear();
-                bail!(
-                    "response frame exceeds maximum size of {} bytes",
-                    self.max_payload_bytes
-                );
-            }
-
-            self.buf.extend_from_slice(available);
-            let consumed = available.len();
-            self.reader.consume(consumed);
-        }
-    }
-}
 
 pub(crate) struct DaemonClient {
     reader: BoundedLineReader<BufReader<OwnedReadHalf>>,

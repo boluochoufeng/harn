@@ -16,23 +16,23 @@ use harn_agent::{
 };
 use harn_daemon::{DaemonConfig, DaemonError, DaemonServer, DriverRegistry};
 use harn_protocol::{
-    ClientKind, DriverKind, EnvironmentId, EventAppendedNotification, EventSeq, METHOD_PROJECT_ADD,
-    METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_PROBE_HEALTH,
-    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    METHOD_THREAD_CREATE, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
-    METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED,
-    NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProbeFreshness, ProjectAddParams,
-    ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderInstanceId, ProviderProbeHealthParams,
-    RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
-    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadCreateParams, ThreadCreateResult, ThreadId,
-    ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId, WorkspaceId,
-    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult, decode_frame, encode_frame,
+    ClientKind, DriverKind, EnvironmentId, EventAppendedNotification, EventPayload, EventSeq,
+    METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_THREAD_LIST,
+    METHOD_THREAD_MARK_READ, METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProbeFreshness,
+    ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderInstanceId,
+    ProviderProbeHealthParams, RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification,
+    RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadId, ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId,
+    UserMessageEvent, WorkspaceId, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+    decode_frame, encode_frame,
 };
 use harn_store::{
-    EventKind, NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store,
-    TursoStore, VcsKind,
+    NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, TursoStore, VcsKind,
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
@@ -435,8 +435,10 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
         .append_event(NewEvent {
             thread_id: thread_id.clone(),
             turn_id: Some(turn_id),
-            kind: EventKind::UserMessage,
-            payload_json: r#"{"text":"hello from store"}"#.to_owned(),
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: "hello from store".to_owned(),
+                context: None,
+            }),
             created_at_ms: 1_400,
         })
         .await
@@ -488,7 +490,10 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
     assert_eq!(replayed_payload.thread_id, thread_id);
     assert_eq!(
         replayed_payload.payload,
-        serde_json::json!({"text": "hello from store"})
+        EventPayload::UserMessage(UserMessageEvent {
+            text: "hello from store".to_owned(),
+            context: None,
+        })
     );
     let catalog = subscriber.recv_notification().await;
     assert_eq!(catalog.method, harn_protocol::NOTIF_CATALOG_SNAPSHOT);

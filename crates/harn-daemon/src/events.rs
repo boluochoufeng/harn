@@ -20,7 +20,7 @@ const EVENT_BUS_CAPACITY: usize = 1024;
 #[derive(Debug, Clone)]
 pub(crate) struct BroadcastEnvelope {
     pub(crate) bus_seq: u64,
-    pub(crate) message: BroadcastMessage,
+    pub(crate) message: Arc<BroadcastMessage>,
 }
 
 /// Typed server push notification broadcast across subscribed client connections.
@@ -138,7 +138,7 @@ impl EventBus {
         *seq = seq.saturating_add(1);
         let _ = self.tx.send(BroadcastEnvelope {
             bus_seq: *seq,
-            message,
+            message: Arc::new(message),
         });
     }
 

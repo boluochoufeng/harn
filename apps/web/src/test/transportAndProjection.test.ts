@@ -799,21 +799,26 @@ describe("isQuotaSnapshotRateLimited parity with harn-ledger", () => {
 describe("projectThreadTimeline delta merging and phase projection", () => {
   it("keeps the review on its tool after a decision and never infers one from success", () => {
     const base = { thread_id: "thr", turn_id: "turn", created_at_ms: 1 };
-    const approved = { decision: "approved", mode: "accept-edits" };
-    const escalated = { decision: "escalated", mode: "accept-edits", trigger: "default_fallback" };
+    const approved = { decision: "approved" as const, mode: "accept-edits" };
+    const escalated = {
+      decision: "escalated" as const,
+      mode: "accept-edits",
+      trigger: "default_fallback",
+    };
     const events: ThreadEvent[] = [
       { ...base, seq: 1, kind: "user_message", payload: { text: "test" } },
       { ...base, seq: 2, kind: "tool_result", payload: {
-        tool_call_id: "read", status: "completed",
+        stage: "completed", tool_call_id: "read", kind: "read", status: "completed",
       } },
       { ...base, seq: 3, kind: "tool_result", payload: {
-        tool_call_id: "edit", status: "completed", auto_review: approved,
+        stage: "completed", tool_call_id: "edit", kind: "file_change", status: "completed", auto_review: approved,
       } },
       { ...base, seq: 4, kind: "tool_call", payload: {
         tool_call_id: "run", kind: "command_execution", input: { kind: "command", command: "echo ok" },
       } },
       { ...base, seq: 5, kind: "approval_requested", payload: {
         tool_call_id: "run", approval_id: "ask", action: { kind: "command_execution", command: "echo ok" },
+        options: [],
         auto_review: escalated,
       } },
     ];
@@ -825,8 +830,23 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
 
     const history: ThreadEvent[] = [
       ...events,
-      { ...base, seq: 6, kind: "approval_resolved", payload: { approval_id: "ask" } },
-      { ...base, seq: 7, kind: "tool_result", payload: { tool_call_id: "run", status: "declined" } },
+      {
+        ...base,
+        seq: 6,
+        kind: "approval_resolved",
+        payload: { approval_id: "ask", resolution: { by: "provider" } },
+      },
+      {
+        ...base,
+        seq: 7,
+        kind: "tool_result",
+        payload: {
+          stage: "completed",
+          tool_call_id: "run",
+          kind: "command_execution",
+          status: "declined",
+        },
+      },
     ];
     const replay = projectThreadTimeline(history, { state: "ready" });
     expect(projectThreadTimelineIncremental(cache, history, { state: "ready" })).toEqual(replay);
@@ -886,7 +906,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "reasoning" as const,
-        payload: { item_id: "r1", summary_index: 0, delta: "First part", is_delta: true },
+        payload: { stage: "delta", item_id: "r1", summary_index: 0, delta: "First part" },
         created_at_ms: now + 20,
       },
       {
@@ -894,7 +914,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "reasoning" as const,
-        payload: { item_id: "r1", summary_index: 1, delta: "Second part", is_delta: true },
+        payload: { stage: "delta", item_id: "r1", summary_index: 1, delta: "Second part" },
         created_at_ms: now + 30,
       },
       {
@@ -902,7 +922,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "reasoning" as const,
-        payload: { item_id: "r_empty", summary_parts: [], is_delta: false },
+        payload: { stage: "completed", item_id: "r_empty", summary_parts: [] },
         created_at_ms: now + 40,
       },
       {
@@ -922,7 +942,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "assistant_message" as const,
-        payload: { item_id: "a1", delta: "Done.", is_delta: true, phase: "final_answer" },
+        payload: { stage: "delta", item_id: "a1", delta: "Done.", phase: "final_answer" },
         created_at_ms: now + 60,
       },
       {
@@ -999,7 +1019,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_2",
         kind: "assistant_message" as const,
-        payload: { item_id: "a2", delta: "Working", is_delta: true, phase: "final_answer" },
+        payload: { stage: "delta", item_id: "a2", delta: "Working", phase: "final_answer" },
         created_at_ms: now + 2200,
       },
     ];
@@ -1013,12 +1033,12 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
   });
 
   it("merges events with O(k) tail-append fast path and deduplicates out-of-order overlaps", () => {
-    const mk = (seq: number) => ({
+    const mk = (seq: number): ThreadEvent => ({
       seq,
       thread_id: "thr_1",
       turn_id: "t1",
-      kind: "assistant_message" as const,
-      payload: { item_id: "a1", delta: `${seq}`, is_delta: true },
+      kind: "assistant_message",
+      payload: { stage: "delta", item_id: "a1", delta: `${seq}` },
       created_at_ms: seq,
     });
 
@@ -1124,7 +1144,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "assistant_message",
-        payload: { item_id: "c1", text: "Checking repository layout.", is_delta: false, phase: "commentary" },
+        payload: { stage: "completed", item_id: "c1", text: "Checking repository layout.", phase: "commentary" },
         created_at_ms: now + 10,
       },
       {
@@ -1147,7 +1167,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "tool_result",
-        payload: { tool_call_id: "tc_1", delta: `line ${i}\n`, is_delta: true },
+        payload: { stage: "delta", tool_call_id: "tc_1", delta: `line ${i}\n` },
         created_at_ms: now + 20 + i,
       });
     }
@@ -1157,7 +1177,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "tool_result",
-        payload: { tool_call_id: "tc_1", is_delta: false, status: "completed", output: "ok", duration_ms: 420 },
+        payload: { stage: "completed", tool_call_id: "tc_1", kind: "command_execution", status: "completed", output: "ok", duration_ms: 420 },
         created_at_ms: now + 500,
       },
       {
@@ -1165,7 +1185,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "reasoning",
-        payload: { item_id: "rs_empty", summary_parts: [], is_delta: false },
+        payload: { stage: "completed", item_id: "rs_empty", summary_parts: [] },
         created_at_ms: now + 510,
       },
     );
@@ -1187,7 +1207,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
           thread_id: "thr_perf",
           turn_id: "trn_1",
           kind: "assistant_message",
-          payload: { item_id: "final_1", delta: "ok ", is_delta: true, phase: "final_answer" },
+          payload: { stage: "delta", item_id: "final_1", delta: "ok ", phase: "final_answer" },
           created_at_ms: now + 600 + i,
         },
       ];
@@ -1364,6 +1384,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 4,
         kind: "tool_result",
         payload: {
+          stage: "completed",
           tool_call_id: "ws_1",
           kind: "fetch",
           input: {
@@ -1371,7 +1392,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
             title: "https://example.com/docs",
             arguments: { action: "openPage", url: "https://example.com/docs" },
           },
-          is_delta: false,
           status: "completed",
           output: "- Docs",
         },
@@ -1446,8 +1466,8 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 9,
         kind: "tool_result",
         payload: {
+          stage: "delta",
           tool_call_id: "mcp_1",
-          is_delta: true,
           delta: "Fetching docs...\n",
         },
         created_at_ms: now + 5_000,
@@ -1458,7 +1478,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         kind: "approval_requested",
         payload: {
           approval_id: "apr_child_stdin",
-          tool_call_id: null,
           action: { kind: "command_execution", command: "python3 repl.py" },
           options: [],
           auto_review: {
@@ -1474,7 +1493,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         ...base,
         seq: 11,
         kind: "approval_resolved",
-        payload: { approval_id: "apr_child_stdin" },
+        payload: { approval_id: "apr_child_stdin", resolution: { by: "provider" } },
         created_at_ms: now + 5_200,
       },
     ];
@@ -1495,8 +1514,9 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 12,
         kind: "tool_result",
         payload: {
+          stage: "completed",
           tool_call_id: "mcp_1",
-          is_delta: false,
+          kind: "generic",
           status: "declined",
           auto_review: {
             decision: "denied",
@@ -1512,6 +1532,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 13,
         kind: "tool_result",
         payload: {
+          stage: "completed",
           tool_call_id: "img_1",
           kind: "image_generation",
           input: {
@@ -1519,7 +1540,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
             title: "/workspace/demo-repo/diagram.png",
             arguments: { transparentBackground: true },
           },
-          is_delta: false,
           status: "completed",
           output: "Saved to: /workspace/demo-repo/diagram.png",
         },

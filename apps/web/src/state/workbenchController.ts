@@ -77,7 +77,6 @@ import {
   type RpcTransport,
   type SshConfigCandidate,
 } from "@/rpc";
-import { parseUserMessage } from "@/rpc/eventPayloads";
 import {
   applyCatalogChanged,
   applyCatalogSnapshot,
@@ -1771,7 +1770,7 @@ export class WorkbenchController {
             (ev) =>
               ev.kind === "user_message" &&
               ev.seq > pending.baselineSeq &&
-              parseUserMessage(ev.payload).text === pending.fullText,
+              ev.payload.text === pending.fullText,
           );
       };
 

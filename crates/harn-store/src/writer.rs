@@ -3,10 +3,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, EnvironmentId, EventKind, EventSeq, ProjectId,
+    AnnotationId, AnnotationStatus, EnvironmentId, ErrorEvent, EventPayload, EventSeq, ProjectId,
     ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
 };
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, trace};
 use turso::transaction::{Transaction, TransactionBehavior};
@@ -905,7 +904,6 @@ async fn exec_transition_thread_status_with_event(
             ),
         });
     }
-    validate_event_payload_json(&event.payload_json)?;
 
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)
         .await
@@ -1038,7 +1036,6 @@ async fn exec_record_thread_usage_with_event(
             ),
         });
     }
-    validate_event_payload_json(&event.payload_json)?;
 
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)
         .await
@@ -1139,11 +1136,14 @@ async fn reconcile_interrupted_threads_in_tx(
     }
 
     let now = now_unix_ms();
-    let payload = json!({
-        "code": error_code,
-        "message": error_message,
-        "transient": false,
-        "reconciled_on_boot": true,
+    let payload = EventPayload::Error(ErrorEvent {
+        code: error_code.to_owned(),
+        message: error_message.to_owned(),
+        transient: false,
+        additional_details: None,
+        reset_at_ms: None,
+        limit_mb: None,
+        install_hint: None,
     });
     let mut reconciled = Vec::with_capacity(targets.len());
 
@@ -1163,13 +1163,12 @@ async fn reconcile_interrupted_threads_in_tx(
         .await
         .map_err(map_turso_error)?;
 
-        let event = NewEvent::from_payload(
-            thread_id.clone(),
-            active_turn_id,
-            EventKind::Error,
-            &payload,
-            now,
-        )?;
+        let event = NewEvent {
+            thread_id: thread_id.clone(),
+            turn_id: active_turn_id,
+            payload: payload.clone(),
+            created_at_ms: now,
+        };
         let error_event_seq = append_event_in_tx(tx, event).await?;
         reconciled.push(ReconciledThread {
             thread_id,
@@ -1182,8 +1181,6 @@ async fn reconcile_interrupted_threads_in_tx(
 }
 
 async fn exec_append_event(conn: &mut Connection, event: NewEvent) -> Result<EventSeq, StoreError> {
-    validate_event_payload_json(&event.payload_json)?;
-
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)
         .await
         .map_err(map_turso_error)?;
@@ -1202,6 +1199,8 @@ async fn exec_append_event(conn: &mut Connection, event: NewEvent) -> Result<Eve
 }
 
 async fn append_event_in_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<EventSeq, StoreError> {
+    let (kind, payload_json) = event.payload.to_kind_and_json()?;
+
     let mut seq_rows = tx
         .query("SELECT last_seq FROM event_seq_state WHERE id = 1", ())
         .await
@@ -1236,8 +1235,8 @@ async fn append_event_in_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<Eve
             Value::Integer(next_seq),
             Value::Text(event.thread_id.into_inner()),
             opt_string_value(event.turn_id.map(TurnId::into_inner)),
-            Value::Text(event.kind.as_str().to_owned()),
-            Value::Text(event.payload_json),
+            Value::Text(kind.as_str().to_owned()),
+            Value::Text(payload_json),
             Value::Integer(event.created_at_ms),
         ],
     )

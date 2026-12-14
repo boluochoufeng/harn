@@ -659,3 +659,131 @@ pub enum AgentActivity {
         reasoning_effort: Option<String>,
     },
 }
+
+/// High-level category of an agent tool invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallKind {
+    /// Shell or subprocess command execution.
+    CommandExecution,
+    /// File creation, modification, move, or deletion.
+    FileChange,
+    /// File or directory read operation reported by the protocol.
+    Read,
+    /// Codebase or filesystem search operation reported by the protocol.
+    Search,
+    /// Network or documentation fetch operation reported by the protocol.
+    Fetch,
+    /// Dedicated reasoning or planning tool step reported by the protocol.
+    Think,
+    /// Sub-agent delegation or coordination tool invocation.
+    SubAgent,
+    /// Image generation tool invocation.
+    ImageGeneration,
+    /// Generic or MCP tool invocation.
+    Generic,
+}
+
+/// Structured action classification reported by the agent for a shell command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CommandAction {
+    /// File read operation classified by the provider (`read`).
+    Read {
+        /// Display filename reported by the provider, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        name: Option<String>,
+        /// Target file path reported by the provider.
+        path: String,
+        /// Unwrapped sub-command string, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        command: Option<String>,
+    },
+    /// Directory listing operation classified by the provider (`listFiles`).
+    ListFiles {
+        /// Target directory path reported by the provider, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        path: Option<String>,
+        /// Unwrapped sub-command string, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        command: Option<String>,
+    },
+    /// Code or file search operation classified by the provider (`search`).
+    Search {
+        /// Search query or pattern reported by the provider, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
+        /// Target search path reported by the provider, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        path: Option<String>,
+        /// Unwrapped sub-command string, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        command: Option<String>,
+    },
+    /// Unclassified shell command execution (`unknown`).
+    Run {
+        /// Unwrapped command line reported by the provider.
+        command: String,
+    },
+}
+
+/// Terminal execution outcome of a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallStatus {
+    /// Tool completed successfully.
+    Completed,
+    /// User declined approval for this tool call.
+    Declined,
+    /// Tool execution failed.
+    Failed,
+    /// Tool execution was cancelled or interrupted.
+    Cancelled,
+}
+
+/// Structured input details captured when a tool call begins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallInput {
+    /// Shell command invocation.
+    Command {
+        /// Command line proposed or launched by the agent.
+        command: String,
+        /// Working directory for the command, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cwd: Option<String>,
+        /// Optional human-readable description reported directly by the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        description: Option<String>,
+        /// Structured action breakdown reported directly by the provider (e.g. Codex `commandActions`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<CommandAction>,
+    },
+    /// File-change patch set proposed by the agent.
+    FileChange {
+        /// File entries and unified diffs included in the tool call.
+        changes: Vec<FileChangeEntry>,
+    },
+    /// Generic structured tool invocation.
+    Generic {
+        /// Human-readable tool name or title.
+        title: String,
+        /// Optional raw JSON arguments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        arguments: Option<Value>,
+    },
+}

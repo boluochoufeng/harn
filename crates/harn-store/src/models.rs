@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use harn_protocol::{
     AnnotationId, AnnotationStatus, ApprovalId, DiffScope, DiffSide, DriverKind, EnvironmentId,
-    EventKind, EventSeq, ParseKindError, ProjectId, ProviderInstanceId, ThreadId, ThreadStatus,
-    TurnId, VcsKind, WorkspaceId,
+    EventKind, EventPayload, EventSeq, ParseKindError, ProjectId, ProviderInstanceId, ThreadId,
+    ThreadStatus, TurnId, VcsKind, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,69 +280,23 @@ pub struct NewEvent {
     pub thread_id: ThreadId,
     /// Optional turn identifier associated with this event.
     pub turn_id: Option<TurnId>,
-    /// Canonical event discriminator.
-    pub kind: EventKind,
-    /// Valid UTF-8 JSON payload persisted in `events.payload_json`.
-    pub payload_json: String,
+    /// Strongly-typed canonical event discriminator and payload.
+    pub payload: EventPayload,
     /// Event creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
 }
 
 impl NewEvent {
-    /// Constructs a [`NewEvent`] by serializing a typed payload to JSON.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Json`] if `payload` cannot be serialized to JSON.
-    pub fn from_payload<T: Serialize>(
-        thread_id: ThreadId,
-        turn_id: Option<TurnId>,
-        kind: EventKind,
-        payload: &T,
-        created_at_ms: i64,
-    ) -> Result<Self, StoreError> {
-        let payload_json = serde_json::to_string(payload)?;
-        Ok(Self {
-            thread_id,
-            turn_id,
-            kind,
-            payload_json,
-            created_at_ms,
-        })
-    }
-
-    /// Constructs a [`NewEvent`] from raw JSON payload bytes, replacing invalid UTF-8 sequences
-    /// with `U+FFFD` via [`String::from_utf8_lossy`] and validating that the sanitized text is
-    /// syntactically valid JSON.
-    ///
-    /// For raw non-JSON command output bytes, sanitize with [`String::from_utf8_lossy`] and
-    /// serialize into a structured JSON object via [`NewEvent::from_payload`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Json`] if the sanitized bytes are not valid JSON.
-    pub fn from_lossy_payload(
-        thread_id: ThreadId,
-        turn_id: Option<TurnId>,
-        kind: EventKind,
-        raw_payload: &[u8],
-        created_at_ms: i64,
-    ) -> Result<Self, StoreError> {
-        let payload_json = String::from_utf8_lossy(raw_payload).into_owned();
-        validate_event_payload_json(&payload_json)?;
-        Ok(Self {
-            thread_id,
-            turn_id,
-            kind,
-            payload_json,
-            created_at_ms,
-        })
+    /// Returns the canonical [`EventKind`] discriminator for this event.
+    #[must_use]
+    pub const fn kind(&self) -> EventKind {
+        self.payload.kind()
     }
 }
 
-/// Validates that `payload_json` is syntactically valid UTF-8 JSON without allocating a DOM.
-pub(crate) fn validate_event_payload_json(payload_json: &str) -> Result<(), StoreError> {
-    serde_json::from_str::<serde::de::IgnoredAny>(payload_json)?;
+/// Validates that `json` is syntactically valid UTF-8 JSON without allocating a DOM.
+pub(crate) fn validate_event_payload_json(json: &str) -> Result<(), StoreError> {
+    serde_json::from_str::<serde::de::IgnoredAny>(json)?;
     Ok(())
 }
 
@@ -355,12 +309,18 @@ pub struct StoredEvent {
     pub thread_id: ThreadId,
     /// Optional turn identifier associated with this event.
     pub turn_id: Option<TurnId>,
-    /// Canonical event discriminator.
-    pub kind: EventKind,
-    /// Valid UTF-8 JSON payload persisted in `events.payload_json`.
-    pub payload_json: String,
+    /// Strongly-typed canonical event discriminator and payload decoded from storage.
+    pub payload: EventPayload,
     /// Event creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
+}
+
+impl StoredEvent {
+    /// Returns the canonical [`EventKind`] discriminator for this event.
+    #[must_use]
+    pub const fn kind(&self) -> EventKind {
+        self.payload.kind()
+    }
 }
 
 /// Persisted canonical event joined with its owning [`WorkspaceId`] for subscription replay.

@@ -13,17 +13,16 @@ use harn_daemon::{
     DaemonConfig, DaemonError, DaemonServer, FramingError, read_ndjson_line_bounded,
 };
 use harn_protocol::{
-    ApprovalId, ClientKind, DriverKind, EnvironmentId, EventSeq, FocusCounts, FsListDirParams,
-    FsListDirResult, MAX_FRAME_BYTES, METHOD_FS_LIST_DIR, METHOD_SYSTEM_HELLO,
+    ApprovalId, ClientKind, DriverKind, EnvironmentId, EventPayload, EventSeq, FocusCounts,
+    FsListDirParams, FsListDirResult, MAX_FRAME_BYTES, METHOD_FS_LIST_DIR, METHOD_SYSTEM_HELLO,
     METHOD_SYSTEM_STATUS, PROTOCOL_VERSION, ProjectId, ProviderInstanceId, RPC_CODE_INVALID_PARAMS,
     RPC_CODE_INVALID_REQUEST, RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_PARSE_ERROR, RequestId, RpcFrame,
     RpcNotification, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult,
-    SystemStatusResult, ThreadId, ThreadStatus, TurnId, WorkspaceId, decode_frame,
-    encode_ndjson_line,
+    SystemStatusResult, ThreadId, ThreadStatus, TurnId, UserMessageEvent, WorkspaceId,
+    decode_frame, encode_ndjson_line,
 };
 use harn_store::{
-    EventKind, NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store,
-    TursoStore, VcsKind,
+    NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, TursoStore, VcsKind,
 };
 use serde_json::json;
 use tokio::io::{AsyncWriteExt as _, BufReader};
@@ -307,8 +306,10 @@ async fn seed_threads_and_events(store: &dyn Store) {
             .append_event(NewEvent {
                 thread_id: t_idle.id.clone(),
                 turn_id: None,
-                kind: EventKind::UserMessage,
-                payload_json: format!(r#"{{"text":"msg {idx}"}}"#),
+                payload: EventPayload::UserMessage(UserMessageEvent {
+                    text: format!("msg {idx}"),
+                    context: None,
+                }),
                 created_at_ms: 1_400 + idx,
             })
             .await

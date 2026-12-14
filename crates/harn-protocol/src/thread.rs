@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use ts_rs::TS;
 
 use crate::annotation::AnnotationAnchorSnapshot;
 use crate::diff::{DiffScope, DiffSide};
 use crate::domain::{ApprovalDecision, EventKind, ThreadStatus};
+use crate::event::EventPayload;
 use crate::ids::{
     AnnotationId, ApprovalId, EventSeq, ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
 };
@@ -315,12 +315,19 @@ pub struct ThreadEvent {
     /// Optional turn identifier associated with this event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
-    /// Canonical event discriminator.
-    pub kind: EventKind,
-    /// Structured JSON event payload.
-    pub payload: Value,
+    /// Strongly-typed canonical event discriminator (`kind`) and payload (`payload`).
+    #[serde(flatten)]
+    pub payload: EventPayload,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
+}
+
+impl ThreadEvent {
+    /// Returns the canonical [`EventKind`] discriminator for this event.
+    #[must_use]
+    pub const fn kind(&self) -> EventKind {
+        self.payload.kind()
+    }
 }
 
 /// Result returned by `thread.events`.

@@ -25,7 +25,7 @@ use harn_protocol::{
     AnnotationListParams, AnnotationListResult, AnnotationReconcileMode, AnnotationSendBatchParams,
     AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult,
     ApprovalDecision, ApprovalId, ClientKind, DiffDetail, DiffLineKind, DiffNoteAttachmentOrigin,
-    DiffNoteAttachmentRef, DiffScope, DiffSide, DriverKind, EventKind, HomeIsolation,
+    DiffNoteAttachmentRef, DiffScope, DiffSide, DriverKind, EventKind, EventPayload, HomeIsolation,
     MAX_FRAME_BYTES, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
     METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_SYSTEM_HELLO, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS,
@@ -2422,7 +2422,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
     let user_events: Vec<_> = events_res
         .events
         .iter()
-        .filter(|e| e.kind == EventKind::UserMessage)
+        .filter(|e| e.kind() == EventKind::UserMessage)
         .collect();
     assert_eq!(user_events.len(), 3);
 
@@ -2430,8 +2430,10 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
         .iter()
         .find(|e| e.turn_id.as_ref() == Some(&batch_1.turn_id))
         .expect("batch_1 turn event should exist");
-    let batch1_ctx: PromptContext =
-        serde_json::from_value(batch1_ev.payload["context"].clone()).expect("batch1 context");
+    let EventPayload::UserMessage(batch1_msg) = &batch1_ev.payload else {
+        panic!("expected UserMessage payload");
+    };
+    let batch1_ctx = batch1_msg.context.as_ref().expect("batch1 context");
     assert_eq!(batch1_ctx.body_text, "Please apply carefully.");
     assert_eq!(batch1_ctx.attachments.len(), 1);
     let batch1_att = &batch1_ctx.attachments[0];

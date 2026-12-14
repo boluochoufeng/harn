@@ -8,10 +8,11 @@ use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::agent::{
     AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
-    AuthStatus, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind, HttpHeader,
-    McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption, PlanStep,
-    PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits, QuotaSnapshot,
-    QuotaWindow, SubAgentActivityKind, ToolAutoReview, UsageReport, UsageScope,
+    AuthStatus, CommandAction, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind,
+    HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption,
+    PlanStep, PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits,
+    QuotaSnapshot, QuotaWindow, SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind,
+    ToolCallStatus, UsageReport, UsageScope,
 };
 use crate::annotation::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
@@ -34,6 +35,12 @@ use crate::error::{
     RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION,
     RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED,
     RPC_CODE_SSH_BOOTSTRAP_FAILED, RpcErrorKind,
+};
+use crate::event::{
+    AgentActivityEvent, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent,
+    AssistantMessageEvent, ErrorEvent, EventPayload, HandoffInEvent, PlanUpdatedEvent,
+    QuestionAnsweredEvent, QuestionAskedEvent, ReasoningEvent, ToolCallEvent, ToolResultEvent,
+    TurnCancelledEvent, TurnCompletedEvent, TurnStartedEvent, UsageReportedEvent, UserMessageEvent,
 };
 use crate::fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 use crate::ids::{
@@ -302,11 +309,36 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<FileChangeKind>();
     collector.collect::<FileChangeEntry>();
     collector.collect::<ToolAutoReview>();
+    collector.collect::<ToolCallKind>();
+    collector.collect::<CommandAction>();
+    collector.collect::<ToolCallStatus>();
+    collector.collect::<ToolCallInput>();
     collector.collect::<ApprovalAction>();
     collector.collect::<ModelInfo>();
     collector.collect::<AuthStatus>();
     collector.collect::<QuestionOption>();
     collector.collect::<QuestionItem>();
+
+    // Canonical thread event payloads
+    collector.collect::<UserMessageEvent>();
+    collector.collect::<AssistantMessageEvent>();
+    collector.collect::<ReasoningEvent>();
+    collector.collect::<PlanUpdatedEvent>();
+    collector.collect::<AgentActivityEvent>();
+    collector.collect::<ToolCallEvent>();
+    collector.collect::<ToolResultEvent>();
+    collector.collect::<ApprovalRequestedEvent>();
+    collector.collect::<ApprovalResolution>();
+    collector.collect::<ApprovalResolvedEvent>();
+    collector.collect::<QuestionAskedEvent>();
+    collector.collect::<QuestionAnsweredEvent>();
+    collector.collect::<TurnStartedEvent>();
+    collector.collect::<TurnCompletedEvent>();
+    collector.collect::<TurnCancelledEvent>();
+    collector.collect::<HandoffInEvent>();
+    collector.collect::<UsageReportedEvent>();
+    collector.collect::<ErrorEvent>();
+    collector.collect::<EventPayload>();
 
     // Wire framing & errors
     collector.collect::<RequestId>();

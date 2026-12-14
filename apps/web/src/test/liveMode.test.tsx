@@ -4407,7 +4407,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           thread_id: thrA.id,
           turn_id: "trn_a1",
           kind: "tool_call",
-          payload: { tool_call_id: "tc_a1", kind: "file_change", input: {} },
+          payload: {
+            tool_call_id: "tc_a1",
+            kind: "file_change",
+            input: { kind: "file_change", changes: [] },
+          },
           created_at_ms: now + 1,
         },
         {
@@ -4416,7 +4420,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           turn_id: "trn_a1",
           kind: "tool_result",
           payload: {
+            stage: "completed",
             tool_call_id: "tc_a1",
+            kind: "file_change",
             status: "completed",
             file_changes: [
               {
@@ -4442,7 +4448,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           thread_id: thrA.id,
           turn_id: "trn_a1",
           kind: "turn_completed",
-          payload: {},
+          payload: { turn_id: "trn_a1" },
           created_at_ms: now + 3,
         },
         {
@@ -4988,7 +4994,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           thread_id: thrA.id,
           turn_id: "trn_a1",
           kind: "tool_call",
-          payload: { tool_call_id: "tc1", kind: "file_change", input: {} },
+          payload: {
+            tool_call_id: "tc1",
+            kind: "file_change",
+            input: { kind: "file_change", changes: [] },
+          },
           created_at_ms: now + 1,
         },
         {
@@ -4997,7 +5007,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           turn_id: "trn_a1",
           kind: "tool_result",
           payload: {
+            stage: "completed",
             tool_call_id: "tc1",
+            kind: "file_change",
             status: "completed",
             file_changes: [
               {
@@ -5014,7 +5026,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           thread_id: thrA.id,
           turn_id: "trn_a1",
           kind: "turn_completed",
-          payload: {},
+          payload: { turn_id: "trn_a1" },
           created_at_ms: now + 3,
         },
         {
@@ -5301,7 +5313,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           thread_id: thrA.id,
           turn_id: "trn_edge_a1",
           kind: "tool_call",
-          payload: { tool_call_id: "tc_edge", kind: "file_change", input: {} },
+          payload: {
+            tool_call_id: "tc_edge",
+            kind: "file_change",
+            input: { kind: "file_change", changes: [] },
+          },
           created_at_ms: now + 1,
         },
         {
@@ -5310,7 +5326,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           turn_id: "trn_edge_a1",
           kind: "tool_result",
           payload: {
+            stage: "completed",
             tool_call_id: "tc_edge",
+            kind: "file_change",
             status: "completed",
             file_changes: [
               {
@@ -5327,7 +5345,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           thread_id: thrA.id,
           turn_id: "trn_edge_a1",
           kind: "turn_completed",
-          payload: {},
+          payload: { turn_id: "trn_edge_a1" },
           created_at_ms: now + 3,
         },
         {
@@ -5651,7 +5669,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
                     end_line: sentNote.end_line,
                     hunk_fingerprint: sentNote.hunk_fingerprint,
                     origin: "batch",
-                    anchor: sentNote.anchor ?? null,
+                    anchor: sentNote.anchor ?? undefined,
                   },
                 },
               ],

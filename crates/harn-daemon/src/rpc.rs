@@ -76,7 +76,7 @@ impl ConnectionSubscription {
         {
             return true;
         }
-        if let BroadcastMessage::EventAppended(ev) = &envelope.message {
+        if let BroadcastMessage::EventAppended(ev) = envelope.message.as_ref() {
             if ev.seq <= self.last_sent_seq {
                 return true;
             }
@@ -208,6 +208,7 @@ where
                 Err(FrameReadError::InvalidUtf8(err.to_string()))
             }
             Err(FramingError::Io(err)) => Err(FrameReadError::Io(err)),
+            Err(other) => Err(FrameReadError::Io(io::Error::other(other.to_string()))),
         }
     }
 
@@ -620,14 +621,12 @@ where
         let count = batch.len();
         for item in batch {
             let seq = item.event.seq;
-            let dto =
-                stored_event_to_dto(item.event).map_err(|err| ReplayError::Store(err.message))?;
+            let dto = stored_event_to_dto(item.event);
             let notif_payload = EventAppendedNotification {
                 seq: dto.seq,
                 thread_id: dto.thread_id,
                 workspace_id: item.workspace_id,
                 turn_id: dto.turn_id,
-                kind: dto.kind,
                 payload: dto.payload,
                 created_at_ms: dto.created_at_ms,
             };
@@ -1251,8 +1250,8 @@ mod tests {
     async fn projection_cut_skips_stale_queued_projections_and_delivers_newer_ones() {
         use crate::events::EventBus;
         use harn_protocol::{
-            ApprovalId, EventKind, FocusCounts, NOTIF_THREAD_STATUS_CHANGED, ThreadStatus,
-            ThreadStatusChangedNotification, TurnId,
+            ApprovalId, EventPayload, FocusCounts, NOTIF_THREAD_STATUS_CHANGED, ThreadStatus,
+            ThreadStatusChangedNotification, TurnCompletedEvent, TurnId,
         };
 
         let bus = EventBus::new();
@@ -1295,9 +1294,11 @@ mod tests {
             seq: EventSeq::new(10),
             thread_id: thr.clone(),
             workspace_id: ws.clone(),
-            turn_id: Some(turn),
-            kind: EventKind::TurnCompleted,
-            payload: json!({}),
+            turn_id: Some(turn.clone()),
+            payload: EventPayload::TurnCompleted(TurnCompletedEvent {
+                turn_id: turn,
+                duration_ms: None,
+            }),
             created_at_ms: 1_000,
         });
         bus.publish_thread_status(ThreadStatusChangedNotification {

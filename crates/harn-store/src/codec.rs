@@ -2,7 +2,8 @@
 
 use harn_protocol::{
     AnnotationId, AnnotationStatus, DiffScope, DiffSide, DriverKind, EnvironmentId, EventKind,
-    EventSeq, ProjectId, ProviderInstanceId, ThreadId, ThreadStatus, TurnId, VcsKind, WorkspaceId,
+    EventPayload, EventSeq, ProjectId, ProviderInstanceId, ThreadId, ThreadStatus, TurnId, VcsKind,
+    WorkspaceId,
 };
 use turso::{Row, Value};
 
@@ -350,6 +351,13 @@ pub(crate) fn decode_event_row(row: &Row) -> Result<StoredEvent, StoreError> {
             location: "events.kind",
             detail: err.to_string(),
         })?;
+    let payload_json = req_text(row, 4, "events.payload_json")?;
+    let payload = EventPayload::from_kind_and_json(kind, &payload_json).map_err(|err| {
+        StoreError::CorruptedData {
+            location: "events.payload_json",
+            detail: err.to_string(),
+        }
+    })?;
     Ok(StoredEvent {
         seq: EventSeq::new(req_i64(row, 0, "events.seq")?),
         thread_id: parse_id(
@@ -362,8 +370,7 @@ pub(crate) fn decode_event_row(row: &Row) -> Result<StoredEvent, StoreError> {
             "events.turn_id",
             TurnId::try_new,
         )?,
-        kind,
-        payload_json: req_text(row, 4, "events.payload_json")?,
+        payload,
         created_at_ms: req_i64(row, 5, "events.created_at_ms")?,
     })
 }
@@ -376,6 +383,13 @@ pub(crate) fn decode_workspace_event_row(row: &Row) -> Result<StoredWorkspaceEve
             location: "events.kind",
             detail: err.to_string(),
         })?;
+    let payload_json = req_text(row, 5, "events.payload_json")?;
+    let payload = EventPayload::from_kind_and_json(kind, &payload_json).map_err(|err| {
+        StoreError::CorruptedData {
+            location: "events.payload_json",
+            detail: err.to_string(),
+        }
+    })?;
     let workspace_id = parse_id(
         req_text(row, 2, "threads.workspace_id")?,
         "threads.workspace_id",
@@ -393,8 +407,7 @@ pub(crate) fn decode_workspace_event_row(row: &Row) -> Result<StoredWorkspaceEve
             "events.turn_id",
             TurnId::try_new,
         )?,
-        kind,
-        payload_json: req_text(row, 5, "events.payload_json")?,
+        payload,
         created_at_ms: req_i64(row, 6, "events.created_at_ms")?,
     };
     Ok(StoredWorkspaceEvent {

@@ -5,12 +5,15 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
-    AuthStatus, EventKind, Project, ProjectAddResult, ProjectListResult, ProjectRemoveResult,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderListInstancesResult,
-    ProviderProbeHealthResult, ProviderRefreshQuotaResult, SystemHelloResult, SystemStatusResult,
-    Thread, ThreadCreateResult, ThreadEvent, ThreadEventsResult, ThreadListResult,
-    ThreadSendMessageResult, ThreadStatus, Workspace, WorkspaceCreateResult, WorkspaceId,
-    WorkspaceListResult, WorkspaceRegisterLocalResult, WorkspaceRemoveResult,
+    AgentActivity, ApprovalAction, ApprovalDecision, ApprovalResolution, AssistantMessageEvent,
+    AuthStatus, ContextCompactionPhase, EventKind, EventPayload, Project, ProjectAddResult,
+    ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
+    ProviderRefreshQuotaResult, QuestionItem, ReasoningEvent, SubAgentActivityKind,
+    SystemHelloResult, SystemStatusResult, Thread, ThreadCreateResult, ThreadEvent,
+    ThreadEventsResult, ThreadListResult, ThreadSendMessageResult, ThreadStatus, ToolCallEvent,
+    ToolCallInput, ToolCallStatus, ToolResultEvent, TurnId, Workspace, WorkspaceCreateResult,
+    WorkspaceId, WorkspaceListResult, WorkspaceRegisterLocalResult, WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -459,11 +462,13 @@ pub(crate) fn render_thread_events(
             if res.events.is_empty() {
                 return Ok("No events found.".to_owned());
             }
-            let completed_keys: std::collections::HashSet<(EventKind, String)> = res
+            let completed_keys: std::collections::HashSet<(Option<&TurnId>, EventKind, &str)> = res
                 .events
                 .iter()
-                .filter(|ev| !is_delta_event(ev))
-                .filter_map(|ev| delta_item_key(ev).map(|key| (ev.kind, key)))
+                .filter(|ev| suppresses_deltas(&ev.payload))
+                .filter_map(|ev| {
+                    delta_item_key(&ev.payload).map(|key| (ev.turn_id.as_ref(), ev.kind(), key))
+                })
                 .collect();
 
             let mut out = String::new();
@@ -480,130 +485,308 @@ pub(crate) fn render_thread_events(
     }
 }
 
-fn is_delta_event(event: &ThreadEvent) -> bool {
-    event
-        .payload
-        .get("is_delta")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+fn suppresses_deltas(payload: &EventPayload) -> bool {
+    match payload {
+        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { .. })
+        | EventPayload::Reasoning(ReasoningEvent::Completed { .. }) => true,
+        EventPayload::ToolResult(ToolResultEvent::Completed { output, .. }) => {
+            output.as_deref().is_some_and(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    }
 }
 
-fn delta_item_key(event: &ThreadEvent) -> Option<String> {
-    event
-        .payload
-        .get("item_id")
-        .or_else(|| event.payload.get("tool_call_id"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
+fn delta_item_key(payload: &EventPayload) -> Option<&str> {
+    match payload {
+        EventPayload::AssistantMessage(
+            AssistantMessageEvent::Delta { item_id, .. }
+            | AssistantMessageEvent::Completed { item_id, .. },
+        )
+        | EventPayload::Reasoning(
+            ReasoningEvent::Delta { item_id, .. } | ReasoningEvent::Completed { item_id, .. },
+        ) => Some(item_id.as_str()),
+        EventPayload::ToolResult(
+            ToolResultEvent::Delta { tool_call_id, .. }
+            | ToolResultEvent::Completed { tool_call_id, .. },
+        ) => Some(tool_call_id.as_str()),
+        _ => None,
+    }
 }
 
 fn format_human_event(
     event: &ThreadEvent,
-    completed_keys: &std::collections::HashSet<(EventKind, String)>,
+    completed_keys: &std::collections::HashSet<(Option<&TurnId>, EventKind, &str)>,
 ) -> Option<String> {
-    if is_delta_event(event) {
-        if let Some(key) = delta_item_key(event)
-            && completed_keys.contains(&(event.kind, key))
+    if event.payload.is_delta() {
+        if let Some(key) = delta_item_key(&event.payload)
+            && completed_keys.contains(&(event.turn_id.as_ref(), event.kind(), key))
         {
             return None;
         }
-        let delta = event
-            .payload
-            .get("delta")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        return Some(format!("#{} [{}:delta] {}", event.seq, event.kind, delta));
+        let delta = match &event.payload {
+            EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
+            | EventPayload::Reasoning(ReasoningEvent::Delta { delta, .. })
+            | EventPayload::ToolResult(ToolResultEvent::Delta { delta, .. }) => delta.as_str(),
+            _ => "",
+        };
+        return Some(format!("#{} [{}:delta] {}", event.seq, event.kind(), delta));
     }
 
-    let detail = match event.kind {
-        EventKind::UserMessage | EventKind::AssistantMessage => event
-            .payload
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        EventKind::Reasoning => event
-            .payload
-            .get("summary_parts")
-            .and_then(serde_json::Value::as_array)
-            .map_or_default(|parts| {
-                parts
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }),
-        EventKind::AgentActivity => format_agent_activity_detail(&event.payload),
-        EventKind::ApprovalRequested => {
-            let apr_id = event
-                .payload
-                .get("approval_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            format!("approval_id={apr_id} action={}", event.payload["action"])
-        }
-        EventKind::QuestionAsked => {
-            let apr_id = event
-                .payload
-                .get("approval_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            format!(
-                "approval_id={apr_id} questions={}",
-                event.payload["questions"]
-            )
-        }
-        EventKind::ApprovalResolved | EventKind::QuestionAnswered => {
-            let apr_id = event
-                .payload
-                .get("approval_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            format!("approval_id={apr_id}")
-        }
-        EventKind::Error => {
-            let code = event
-                .payload
-                .get("code")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("error");
-            let msg = event
-                .payload
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            format!("{code}: {msg}")
-        }
-        _ => event.payload.to_string(),
-    };
-
-    Some(format!("#{} [{}] {}", event.seq, event.kind, detail))
+    let detail = format_event_detail(&event.payload);
+    Some(format!("#{} [{}] {}", event.seq, event.kind(), detail))
 }
 
-fn format_agent_activity_detail(payload: &serde_json::Value) -> String {
-    let Some(activity) = payload.get("activity") else {
-        return payload.to_string();
-    };
-    match activity.get("kind").and_then(serde_json::Value::as_str) {
-        Some("context_compaction") => {
-            let phase = activity
-                .get("phase")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown");
-            format!("context_compaction ({phase})")
+pub(crate) fn format_event_detail(payload: &EventPayload) -> String {
+    match payload {
+        EventPayload::UserMessage(ev) => ev.text.clone(),
+        EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
+        | EventPayload::Reasoning(ReasoningEvent::Delta { delta, .. })
+        | EventPayload::ToolResult(ToolResultEvent::Delta { delta, .. }) => delta.clone(),
+        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. }) => {
+            text.clone()
         }
-        Some("sub_agent") => {
-            let path = activity
-                .get("agent_path")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("sub-agent");
-            let state = activity
-                .get("activity")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown");
-            format!("sub_agent {path} ({state})")
+        EventPayload::Reasoning(ReasoningEvent::Completed { summary_parts, .. }) => {
+            summary_parts.join(" ")
         }
-        _ => payload.to_string(),
+        EventPayload::PlanUpdated(ev) => {
+            let mut parts = vec![format!("{} step(s)", ev.steps.len())];
+            if let Some(expl) = ev.explanation.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(expl.trim().to_owned());
+            }
+            parts.join(" — ")
+        }
+        EventPayload::AgentActivity(ev) => format_agent_activity_detail(&ev.activity),
+        EventPayload::ToolCall(ev) => format_tool_call_summary(ev),
+        EventPayload::ToolResult(ToolResultEvent::Completed {
+            tool_call_id,
+            status,
+            output,
+            exit_code,
+            ..
+        }) => {
+            let status_str = format_tool_call_status(*status);
+            let mut summary = match exit_code {
+                Some(code) => format!("{tool_call_id} {status_str} (exit={code})"),
+                None => format!("{tool_call_id} {status_str}"),
+            };
+            if let Some(body) = output
+                .as_deref()
+                .map(str::trim_end)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if body.contains('\n') {
+                    for line in body.lines() {
+                        let _ = write!(summary, "\n  {line}");
+                    }
+                } else {
+                    let _ = write!(summary, ": {}", body.trim());
+                }
+            }
+            summary
+        }
+        EventPayload::ApprovalRequested(ev) => format!(
+            "approval_id={} {}",
+            ev.approval_id,
+            format_approval_action_summary(&ev.action)
+        ),
+        EventPayload::ApprovalResolved(ev) => format!(
+            "approval_id={} ({})",
+            ev.approval_id,
+            format_approval_resolution(&ev.resolution)
+        ),
+        EventPayload::QuestionAsked(ev) => format!(
+            "approval_id={} {}",
+            ev.approval_id,
+            format_questions_summary(&ev.questions)
+        ),
+        EventPayload::QuestionAnswered(ev) => format!("approval_id={}", ev.approval_id),
+        EventPayload::TurnStarted(ev) => format!("turn_id={}", ev.turn_id),
+        EventPayload::TurnCompleted(ev) => match ev.duration_ms {
+            Some(ms) => format!("turn_id={} ({ms}ms)", ev.turn_id),
+            None => format!("turn_id={}", ev.turn_id),
+        },
+        EventPayload::TurnCancelled(ev) => match ev.duration_ms {
+            Some(ms) => format!("turn_id={} ({ms}ms)", ev.turn_id),
+            None => format!("turn_id={}", ev.turn_id),
+        },
+        EventPayload::HandoffIn(ev) => ev
+            .summary
+            .clone()
+            .or_else(|| ev.source_thread_title.clone())
+            .unwrap_or_else(|| "handoff".to_owned()),
+        EventPayload::UsageReported(ev) => {
+            format!(
+                "+{}in/+{}out",
+                ev.delta_input_tokens, ev.delta_output_tokens
+            )
+        }
+        EventPayload::Error(ev) => format!("{}: {}", ev.code, ev.message),
+        _ => format!("{payload:?}"),
+    }
+}
+
+pub(crate) fn format_tool_call_summary(tc: &ToolCallEvent) -> String {
+    match &tc.input {
+        ToolCallInput::Command {
+            command,
+            description,
+            ..
+        } => match description.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(desc) => format!("{desc} ($ {command})"),
+            None => format!("$ {command}"),
+        },
+        ToolCallInput::FileChange { changes } => {
+            let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            if paths.is_empty() {
+                "file_change".to_owned()
+            } else {
+                format!("file_change: {}", paths.join(", "))
+            }
+        }
+        ToolCallInput::Generic { title, .. } => title.clone(),
+        _ => format!("{:?}", tc.kind),
+    }
+}
+
+pub(crate) fn format_approval_action_summary(action: &ApprovalAction) -> String {
+    match action {
+        ApprovalAction::CommandExecution {
+            command,
+            cwd,
+            reason,
+        } => {
+            let mut summary = format!("command: {command}");
+            append_optional_kv(&mut summary, "cwd", cwd.as_deref());
+            append_optional_reason(&mut summary, reason.as_deref());
+            summary
+        }
+        ApprovalAction::FileChange {
+            changes,
+            grant_root,
+            reason,
+        } => {
+            let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            let mut summary = if paths.is_empty() {
+                "file_change".to_owned()
+            } else {
+                format!("file_change: {}", paths.join(", "))
+            };
+            append_optional_kv(&mut summary, "grant_root", grant_root.as_deref());
+            append_optional_reason(&mut summary, reason.as_deref());
+            summary
+        }
+        ApprovalAction::Permissions {
+            cwd,
+            requested,
+            reason,
+        } => {
+            let mut summary = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                Some(r) => format!("permissions: {r}"),
+                None => "permissions elevation".to_owned(),
+            };
+            append_optional_kv(&mut summary, "cwd", cwd.as_deref());
+            let _ = write!(summary, " requested={requested}");
+            summary
+        }
+        ApprovalAction::ToolCall { title, .. } => format!("tool_call: {title}"),
+        _ => format!("{action:?}"),
+    }
+}
+
+fn append_optional_kv(out: &mut String, key: &str, value: Option<&str>) {
+    if let Some(val) = value.map(str::trim).filter(|v| !v.is_empty()) {
+        let _ = write!(out, " ({key}={val})");
+    }
+}
+
+fn append_optional_reason(out: &mut String, reason: Option<&str>) {
+    if let Some(text) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        let _ = write!(out, " — {text}");
+    }
+}
+
+pub(crate) fn format_questions_summary(questions: &[QuestionItem]) -> String {
+    if questions.is_empty() {
+        return "no questions".to_owned();
+    }
+    questions
+        .iter()
+        .map(format_single_question)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_single_question(item: &QuestionItem) -> String {
+    let mut out = format!("{}: {}", item.id, item.question);
+    if !item.options.is_empty() {
+        let choices = item
+            .options
+            .iter()
+            .map(|opt| opt.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let _ = write!(out, " choices=[{choices}]");
+    }
+    if item.is_secret {
+        out.push_str(" [secret]");
+    }
+    if item.allow_other {
+        out.push_str(" [free-text]");
+    }
+    out
+}
+
+pub(crate) fn format_agent_activity_detail(activity: &AgentActivity) -> String {
+    match activity {
+        AgentActivity::ContextCompaction { phase } => {
+            let phase_str = match phase {
+                ContextCompactionPhase::Active => "active",
+                ContextCompactionPhase::Completed => "completed",
+                ContextCompactionPhase::Interrupted => "interrupted",
+                _ => "unknown",
+            };
+            format!("context_compaction ({phase_str})")
+        }
+        AgentActivity::SubAgent {
+            agent_path,
+            activity,
+            ..
+        } => {
+            let state = match activity {
+                SubAgentActivityKind::Started => "started",
+                SubAgentActivityKind::Interacted => "interacted",
+                SubAgentActivityKind::Interrupted => "interrupted",
+                SubAgentActivityKind::Completed => "completed",
+                _ => "unknown",
+            };
+            format!("sub_agent {agent_path} ({state})")
+        }
+        _ => format!("{activity:?}"),
+    }
+}
+
+fn format_tool_call_status(status: ToolCallStatus) -> &'static str {
+    match status {
+        ToolCallStatus::Completed => "completed",
+        ToolCallStatus::Declined => "declined",
+        ToolCallStatus::Failed => "failed",
+        ToolCallStatus::Cancelled => "cancelled",
+        _ => "unknown",
+    }
+}
+
+fn format_approval_resolution(resolution: &ApprovalResolution) -> String {
+    match resolution {
+        ApprovalResolution::Provider => "provider".to_owned(),
+        ApprovalResolution::User { decision } => match decision {
+            ApprovalDecision::AllowOnce => "allow_once".to_owned(),
+            ApprovalDecision::AllowSession => "allow_session".to_owned(),
+            ApprovalDecision::SelectOption { option_id } => format!("select_option:{option_id}"),
+            ApprovalDecision::Deny { reason: Some(r) } => format!("deny ({r})"),
+            ApprovalDecision::Deny { reason: None } => "deny".to_owned(),
+            _ => "user".to_owned(),
+        },
+        _ => "resolved".to_owned(),
     }
 }
 
@@ -860,5 +1043,176 @@ mod tests {
             render_project_removed(OutputFormat::Human, &prj_rm_empty).unwrap();
         assert!(prj_rm_empty_human.contains("prj_empty"));
         assert!(!prj_rm_empty_human.contains("removed_workspace_ids"));
+    }
+
+    #[test]
+    fn formats_approval_action_details_including_permissions_and_roots() {
+        let perms = ApprovalAction::Permissions {
+            cwd: Some("/repo/work".to_owned()),
+            requested: serde_json::json!({ "network": { "enabled": true } }),
+            reason: Some("fetch package index".to_owned()),
+        };
+        assert_eq!(
+            format_approval_action_summary(&perms),
+            r#"permissions: fetch package index (cwd=/repo/work) requested={"network":{"enabled":true}}"#
+        );
+
+        let perms_no_reason = ApprovalAction::Permissions {
+            cwd: None,
+            requested: serde_json::json!({ "fileSystem": { "write": ["/tmp"] } }),
+            reason: None,
+        };
+        assert_eq!(
+            format_approval_action_summary(&perms_no_reason),
+            r#"permissions elevation requested={"fileSystem":{"write":["/tmp"]}}"#
+        );
+
+        let file_change = ApprovalAction::FileChange {
+            changes: vec![harn_protocol::FileChangeEntry {
+                path: "src/lib.rs".to_owned(),
+                change: harn_protocol::FileChangeKind::Update { move_path: None },
+                diff: None,
+            }],
+            grant_root: Some("/repo".to_owned()),
+            reason: Some("apply refactor".to_owned()),
+        };
+        assert_eq!(
+            format_approval_action_summary(&file_change),
+            "file_change: src/lib.rs (grant_root=/repo) — apply refactor"
+        );
+
+        let cmd = ApprovalAction::CommandExecution {
+            command: "cargo test".to_owned(),
+            cwd: Some("/repo".to_owned()),
+            reason: Some("verify build".to_owned()),
+        };
+        assert_eq!(
+            format_approval_action_summary(&cmd),
+            "command: cargo test (cwd=/repo) — verify build"
+        );
+    }
+
+    #[test]
+    fn formats_questions_with_ids_choices_and_flags() {
+        let questions = vec![
+            QuestionItem {
+                id: "env".to_owned(),
+                header: Some("Environment".to_owned()),
+                question: "Target environment?".to_owned(),
+                options: vec![
+                    harn_protocol::QuestionOption {
+                        label: "staging".to_owned(),
+                        description: Some("Pre-prod".to_owned()),
+                    },
+                    harn_protocol::QuestionOption {
+                        label: "prod".to_owned(),
+                        description: None,
+                    },
+                ],
+                allow_other: false,
+                is_secret: false,
+            },
+            QuestionItem {
+                id: "api_key".to_owned(),
+                header: None,
+                question: "Enter token".to_owned(),
+                options: Vec::new(),
+                allow_other: true,
+                is_secret: true,
+            },
+        ];
+
+        assert_eq!(
+            format_questions_summary(&questions),
+            "env: Target environment? choices=[staging | prod]; api_key: Enter token [secret] [free-text]"
+        );
+    }
+
+    #[test]
+    fn renders_tool_result_output_once_and_preserves_deltas_when_completed_has_no_output() {
+        let thr_id = harn_protocol::ThreadId::try_new("thr_1").unwrap();
+        let trn_1 = TurnId::try_new("trn_1").unwrap();
+        let trn_2 = TurnId::try_new("trn_2").unwrap();
+        let mk = |seq: i64, turn_id: &TurnId, payload: EventPayload| ThreadEvent {
+            seq: harn_protocol::EventSeq::new(seq),
+            thread_id: thr_id.clone(),
+            turn_id: Some(turn_id.clone()),
+            payload,
+            created_at_ms: 1_000 + seq,
+        };
+
+        let events = ThreadEventsResult {
+            events: vec![
+                mk(
+                    1,
+                    &trn_1,
+                    EventPayload::ToolResult(ToolResultEvent::Delta {
+                        tool_call_id: "tc_1".to_owned(),
+                        delta: "chunk1 ".to_owned(),
+                    }),
+                ),
+                mk(
+                    2,
+                    &trn_1,
+                    EventPayload::ToolResult(ToolResultEvent::Completed {
+                        tool_call_id: "tc_1".to_owned(),
+                        kind: harn_protocol::ToolCallKind::CommandExecution,
+                        status: ToolCallStatus::Completed,
+                        output: Some("chunk1 done\n".to_owned()),
+                        exit_code: Some(0),
+                        duration_ms: Some(12),
+                        file_changes: Vec::new(),
+                        input: None,
+                        auto_review: None,
+                    }),
+                ),
+                mk(
+                    3,
+                    &trn_1,
+                    EventPayload::ToolResult(ToolResultEvent::Completed {
+                        tool_call_id: "tc_2".to_owned(),
+                        kind: harn_protocol::ToolCallKind::CommandExecution,
+                        status: ToolCallStatus::Failed,
+                        output: Some("line 1\nline 2\n".to_owned()),
+                        exit_code: Some(1),
+                        duration_ms: None,
+                        file_changes: Vec::new(),
+                        input: None,
+                        auto_review: None,
+                    }),
+                ),
+                // Turn 2 reuses `tc_1` with stream-only output; turn 1's completion must not hide it.
+                mk(
+                    4,
+                    &trn_2,
+                    EventPayload::ToolResult(ToolResultEvent::Delta {
+                        tool_call_id: "tc_1".to_owned(),
+                        delta: "turn2 stream-only output".to_owned(),
+                    }),
+                ),
+                mk(
+                    5,
+                    &trn_2,
+                    EventPayload::ToolResult(ToolResultEvent::Completed {
+                        tool_call_id: "tc_1".to_owned(),
+                        kind: harn_protocol::ToolCallKind::CommandExecution,
+                        status: ToolCallStatus::Completed,
+                        output: None,
+                        exit_code: Some(0),
+                        duration_ms: None,
+                        file_changes: Vec::new(),
+                        input: None,
+                        auto_review: None,
+                    }),
+                ),
+            ],
+        };
+
+        let rendered = render_thread_events(OutputFormat::Human, &events).unwrap();
+        assert!(!rendered.contains("[tool_result:delta] chunk1 "));
+        assert!(rendered.contains("#2 [tool_result] tc_1 completed (exit=0): chunk1 done"));
+        assert!(rendered.contains("#3 [tool_result] tc_2 failed (exit=1)\n  line 1\n  line 2"));
+        assert!(rendered.contains("#4 [tool_result:delta] turn2 stream-only output"));
+        assert!(rendered.contains("#5 [tool_result] tc_1 completed (exit=0)"));
     }
 }

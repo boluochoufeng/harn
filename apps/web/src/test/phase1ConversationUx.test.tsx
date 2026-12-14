@@ -25,10 +25,16 @@ import {
   NOTIF_THREAD_STATUS_CHANGED,
   RPC_CODE_INTERNAL_ERROR,
   type DiffAnnotation,
+  type EventPayload,
+  type PlanStep,
   type Project,
   type ProviderInstance,
   type Thread,
   type ThreadEvent,
+  type ThreadId,
+  type ToolCallInput,
+  type ToolCallKind,
+  type TurnId,
   type Workspace,
   type WorkspaceDiffResult,
 } from "@/generated/protocol";
@@ -160,20 +166,17 @@ class Phase1TestTransport implements RpcTransport {
     return () => this.closeListeners.delete(listener);
   }
 
-  emitEvent(ev: Omit<ThreadEvent, "seq">): ThreadEvent {
+  emitEvent(
+    ev: { thread_id: ThreadId; turn_id?: TurnId | null; created_at_ms: number } & EventPayload,
+  ): ThreadEvent {
     const full: ThreadEvent = { ...ev, seq: ++this.seq };
     this.events.push(full);
     const thread = this.threads.find((t) => t.id === full.thread_id);
     this.emit({
       method: NOTIF_EVENT_APPENDED,
       params: {
-        seq: full.seq,
-        thread_id: full.thread_id,
+        ...full,
         workspace_id: thread?.workspace_id ?? this.workspaces[0]?.id ?? "ws_1",
-        turn_id: full.turn_id,
-        kind: full.kind,
-        payload: full.payload,
-        created_at_ms: full.created_at_ms,
       },
     });
     return full;
@@ -837,7 +840,14 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           payload: {
             approval_id: "nbq_1",
             is_blocking: false,
-            questions: [{ id: "q1", question: "Should we also update the CLI flags?" }],
+            questions: [
+              {
+                id: "q1",
+                question: "Should we also update the CLI flags?",
+                allow_other: false,
+                is_secret: false,
+              },
+            ],
           },
           created_at_ms: now - 4400,
         },
@@ -1000,7 +1010,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           thread_id: readyThread.id,
           turn_id: "t1",
           kind: "assistant_message",
-          payload: { item_id: "a1", text: "First answer", is_delta: false, phase: "final_answer" },
+          payload: { stage: "completed", item_id: "a1", text: "First answer", phase: "final_answer" },
           created_at_ms: now - 7000,
         },
         {
@@ -1024,7 +1034,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           thread_id: readyThread.id,
           turn_id: "t2",
           kind: "assistant_message",
-          payload: { item_id: "a2", text: "Final delivery conclusion", is_delta: false, phase: "final_answer" },
+          payload: { stage: "completed", item_id: "a2", text: "Final delivery conclusion", phase: "final_answer" },
           created_at_ms: now - 2000,
         },
         {
@@ -1476,7 +1486,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           thread_id: readyThread.id,
           turn_id: "t1",
           kind: "assistant_message",
-          payload: { item_id: "a1", text: "Page 2 final outcome", is_delta: false, phase: "final_answer" },
+          payload: { stage: "completed", item_id: "a1", text: "Page 2 final outcome", phase: "final_answer" },
           created_at_ms: now - 1000,
         },
       ],
@@ -1718,7 +1728,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         thread_id: thr.id,
         turn_id: "trn_delayed_1",
         kind: "turn_completed",
-        payload: {},
+        payload: { turn_id: "trn_delayed_1" },
         created_at_ms: now + 60,
       });
       transport.pushThreadStatus(thr.id, { state: "idle" });
@@ -1795,7 +1805,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       },
     ];
     let seq = 2;
-    const toolPayloads: Array<{ kind: string; input: Record<string, unknown> }> = [
+    const toolPayloads: Array<{ kind: ToolCallKind; input: ToolCallInput }> = [
       // 1. Codex structured `read` commandAction
       {
         kind: "command_execution",
@@ -1836,7 +1846,10 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       // 6. Native `file_change`
       {
         kind: "file_change",
-        input: { kind: "file_change", changes: [{ path: "src/auth.rs", kind: "modify", diff: "+ok" }] },
+        input: {
+          kind: "file_change",
+          changes: [{ path: "src/auth.rs", change: { kind: "update" }, diff: "+ok" }],
+        },
       },
       // 7. Native ACP `read` kind (beyond default 6 visible rows -> behind "+1 more step")
       {
@@ -1852,7 +1865,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           thread_id: thr.id,
           turn_id: "trn_tools",
           kind: "tool_call",
-          payload: { tool_call_id: id, ...tp } as unknown as ThreadEvent["payload"],
+          payload: { tool_call_id: id, ...tp },
           created_at_ms: now - 3500 + idx * 100,
         },
         {
@@ -1861,8 +1874,9 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           turn_id: "trn_tools",
           kind: "tool_result",
           payload: {
+            stage: "completed",
             tool_call_id: id,
-            is_delta: false,
+            kind: tp.kind,
             status: idx === 3 ? "failed" : "completed",
             exit_code: idx === 3 ? 101 : 0,
             output: `output for ${id}`,
@@ -1878,7 +1892,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         thread_id: thr.id,
         turn_id: "trn_tools",
         kind: "assistant_message",
-        payload: { item_id: "a_final", text: "Finished inspection.", is_delta: false, phase: "final_answer" },
+        payload: { stage: "completed", item_id: "a_final", text: "Finished inspection.", phase: "final_answer" },
         created_at_ms: now - 2000,
       },
       {
@@ -2059,7 +2073,7 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.getByText("Quoted selection")).toBeVisible();
     expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull();
 
-    const update = (steps: { step: string; status: string }[]) =>
+    const update = (steps: PlanStep[]) =>
       act(() => transport.emitEvent({ ...base, kind: "plan_updated", payload: { steps } }));
     update([{ step: "Inspect", status: "completed" }, { step: "Build", status: "in_progress" }]);
     const header = await screen.findByRole("button", { name: /Plan · 1\/2 done.*Build/ });
@@ -2086,8 +2100,8 @@ describe("Phase 2 conversation traces", () => {
       projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
       events: [
         { ...base, seq: 1, kind: "user_message", payload: { text: "Run checks" } },
-        { ...base, seq: 2, kind: "assistant_message", payload: { item_id: "a", phase: "commentary", text: "Starting checks" } },
-        { ...base, seq: 3, kind: "reasoning", payload: { item_id: "thought", summary_index: 0, is_delta: true, delta: "**Inspect files**\nCheck the layout" } },
+        { ...base, seq: 2, kind: "assistant_message", payload: { stage: "completed", item_id: "a", phase: "commentary", text: "Starting checks" } },
+        { ...base, seq: 3, kind: "reasoning", payload: { stage: "delta", item_id: "thought", summary_index: 0, delta: "**Inspect files**\nCheck the layout" } },
       ],
     });
     render(<App transport={transport} />);
@@ -2095,9 +2109,9 @@ describe("Phase 2 conversation traces", () => {
     act(() => {
       for (const id of ["alpha", "beta"]) {
         transport.emitEvent({ ...base, created_at_ms: now + 1500, kind: "tool_call",
-          payload: { tool_call_id: id, kind: "command_execution", input: { command: id } } });
+          payload: { tool_call_id: id, kind: "command_execution", input: { kind: "command", command: id } } });
         transport.emitEvent({ ...base, kind: "tool_result",
-          payload: { tool_call_id: id, is_delta: true, delta: `${id} head\na\nb\nc\n0%\r\x1b[32m${id} 100%\x1b[0m\r\n` } });
+          payload: { stage: "delta", tool_call_id: id, delta: `${id} head\na\nb\nc\n0%\r\x1b[32m${id} 100%\x1b[0m\r\n` } });
       }
     });
     await screen.findByText("1.5s");
@@ -2108,10 +2122,10 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.getByText(/alpha head/)).toBeInTheDocument();
     act(() => {
       transport.emitEvent({ ...base, kind: "assistant_message",
-        payload: { item_id: "b", phase: "commentary", text: "Checking results" } });
+        payload: { stage: "completed", item_id: "b", phase: "commentary", text: "Checking results" } });
       for (const id of ["alpha", "beta", "gamma", "delta", "epsilon"]) {
         transport.emitEvent({ ...base, kind: "tool_result",
-          payload: { tool_call_id: id, status: "completed", output: id + " done" } });
+          payload: { stage: "completed", tool_call_id: id, kind: "command_execution", status: "completed", output: id + " done" } });
       }
     });
     const earlier = await screen.findByRole("button", { name: "Earlier work · 3" });
@@ -2124,7 +2138,7 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.getByText("Checking results")).toBeInTheDocument();
     expect(screen.getByText("alpha done")).toBeInTheDocument();
     act(() => {
-      transport.emitEvent({ ...base, kind: "turn_completed", payload: {} });
+      transport.emitEvent({ ...base, kind: "turn_completed", payload: { turn_id: "t" } });
       transport.pushThreadStatus(thread.id, { state: "idle" });
     });
     await screen.findByText("Hide work");
@@ -2135,17 +2149,31 @@ describe("Phase 2 conversation traces", () => {
   it("reveals only the matching folded output and restores the reader's position and drawers", async () => {
     const { now, project, workspace, instance, thread } = traceSeed({ state: "idle" });
     const events: ThreadEvent[] = [];
-    const emit = (kind: ThreadEvent["kind"], payload: ThreadEvent["payload"]) =>
-      events.push({ seq: events.length + 1, thread_id: thread.id, turn_id: "t", kind, payload, created_at_ms: now });
-    emit("user_message", {
-      text: "[Context: Paste · one]\n```\ntrace first\n```\n\n[Context: Paste · two]\n```\ntrace second\n```\n\nCheck files",
+    const emit = (body: EventPayload) =>
+      events.push({ seq: events.length + 1, thread_id: thread.id, turn_id: "t", created_at_ms: now, ...body });
+    emit({
+      kind: "user_message",
+      payload: {
+        text: "[Context: Paste · one]\n```\ntrace first\n```\n\n[Context: Paste · two]\n```\ntrace second\n```\n\nCheck files",
+      },
     });
     for (const id of ["one", "two", "three"]) {
-      emit("tool_call", { tool_call_id: id, kind: "read", input: { title: id } });
-      emit("tool_result", { tool_call_id: id, status: "completed",
-        output: id === "one" ? "x".repeat(17_000) + "Needle one" : "Needle " + id });
+      emit({
+        kind: "tool_call",
+        payload: { tool_call_id: id, kind: "read", input: { kind: "generic", title: id } },
+      });
+      emit({
+        kind: "tool_result",
+        payload: {
+          stage: "completed",
+          tool_call_id: id,
+          kind: "read",
+          status: "completed",
+          output: id === "one" ? "x".repeat(17_000) + "Needle one" : "Needle " + id,
+        },
+      });
     }
-    emit("turn_completed", {});
+    emit({ kind: "turn_completed", payload: { turn_id: "t" } });
     const transport = new Phase1TestTransport({
       projects: [project], workspaces: [workspace], instances: [instance], threads: [thread], events,
     });
@@ -2194,11 +2222,11 @@ describe("Phase 2 conversation traces", () => {
       events: [
         { ...base, seq: 1, kind: "user_message", payload: { text: "Change file" } },
         { ...base, seq: 2, kind: "tool_call", payload: { tool_call_id: "edit", kind: "file_change",
-          input: { changes: [{ path: "proposal.rs", change: { kind: "create" }, diff: "+proposed" }] } } },
-        { ...base, seq: 3, kind: "tool_result", payload: { tool_call_id: "edit", status: "completed",
+          input: { kind: "file_change", changes: [{ path: "proposal.rs", change: { kind: "create" }, diff: "+proposed" }] } } },
+        { ...base, seq: 3, kind: "tool_result", payload: { stage: "completed", tool_call_id: "edit", kind: "file_change", status: "completed",
           file_changes: [{ path: workspace.path + "/a.rs", change: { kind: "update" },
             diff: "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+captured" }] } },
-        { ...base, seq: 4, kind: "turn_completed", payload: {} },
+        { ...base, seq: 4, kind: "turn_completed", payload: { turn_id: "t" } },
       ],
       diffsByWs: { [workspace.id]: {
         workspace_id: workspace.id, scope: "working_tree", detail: "full", base_ref: "main",
@@ -2238,14 +2266,16 @@ describe("Phase 2 conversation traces", () => {
           ...base,
           seq: 2,
           kind: "tool_call",
-          payload: { tool_call_id: "e1", kind: "file_change", input: {} },
+          payload: { tool_call_id: "e1", kind: "file_change", input: { kind: "file_change", changes: [] } },
         },
         {
           ...base,
           seq: 3,
           kind: "tool_result",
           payload: {
+            stage: "completed",
             tool_call_id: "e1",
+            kind: "file_change",
             status: "completed",
             file_changes: [
               // Patch 1 on pkg/a/mod.rs with 2 hunks
@@ -2289,7 +2319,7 @@ describe("Phase 2 conversation traces", () => {
             ],
           },
         },
-        { ...base, seq: 4, kind: "turn_completed", payload: {} },
+        { ...base, seq: 4, kind: "turn_completed", payload: { turn_id: "t_multi" } },
       ],
       diffsByWs: {
         [workspace.id]: {
@@ -2507,7 +2537,7 @@ describe("Phase 2 conversation traces", () => {
         thread_id: thr.id,
         turn_id: "trn_t1",
         kind: "tool_result",
-        payload: { tool_call_id: "iv_1", is_delta: false, status: "completed" },
+        payload: { stage: "completed", tool_call_id: "iv_1", kind: "read", status: "completed" },
         created_at_ms: now - 3_400,
       },
       {
@@ -2560,7 +2590,7 @@ describe("Phase 2 conversation traces", () => {
         thread_id: thr.id,
         turn_id: "trn_t1",
         kind: "tool_result",
-        payload: { tool_call_id: "col_ui_1", is_delta: false, status: "completed" },
+        payload: { stage: "completed", tool_call_id: "col_ui_1", kind: "sub_agent", status: "completed" },
         created_at_ms: now - 3_150,
       },
       {
@@ -2569,6 +2599,7 @@ describe("Phase 2 conversation traces", () => {
         turn_id: "trn_t1",
         kind: "tool_result",
         payload: {
+          stage: "completed",
           tool_call_id: "ig_ui_1",
           kind: "image_generation",
           input: {
@@ -2576,7 +2607,6 @@ describe("Phase 2 conversation traces", () => {
             title: "/workspace/demo-repo/diagram.png",
             arguments: { transparentBackground: true },
           },
-          is_delta: false,
           status: "completed",
           output: "Saved to: /workspace/demo-repo/diagram.png",
         },
@@ -2600,8 +2630,9 @@ describe("Phase 2 conversation traces", () => {
         turn_id: "trn_t1",
         kind: "tool_result",
         payload: {
+          stage: "completed",
           tool_call_id: "cmd_denied",
-          is_delta: false,
+          kind: "command_execution",
           status: "declined",
           auto_review: {
             decision: "denied",
@@ -2634,8 +2665,8 @@ describe("Phase 2 conversation traces", () => {
         turn_id: "trn_t1",
         kind: "tool_result",
         payload: {
+          stage: "delta",
           tool_call_id: "mcp_live",
-          is_delta: true,
           delta: "Resolving docs index...\nLoading tokio snippets...\n",
         },
         created_at_ms: now - 1_000,

@@ -1,11 +1,11 @@
 //! Server-to-client JSON-RPC push notification method constants and payload DTOs.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use ts_rs::TS;
 
 use crate::agent::{ModelInfo, QuotaSnapshot};
 use crate::domain::{EventKind, FocusCounts, ThreadStatus};
+use crate::event::EventPayload;
 use crate::ids::{EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
 use crate::{Project, ProviderInstance, Thread, Workspace};
 
@@ -116,12 +116,19 @@ pub struct EventAppendedNotification {
     /// Optional turn identifier associated with this event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
-    /// Canonical event discriminator.
-    pub kind: EventKind,
-    /// Structured JSON event payload.
-    pub payload: Value,
+    /// Strongly-typed canonical event discriminator (`kind`) and payload (`payload`).
+    #[serde(flatten)]
+    pub payload: EventPayload,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
+}
+
+impl EventAppendedNotification {
+    /// Returns the canonical [`EventKind`] discriminator for this notification.
+    #[must_use]
+    pub const fn kind(&self) -> EventKind {
+        self.payload.kind()
+    }
 }
 
 /// Payload for [`NOTIF_THREAD_STATUS_CHANGED`] (`thread.status_changed`).

@@ -5,6 +5,9 @@ mod annotation;
 mod diff;
 mod domain;
 mod error;
+mod event;
+#[cfg(feature = "framing")]
+mod framing;
 mod fs;
 mod ids;
 mod notifications;
@@ -18,10 +21,11 @@ mod workspace;
 
 pub use agent::{
     AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
-    AuthStatus, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind, HttpHeader,
-    McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption, PlanStep,
-    PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits, QuotaSnapshot,
-    QuotaWindow, SubAgentActivityKind, ToolAutoReview, UsageReport, UsageScope,
+    AuthStatus, CommandAction, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind,
+    HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption,
+    PlanStep, PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits,
+    QuotaSnapshot, QuotaWindow, SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind,
+    ToolCallStatus, UsageReport, UsageScope,
 };
 pub use annotation::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
@@ -46,6 +50,14 @@ pub use error::{
     RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
     RpcErrorKind,
 };
+pub use event::{
+    AgentActivityEvent, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent,
+    AssistantMessageEvent, ErrorEvent, EventPayload, HandoffInEvent, PlanUpdatedEvent,
+    QuestionAnsweredEvent, QuestionAskedEvent, ReasoningEvent, ToolCallEvent, ToolResultEvent,
+    TurnCancelledEvent, TurnCompletedEvent, TurnStartedEvent, UsageReportedEvent, UserMessageEvent,
+};
+#[cfg(feature = "framing")]
+pub use framing::{BoundedLineReader, LineReadError};
 pub use fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 pub use ids::{
     AnnotationId, ApprovalId, ArtifactId, CheckpointId, EnvironmentId, EventSeq, ProjectId,

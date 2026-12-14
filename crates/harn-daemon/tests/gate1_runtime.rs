@@ -23,31 +23,31 @@ use harn_daemon::{BoundedLineReader, DaemonConfig, DaemonServer, DriverRegistry}
 use harn_ledger::QuotaAvailability;
 use harn_protocol::{
     ApprovalAction, ApprovalDecision, ApprovalId, ApprovalOption, ApprovalOptionKind,
-    AssistantMessagePhase, ClientKind, DriverKind, EventAppendedNotification, EventKind, EventSeq,
-    FocusCounts, FocusCountsChangedNotification, HomeIsolation, MAX_FRAME_BYTES,
-    METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE,
-    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
-    METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED,
-    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, PermissionModeOption,
-    ProbeFreshness, ProjectAddParams, ProjectAddResult, ProjectListParams, ProjectListResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
-    QuotaUpdatedNotification, QuotaWindow, RPC_CODE_INVALID_STATE_TRANSITION, RequestId,
-    RpcErrorKind, RpcFrame, RpcNotification, RpcRequest, RpcResponse, SystemHelloParams,
+    AssistantMessageEvent, AssistantMessagePhase, ClientKind, DriverKind,
+    EventAppendedNotification, EventKind, EventPayload, EventSeq, FocusCounts,
+    FocusCountsChangedNotification, HomeIsolation, MAX_FRAME_BYTES, METHOD_PROJECT_ADD,
+    METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_SYSTEM_HELLO,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION,
+    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
+    METHOD_THREAD_MARK_READ, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION,
+    PermissionModeOption, PlanStepStatus, ProbeFreshness, ProjectAddParams, ProjectAddResult,
+    ProjectListParams, ProjectListResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
+    ProviderHealthStatus, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket,
+    QuotaSnapshot, QuotaUpdatedNotification, QuotaWindow, RPC_CODE_INVALID_STATE_TRANSITION,
+    RequestId, RpcErrorKind, RpcFrame, RpcNotification, RpcRequest, RpcResponse, SystemHelloParams,
     SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
     ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
     ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
     ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ThreadStatusChangedNotification, TurnId, UsageReport, UsageScope, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult, decode_frame,
-    encode_ndjson_line,
+    ThreadStatusChangedNotification, ToolResultEvent, TurnId, UsageReport, UsageScope,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
+    WorkspaceRegisterLocalResult, decode_frame, encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1329,7 +1329,7 @@ async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions(
         events
             .events
             .iter()
-            .filter(|e| e.kind == EventKind::ApprovalResolved)
+            .filter(|e| e.kind() == EventKind::ApprovalResolved)
             .count(),
         1,
         "echoed approval resolution must dedup"
@@ -1338,7 +1338,7 @@ async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions(
         events
             .events
             .iter()
-            .filter(|e| e.kind == EventKind::QuestionAnswered)
+            .filter(|e| e.kind() == EventKind::QuestionAnswered)
             .count(),
         1,
         "question answer must record once"
@@ -1347,16 +1347,22 @@ async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions(
     let plan = events
         .events
         .iter()
-        .find(|e| e.kind == EventKind::PlanUpdated)
+        .find_map(|e| match &e.payload {
+            EventPayload::PlanUpdated(plan) => Some(plan),
+            _ => None,
+        })
         .unwrap();
-    assert_eq!(plan.payload["steps"][0]["status"], "in_progress");
+    assert_eq!(plan.steps[0].status, PlanStepStatus::InProgress);
     let answered = events
         .events
         .iter()
-        .find(|e| e.kind == EventKind::QuestionAnswered)
+        .find(|e| e.kind() == EventKind::QuestionAnswered)
         .unwrap();
-    assert_eq!(answered.payload["answers"]["env"][0], "staging");
-    assert_eq!(answered.payload["answers"]["token"][0], "[REDACTED]");
+    let EventPayload::QuestionAnswered(answered_payload) = &answered.payload else {
+        panic!("expected QuestionAnswered payload");
+    };
+    assert_eq!(answered_payload.answers["env"][0], "staging");
+    assert_eq!(answered_payload.answers["token"][0], "[REDACTED]");
     assert_eq!(
         telemetry.answered_questions.lock().unwrap()[0].1["token"][0],
         "private-test-answer"
@@ -1644,33 +1650,28 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
         events
             .events
             .iter()
-            .filter(|event| event.kind == kind)
+            .filter(|event| event.kind() == kind)
             .count()
     };
     assert_eq!(count(EventKind::ApprovalRequested), 3);
     assert_eq!(count(EventKind::TurnCompleted), 2);
     assert_eq!(count(EventKind::TurnCancelled), 1);
-    assert!(
-        events
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::ToolCall
-                && event.payload["tool_call_id"] == "call-1\nopaque-id")
-    );
-    assert!(
-        events
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::AssistantMessage
-                && event.payload["text"] == "done")
-    );
-    assert!(
-        events
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::ToolResult
-                && event.payload["status"] == "declined")
-    );
+    assert!(events.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ToolCall(tc) if tc.tool_call_id == "call-1\nopaque-id"
+    )));
+    assert!(events.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+            if text == "done"
+    )));
+    assert!(events.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ToolResult(ToolResultEvent::Completed {
+            status: ToolCallStatus::Declined,
+            ..
+        })
+    )));
     drop(client);
     server.shutdown().await.unwrap();
 
@@ -1907,13 +1908,17 @@ async fn simultaneous_approvals_queue_in_order_with_strict_chronology() {
         if notif.method == NOTIF_EVENT_APPENDED {
             let ev: EventAppendedNotification =
                 serde_json::from_value(notif.params.unwrap()).unwrap();
-            if ev.kind == EventKind::ApprovalRequested {
-                assert_eq!(ev.payload["approval_id"], "apr_par_1");
-                saw_apr_1 = true;
-            } else if ev.kind == EventKind::AssistantMessage
-                && ev.payload.get("delta").and_then(|v| v.as_str()) == Some("queued_both")
-            {
-                saw_queued_marker = true;
+            match &ev.payload {
+                EventPayload::ApprovalRequested(req) => {
+                    assert_eq!(req.approval_id.as_str(), "apr_par_1");
+                    saw_apr_1 = true;
+                }
+                EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
+                    if delta == "queued_both" =>
+                {
+                    saw_queued_marker = true;
+                }
+                _ => {}
             }
         }
     }
@@ -1948,9 +1953,13 @@ async fn simultaneous_approvals_queue_in_order_with_strict_chronology() {
             .events
             .iter()
             .find(|e| {
-                e.kind == kind
-                    && apr.is_none_or(|id| {
-                        e.payload.get("approval_id").and_then(|v| v.as_str()) == Some(id)
+                e.kind() == kind
+                    && apr.is_none_or(|id| match &e.payload {
+                        EventPayload::ApprovalRequested(ev) => ev.approval_id.as_str() == id,
+                        EventPayload::ApprovalResolved(ev) => ev.approval_id.as_str() == id,
+                        EventPayload::QuestionAsked(ev) => ev.approval_id.as_str() == id,
+                        EventPayload::QuestionAnswered(ev) => ev.approval_id.as_str() == id,
+                        _ => false,
                     })
             })
             .map(|e| e.seq)
@@ -2131,12 +2140,12 @@ async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_term
     let cancelled_count = history
         .events
         .iter()
-        .filter(|e| e.kind == EventKind::TurnCancelled)
+        .filter(|e| e.kind() == EventKind::TurnCancelled)
         .count();
     let error_count = history
         .events
         .iter()
-        .filter(|e| e.kind == EventKind::Error)
+        .filter(|e| e.kind() == EventKind::Error)
         .count();
     assert_eq!((cancelled_count, error_count), (1, 0));
 
@@ -2457,7 +2466,7 @@ async fn collect_ws_notifications(
                     assert!(ev.seq > prev, "non-monotonic seq: {} <= {}", ev.seq, prev);
                 }
                 seen_seqs.push(ev.seq);
-                if ev.kind == EventKind::TurnCompleted
+                if ev.kind() == EventKind::TurnCompleted
                     && ev.turn_id.as_ref() == Some(second_turn_id)
                 {
                     saw_second_complete = true;
@@ -2669,11 +2678,11 @@ async fn restart_preserves_history_reconciles_interrupted_and_resumes_provider_s
         )
         .await;
     assert!(
-        history_a
-            .events
-            .iter()
-            .any(|e| e.kind == EventKind::AssistantMessage
-                && e.payload.get("text").and_then(|v| v.as_str()) == Some("Echo: turn one")),
+        history_a.events.iter().any(|e| matches!(
+            &e.payload,
+            EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+                if text == "Echo: turn one"
+        )),
         "history must preserve turn one output"
     );
 
@@ -2908,12 +2917,15 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
             }),
         )
         .await;
-    let user = &history.events[0].payload;
+    let EventPayload::UserMessage(user) = &history.events[0].payload else {
+        panic!("expected UserMessage payload");
+    };
+    let user_ctx = user.context.as_ref().expect("user context should exist");
     assert_eq!(
-        user["context"]["attachments"][0]["file_path"],
-        "src/main.rs"
+        user_ctx.attachments[0].file_path.as_deref(),
+        Some("src/main.rs")
     );
-    assert_eq!(user["context"]["body_text"], "Think deeply");
+    assert_eq!(user_ctx.body_text, "Think deeply");
     assert_eq!(
         telemetry.sent_prompts.lock().unwrap()[0],
         "[Context: File · src/main.rs]\n\nThink deeply"
@@ -3077,8 +3089,10 @@ async fn thread_queue_survives_disconnect_and_pauses_on_failure_and_stop() {
     let prompts: Vec<_> = events
         .events
         .iter()
-        .filter(|e| e.kind == EventKind::UserMessage)
-        .map(|e| e.payload["text"].as_str().unwrap())
+        .filter_map(|e| match &e.payload {
+            EventPayload::UserMessage(msg) => Some(msg.text.as_str()),
+            _ => None,
+        })
         .collect();
     assert_eq!(
         prompts,

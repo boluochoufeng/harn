@@ -1,41 +1,27 @@
 import type {
   AgentActivity,
   ApprovalAction,
-  ApprovalDecision,
   ApprovalId,
   ApprovalOption,
+  ApprovalResolution,
   AssistantMessagePhase,
+  CommandAction,
   EventSeq,
   FileChangeEntry,
   JsonValue,
+  PlanStep,
+  PlanUpdatedEvent,
   PromptContext,
   QuestionItem,
   ThreadEvent,
   ThreadStatus,
   ToolAutoReview,
+  ToolCallInput,
+  ToolCallKind,
   UsageReport,
 } from "@/generated/protocol";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizeToolStep } from "@/lib/toolSummary";
-import {
-  parseAgentActivity,
-  parseApprovalRequested,
-  parseApprovalResolved,
-  parseAssistantMessage,
-  parseErrorEvent,
-  parseHandoffIn,
-  parsePlanUpdated,
-  parseQuestionAsked,
-  parseQuestionAnswered,
-  parseReasoning,
-  parseToolCall,
-  parseToolResult,
-  parseTurnCompleted,
-  parseUsageReported,
-  parseUserMessage,
-  type CommandAction,
-  type ToolCallKind,
-} from "@/rpc/eventPayloads";
 
 export type ToolStepStatus =
   | "running"
@@ -173,8 +159,16 @@ export type TurnOutcome =
   | "error"
   | "idle";
 
+export interface ProjectedPlan {
+  seq: EventSeq;
+  steps: PlanStep[];
+  explanation?: string;
+  completed: number;
+  current?: string;
+}
+
 export interface ProjectedTurn {
-  plan: ReturnType<typeof parsePlanUpdated>;
+  plan: ProjectedPlan | null;
   /** Stable turn key across renders for `React.memo` and list reconciliation. */
   turnKey: string;
   turnId: string | null;
@@ -254,7 +248,7 @@ interface CachedPartition {
   rawCount: number;
   firstSeq: EventSeq;
   lastSeq: EventSeq;
-  preambleEvents: ThreadEvent[];
+  preambleEvents: Extract<ThreadEvent, { kind: "handoff_in" }>[];
   buckets: TurnBucket[];
   bucketByKey: Map<string, TurnBucket>;
 }
@@ -337,19 +331,49 @@ export class TimelineProjectionCache {
   }
 }
 
-function summarizeDecision(
-  decision?: ApprovalDecision,
-  byProvider?: boolean,
-): {
+function buildProjectedPlan(payload: PlanUpdatedEvent, seq: EventSeq): ProjectedPlan | null {
+  const explanation = payload.explanation?.trim() || undefined;
+  if (!payload.steps.length && !explanation) return null;
+  const completed = payload.steps.filter((entry) => entry.status === "completed").length;
+  const current = payload.steps.find((entry) => entry.status === "in_progress")?.step;
+  return { seq, steps: payload.steps, explanation, completed, current };
+}
+
+function extractToolInputFields(input: ToolCallInput): {
+  command?: string;
+  cwd?: string | null;
+  description?: string;
+  actions?: CommandAction[];
+  title?: string;
+  arguments?: JsonValue;
+  changes?: FileChangeEntry[];
+} {
+  switch (input.kind) {
+    case "command":
+      return {
+        command: input.command,
+        cwd: input.cwd ?? null,
+        description: input.description,
+        actions: input.actions && input.actions.length > 0 ? input.actions : undefined,
+      };
+    case "file_change":
+      return { changes: input.changes };
+    case "generic":
+      return {
+        title: input.title,
+        arguments: input.arguments,
+      };
+  }
+}
+
+function summarizeDecision(resolution: ApprovalResolution): {
   outcome: "allowed" | "denied";
   label: string;
 } {
-  if (byProvider) {
+  if (resolution.by === "provider") {
     return { outcome: "allowed", label: "Resolved by provider" };
   }
-  if (!decision) {
-    return { outcome: "allowed", label: "Resolved" };
-  }
+  const decision = resolution.decision;
   switch (decision.decision) {
     case "allow_once":
       return { outcome: "allowed", label: "Allowed once" };
@@ -535,7 +559,7 @@ interface TurnBucket {
 
 function appendEventToPartition(
   ev: ThreadEvent,
-  preambleEvents: ThreadEvent[],
+  preambleEvents: Extract<ThreadEvent, { kind: "handoff_in" }>[],
   buckets: TurnBucket[],
   bucketByKey: Map<string, TurnBucket>,
 ): void {
@@ -568,10 +592,10 @@ function appendEventToPartition(
 }
 
 function partitionEvents(sorted: readonly ThreadEvent[]): {
-  preambleEvents: ThreadEvent[];
+  preambleEvents: Extract<ThreadEvent, { kind: "handoff_in" }>[];
   buckets: TurnBucket[];
 } {
-  const preambleEvents: ThreadEvent[] = [];
+  const preambleEvents: Extract<ThreadEvent, { kind: "handoff_in" }>[] = [];
   const buckets: TurnBucket[] = [];
   const bucketByKey = new Map<string, TurnBucket>();
 
@@ -736,13 +760,12 @@ function applyTurnEvents(
 
     switch (ev.kind) {
       case "user_message": {
-        const parsed = parseUserMessage(ev.payload);
         const item: Extract<TimelineItem, { kind: "user" }> = {
           kind: "user",
           seq: ev.seq,
           turnId: ev.turn_id ?? null,
-          text: parsed.text,
-          context: parsed.context,
+          text: ev.payload.text,
+          context: ev.payload.context,
           createdAtMs: ev.created_at_ms,
         };
         if (!state.userItem) {
@@ -755,33 +778,32 @@ function applyTurnEvents(
       }
 
       case "plan_updated": {
-        state.plan = parsePlanUpdated(ev.payload, ev.seq);
+        state.plan = buildProjectedPlan(ev.payload, ev.seq);
         break;
       }
 
       case "agent_activity": {
-        const parsed = parseAgentActivity(ev.payload);
-        if (!parsed) break;
-        const existingLoc = state.activityLocById.get(parsed.activityId);
+        const { activity_id: activityId, activity } = ev.payload;
+        const existingLoc = state.activityLocById.get(activityId);
         if (!existingLoc) {
           const railIndex = ensureWorkRailIndex(ev.seq);
           const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
           const step: Extract<WorkRailStep, { kind: "activity" }> = {
             kind: "activity",
-            id: parsed.activityId,
+            id: activityId,
             seq: ev.seq,
-            activity: parsed.activity,
+            activity,
           };
           const stepIndex = rail.steps.length;
           rail.steps.push(step);
           clonedStepKeys.add(`${railIndex}:${stepIndex}`);
-          state.activityLocById.set(parsed.activityId, { railIndex, stepIndex });
+          state.activityLocById.set(activityId, { railIndex, stepIndex });
         } else {
           const step = ensureMutableStep<Extract<WorkRailStep, { kind: "activity" }>>(
             existingLoc.railIndex,
             existingLoc.stepIndex,
           );
-          step.activity = parsed.activity;
+          step.activity = activity;
         }
         break;
       }
@@ -795,26 +817,26 @@ function applyTurnEvents(
       }
 
       case "handoff_in": {
-        const parsed = parseHandoffIn(ev.payload);
         state.bodyItems.push({
           kind: "handoff_in",
           seq: ev.seq,
-          sourceThreadTitle: parsed.sourceThreadTitle,
-          snapshotPath: parsed.snapshotPath,
-          downgradedPermissionMode: parsed.downgradedPermissionMode,
-          summary: parsed.summary ?? "Continued from previous thread hand off.",
+          sourceThreadTitle: ev.payload.source_thread_title,
+          snapshotPath: ev.payload.snapshot_path,
+          downgradedPermissionMode: ev.payload.downgraded_permission_mode,
+          summary: ev.payload.summary ?? "Continued from previous thread hand off.",
           createdAtMs: ev.created_at_ms,
         });
         break;
       }
 
       case "reasoning": {
-        const parsed = parseReasoning(ev.payload);
-        let loc = state.reasoningLocByItemId.get(parsed.itemId);
+        const payload = ev.payload;
+        const itemId = payload.item_id;
+        let loc = state.reasoningLocByItemId.get(itemId);
         // Skip empty non-delta ReasoningCompleted markers (e.g. Codex `summary_parts: []`)
         // without creating an empty rail entry that would churn downstream items.
-        if (!loc && !parsed.isDelta) {
-          const nonEmpty = (parsed.summaryParts ?? [])
+        if (!loc && payload.stage === "completed") {
+          const nonEmpty = payload.summary_parts
             .map((part) => part.trim())
             .filter((part) => part.length > 0);
           if (nonEmpty.length === 0) {
@@ -826,28 +848,28 @@ function applyTurnEvents(
           const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
           const step: Extract<WorkRailStep, { kind: "reasoning" }> = {
             kind: "reasoning",
-            id: parsed.itemId,
+            id: itemId,
             seq: ev.seq,
             text: "",
             summaryParts: [],
-            streaming: parsed.isDelta,
+            streaming: payload.stage === "delta",
             startedAtMs: ev.created_at_ms,
           };
           const stepIndex = rail.steps.length;
           rail.steps.push(step);
           clonedStepKeys.add(`${railIndex}:${stepIndex}`);
           loc = { railIndex, stepIndex, partsByIndex: new Map<number, string>() };
-          state.reasoningLocByItemId.set(parsed.itemId, loc);
+          state.reasoningLocByItemId.set(itemId, loc);
         }
 
         const step = ensureMutableStep<Extract<WorkRailStep, { kind: "reasoning" }>>(
           loc.railIndex,
           loc.stepIndex,
         );
-        if (parsed.isDelta) {
-          const partIdx = parsed.summaryIndex ?? 0;
+        if (payload.stage === "delta") {
+          const partIdx = payload.summary_index;
           const prevPart = loc.partsByIndex.get(partIdx) ?? "";
-          loc.partsByIndex.set(partIdx, prevPart + (parsed.delta ?? ""));
+          loc.partsByIndex.set(partIdx, prevPart + payload.delta);
           const orderedParts = [...loc.partsByIndex.entries()]
             .sort((a, b) => a[0] - b[0])
             .map(([, val]) => val)
@@ -855,87 +877,93 @@ function applyTurnEvents(
           step.summaryParts = orderedParts;
           step.text = orderedParts.join("\n\n");
           step.streaming = true;
-          state.streamingReasoningIds.add(parsed.itemId);
+          state.streamingReasoningIds.add(itemId);
         } else {
-          if (parsed.summaryParts !== undefined) {
-            const nonEmpty = parsed.summaryParts
-              .map((part) => part.trim())
-              .filter((part) => part.length > 0);
-            if (nonEmpty.length > 0) {
-              step.summaryParts = nonEmpty;
-              step.text = nonEmpty.join("\n\n");
-            }
+          const nonEmpty = payload.summary_parts
+            .map((part) => part.trim())
+            .filter((part) => part.length > 0);
+          if (nonEmpty.length > 0) {
+            step.summaryParts = nonEmpty;
+            step.text = nonEmpty.join("\n\n");
           }
           step.streaming = false;
           step.completedAtMs ??= ev.created_at_ms;
-          state.streamingReasoningIds.delete(parsed.itemId);
+          state.streamingReasoningIds.delete(itemId);
         }
         break;
       }
 
       case "tool_call": {
-        const parsed = parseToolCall(ev.payload);
-        const existingLoc = state.toolLocByCallId.get(parsed.toolCallId);
-        const title = formatToolStepTitle(parsed.kind, parsed);
+        const { tool_call_id: toolCallId, kind, input } = ev.payload;
+        const fields = extractToolInputFields(input);
+        const existingLoc = state.toolLocByCallId.get(toolCallId);
+        const title = formatToolStepTitle(kind, fields);
 
         if (!existingLoc) {
           const railIndex = ensureWorkRailIndex(ev.seq);
           const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
           const step: Extract<WorkRailStep, { kind: "tool" }> = {
             kind: "tool",
-            id: parsed.toolCallId,
+            id: toolCallId,
             seq: ev.seq,
-            toolKind: parsed.kind,
+            toolKind: kind,
             title,
-            command: parsed.command,
-            cwd: parsed.cwd,
-            description: parsed.description,
-            actions: parsed.actions,
-            arguments: parsed.arguments,
+            command: fields.command,
+            cwd: fields.cwd,
+            description: fields.description,
+            actions: fields.actions,
+            arguments: fields.arguments,
             output: "",
             status: "running",
-            fileChanges: parsed.changes,
+            fileChanges: fields.changes,
             startedAtMs: ev.created_at_ms,
             lastOutputAtMs: ev.created_at_ms,
           };
           const stepIndex = rail.steps.length;
           rail.steps.push(step);
           clonedStepKeys.add(`${railIndex}:${stepIndex}`);
-          state.toolLocByCallId.set(parsed.toolCallId, { railIndex, stepIndex });
+          state.toolLocByCallId.set(toolCallId, { railIndex, stepIndex });
         } else {
           const step = ensureMutableStep<Extract<WorkRailStep, { kind: "tool" }>>(
             existingLoc.railIndex,
             existingLoc.stepIndex,
           );
-          step.toolKind = parsed.kind;
+          step.toolKind = kind;
           step.title = title;
-          if (parsed.command) step.command = parsed.command;
-          if (parsed.description) step.description = parsed.description;
-          if (parsed.actions) step.actions = parsed.actions;
-          if (parsed.arguments !== undefined) step.arguments = parsed.arguments;
-          if (parsed.changes) step.fileChanges = parsed.changes;
+          if (fields.command) step.command = fields.command;
+          if (fields.description) step.description = fields.description;
+          if (fields.actions) step.actions = fields.actions;
+          if (fields.arguments !== undefined) step.arguments = fields.arguments;
+          if (fields.changes) step.fileChanges = fields.changes;
         }
         break;
       }
 
       case "tool_result": {
-        const parsed = parseToolResult(ev.payload);
-        let loc = state.toolLocByCallId.get(parsed.toolCallId);
+        const payload = ev.payload;
+        const toolCallId = payload.tool_call_id;
+        let loc = state.toolLocByCallId.get(toolCallId);
+        const completedInputFields =
+          payload.stage === "completed" && payload.input
+            ? extractToolInputFields(payload.input)
+            : null;
         if (!loc) {
           const railIndex = ensureWorkRailIndex(ev.seq);
           const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
-          const toolKind = parsed.kind ?? "generic";
+          const toolKind = payload.stage === "completed" ? payload.kind : "generic";
           const step: Extract<WorkRailStep, { kind: "tool" }> = {
             kind: "tool",
-            id: parsed.toolCallId,
+            id: toolCallId,
             seq: ev.seq,
             toolKind,
-            title: parsed.hasInput ? formatToolStepTitle(toolKind, parsed) : "Tool output",
-            command: parsed.command,
-            cwd: parsed.cwd,
-            description: parsed.description,
-            actions: parsed.actions,
-            arguments: parsed.arguments,
+            title: completedInputFields
+              ? formatToolStepTitle(toolKind, completedInputFields)
+              : "Tool output",
+            command: completedInputFields?.command,
+            cwd: completedInputFields?.cwd,
+            description: completedInputFields?.description,
+            actions: completedInputFields?.actions,
+            arguments: completedInputFields?.arguments,
             output: "",
             status: "running",
             startedAtMs: ev.created_at_ms,
@@ -945,39 +973,41 @@ function applyTurnEvents(
           rail.steps.push(step);
           clonedStepKeys.add(`${railIndex}:${stepIndex}`);
           loc = { railIndex, stepIndex };
-          state.toolLocByCallId.set(parsed.toolCallId, loc);
+          state.toolLocByCallId.set(toolCallId, loc);
         }
         const step = ensureMutableStep<Extract<WorkRailStep, { kind: "tool" }>>(
           loc.railIndex,
           loc.stepIndex,
         );
-        if (parsed.kind) step.toolKind = parsed.kind;
-        if (parsed.hasInput) {
-          step.title = formatToolStepTitle(step.toolKind, parsed);
-          if (parsed.command) step.command = parsed.command;
-          if (parsed.cwd !== undefined) step.cwd = parsed.cwd;
-          if (parsed.description) step.description = parsed.description;
-          if (parsed.actions) step.actions = parsed.actions;
-          if (parsed.arguments !== undefined) step.arguments = parsed.arguments;
-        }
-        if (parsed.autoReview) step.autoReview = parsed.autoReview;
         step.lastOutputAtMs = ev.created_at_ms;
-        if (parsed.isDelta) {
-          step.output += parsed.delta ?? "";
+        if (payload.stage === "delta") {
+          step.output += payload.delta;
         } else {
-          if (parsed.output !== undefined && parsed.output !== null) {
-            step.output = parsed.output;
-          }
-          step.status = parsed.status ?? "completed";
-          step.exitCode = parsed.exitCode;
-          step.durationMs = parsed.durationMs;
-          if (parsed.fileChanges && parsed.fileChanges.length > 0) {
-            step.fileChanges = parsed.fileChanges;
-            // A proposal alone never contributes to the turn's captured patch.
-            if (parsed.status === "completed") {
-              state.confirmedChanges = state.confirmedChanges.concat(parsed.fileChanges);
+          step.toolKind = payload.kind;
+          if (completedInputFields) {
+            step.title = formatToolStepTitle(step.toolKind, completedInputFields);
+            if (completedInputFields.command) step.command = completedInputFields.command;
+            if (completedInputFields.cwd !== undefined) step.cwd = completedInputFields.cwd;
+            if (completedInputFields.description) step.description = completedInputFields.description;
+            if (completedInputFields.actions) step.actions = completedInputFields.actions;
+            if (completedInputFields.arguments !== undefined) {
+              step.arguments = completedInputFields.arguments;
             }
-            const diffs = parsed.fileChanges
+          }
+          if (payload.auto_review) step.autoReview = payload.auto_review;
+          if (payload.output !== undefined) {
+            step.output = payload.output;
+          }
+          step.status = payload.status;
+          step.exitCode = payload.exit_code ?? null;
+          step.durationMs = payload.duration_ms ?? null;
+          if (payload.file_changes && payload.file_changes.length > 0) {
+            step.fileChanges = payload.file_changes;
+            // A proposal alone never contributes to the turn's captured patch.
+            if (payload.status === "completed") {
+              state.confirmedChanges = state.confirmedChanges.concat(payload.file_changes);
+            }
+            const diffs = payload.file_changes
               .map((fc) => fc.diff)
               .filter((d): d is string => Boolean(d));
             if (diffs.length > 0) {
@@ -989,139 +1019,134 @@ function applyTurnEvents(
       }
 
       case "assistant_message": {
-        const parsed = parseAssistantMessage(ev.payload);
-        let idx = state.assistantIndexByItemId.get(parsed.itemId);
+        const payload = ev.payload;
+        let idx = state.assistantIndexByItemId.get(payload.item_id);
         if (idx === undefined) {
           const msg: Extract<TimelineItem, { kind: "assistant" }> = {
             kind: "assistant",
             seq: ev.seq,
-            itemId: parsed.itemId,
+            itemId: payload.item_id,
             text: "",
-            phase: parsed.phase ?? "final_answer",
-            streaming: parsed.isDelta,
+            phase: payload.phase ?? "final_answer",
+            streaming: payload.stage === "delta",
             createdAtMs: ev.created_at_ms,
           };
           idx = state.bodyItems.length;
           state.bodyItems.push(msg);
           clonedBodyIndices.add(idx);
-          state.assistantIndexByItemId.set(parsed.itemId, idx);
+          state.assistantIndexByItemId.set(payload.item_id, idx);
         }
         const msg = ensureMutableBodyItem<Extract<TimelineItem, { kind: "assistant" }>>(idx);
-        if (parsed.phase) {
-          msg.phase = parsed.phase;
+        if (payload.phase) {
+          msg.phase = payload.phase;
         }
-        if (parsed.isDelta) {
-          msg.text += parsed.delta ?? "";
+        if (payload.stage === "delta") {
+          msg.text += payload.delta;
           msg.streaming = true;
         } else {
-          if (parsed.text !== undefined) {
-            msg.text = parsed.text;
-          }
+          msg.text = payload.text;
           msg.streaming = false;
         }
         break;
       }
 
       case "approval_requested": {
-        const parsed = parseApprovalRequested(ev.payload);
-        if (parsed) {
-          const { approvalId, ...request } = parsed;
-          state.requestedApprovals.set(approvalId, { ...request, seq: ev.seq });
-          const loc = parsed.toolCallId && state.toolLocByCallId.get(parsed.toolCallId);
-          if (loc && parsed.autoReview) {
-            const step = ensureMutableStep<Extract<WorkRailStep, { kind: "tool" }>>(
-              loc.railIndex, loc.stepIndex,
-            );
-            step.autoReview = parsed.autoReview;
-          }
+        const payload = ev.payload;
+        const toolCallId = payload.tool_call_id ?? null;
+        state.requestedApprovals.set(payload.approval_id, {
+          toolCallId,
+          action: payload.action,
+          autoReview: payload.auto_review,
+          options: payload.options,
+          seq: ev.seq,
+        });
+        const loc = toolCallId && state.toolLocByCallId.get(toolCallId);
+        if (loc && payload.auto_review) {
+          const step = ensureMutableStep<Extract<WorkRailStep, { kind: "tool" }>>(
+            loc.railIndex,
+            loc.stepIndex,
+          );
+          step.autoReview = payload.auto_review;
         }
         break;
       }
 
       case "approval_resolved": {
-        const parsed = parseApprovalResolved(ev.payload);
-        if (parsed) {
-          const req = state.requestedApprovals.get(parsed.approvalId);
-          const summary = summarizeDecision(parsed.decision, parsed.resolvedByProvider);
-          const railIndex = ensureWorkRailIndex(ev.seq);
-          const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
-          rail.steps.push({
-            kind: "decision_audit",
-            id: `audit_${parsed.approvalId}`,
-            seq: ev.seq,
-            outcome: summary.outcome,
-            label: summary.label,
-            detail: req ? summarizeApprovalAction(req.action) : undefined,
-          });
-        }
+        const payload = ev.payload;
+        const req = state.requestedApprovals.get(payload.approval_id);
+        const summary = summarizeDecision(payload.resolution);
+        const railIndex = ensureWorkRailIndex(ev.seq);
+        const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
+        rail.steps.push({
+          kind: "decision_audit",
+          id: `audit_${payload.approval_id}`,
+          seq: ev.seq,
+          outcome: summary.outcome,
+          label: summary.label,
+          detail: req ? summarizeApprovalAction(req.action) : undefined,
+        });
         break;
       }
 
       case "question_asked": {
-        const parsed = parseQuestionAsked(ev.payload);
-        if (parsed) {
-          state.requestedQuestions.set(parsed.approvalId, {
+        const payload = ev.payload;
+        state.requestedQuestions.set(payload.approval_id, {
+          seq: ev.seq,
+          toolCallId: payload.tool_call_id ?? null,
+          isBlocking: payload.is_blocking,
+          questions: payload.questions,
+        });
+        if (!payload.is_blocking) {
+          state.bodyItems.push({
+            kind: "non_blocking_question",
             seq: ev.seq,
-            toolCallId: parsed.toolCallId,
-            isBlocking: parsed.isBlocking,
-            questions: parsed.questions,
+            approvalId: payload.approval_id,
+            questions: payload.questions,
           });
-          if (!parsed.isBlocking) {
-            state.bodyItems.push({
-              kind: "non_blocking_question",
-              seq: ev.seq,
-              approvalId: parsed.approvalId,
-              questions: parsed.questions,
-            });
-          }
         }
         break;
       }
 
       case "question_answered": {
-        const parsed = parseQuestionAnswered(ev.payload);
-        if (parsed) {
-          const summary = Object.values(parsed.answers)
-            .map((vals) => vals.join(", "))
-            .join(" / ");
-          const railIndex = ensureWorkRailIndex(ev.seq);
-          const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
-          rail.steps.push({
-            kind: "decision_audit",
-            id: `qa_${parsed.approvalId}`,
-            seq: ev.seq,
-            outcome: "answered",
-            label: "Answered",
-            detail: summary || "submitted",
-          });
-        }
+        const payload = ev.payload;
+        const summary = Object.values(payload.answers)
+          .map((vals) => (vals ?? []).join(", "))
+          .join(" / ");
+        const railIndex = ensureWorkRailIndex(ev.seq);
+        const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
+        rail.steps.push({
+          kind: "decision_audit",
+          id: `qa_${payload.approval_id}`,
+          seq: ev.seq,
+          outcome: "answered",
+          label: "Answered",
+          detail: summary || "submitted",
+        });
         break;
       }
 
       case "usage_reported": {
-        const parsed = parseUsageReported(ev.payload);
-        if (parsed) {
-          state.latestUsageInTurn = mergeUsageReport(state.latestUsageInTurn, parsed.usage);
-          state.usageDeltaInput += Math.max(0, parsed.deltaInputTokens);
-          state.usageDeltaOutput += Math.max(0, parsed.deltaOutputTokens);
-        }
+        const payload = ev.payload;
+        state.latestUsageInTurn = mergeUsageReport(state.latestUsageInTurn, payload.usage);
+        state.usageDeltaInput += Math.max(0, payload.delta_input_tokens);
+        state.usageDeltaOutput += Math.max(0, payload.delta_output_tokens);
         break;
       }
 
       case "error": {
-        const parsed = parseErrorEvent(ev.payload);
+        const payload = ev.payload;
         state.bodyItems.push({
           kind: "error",
           seq: ev.seq,
-          code: parsed.code,
-          message: parsed.message,
-          additionalDetails: parsed.additionalDetails,
-          resetAtMs: parsed.resetAtMs,
-          limitMb: parsed.limitMb,
-          installHint: parsed.installHint,
-          transient: parsed.transient,
+          code: payload.code,
+          message: payload.message,
+          additionalDetails: payload.additional_details ?? null,
+          resetAtMs: payload.reset_at_ms ?? null,
+          limitMb: payload.limit_mb ?? null,
+          installHint: payload.install_hint ?? null,
+          transient: payload.transient,
         });
-        if (!parsed.transient) {
+        if (!payload.transient) {
           state.terminalOutcome = "error";
           state.completedAtMs = ev.created_at_ms;
           closeLingeringInState("failed");
@@ -1130,11 +1155,10 @@ function applyTurnEvents(
       }
 
       case "turn_completed": {
-        const parsed = parseTurnCompleted(ev.payload);
         state.terminalOutcome = "completed";
         state.completedAtMs = ev.created_at_ms;
-        if (parsed.durationMs !== undefined && parsed.durationMs !== null) {
-          state.explicitDurationMs = parsed.durationMs;
+        if (ev.payload.duration_ms !== undefined) {
+          state.explicitDurationMs = ev.payload.duration_ms;
         }
         closeLingeringInState("incomplete");
         break;
@@ -1402,7 +1426,7 @@ export function projectThreadTimelineIncremental(
   status: ThreadStatus,
   opts?: ProjectTimelineOptions,
 ): ProjectedTimeline {
-  let preambleEvents: ThreadEvent[];
+  let preambleEvents: Extract<ThreadEvent, { kind: "handoff_in" }>[];
   let buckets: TurnBucket[];
 
   const prevPart = cache?.partition ?? null;
@@ -1467,18 +1491,15 @@ export function projectThreadTimelineIncremental(
     }
   }
 
-  const preambleItems: TimelineItem[] = preambleEvents.map((ev) => {
-    const parsed = parseHandoffIn(ev.payload);
-    return {
-      kind: "handoff_in",
-      seq: ev.seq,
-      sourceThreadTitle: parsed.sourceThreadTitle,
-      snapshotPath: parsed.snapshotPath,
-      downgradedPermissionMode: parsed.downgradedPermissionMode,
-      summary: parsed.summary ?? "Continued from previous thread hand off.",
-      createdAtMs: ev.created_at_ms,
-    };
-  });
+  const preambleItems: TimelineItem[] = preambleEvents.map((ev) => ({
+    kind: "handoff_in",
+    seq: ev.seq,
+    sourceThreadTitle: ev.payload.source_thread_title,
+    snapshotPath: ev.payload.snapshot_path,
+    downgradedPermissionMode: ev.payload.downgraded_permission_mode,
+    summary: ev.payload.summary ?? "Continued from previous thread hand off.",
+    createdAtMs: ev.created_at_ms,
+  }));
 
   const activeTurnId =
     status.state === "running" || status.state === "needs_decision" ? status.turn_id : null;
@@ -1573,23 +1594,25 @@ export function projectThreadTimelineIncremental(
       for (let j = b.events.length - 1; j >= 0; j -= 1) {
         const ev = b.events[j]!;
         if (ev.kind === "approval_requested") {
-          const parsed = parseApprovalRequested(ev.payload);
-          if (parsed && parsed.approvalId === status.approval_id) {
+          if (ev.payload.approval_id === status.approval_id) {
             activeDecision = {
               kind: "approval",
-              ...parsed,
+              approvalId: ev.payload.approval_id,
+              toolCallId: ev.payload.tool_call_id ?? null,
+              action: ev.payload.action,
+              autoReview: ev.payload.auto_review,
+              options: ev.payload.options,
               seq: ev.seq,
             };
             break;
           }
         } else if (ev.kind === "question_asked") {
-          const parsed = parseQuestionAsked(ev.payload);
-          if (parsed && parsed.approvalId === status.approval_id) {
+          if (ev.payload.approval_id === status.approval_id) {
             activeDecision = {
               kind: "question",
-              approvalId: parsed.approvalId,
-              toolCallId: parsed.toolCallId,
-              questions: parsed.questions,
+              approvalId: ev.payload.approval_id,
+              toolCallId: ev.payload.tool_call_id ?? null,
+              questions: ev.payload.questions,
               seq: ev.seq,
             };
             break;

@@ -16,15 +16,15 @@ use harn_agent::{
 };
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
-    ApprovalAction, ApprovalDecision, ApprovalId, AssistantMessagePhase, DriverKind, EnvironmentId,
-    EventAppendedNotification, EventKind, FocusCounts, PermissionModeOption, ProjectAddResult,
-    ProjectId, ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult,
-    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthResult,
-    ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot, QuotaWindow, SystemStatusResult,
-    ThreadCancelTurnResult, ThreadCreateResult, ThreadEventsResult, ThreadId, ThreadListResult,
-    ThreadMarkReadResult, ThreadResolveApprovalResult, ThreadSendMessageResult, ThreadStatus,
-    TurnId, WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRegisterLocalResult,
-    WorkspaceRemoveResult,
+    ApprovalAction, ApprovalDecision, ApprovalId, AssistantMessageEvent, AssistantMessagePhase,
+    DriverKind, EnvironmentId, EventAppendedNotification, EventKind, EventPayload, FocusCounts,
+    PermissionModeOption, ProjectAddResult, ProjectId, ProjectListResult, ProjectRemoveResult,
+    ProviderAddInstanceResult, ProviderInstanceId, ProviderListInstancesResult,
+    ProviderProbeHealthResult, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot, QuotaWindow,
+    SystemStatusResult, ThreadCancelTurnResult, ThreadCreateResult, ThreadEventsResult, ThreadId,
+    ThreadListResult, ThreadMarkReadResult, ThreadResolveApprovalResult, ThreadSendMessageResult,
+    ThreadStatus, TurnId, UserMessageEvent, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceListResult, WorkspaceRegisterLocalResult, WorkspaceRemoveResult,
 };
 use harn_store::{
     NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, VcsKind,
@@ -194,8 +194,10 @@ async fn seed_focus_state(store: &dyn Store) {
             .append_event(NewEvent {
                 thread_id: t_dec.id.clone(),
                 turn_id: None,
-                kind: EventKind::UserMessage,
-                payload_json: format!(r#"{{"index":{idx}}}"#),
+                payload: EventPayload::UserMessage(UserMessageEvent {
+                    text: format!("msg {idx}"),
+                    context: None,
+                }),
                 created_at_ms: 1_400 + idx,
             })
             .await
@@ -778,7 +780,7 @@ async fn harn_cli_gate1_project_ws_provider_and_thread_workflow_end_to_end() {
     assert!(
         streamed_events
             .iter()
-            .any(|ev| ev.kind == EventKind::ApprovalRequested),
+            .any(|ev| ev.kind() == EventKind::ApprovalRequested),
         "follow output should include ApprovalRequested: {streamed_events:?}"
     );
 
@@ -802,10 +804,11 @@ async fn harn_cli_gate1_project_ws_provider_and_thread_workflow_end_to_end() {
     let read_res: ThreadEventsResult =
         run_harn_json(&sock, &["thread", "read", tid, "--json"]).await;
     assert!(
-        read_res.events.iter().any(|e| {
-            e.kind == EventKind::AssistantMessage
-                && e.payload.get("text").and_then(|v| v.as_str()) == Some("approved and done")
-        }),
+        read_res.events.iter().any(|e| matches!(
+            &e.payload,
+            EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+                if text == "approved and done"
+        )),
         "thread read should include completed assistant output"
     );
 
@@ -930,7 +933,7 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid NDJSON event"))
         .collect();
-    assert!(fail_events.iter().any(|e| e.kind == EventKind::Error));
+    assert!(fail_events.iter().any(|e| e.kind() == EventKind::Error));
 
     server.shutdown().await.unwrap();
 }

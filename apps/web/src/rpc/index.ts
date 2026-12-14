@@ -2,7 +2,6 @@ import { MockTransport, type MockTransportOptions } from "./mockTransport";
 import type { RpcTransport } from "./types";
 import { resolveWebSocketUrl, WebSocketRpcTransport } from "./wsTransport";
 
-export * from "./eventPayloads";
 export * from "./mockTransport";
 export * from "./types";
 export * from "./wsTransport";

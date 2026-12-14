@@ -1,8 +1,7 @@
 import type {
   DiffAnnotation,
-  EventKind,
+  EventPayload,
   EventSeq,
-  JsonValue,
   Project,
   ProviderHealthStatus,
   ProviderInstance,
@@ -489,53 +488,62 @@ export function createInitialMockState(): InitialMockState {
   const seedEv = (
     thread: Thread,
     turnId: TurnId | null,
-    kind: EventKind,
-    payload: JsonValue,
+    body: EventPayload,
     offsetMs: number,
   ) => {
     events.push({
       seq: nextSeq++,
       thread_id: thread.id,
       turn_id: turnId,
-      kind,
-      payload,
       created_at_ms: now - offsetMs,
+      ...body,
     });
   };
 
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "user_message",
     {
-      text: "Wire OAuth PKCE verifier checks into `crates/harn-daemon/src/rpc.rs` and split missing Bearer header into a dedicated `AuthError::MissingBearer` variant.",
+      kind: "user_message",
+      payload: {
+        text: "Wire OAuth PKCE verifier checks into `crates/harn-daemon/src/rpc.rs` and split missing Bearer header into a dedicated `AuthError::MissingBearer` variant.",
+      },
     },
     12 * min,
   );
-  seedEv(thrAuthCodex, "turn_auth_1", "turn_started", { turn_id: "turn_auth_1" }, 12 * min);
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "reasoning",
+    { kind: "turn_started", payload: { turn_id: "turn_auth_1" } },
+    12 * min,
+  );
+  seedEv(
+    thrAuthCodex,
+    "turn_auth_1",
     {
-      item_id: "rsn_auth_1",
-      summary_parts: [
-        "Checked `crates/harn-daemon/src/rpc.rs` error mapping. Keeping wire code mapped to `RPC_CODE_INVALID_PARAMS` while preserving typed `AuthError` internally.",
-      ],
-      is_delta: false,
+      kind: "reasoning",
+      payload: {
+        stage: "completed",
+        item_id: "rsn_auth_1",
+        summary_parts: [
+          "Checked `crates/harn-daemon/src/rpc.rs` error mapping. Keeping wire code mapped to `RPC_CODE_INVALID_PARAMS` while preserving typed `AuthError` internally.",
+        ],
+      },
     },
     11 * min,
   );
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "tool_call",
     {
-      tool_call_id: "tc_edit_rpc",
-      kind: "file_change",
-      input: {
+      kind: "tool_call",
+      payload: {
+        tool_call_id: "tc_edit_rpc",
         kind: "file_change",
-        changes: [{ path: "crates/harn-daemon/src/rpc.rs", change: { kind: "update" } }],
+        input: {
+          kind: "file_change",
+          changes: [{ path: "crates/harn-daemon/src/rpc.rs", change: { kind: "update" } }],
+        },
       },
     },
     10 * min,
@@ -543,50 +551,56 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "tool_result",
     {
-      tool_call_id: "tc_edit_rpc",
-      kind: "file_change",
-      is_delta: false,
-      status: "completed",
-      output: "Updated crates/harn-daemon/src/rpc.rs (+18 -2)",
-      duration_ms: 340,
-      file_changes: [
-        {
-          path: "crates/harn-daemon/src/rpc.rs",
-          change: { kind: "update" },
-          diff: '- .ok_or(RpcError::invalid_params("missing"))?;\n+ .ok_or_else(|| AuthError::MissingBearer)?;\n+ verify_pkce_state(&session, &params.verifier)?;',
-        },
-      ],
+      kind: "tool_result",
+      payload: {
+        stage: "completed",
+        tool_call_id: "tc_edit_rpc",
+        kind: "file_change",
+        status: "completed",
+        output: "Updated crates/harn-daemon/src/rpc.rs (+18 -2)",
+        duration_ms: 340,
+        file_changes: [
+          {
+            path: "crates/harn-daemon/src/rpc.rs",
+            change: { kind: "update" },
+            diff: '- .ok_or(RpcError::invalid_params("missing"))?;\n+ .ok_or_else(|| AuthError::MissingBearer)?;\n+ verify_pkce_state(&session, &params.verifier)?;',
+          },
+        ],
+      },
     },
     10 * min,
   );
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "assistant_message",
     {
-      item_id: "msg_auth_commentary",
-      text: "Refactored `authorize_session` in `rpc.rs`. Ready to run targeted unit tests to verify error-code mapping.",
-      is_delta: false,
-      phase: "commentary",
+      kind: "assistant_message",
+      payload: {
+        stage: "completed",
+        item_id: "msg_auth_commentary",
+        text: "Refactored `authorize_session` in `rpc.rs`. Ready to run targeted unit tests to verify error-code mapping.",
+        phase: "commentary",
+      },
     },
     9 * min,
   );
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "usage_reported",
     {
-      usage: {
-        scope: "cumulative",
-        input_tokens: 11_240,
-        output_tokens: 2960,
-        context_used_tokens: 14_200,
-        context_window_tokens: 128_000,
+      kind: "usage_reported",
+      payload: {
+        usage: {
+          scope: "cumulative",
+          input_tokens: 11_240,
+          output_tokens: 2960,
+          context_used_tokens: 14_200,
+          context_window_tokens: 128_000,
+        },
+        delta_input_tokens: 0,
+        delta_output_tokens: 0,
       },
-      delta_input_tokens: 0,
-      delta_output_tokens: 0,
     },
     9 * min,
   );
@@ -638,12 +652,14 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrAuthCodex,
     "turn_auth_1",
-    "approval_requested",
     {
-      approval_id: firstApproval.approvalId,
-      tool_call_id: firstApproval.toolCallId,
-      action: firstApproval.action as unknown as JsonValue,
-      options: firstApproval.options as unknown as JsonValue,
+      kind: "approval_requested",
+      payload: {
+        approval_id: firstApproval.approvalId,
+        tool_call_id: firstApproval.toolCallId ?? undefined,
+        action: firstApproval.action,
+        options: firstApproval.options,
+      },
     },
     2 * min,
   );
@@ -651,46 +667,53 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrAuthAcp,
     "turn_review_1",
-    "user_message",
     {
-      text: "Review the current worktree diff in `feat/auth` for lock ordering issues or leaked async tasks.",
+      kind: "user_message",
+      payload: {
+        text: "Review the current worktree diff in `feat/auth` for lock ordering issues or leaked async tasks.",
+      },
     },
     5 * min,
   );
   seedEv(
     thrAuthAcp,
     "turn_review_1",
-    "tool_call",
     {
-      tool_call_id: "tc_git_diff",
-      kind: "command_execution",
-      input: { kind: "command", command: "git diff main --stat", cwd: null },
+      kind: "tool_call",
+      payload: {
+        tool_call_id: "tc_git_diff",
+        kind: "command_execution",
+        input: { kind: "command", command: "git diff main --stat" },
+      },
     },
     4 * min,
   );
   seedEv(
     thrAuthAcp,
     "turn_review_1",
-    "tool_result",
     {
-      tool_call_id: "tc_git_diff",
-      kind: "command_execution",
-      is_delta: true,
-      delta:
-        " crates/harn-daemon/src/rpc.rs | 20 ++++++++++++++++++--\n apps/web/src/rpc/wsTransport.ts | 10 ++++++++--",
+      kind: "tool_result",
+      payload: {
+        stage: "delta",
+        tool_call_id: "tc_git_diff",
+        delta:
+          " crates/harn-daemon/src/rpc.rs | 20 ++++++++++++++++++--\n apps/web/src/rpc/wsTransport.ts | 10 ++++++++--",
+      },
     },
     3 * min,
   );
   seedEv(
     thrAuthAcp,
     "turn_review_1",
-    "assistant_message",
     {
-      item_id: "msg_review_delta",
-      delta:
-        "Checking `projection_barrier` acquisition order relative to `event_append_lock` across `runtime.rs`...",
-      is_delta: true,
-      phase: "commentary",
+      kind: "assistant_message",
+      payload: {
+        stage: "delta",
+        item_id: "msg_review_delta",
+        delta:
+          "Checking `projection_barrier` acquisition order relative to `event_append_lock` across `runtime.rs`...",
+        phase: "commentary",
+      },
     },
     1 * min,
   );
@@ -698,21 +721,25 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrFixToken,
     "turn_token_1",
-    "user_message",
     {
-      text: "Investigate the concurrent refresh-token 401 race condition and add a deterministic replay test.",
+      kind: "user_message",
+      payload: {
+        text: "Investigate the concurrent refresh-token 401 race condition and add a deterministic replay test.",
+      },
     },
     20 * min,
   );
   seedEv(
     thrFixToken,
     "turn_token_1",
-    "error",
     {
-      code: "rate_limited",
-      message: "Codex · Backup reached the 5-hour quota window.",
-      reset_at_ms: now + 38 * min,
-      transient: false,
+      kind: "error",
+      payload: {
+        code: "rate_limited",
+        message: "Codex · Backup reached the 5-hour quota window.",
+        reset_at_ms: now + 38 * min,
+        transient: false,
+      },
     },
     10 * min,
   );
@@ -720,50 +747,60 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrChoreDocs,
     "turn_docs_1",
-    "user_message",
     {
-      text: "Sync CLI subcommand examples in README with the actual Gate 1 `harn-cli` flags.",
+      kind: "user_message",
+      payload: {
+        text: "Sync CLI subcommand examples in README with the actual Gate 1 `harn-cli` flags.",
+      },
     },
     24 * min,
   );
   seedEv(
     thrChoreDocs,
     "turn_docs_1",
-    "assistant_message",
     {
-      item_id: "msg_docs_final",
-      text: "Updated the README CLI section to match `harn thread ls/new/send/read/approve/cancel --json` and verified all `--env` flags against `crates/harn-cli/src/main.rs`.",
-      is_delta: false,
-      phase: "final_answer",
+      kind: "assistant_message",
+      payload: {
+        stage: "completed",
+        item_id: "msg_docs_final",
+        text: "Updated the README CLI section to match `harn thread ls/new/send/read/approve/cancel --json` and verified all `--env` flags against `crates/harn-cli/src/main.rs`.",
+        phase: "final_answer",
+      },
     },
     18 * min,
   );
   seedEv(
     thrChoreDocs,
     "turn_docs_1",
-    "turn_completed",
-    { turn_id: "turn_docs_1", duration_ms: 8200 },
+    {
+      kind: "turn_completed",
+      payload: { turn_id: "turn_docs_1", duration_ms: 8200 },
+    },
     18 * min,
   );
 
   seedEv(
     thrMain,
     "turn_main_1",
-    "user_message",
     {
-      text: "Summarize the Gate 1 protocol surface exported to `apps/web/src/generated/protocol.ts`.",
+      kind: "user_message",
+      payload: {
+        text: "Summarize the Gate 1 protocol surface exported to `apps/web/src/generated/protocol.ts`.",
+      },
     },
     70 * min,
   );
   seedEv(
     thrMain,
     "turn_main_1",
-    "assistant_message",
     {
-      item_id: "msg_main_final",
-      text: "Gate 1 exports 19 RPC methods (`system.*`, `project.*`, `workspace.*`, `provider.*`, `thread.*`) and 4 push notifications (`event.appended`, `thread.status_changed`, `focus.counts_changed`, `quota.updated`).",
-      is_delta: false,
-      phase: "final_answer",
+      kind: "assistant_message",
+      payload: {
+        stage: "completed",
+        item_id: "msg_main_final",
+        text: "Gate 1 exports 19 RPC methods (`system.*`, `project.*`, `workspace.*`, `provider.*`, `thread.*`) and 4 push notifications (`event.appended`, `thread.status_changed`, `focus.counts_changed`, `quota.updated`).",
+        phase: "final_answer",
+      },
     },
     68 * min,
   );
@@ -771,20 +808,24 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrBillingOom,
     "turn_oom_1",
-    "user_message",
-    { text: "Run the full criterion benchmark suite with release LTO enabled." },
+    {
+      kind: "user_message",
+      payload: { text: "Run the full criterion benchmark suite with release LTO enabled." },
+    },
     14 * min,
   );
   seedEv(
     thrBillingOom,
     "turn_oom_1",
-    "error",
     {
-      code: "cgroup_oom",
-      message:
-        "Workspace process tree exceeded 4096 MiB cgroups v2 memory cap and was terminated; host and SSH tunnel remain unaffected.",
-      limit_mb: 4096,
-      transient: false,
+      kind: "error",
+      payload: {
+        code: "cgroup_oom",
+        message:
+          "Workspace process tree exceeded 4096 MiB cgroups v2 memory cap and was terminated; host and SSH tunnel remain unaffected.",
+        limit_mb: 4096,
+        transient: false,
+      },
     },
     9 * min,
   );
@@ -792,19 +833,25 @@ export function createInitialMockState(): InitialMockState {
   seedEv(
     thrBilling,
     "turn_bill_1",
-    "user_message",
-    { text: "Add idempotency key deduplication to the Stripe webhook ledger ingest handler." },
+    {
+      kind: "user_message",
+      payload: {
+        text: "Add idempotency key deduplication to the Stripe webhook ledger ingest handler.",
+      },
+    },
     8 * min,
   );
   seedEv(
     thrBilling,
     "turn_bill_1",
-    "assistant_message",
     {
-      item_id: "msg_bill_1",
-      delta: "Inspecting `ledger_entries` unique constraints on remote `ssh:dev-box`...",
-      is_delta: true,
-      phase: "commentary",
+      kind: "assistant_message",
+      payload: {
+        stage: "delta",
+        item_id: "msg_bill_1",
+        delta: "Inspecting `ledger_entries` unique constraints on remote `ssh:dev-box`...",
+        phase: "commentary",
+      },
     },
     3 * min,
   );

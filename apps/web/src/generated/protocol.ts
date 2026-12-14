@@ -89,6 +89,19 @@ model?: string | null,
 reasoning_effort?: string | null, };
 
 /**
+ * Neutral provider lifecycle activity persisted outside tool invocation counts.
+ */
+export type AgentActivityEvent = {
+/**
+ * Provider-native or synthetic activity identifier for in-place phase updates.
+ */
+activity_id: string,
+/**
+ * Structured lifecycle activity payload.
+ */
+activity: AgentActivity, };
+
+/**
  * Anchored code lines and surrounding context captured for diff navigation and staleness checks.
  */
 export type AnnotationAnchorSnapshot = {
@@ -390,9 +403,85 @@ kind: ApprovalOptionKind, };
 export type ApprovalOptionKind = "allow_once" | "allow_session" | "allow_always" | "deny_once" | "deny_always" | "cancel_turn";
 
 /**
+ * Human approval requested before executing a proposed action.
+ */
+export type ApprovalRequestedEvent = {
+/**
+ * Correlation identifier passed back to `thread.resolve_approval`.
+ */
+approval_id: ApprovalId,
+/**
+ * Associated tool call identifier, if reported.
+ */
+tool_call_id?: string,
+/**
+ * Structured summary of the action awaiting approval.
+ */
+action: ApprovalAction,
+/**
+ * Driver-native approval options preserved verbatim for UI rendering.
+ */
+options: Array<ApprovalOption>,
+/**
+ * Provider automatic review that escalated to this prompt, if reported.
+ */
+auto_review?: ToolAutoReview, };
+
+/**
+ * Actor and outcome that resolved a pending approval request.
+ */
+export type ApprovalResolution = { "by": "user",
+/**
+ * User decision delivered back to the agent driver.
+ */
+decision: ApprovalDecision, } | { "by": "provider" };
+
+/**
+ * Resolution record for a previously pending approval prompt.
+ */
+export type ApprovalResolvedEvent = {
+/**
+ * Identifier of the resolved approval request.
+ */
+approval_id: ApprovalId,
+/**
+ * Actor and outcome that resolved the approval.
+ */
+resolution: ApprovalResolution, };
+
+/**
  * Unique identifier for a persisted artifact or handoff snapshot.
  */
 export type ArtifactId = string;
+
+/**
+ * Assistant message payload: either an incremental chunk or a completed message item.
+ */
+export type AssistantMessageEvent = { "stage": "delta",
+/**
+ * Provider-native message item identifier.
+ */
+item_id: string,
+/**
+ * Incremental text chunk.
+ */
+delta: string,
+/**
+ * Delivery phase (`commentary` vs `final_answer`), when reported.
+ */
+phase?: AssistantMessagePhase, } | { "stage": "completed",
+/**
+ * Provider-native message item identifier.
+ */
+item_id: string,
+/**
+ * Full assistant message text.
+ */
+text: string,
+/**
+ * Delivery phase (`commentary` vs `final_answer`), when reported.
+ */
+phase?: AssistantMessagePhase, };
 
 /**
  * Delivery phase of an assistant message within a turn.
@@ -495,6 +584,47 @@ export type CheckpointId = string;
  * Kind of client connecting to `harnd`.
  */
 export type ClientKind = "desktop" | "cli";
+
+/**
+ * Structured action classification reported by the agent for a shell command.
+ */
+export type CommandAction = { "kind": "read",
+/**
+ * Display filename reported by the provider, if any.
+ */
+name?: string,
+/**
+ * Target file path reported by the provider.
+ */
+path: string,
+/**
+ * Unwrapped sub-command string, if reported.
+ */
+command?: string, } | { "kind": "list_files",
+/**
+ * Target directory path reported by the provider, if any.
+ */
+path?: string,
+/**
+ * Unwrapped sub-command string, if reported.
+ */
+command?: string, } | { "kind": "search",
+/**
+ * Search query or pattern reported by the provider, if any.
+ */
+query?: string,
+/**
+ * Target search path reported by the provider, if any.
+ */
+path?: string,
+/**
+ * Unwrapped sub-command string, if reported.
+ */
+command?: string, } | { "kind": "run",
+/**
+ * Unwrapped command line reported by the provider.
+ */
+command: string, };
 
 /**
  * Lifecycle phase of a model context-compaction activity.
@@ -716,6 +846,39 @@ value: string, };
 export type EnvironmentId = string;
 
 /**
+ * Structured runtime or turn error persisted in the canonical event stream.
+ */
+export type ErrorEvent = {
+/**
+ * Machine-readable error code (for example, `"rate_limited"`, `"transient_error"`).
+ */
+code: string,
+/**
+ * Human-readable error summary.
+ */
+message: string,
+/**
+ * Whether the error is retryable and non-terminal (`false` ends the turn in `error`).
+ */
+transient: boolean,
+/**
+ * Optional supplementary diagnostic details.
+ */
+additional_details?: string,
+/**
+ * Optional Unix epoch timestamp in milliseconds when a rate-limit window resets.
+ */
+reset_at_ms?: number,
+/**
+ * Optional configured memory limit in MiB for `cgroup_oom` failures.
+ */
+limit_mb?: number,
+/**
+ * Optional user-facing install or login hint for `driver_unavailable` failures.
+ */
+install_hint?: string, };
+
+/**
  * Payload for [`NOTIF_EVENT_APPENDED`] (`event.appended`).
  */
 export type EventAppendedNotification = {
@@ -736,22 +899,19 @@ workspace_id: WorkspaceId,
  */
 turn_id?: TurnId | null,
 /**
- * Canonical event discriminator.
- */
-kind: EventKind,
-/**
- * Structured JSON event payload.
- */
-payload: JsonValue,
-/**
  * Creation timestamp in Unix epoch milliseconds.
  */
-created_at_ms: number, };
+created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
 
 /**
  * Canonical append-only event discriminator (`events.kind`).
  */
 export type EventKind = "user_message" | "assistant_message" | "reasoning" | "plan_updated" | "agent_activity" | "tool_call" | "tool_result" | "approval_requested" | "approval_resolved" | "question_asked" | "question_answered" | "turn_started" | "turn_completed" | "turn_cancelled" | "handoff_in" | "usage_reported" | "error";
+
+/**
+ * Strongly-typed canonical event discriminator and payload shared across storage, RPC, CLI, and Web.
+ */
+export type EventPayload = { "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent };
 
 /**
  * Monotonically increasing canonical event sequence cursor.
@@ -918,6 +1078,27 @@ entries: Array<FsDirEntry>,
  * `true` when the directory contains more subdirectories than the per-response cap.
  */
 truncated: boolean, };
+
+/**
+ * Deterministic hand-off context injected into a target thread.
+ */
+export type HandoffInEvent = {
+/**
+ * Title of the originating thread, if known.
+ */
+source_thread_title?: string,
+/**
+ * Filesystem path to the captured hand-off snapshot, if any.
+ */
+snapshot_path?: string,
+/**
+ * Permission mode downgraded during hand-off, if any.
+ */
+downgraded_permission_mode?: string,
+/**
+ * Human-readable summary of handed-off context, if provided.
+ */
+summary?: string, };
 
 /**
  * Credential home directory isolation policy for a newly created provider account instance.
@@ -1089,6 +1270,19 @@ status: PlanStepStatus, };
  * Progress reported by a provider for a single plan step.
  */
 export type PlanStepStatus = "pending" | "in_progress" | "completed";
+
+/**
+ * Full replacement snapshot of the structured plan for the active turn.
+ */
+export type PlanUpdatedEvent = {
+/**
+ * Ordered plan checklist steps in provider order.
+ */
+steps: Array<PlanStep>,
+/**
+ * Optional provider explanation or standalone Markdown plan.
+ */
+explanation?: string, };
 
 /**
  * Freshness policy controlling whether `provider.probe_health` may serve cached results.
@@ -1488,6 +1682,40 @@ instance_id: ProviderInstanceId,
 system_prompt_append: string, };
 
 /**
+ * User answers submitted for a previously asked question prompt.
+ */
+export type QuestionAnsweredEvent = {
+/**
+ * Identifier of the answered question prompt.
+ */
+approval_id: ApprovalId,
+/**
+ * Map of `QuestionItem.id` to selected or entered answer strings (secret answers redacted).
+ */
+answers: { [key in string]: Array<string> }, };
+
+/**
+ * Structured user-input questions posed during a turn.
+ */
+export type QuestionAskedEvent = {
+/**
+ * Correlation identifier passed back to `thread.answer_question`.
+ */
+approval_id: ApprovalId,
+/**
+ * Associated tool call identifier, if reported.
+ */
+tool_call_id?: string,
+/**
+ * Whether turn execution is blocked awaiting answers.
+ */
+is_blocking: boolean,
+/**
+ * Ordered structured questions presented to the user.
+ */
+questions: Array<QuestionItem>, };
+
+/**
  * Single structured question presented to the user during a turn.
  */
 export type QuestionItem = {
@@ -1691,6 +1919,31 @@ window_duration_mins?: number | null,
  * Unix epoch timestamp in milliseconds when this quota window resets.
  */
 resets_at_ms?: number | null, };
+
+/**
+ * Model reasoning summary payload: either an incremental chunk or completed summary parts.
+ */
+export type ReasoningEvent = { "stage": "delta",
+/**
+ * Provider-native reasoning item identifier.
+ */
+item_id: string,
+/**
+ * Zero-based index of the reasoning summary section.
+ */
+summary_index: number,
+/**
+ * Incremental summary text chunk.
+ */
+delta: string, } | { "stage": "completed",
+/**
+ * Provider-native reasoning item identifier.
+ */
+item_id: string,
+/**
+ * Ordered reasoning summary sections.
+ */
+summary_parts: Array<string>, };
 
 /**
  * Workspace removal safety policy.
@@ -2043,17 +2296,9 @@ thread_id: ThreadId,
  */
 turn_id?: TurnId | null,
 /**
- * Canonical event discriminator.
- */
-kind: EventKind,
-/**
- * Structured JSON event payload.
- */
-payload: JsonValue,
-/**
  * Creation timestamp in Unix epoch milliseconds.
  */
-created_at_ms: number, };
+created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
 
 /**
  * Parameters for `thread.events`.
@@ -2326,9 +2571,153 @@ reason?: string | null,
 rationale?: string | null, };
 
 /**
+ * Tool invocation started or proposed ahead of approval.
+ */
+export type ToolCallEvent = {
+/**
+ * Opaque provider-native tool call identifier.
+ */
+tool_call_id: string,
+/**
+ * High-level tool category.
+ */
+kind: ToolCallKind,
+/**
+ * Structured invocation input details.
+ */
+input: ToolCallInput, };
+
+/**
+ * Structured input details captured when a tool call begins.
+ */
+export type ToolCallInput = { "kind": "command",
+/**
+ * Command line proposed or launched by the agent.
+ */
+command: string,
+/**
+ * Working directory for the command, if reported.
+ */
+cwd?: string,
+/**
+ * Optional human-readable description reported directly by the agent.
+ */
+description?: string,
+/**
+ * Structured action breakdown reported directly by the provider (e.g. Codex `commandActions`).
+ */
+actions?: Array<CommandAction>, } | { "kind": "file_change",
+/**
+ * File entries and unified diffs included in the tool call.
+ */
+changes: Array<FileChangeEntry>, } | { "kind": "generic",
+/**
+ * Human-readable tool name or title.
+ */
+title: string,
+/**
+ * Optional raw JSON arguments.
+ */
+arguments?: JsonValue, };
+
+/**
+ * High-level category of an agent tool invocation.
+ */
+export type ToolCallKind = "command_execution" | "file_change" | "read" | "search" | "fetch" | "think" | "sub_agent" | "image_generation" | "generic";
+
+/**
+ * Terminal execution outcome of a tool call.
+ */
+export type ToolCallStatus = "completed" | "declined" | "failed" | "cancelled";
+
+/**
+ * Tool execution output: either a streaming output chunk or terminal completion metadata.
+ */
+export type ToolResultEvent = { "stage": "delta",
+/**
+ * Opaque provider-native tool call identifier.
+ */
+tool_call_id: string,
+/**
+ * Incremental output text chunk.
+ */
+delta: string, } | { "stage": "completed",
+/**
+ * Opaque provider-native tool call identifier.
+ */
+tool_call_id: string,
+/**
+ * High-level tool category.
+ */
+kind: ToolCallKind,
+/**
+ * Terminal execution status.
+ */
+status: ToolCallStatus,
+/**
+ * Aggregated textual output, if reported.
+ */
+output?: string,
+/**
+ * Subprocess exit code for command executions, if reported.
+ */
+exit_code?: number,
+/**
+ * Execution duration in milliseconds, if reported.
+ */
+duration_ms?: number,
+/**
+ * Applied file changes for file-change tool calls.
+ */
+file_changes?: Array<FileChangeEntry>,
+/**
+ * Refined invocation details when completion supplies richer metadata than start.
+ */
+input?: ToolCallInput,
+/**
+ * Provider automatic review recorded independently of execution status.
+ */
+auto_review?: ToolAutoReview, };
+
+/**
+ * Turn was cancelled by user action or driver interruption.
+ */
+export type TurnCancelledEvent = {
+/**
+ * Canonical turn identifier.
+ */
+turn_id: TurnId,
+/**
+ * Turn execution duration in milliseconds before cancellation, if reported.
+ */
+duration_ms?: number, };
+
+/**
+ * Turn completed execution cleanly.
+ */
+export type TurnCompletedEvent = {
+/**
+ * Canonical turn identifier.
+ */
+turn_id: TurnId,
+/**
+ * Turn execution duration in milliseconds, if reported.
+ */
+duration_ms?: number, };
+
+/**
  * Unique identifier for a single agent turn within a thread.
  */
 export type TurnId = string;
+
+/**
+ * Turn execution began on the agent session.
+ */
+export type TurnStartedEvent = {
+/**
+ * Canonical turn identifier.
+ */
+turn_id: TurnId, };
 
 /**
  * Optional token and context-window usage report from an agent driver.
@@ -2375,9 +2764,43 @@ context_used_tokens?: number | null,
 context_window_tokens?: number | null, };
 
 /**
+ * Token and context-window usage report recorded for a thread.
+ */
+export type UsageReportedEvent = {
+/**
+ * Provider-native session identifier used when rehydrating cumulative usage ledgers.
+ */
+provider_session_id?: string,
+/**
+ * Structured token and context-window metrics.
+ */
+usage: UsageReport,
+/**
+ * Incremental input token delta accounted to this event.
+ */
+delta_input_tokens: number,
+/**
+ * Incremental output token delta accounted to this event.
+ */
+delta_output_tokens: number, };
+
+/**
  * Accounting scope for token counts inside a [`UsageReport`].
  */
 export type UsageScope = "incremental" | "cumulative";
+
+/**
+ * Message authored by the user to start or continue a turn.
+ */
+export type UserMessageEvent = {
+/**
+ * Complete serialized user prompt text submitted to the agent.
+ */
+text: string,
+/**
+ * Original composer content for display, separate from the serialized agent prompt.
+ */
+context?: PromptContext, };
 
 /**
  * Checked-out `HEAD` state of a workspace.

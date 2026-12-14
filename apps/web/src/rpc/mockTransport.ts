@@ -49,13 +49,12 @@ import {
   type AnnotationStatus,
   type DiffAnnotation,
   type EnvironmentId,
-  type EventKind,
+  type EventPayload,
   type EventSeq,
   type FileDiff,
   type FocusCounts,
   type FsDirEntry,
   type FsListDirResult,
-  type JsonValue,
   type Project,
   type ProjectAddParams,
   type ProjectAddResult,
@@ -376,13 +375,9 @@ export class MockTransport implements RpcTransport {
           this.emit({
             method: NOTIF_EVENT_APPENDED,
             params: {
-              seq: ev.seq,
-              thread_id: ev.thread_id,
+              ...ev,
               workspace_id: t.workspace_id,
               turn_id: ev.turn_id ?? null,
-              kind: ev.kind,
-              payload: ev.payload,
-              created_at_ms: ev.created_at_ms,
             },
           });
         }
@@ -1385,7 +1380,10 @@ export class MockTransport implements RpcTransport {
         const turnId = thread.status.turn_id;
         this.clearThreadTimers(thread.id);
         this.pendingDecisions.delete(thread.id);
-        this.appendEvent(thread, turnId, "turn_cancelled", { turn_id: turnId, duration_ms: 420 });
+        this.appendEvent(thread, turnId, {
+          kind: "turn_cancelled",
+          payload: { turn_id: turnId, duration_ms: 420 },
+        });
         this.setThreadStatus(thread, { state: "idle" });
         return { ok: true } as RpcMethodMap[M]["result"];
       }
@@ -1416,9 +1414,12 @@ export class MockTransport implements RpcTransport {
         const turnId = thread.status.turn_id;
         const queue = this.pendingDecisions.get(thread.id) ?? [];
         queue.shift();
-        this.appendEvent(thread, turnId, "approval_resolved", {
-          approval_id: p.approval_id,
-          decision: p.decision as unknown as JsonValue,
+        this.appendEvent(thread, turnId, {
+          kind: "approval_resolved",
+          payload: {
+            approval_id: p.approval_id,
+            resolution: { by: "user", decision: p.decision },
+          },
         });
         this.advanceAfterDecision(thread, turnId, queue, p.decision.decision === "deny");
         return { ok: true } as RpcMethodMap[M]["result"];
@@ -1446,9 +1447,12 @@ export class MockTransport implements RpcTransport {
             if (question.is_secret && question.id in answers) answers[question.id] = ["[REDACTED]"];
           }
         }
-        this.appendEvent(thread, turnId, "question_answered", {
-          approval_id: p.approval_id,
-          answers,
+        this.appendEvent(thread, turnId, {
+          kind: "question_answered",
+          payload: {
+            approval_id: p.approval_id,
+            answers,
+          },
         });
         this.advanceAfterDecision(thread, turnId, queue, false);
         return { ok: true } as RpcMethodMap[M]["result"];
@@ -1636,13 +1640,19 @@ export class MockTransport implements RpcTransport {
     if (wasDenied) {
       const msgId = this.genId("msg");
       step(d, () => {
-        this.appendEvent(thread, turnId, "assistant_message", {
-          item_id: msgId,
-          text: "Understood. I skipped that command after your denial and kept the workspace untouched. Let me know if you want a read-only check instead.",
-          is_delta: false,
-          phase: "final_answer",
+        this.appendEvent(thread, turnId, {
+          kind: "assistant_message",
+          payload: {
+            stage: "completed",
+            item_id: msgId,
+            text: "Understood. I skipped that command after your denial and kept the workspace untouched. Let me know if you want a read-only check instead.",
+            phase: "final_answer",
+          },
         });
-        this.appendEvent(thread, turnId, "turn_completed", { turn_id: turnId, duration_ms: 920 });
+        this.appendEvent(thread, turnId, {
+          kind: "turn_completed",
+          payload: { turn_id: turnId, duration_ms: 920 },
+        });
         this.setThreadStatus(thread, { state: "ready" });
       });
       return;
@@ -1651,32 +1661,47 @@ export class MockTransport implements RpcTransport {
     const toolId = this.genId("tc");
     const msgId = this.genId("msg");
     step(d, () => {
-      this.appendEvent(thread, turnId, "tool_call", {
-        tool_call_id: toolId,
-        kind: "command_execution",
-        input: { kind: "command", command: "cargo test -p harn-daemon auth_pkce -- --nocapture", cwd: null },
+      this.appendEvent(thread, turnId, {
+        kind: "tool_call",
+        payload: {
+          tool_call_id: toolId,
+          kind: "command_execution",
+          input: {
+            kind: "command",
+            command: "cargo test -p harn-daemon auth_pkce -- --nocapture",
+          },
+        },
       });
     });
     step(d * 2, () => {
-      this.appendEvent(thread, turnId, "tool_result", {
-        tool_call_id: toolId,
-        kind: "command_execution",
-        is_delta: false,
-        status: "completed",
-        output: "running 4 tests\ntest auth::pkce_verifier_roundtrip ... ok\ntest auth::missing_bearer_maps_invalid_params ... ok\ntest result: ok. 4 passed; 0 failed",
-        exit_code: 0,
-        duration_ms: 1180,
+      this.appendEvent(thread, turnId, {
+        kind: "tool_result",
+        payload: {
+          stage: "completed",
+          tool_call_id: toolId,
+          kind: "command_execution",
+          status: "completed",
+          output: "running 4 tests\ntest auth::pkce_verifier_roundtrip ... ok\ntest auth::missing_bearer_maps_invalid_params ... ok\ntest result: ok. 4 passed; 0 failed",
+          exit_code: 0,
+          duration_ms: 1180,
+        },
       });
     });
     step(d * 3, () => {
-      this.appendEvent(thread, turnId, "assistant_message", {
-        item_id: msgId,
-        text: "All 4 `auth_pkce` tests passed with zero warnings. `AuthError::MissingBearer` now maps deterministically to `RPC_CODE_INVALID_PARAMS` while keeping internal typed context.",
-        is_delta: false,
-        phase: "final_answer",
+      this.appendEvent(thread, turnId, {
+        kind: "assistant_message",
+        payload: {
+          stage: "completed",
+          item_id: msgId,
+          text: "All 4 `auth_pkce` tests passed with zero warnings. `AuthError::MissingBearer` now maps deterministically to `RPC_CODE_INVALID_PARAMS` while keeping internal typed context.",
+          phase: "final_answer",
+        },
       });
       this.recordMockUsage(thread, turnId, 1840, 412, 16_450, 128_000);
-      this.appendEvent(thread, turnId, "turn_completed", { turn_id: turnId, duration_ms: 2140 });
+      this.appendEvent(thread, turnId, {
+        kind: "turn_completed",
+        payload: { turn_id: turnId, duration_ms: 2140 },
+      });
       this.setThreadStatus(thread, { state: "ready" });
     });
   }
@@ -1689,21 +1714,27 @@ export class MockTransport implements RpcTransport {
     const lower = promptText.toLowerCase();
 
     step(d, () => {
-      this.appendEvent(thread, turnId, "reasoning", {
-        item_id: reasonId,
-        summary_index: 0,
-        delta: "Inspecting workspace diff and checking Gate 1 protocol contracts...",
-        is_delta: true,
+      this.appendEvent(thread, turnId, {
+        kind: "reasoning",
+        payload: {
+          stage: "delta",
+          item_id: reasonId,
+          summary_index: 0,
+          delta: "Inspecting workspace diff and checking Gate 1 protocol contracts...",
+        },
       });
     });
 
     step(d * 2, () => {
-      this.appendEvent(thread, turnId, "reasoning", {
-        item_id: reasonId,
-        summary_parts: [
-          "Inspected workspace files and Gate 1 protocol types. Verified zero hand-written protocol drift.",
-        ],
-        is_delta: false,
+      this.appendEvent(thread, turnId, {
+        kind: "reasoning",
+        payload: {
+          stage: "completed",
+          item_id: reasonId,
+          summary_parts: [
+            "Inspected workspace files and Gate 1 protocol types. Verified zero hand-written protocol drift.",
+          ],
+        },
       });
     });
 
@@ -1739,48 +1770,66 @@ export class MockTransport implements RpcTransport {
     const chunk3 = "no breaking drift was detected.";
 
     step(d * 3, () => {
-      this.appendEvent(thread, turnId, "assistant_message", {
-        item_id: msgId,
-        delta: chunk1,
-        is_delta: true,
-        phase: "final_answer",
+      this.appendEvent(thread, turnId, {
+        kind: "assistant_message",
+        payload: {
+          stage: "delta",
+          item_id: msgId,
+          delta: chunk1,
+          phase: "final_answer",
+        },
       });
     });
     step(d * 4, () => {
-      this.appendEvent(thread, turnId, "assistant_message", {
-        item_id: msgId,
-        delta: chunk2,
-        is_delta: true,
-        phase: "final_answer",
+      this.appendEvent(thread, turnId, {
+        kind: "assistant_message",
+        payload: {
+          stage: "delta",
+          item_id: msgId,
+          delta: chunk2,
+          phase: "final_answer",
+        },
       });
     });
     step(d * 5, () => {
-      this.appendEvent(thread, turnId, "assistant_message", {
-        item_id: msgId,
-        text: chunk1 + chunk2 + chunk3,
-        is_delta: false,
-        phase: "final_answer",
+      this.appendEvent(thread, turnId, {
+        kind: "assistant_message",
+        payload: {
+          stage: "completed",
+          item_id: msgId,
+          text: chunk1 + chunk2 + chunk3,
+          phase: "final_answer",
+        },
       });
       this.recordMockUsage(thread, turnId, 980, 260, 15_200, 128_000);
-      this.appendEvent(thread, turnId, "turn_completed", { turn_id: turnId, duration_ms: 1340 });
+      this.appendEvent(thread, turnId, {
+        kind: "turn_completed",
+        payload: { turn_id: turnId, duration_ms: 1340 },
+      });
       this.setThreadStatus(thread, { state: "ready" });
     });
   }
 
   private exposeDecisionItem(thread: Thread, turnId: TurnId, item: QueuedDecision): void {
     if (item.kind === "approval") {
-      this.appendEvent(thread, turnId, "approval_requested", {
-        approval_id: item.approvalId,
-        tool_call_id: item.toolCallId,
-        action: item.action as unknown as JsonValue,
-        options: item.options as unknown as JsonValue,
+      this.appendEvent(thread, turnId, {
+        kind: "approval_requested",
+        payload: {
+          approval_id: item.approvalId,
+          tool_call_id: item.toolCallId ?? undefined,
+          action: item.action,
+          options: item.options,
+        },
       });
     } else {
-      this.appendEvent(thread, turnId, "question_asked", {
-        approval_id: item.approvalId,
-        tool_call_id: item.toolCallId,
-        is_blocking: true,
-        questions: item.questions as unknown as JsonValue,
+      this.appendEvent(thread, turnId, {
+        kind: "question_asked",
+        payload: {
+          approval_id: item.approvalId,
+          tool_call_id: item.toolCallId ?? undefined,
+          is_blocking: true,
+          questions: item.questions,
+        },
       });
     }
     this.setThreadStatus(thread, {
@@ -1800,23 +1849,32 @@ export class MockTransport implements RpcTransport {
   ): void {
     thread.total_input_tokens += inDelta;
     thread.total_output_tokens += outDelta;
-    this.appendEvent(thread, turnId, "usage_reported", {
-      usage: {
-        scope: "incremental",
-        input_tokens: inDelta,
-        output_tokens: outDelta,
-        context_used_tokens: ctxUsed,
-        context_window_tokens: ctxWindow,
+    this.appendEvent(thread, turnId, {
+      kind: "usage_reported",
+      payload: {
+        usage: {
+          scope: "incremental",
+          input_tokens: inDelta,
+          output_tokens: outDelta,
+          context_used_tokens: ctxUsed,
+          context_window_tokens: ctxWindow,
+        },
+        delta_input_tokens: inDelta,
+        delta_output_tokens: outDelta,
       },
-      delta_input_tokens: inDelta,
-      delta_output_tokens: outDelta,
     });
   }
 
   private startTurn(thread: Thread, text: string, context?: PromptContext) {
     const turnId = this.genId("turn");
-    const seq = this.appendEvent(thread, turnId, "user_message", context ? { text, context } : { text });
-    this.appendEvent(thread, turnId, "turn_started", { turn_id: turnId });
+    const seq = this.appendEvent(thread, turnId, {
+      kind: "user_message",
+      payload: context ? { text, context } : { text },
+    });
+    this.appendEvent(thread, turnId, {
+      kind: "turn_started",
+      payload: { turn_id: turnId },
+    });
     this.setThreadStatus(thread, { state: "running", turn_id: turnId });
     this.simulateTurnStream(thread, turnId, text);
     return { turn_id: turnId, event_seq: seq };
@@ -1864,8 +1922,7 @@ export class MockTransport implements RpcTransport {
   private appendEvent(
     thread: Thread,
     turnId: TurnId | null,
-    kind: EventKind,
-    payload: JsonValue,
+    body: EventPayload,
     createdAtMs = Date.now(),
   ): EventSeq {
     const seq = this.nextSeq++;
@@ -1873,21 +1930,15 @@ export class MockTransport implements RpcTransport {
       seq,
       thread_id: thread.id,
       turn_id: turnId,
-      kind,
-      payload,
       created_at_ms: createdAtMs,
+      ...body,
     };
     this.events.push(ev);
     this.emit({
       method: NOTIF_EVENT_APPENDED,
       params: {
-        seq,
-        thread_id: thread.id,
+        ...ev,
         workspace_id: thread.workspace_id,
-        turn_id: turnId,
-        kind,
-        payload,
-        created_at_ms: createdAtMs,
       },
     });
     return seq;
@@ -2192,13 +2243,16 @@ export class MockTransport implements RpcTransport {
           method: NOTIF_CATALOG_CHANGED,
           params: { kind: "thread_upserted", thread: { ...newThread } },
         });
-        this.appendEvent(newThread, null, "handoff_in", {
-          source_thread_title: src.title,
-          snapshot_path: snapshotPath,
-          downgraded_permission_mode: effectivePermissionMode,
-          summary:
-            req.instruction.trim() ||
-            `Continued from "${src.title}" on branch ${srcWs.branch_or_change}. Read-only transcript saved to ${snapshotPath}.`,
+        this.appendEvent(newThread, null, {
+          kind: "handoff_in",
+          payload: {
+            source_thread_title: src.title,
+            snapshot_path: snapshotPath,
+            downgraded_permission_mode: effectivePermissionMode,
+            summary:
+              req.instruction.trim() ||
+              `Continued from "${src.title}" on branch ${srcWs.branch_or_change}. Read-only transcript saved to ${snapshotPath}.`,
+          },
         });
         this.setThreadStatus(newThread, { state: "idle" });
 

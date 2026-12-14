@@ -4,13 +4,12 @@ mod cli;
 mod client;
 mod format;
 
-use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
-    EventAppendedNotification, EventKind, EventSeq, HomeIsolation, NOTIF_EVENT_APPENDED,
-    ProbeFreshness, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
+    AssistantMessageEvent, EventAppendedNotification, EventPayload, EventSeq, HomeIsolation,
+    NOTIF_EVENT_APPENDED, ProbeFreshness, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
     ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
     ThreadAnswerQuestionParams, ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams,
     ThreadId, ThreadListParams, ThreadMarkReadParams, ThreadResolveApprovalParams,
@@ -21,10 +20,11 @@ use harn_protocol::{
 use crate::cli::{Command, FollowMode, OutputFormat, parse_args, resolve_socket_path};
 use crate::client::DaemonClient;
 use crate::format::{
-    render_json, render_project_added, render_project_list, render_project_removed,
-    render_provider_added, render_provider_list, render_provider_probe, render_provider_quota,
-    render_send_result, render_status, render_thread_created, render_thread_events,
-    render_thread_list, render_workspace_created, render_workspace_list,
+    format_agent_activity_detail, format_approval_action_summary, format_questions_summary,
+    format_tool_call_summary, render_json, render_project_added, render_project_list,
+    render_project_removed, render_provider_added, render_provider_list, render_provider_probe,
+    render_provider_quota, render_send_result, render_status, render_thread_created,
+    render_thread_events, render_thread_list, render_workspace_created, render_workspace_list,
     render_workspace_registered, render_workspace_removed,
 };
 
@@ -454,12 +454,6 @@ async fn follow_turn(
             continue;
         }
 
-        let is_delta = event
-            .payload
-            .get("is_delta")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-
         match format {
             OutputFormat::Json => {
                 println!(
@@ -468,12 +462,7 @@ async fn follow_turn(
                 );
             }
             OutputFormat::Human => {
-                render_human_follow_event(
-                    &mut stdout,
-                    &event,
-                    is_delta,
-                    &mut streamed_assistant_delta,
-                )?;
+                render_human_follow_event(&mut stdout, &event, &mut streamed_assistant_delta)?;
             }
         }
 
@@ -489,103 +478,81 @@ async fn follow_turn(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum FollowStop {
     Continue,
     Done,
     Failed { code: String, message: String },
 }
 
-fn render_human_follow_event(
-    stdout: &mut std::io::Stdout,
+fn render_human_follow_event<W: std::io::Write>(
+    stdout: &mut W,
     event: &EventAppendedNotification,
-    is_delta: bool,
     streamed_assistant_delta: &mut bool,
 ) -> Result<()> {
-    let flush_delta_newline =
-        |out: &mut std::io::Stdout, streamed: &mut bool| -> std::io::Result<()> {
-            if *streamed {
-                writeln!(out)?;
-                *streamed = false;
-            }
-            Ok(())
-        };
-
-    match event.kind {
-        EventKind::AssistantMessage if is_delta => {
-            if let Some(delta) = event.payload.get("delta").and_then(|v| v.as_str()) {
-                write!(stdout, "{delta}")?;
-                stdout.flush()?;
-                *streamed_assistant_delta = true;
-            }
+    let flush_delta_newline = |out: &mut W, streamed: &mut bool| -> std::io::Result<()> {
+        if *streamed {
+            writeln!(out)?;
+            *streamed = false;
         }
-        EventKind::AssistantMessage => {
+        Ok(())
+    };
+
+    match &event.payload {
+        EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. }) => {
+            write!(stdout, "{delta}")?;
+            stdout.flush()?;
+            *streamed_assistant_delta = true;
+        }
+        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. }) => {
             if *streamed_assistant_delta {
                 writeln!(stdout)?;
                 *streamed_assistant_delta = false;
-            } else if let Some(text) = event.payload.get("text").and_then(|v| v.as_str()) {
+            } else {
                 writeln!(stdout, "{text}")?;
             }
         }
-        EventKind::ToolCall => {
+        EventPayload::ToolCall(tc) => {
             flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(stdout, "[tool] {}", event.payload)?;
+            writeln!(stdout, "[tool] {}", format_tool_call_summary(tc))?;
         }
-        EventKind::AgentActivity => {
+        EventPayload::AgentActivity(act) => {
             flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(stdout, "[activity] {}", event.payload)?;
-        }
-        EventKind::ApprovalRequested => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            let apr_id = event
-                .payload
-                .get("approval_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
             writeln!(
                 stdout,
-                "[needs_decision] approval_id={apr_id} action={}",
-                event.payload["action"]
+                "[activity] {}",
+                format_agent_activity_detail(&act.activity)
             )?;
         }
-        EventKind::QuestionAsked => {
+        EventPayload::ApprovalRequested(req) => {
             flush_delta_newline(stdout, streamed_assistant_delta)?;
-            let apr_id = event
-                .payload
-                .get("approval_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let is_blocking = event
-                .payload
-                .get("is_blocking")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let label = if is_blocking {
+            writeln!(
+                stdout,
+                "[needs_decision] approval_id={} {}",
+                req.approval_id,
+                format_approval_action_summary(&req.action)
+            )?;
+        }
+        EventPayload::QuestionAsked(q) => {
+            flush_delta_newline(stdout, streamed_assistant_delta)?;
+            let label = if q.is_blocking {
                 "[needs_decision] question"
             } else {
                 "[question]"
             };
             writeln!(
                 stdout,
-                "{label} approval_id={apr_id} questions={}",
-                event.payload["questions"]
+                "{label} approval_id={} {}",
+                q.approval_id,
+                format_questions_summary(&q.questions)
             )?;
         }
-        EventKind::Error => {
+        EventPayload::Error(err) => {
             flush_delta_newline(stdout, streamed_assistant_delta)?;
-            let code = event
-                .payload
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("error");
-            let msg = event
-                .payload
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            writeln!(stdout, "[error] {code}: {msg}")?;
+            writeln!(stdout, "[error] {}: {}", err.code, err.message)?;
         }
-        EventKind::TurnCompleted => flush_delta_newline(stdout, streamed_assistant_delta)?,
-        EventKind::TurnCancelled => {
+        EventPayload::TurnCompleted(_) => flush_delta_newline(stdout, streamed_assistant_delta)?,
+        EventPayload::TurnCancelled(_) => {
             flush_delta_newline(stdout, streamed_assistant_delta)?;
             writeln!(stdout, "[turn cancelled]")?;
         }
@@ -595,40 +562,222 @@ fn render_human_follow_event(
 }
 
 fn follow_stop_outcome(event: &EventAppendedNotification) -> FollowStop {
-    if event.kind == EventKind::Error
-        && !event
-            .payload
-            .get("transient")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    {
-        let code = event
-            .payload
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("error")
-            .to_owned();
-        let message = event
-            .payload
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        return FollowStop::Failed { code, message };
+    match &event.payload {
+        EventPayload::Error(err) if !err.transient => FollowStop::Failed {
+            code: err.code.clone(),
+            message: err.message.clone(),
+        },
+        EventPayload::ApprovalRequested(_)
+        | EventPayload::TurnCompleted(_)
+        | EventPayload::TurnCancelled(_) => FollowStop::Done,
+        EventPayload::QuestionAsked(q) if q.is_blocking => FollowStop::Done,
+        _ => FollowStop::Continue,
     }
-    let is_blocking_question = event.kind == EventKind::QuestionAsked
-        && event
-            .payload
-            .get("is_blocking")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-    if matches!(
-        event.kind,
-        EventKind::ApprovalRequested | EventKind::TurnCompleted | EventKind::TurnCancelled
-    ) || is_blocking_question
-    {
-        FollowStop::Done
-    } else {
-        FollowStop::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use harn_protocol::{
+        AgentActivity, AgentActivityEvent, ApprovalAction, ApprovalId, ApprovalRequestedEvent,
+        ContextCompactionPhase, ErrorEvent, QuestionAskedEvent, QuestionItem, ToolCallEvent,
+        ToolCallInput, ToolCallKind, TurnCancelledEvent, TurnCompletedEvent, WorkspaceId,
+    };
+
+    use super::*;
+
+    fn sample_notif(payload: EventPayload) -> EventAppendedNotification {
+        EventAppendedNotification {
+            seq: EventSeq::new(1),
+            thread_id: ThreadId::try_new("thr_1").unwrap(),
+            workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
+            turn_id: Some(TurnId::try_new("trn_1").unwrap()),
+            payload,
+            created_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn follow_stop_outcome_distinguishes_blocking_questions_and_error_cases() {
+        let blocking_q = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
+            approval_id: ApprovalId::try_new("apr_q1").unwrap(),
+            tool_call_id: None,
+            is_blocking: true,
+            questions: vec![QuestionItem {
+                id: "q1".to_owned(),
+                header: None,
+                question: "Proceed?".to_owned(),
+                options: vec![],
+                allow_other: false,
+                is_secret: false,
+            }],
+        }));
+        assert_eq!(follow_stop_outcome(&blocking_q), FollowStop::Done);
+
+        let non_blocking_q = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
+            approval_id: ApprovalId::try_new("apr_q2").unwrap(),
+            tool_call_id: None,
+            is_blocking: false,
+            questions: vec![],
+        }));
+        assert_eq!(follow_stop_outcome(&non_blocking_q), FollowStop::Continue);
+
+        // Transient error continues streaming; all 3 terminal error shapes fail the follow command.
+        let transient_err = sample_notif(EventPayload::Error(ErrorEvent {
+            code: "transient_error".to_owned(),
+            message: "reconnecting".to_owned(),
+            transient: true,
+            additional_details: Some("attempt 1".to_owned()),
+            reset_at_ms: None,
+            limit_mb: None,
+            install_hint: None,
+        }));
+        assert_eq!(follow_stop_outcome(&transient_err), FollowStop::Continue);
+
+        for (code, message, details, reset_at_ms, install_hint) in [
+            (
+                "driver_unavailable",
+                "codex missing",
+                None,
+                None,
+                Some("npm i -g @openai/codex".to_owned()),
+            ),
+            (
+                "rate_limited",
+                "quota reached",
+                Some("try again later".to_owned()),
+                Some(1_764_800_000_000),
+                None,
+            ),
+            (
+                "daemon_restarted",
+                "daemon restarted mid-turn",
+                None,
+                None,
+                None,
+            ),
+        ] {
+            let terminal_err = sample_notif(EventPayload::Error(ErrorEvent {
+                code: code.to_owned(),
+                message: message.to_owned(),
+                transient: false,
+                additional_details: details,
+                reset_at_ms,
+                limit_mb: None,
+                install_hint,
+            }));
+            assert_eq!(
+                follow_stop_outcome(&terminal_err),
+                FollowStop::Failed {
+                    code: code.to_owned(),
+                    message: message.to_owned(),
+                }
+            );
+        }
+
+        let approval = sample_notif(EventPayload::ApprovalRequested(ApprovalRequestedEvent {
+            approval_id: ApprovalId::try_new("apr_1").unwrap(),
+            tool_call_id: None,
+            action: ApprovalAction::CommandExecution {
+                command: "cargo test".to_owned(),
+                cwd: None,
+                reason: None,
+            },
+            options: vec![],
+            auto_review: None,
+        }));
+        assert_eq!(follow_stop_outcome(&approval), FollowStop::Done);
+
+        let completed = sample_notif(EventPayload::TurnCompleted(TurnCompletedEvent {
+            turn_id: TurnId::try_new("trn_1").unwrap(),
+            duration_ms: Some(120),
+        }));
+        assert_eq!(follow_stop_outcome(&completed), FollowStop::Done);
+
+        let cancelled = sample_notif(EventPayload::TurnCancelled(TurnCancelledEvent {
+            turn_id: TurnId::try_new("trn_1").unwrap(),
+            duration_ms: None,
+        }));
+        assert_eq!(follow_stop_outcome(&cancelled), FollowStop::Done);
+
+        let delta = sample_notif(EventPayload::AssistantMessage(
+            AssistantMessageEvent::Delta {
+                item_id: "msg_1".to_owned(),
+                delta: "hi".to_owned(),
+                phase: None,
+            },
+        ));
+        assert_eq!(follow_stop_outcome(&delta), FollowStop::Continue);
+    }
+
+    #[test]
+    fn render_human_follow_event_formats_typed_events_without_raw_json() {
+        let mut buf = Vec::new();
+        let mut streamed = false;
+
+        let tool_ev = sample_notif(EventPayload::ToolCall(ToolCallEvent {
+            tool_call_id: "tc_1".to_owned(),
+            kind: ToolCallKind::CommandExecution,
+            input: ToolCallInput::Command {
+                command: "cargo test".to_owned(),
+                cwd: None,
+                description: None,
+                actions: vec![],
+            },
+        }));
+        render_human_follow_event(&mut buf, &tool_ev, &mut streamed).unwrap();
+
+        let act_ev = sample_notif(EventPayload::AgentActivity(AgentActivityEvent {
+            activity_id: "act_1".to_owned(),
+            activity: AgentActivity::ContextCompaction {
+                phase: ContextCompactionPhase::Active,
+            },
+        }));
+        render_human_follow_event(&mut buf, &act_ev, &mut streamed).unwrap();
+
+        let apr_ev = sample_notif(EventPayload::ApprovalRequested(ApprovalRequestedEvent {
+            approval_id: ApprovalId::try_new("apr_1").unwrap(),
+            tool_call_id: None,
+            action: ApprovalAction::Permissions {
+                cwd: Some("/repo".to_owned()),
+                requested: serde_json::json!({ "network": { "enabled": true } }),
+                reason: Some("allow npm registry".to_owned()),
+            },
+            options: vec![],
+            auto_review: None,
+        }));
+        render_human_follow_event(&mut buf, &apr_ev, &mut streamed).unwrap();
+
+        let q_ev = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
+            approval_id: ApprovalId::try_new("apr_q").unwrap(),
+            tool_call_id: None,
+            is_blocking: true,
+            questions: vec![QuestionItem {
+                id: "env".to_owned(),
+                header: None,
+                question: "Target environment?".to_owned(),
+                options: vec![
+                    harn_protocol::QuestionOption {
+                        label: "staging".to_owned(),
+                        description: None,
+                    },
+                    harn_protocol::QuestionOption {
+                        label: "prod".to_owned(),
+                        description: None,
+                    },
+                ],
+                allow_other: false,
+                is_secret: false,
+            }],
+        }));
+        render_human_follow_event(&mut buf, &q_ev, &mut streamed).unwrap();
+
+        let out = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            out,
+            "[tool] $ cargo test\n\
+             [activity] context_compaction (active)\n\
+             [needs_decision] approval_id=apr_1 permissions: allow npm registry (cwd=/repo) requested={\"network\":{\"enabled\":true}}\n\
+             [needs_decision] question approval_id=apr_q env: Target environment? choices=[staging | prod]\n"
+        );
     }
 }

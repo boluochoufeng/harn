@@ -1,5 +1,4 @@
-import type { FileChangeEntry } from "@/generated/protocol";
-import type { CommandAction, ToolCallKind } from "@/rpc/eventPayloads";
+import type { CommandAction, FileChangeEntry, ToolCallKind } from "@/generated/protocol";
 
 export type ToolIconKind =
   | "read"
