@@ -26,6 +26,7 @@ import {
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
+  METHOD_THREAD_RESOLVE_APPROVAL,
   METHOD_THREAD_SEND_MESSAGE,
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
@@ -121,6 +122,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   readonly providerAddParams: ProviderAddInstanceParams[] = [];
   readonly probeHealthParams: ProviderProbeHealthParams[] = [];
   readonly probeInstanceIds: (string | null)[] = [];
+  readonly resolutions: RpcMethodMap[typeof METHOD_THREAD_RESOLVE_APPROVAL]["params"][] = [];
   readonly threadCreateParams: ThreadCreateParams[] = [];
 
   private failHelloCount: number;
@@ -1162,7 +1164,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         if (!inst || inst.driver_kind !== "acp" || inst.acp_registry_id !== "agy") {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
-            message: "System instructions require an Agy instance",
+            message: "provider instance does not support additional system instructions",
           });
         }
         const updated = {
@@ -1234,6 +1236,10 @@ class FakeGate1LiveTransport implements RpcTransport {
               label: inst.label,
               health: this.healthOverrides[`${inst.id}/${p.model_id}`] ?? this.healthOverrides[inst.id] ?? {
                 state: "healthy" as const,
+                quota_support: inst.driver_kind === "codex" ? "included_in_health_probe"
+                  : inst.acp_registry_id === "agy" ? "independent" : "none",
+                supports_system_prompt_append: inst.acp_registry_id === "agy" ? true : undefined,
+                supports_per_model_effort_probe: inst.driver_kind === "acp",
                 cli_version: "0.118.0",
                 auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
                 models: [
@@ -1245,7 +1251,9 @@ class FakeGate1LiveTransport implements RpcTransport {
                     supported_reasoning_efforts: ["low", "high"],
                   },
                 ],
-                allowed_permission_modes: [{ id: "ask", label: "Ask", description: "Ask before shell" }],
+                allowed_permission_modes: inst.driver_kind === "codex"
+                  ? [{ id: "own", label: "Own" }, { id: "ask", label: "Ask", description: "Ask before shell" }]
+                  : [{ id: "default", label: "Default" }],
                 default_permission_mode: inst.driver_kind === "codex" ? "own" : "default",
               },
             };
@@ -1284,6 +1292,9 @@ class FakeGate1LiveTransport implements RpcTransport {
         return { quotas: [] } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_LIST:
         return { threads: this.threads.map((t) => ({ ...t })) } as RpcMethodMap[M]["result"];
+      case METHOD_THREAD_RESOLVE_APPROVAL:
+        this.resolutions.push(params as RpcMethodMap[typeof METHOD_THREAD_RESOLVE_APPROVAL]["params"]);
+        return { ok: true } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_CREATE: {
         if (this.deferredThreadCreateGate) {
           const gate = this.deferredThreadCreateGate;
@@ -1618,6 +1629,75 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(chat!.closeCalls).toBe(0);
   });
 
+  it("uses the advertised Codex default even when Ask is available", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace], instances: [instance],
+    });
+    render(<App transport={transport} />);
+    expect(await screen.findByRole("button", { name: "Own" })).toBeEnabled();
+    fireEvent.change(screen.getByPlaceholderText(/Ask Codex/i), { target: { value: "Hello" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(transport.threadCreateParams[0]?.permission_mode).toBe("own"));
+  });
+
+  it("shows the target mode ID when the handoff provider supplies an empty label", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace],
+      instances: [instance, { ...instance, id: "target", driver_kind: "acp", label: "Target" }],
+      healthOverrides: {
+        target: {
+          state: "healthy", auth: { state: "unknown" }, models: [],
+          quota_support: "none", supports_per_model_effort_probe: false,
+          allowed_permission_modes: [{ id: "interactive", label: "" }],
+          default_permission_mode: "interactive",
+        },
+      },
+      threads: [{
+        id: "thr", workspace_id: workspace.id, provider_instance_id: instance.id,
+        model_id: "gpt-5.4", permission_mode: "ask", title: "Source", status: { state: "idle" },
+        total_input_tokens: 0, total_output_tokens: 0, created_at_ms: now, updated_at_ms: now,
+      }],
+    });
+    render(<App transport={transport} />);
+    const composer = await screen.findByPlaceholderText(/Ask Codex/i);
+    fireEvent.change(composer, { target: { value: "/handoff" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    const modal = await screen.findByRole("dialog", { name: "Tab Hand Off" });
+    await waitFor(() => expect(modal).toHaveTextContent("Target thread resets to interactive."));
+  });
+
+  it.each([
+    ["deny_always", "reject_always", "Reject always", "Approval denied: agent notified"],
+    ["cancel_turn", "abort", "Stop turn", "Approval denied: agent notified"],
+    ["allow_always", "proceed_always_and_save", "Save and allow", "Approval granted: thread resuming"],
+  ] as const)("submits the exact %s option and reports its outcome", async (kind, option_id, label, toast) => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace], instances: [instance],
+      threads: [{
+        id: "thr", workspace_id: workspace.id, provider_instance_id: instance.id,
+        model_id: "gpt-5.4", permission_mode: "own", title: "Approval",
+        status: { state: "needs_decision", turn_id: "turn", approval_id: "req" },
+        total_input_tokens: 0, total_output_tokens: 0, created_at_ms: now, updated_at_ms: now,
+      }],
+      events: [{
+        seq: 1, thread_id: "thr", turn_id: "turn", created_at_ms: now, kind: "approval_requested",
+        payload: {
+          approval_id: "req", action: { kind: "command_execution", command: "cargo test" },
+          options: [{ kind, option_id, label }],
+        },
+      }],
+    });
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: label }));
+    expect(await screen.findByText(toast)).toBeInTheDocument();
+    expect(transport.resolutions).toEqual([{
+      thread_id: "thr", approval_id: "req", decision: { decision: "select_option", option_id },
+    }]);
+  });
+
   it("shares pending ACP model probes and consumes each explicit effort once", async () => {
     const { project, workspace, instance } = makeBaseSeed();
     const neon = {
@@ -1628,7 +1708,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const carbon = { id: "carbon", display_name: "Carbon", is_default: false };
     const planner = { id: "planner", display_name: "Planner", is_default: false };
     const health: ProviderHealthStatus = {
-      state: "healthy", auth: { state: "unknown" }, models: [neon, carbon, planner],
+      state: "healthy",
+      quota_support: "independent",
+      supports_per_model_effort_probe: true,
+      auth: { state: "unknown" },
+      models: [neon, carbon, planner],
       allowed_permission_modes: [{ id: "default", label: "Default" }],
     };
     const transport = new FakeGate1LiveTransport({
@@ -1766,7 +1850,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // Existing thread model & permission mode pills are locked read-only in Gate 1,
     // while reasoning effort remains selectable per turn.
     expect(screen.getByRole("button", { name: /gpt-5\.4/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Ask/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Own" })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Reasoning effort: High/i })).toBeEnabled();
 
     // Failed send preserves user draft instead of discarding it
@@ -2395,6 +2479,31 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
   });
 
+  it("refreshes only independent quota on mount and after Refresh regardless of registry ID", async () => {
+    const { instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      instances: [instance, { ...instance, id: "other", driver_kind: "acp", acp_registry_id: "custom", label: "Other" }],
+      healthOverrides: {
+        other: {
+          state: "healthy",
+          quota_support: "independent",
+          supports_per_model_effort_probe: false,
+          auth: { state: "unknown" },
+          models: [],
+          allowed_permission_modes: [],
+        },
+      },
+    });
+    const rpc = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const queries = () => rpc.mock.calls.filter(([method]) => method === METHOD_PROVIDER_REFRESH_QUOTA);
+    const expected = [METHOD_PROVIDER_REFRESH_QUOTA, { instance_id: "other" }];
+    await waitFor(() => expect(queries()).toEqual([expected]));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(queries()).toEqual([expected, expected]));
+  });
+
   it("saves and clears Agy instructions and explains missing append support", async () => {
     const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
@@ -2402,6 +2511,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         agy: {
           state: "healthy",
+          quota_support: "independent",
+          supports_per_model_effort_probe: true,
           auth: { state: "unknown" },
           models: [],
           allowed_permission_modes: [],
@@ -2453,6 +2564,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         [instance.id]: {
           state: "healthy",
+          quota_support: "independent",
+          supports_per_model_effort_probe: true,
           auth: { state: "unknown" },
           tier: { id: "test", name: "Test Plan" },
           models: [],
@@ -2484,6 +2597,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         [instance.id]: {
           state: "healthy",
+          quota_support: "included_in_health_probe",
+          supports_per_model_effort_probe: false,
           cli_version: "0.173.0",
           auth: {
             state: "unauthenticated",
@@ -2495,6 +2610,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         },
         prv_2: {
           state: "healthy",
+          quota_support: "none",
+          supports_per_model_effort_probe: false,
           cli_version: "0.4.0",
           auth: {
             state: "unauthenticated",
@@ -5524,6 +5641,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         [acpInstance.id]: {
           state: "healthy",
+          quota_support: "independent",
+          supports_per_model_effort_probe: true,
           cli_version: "1.2.3",
           auth: { state: "unknown" },
           models: [{ id: "claude-sonnet", display_name: "Claude Sonnet", is_default: true }],
@@ -5828,6 +5947,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     };
     const acpHealth: ProviderHealthStatus = {
       state: "healthy",
+      quota_support: "independent",
+      supports_per_model_effort_probe: true,
       cli_version: "1.5.30",
       auth: { state: "unknown" },
       models: [neon, carbon],
@@ -5839,10 +5960,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     };
     const codexHealth: ProviderHealthStatus = {
       state: "healthy",
+      quota_support: "included_in_health_probe",
+      supports_per_model_effort_probe: false,
       cli_version: "0.177.3",
       auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
       models: [{ id: "gpt-5.4-fast", display_name: "GPT-5.4 Fast", is_default: true }],
-      allowed_permission_modes: [{ id: "ask", label: "Ask" }],
+      allowed_permission_modes: [{ id: "own", label: "Own" }, { id: "ask", label: "Ask" }],
       default_permission_mode: "own",
     };
 

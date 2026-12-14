@@ -7,7 +7,6 @@ use harn_protocol::{ApprovalDecision, ApprovalOption, ApprovalOptionKind, Permis
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::driver::DriverCapabilities;
 use crate::error::DriverError;
 
 /// Codex profile identifier controlling read-only sandbox availability.
@@ -286,9 +285,6 @@ impl CodexPermissionMode {
     /// All canonical Codex modes in deterministic UI display order.
     pub const ALL: [Self; 4] = [Self::Own, Self::Ask, Self::Auto, Self::FullAccess];
 
-    /// Conservative baseline modes advertised before probing instance permission profiles.
-    pub const SAFE_BASELINE: [Self; 3] = [Self::Own, Self::Ask, Self::Auto];
-
     /// Parses a Harn permission mode identifier strictly into a [`CodexPermissionMode`].
     ///
     /// # Errors
@@ -557,23 +553,6 @@ fn strip_codex_model_provider(model: &str) -> Option<&str> {
         return None;
     }
     Some(slug)
-}
-
-/// Returns static baseline capabilities for native Codex under the stable non-experimental handshake.
-///
-/// Under `capabilities.experimentalApi = false`, `supports_plan_mode` is truthfully `false`, and
-/// `full-access` is omitted until verified via `permissionProfile/list` in [`crate::DriverHealth`].
-#[must_use]
-pub fn codex_baseline_capabilities() -> DriverCapabilities {
-    DriverCapabilities {
-        native_permission_modes: CodexPermissionMode::SAFE_BASELINE
-            .into_iter()
-            .map(CodexPermissionMode::to_option)
-            .collect(),
-        supports_plan_mode: false,
-        supports_reasoning_stream: true,
-        supports_usage_reporting: true,
-    }
 }
 
 /// Computes effective instance-level allowed Codex permission modes from `permissionProfile/list`

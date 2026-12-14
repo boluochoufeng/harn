@@ -34,20 +34,15 @@ pub enum SandboxLaunchPolicy {
     Direct,
 }
 
-/// Static baseline capabilities advertised by an [`AgentDriver`] implementation.
-///
-/// Instance-specific models and effective permission modes (such as enterprise-filtered Codex
-/// profiles or dynamic ACP session modes) are reported in [`DriverHealth`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DriverCapabilities {
-    /// Static baseline native permission modes supported by this driver.
-    pub native_permission_modes: Vec<PermissionModeOption>,
-    /// Whether the driver natively supports a dedicated plan collaboration mode.
-    pub supports_plan_mode: bool,
-    /// Whether the driver can stream reasoning / thought summaries.
-    pub supports_reasoning_stream: bool,
-    /// Whether the driver reports token or context-window usage.
-    pub supports_usage_reporting: bool,
+/// Describes instance behavior available before launching the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverInstanceProfile {
+    /// Indicates whether this instance accepts saved additional instructions.
+    pub accepts_system_prompt_append: bool,
+    /// Indicates whether a probe may select a specific model.
+    pub supports_model_scoped_probe: bool,
+    /// Supplies the default permission mode when no runtime discovery is needed.
+    pub static_default_permission_mode: Option<&'static str>,
 }
 
 /// Instance-specific configuration for a health probe.
@@ -70,8 +65,12 @@ pub struct DriverHealth {
     pub agent_name: Option<String>,
     /// Resolved CLI or runtime version string, if reported.
     pub cli_version: Option<String>,
-    /// Reports support for appended session instructions on Agy instances.
+    /// Reports CLI support for appended session instructions when applicable.
     pub supports_system_prompt_append: Option<bool>,
+    /// Describes how the instance refreshes account quota.
+    pub quota_support: harn_protocol::ProviderQuotaSupport,
+    /// Indicates whether a model probe can reveal additional reasoning efforts.
+    pub supports_per_model_effort_probe: bool,
     /// Subscription metadata independent of authentication and quota.
     pub tier: Option<harn_protocol::SubscriptionTier>,
     /// Probed authentication state for the target account / isolated home.
@@ -147,8 +146,8 @@ pub trait AgentDriver: Send + Sync {
     /// Returns the driver backend kind.
     fn kind(&self) -> DriverKind;
 
-    /// Returns static baseline capabilities of this driver.
-    fn capabilities(&self) -> DriverCapabilities;
+    /// Describes the configured instance without starting a subprocess.
+    fn instance_profile(&self, acp_registry_id: Option<&str>) -> DriverInstanceProfile;
 
     /// Probes CLI availability, version, authentication state, models, and allowed permission modes.
     ///

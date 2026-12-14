@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harn_agent::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverError, DriverEvent,
-    DriverHealth, DriverProbeSpec, EventStream, ModelInfo, SessionStartSpec, TurnRequest,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverError, DriverEvent, DriverHealth,
+    DriverInstanceProfile, DriverProbeSpec, EventStream, ModelInfo, SessionStartSpec, TurnRequest,
 };
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
@@ -390,18 +390,8 @@ impl AgentDriver for CliFakeDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: vec![PermissionModeOption {
-                id: "ask".to_owned(),
-                label: "Ask".to_owned(),
-                description: None,
-                is_read_only_hint: Some(false),
-            }],
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -411,6 +401,8 @@ impl AgentDriver for CliFakeDriver {
         Box::pin(async {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),
@@ -427,7 +419,12 @@ impl AgentDriver for CliFakeDriver {
                     reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: None,
                 }],
-                allowed_permission_modes: self.capabilities().native_permission_modes,
+                allowed_permission_modes: vec![PermissionModeOption {
+                    id: "ask".to_owned(),
+                    label: "Ask".to_owned(),
+                    description: None,
+                    is_read_only_hint: Some(false),
+                }],
                 default_permission_mode: Some("own".to_owned()),
                 quota: Some(QuotaSnapshot {
                     model_groups: Vec::new(),

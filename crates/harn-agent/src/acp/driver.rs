@@ -2,16 +2,16 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema as acp;
-use harn_protocol::{DriverKind, QuotaSnapshot};
+use harn_protocol::{DriverKind, ProviderQuotaSupport, QuotaSnapshot};
 use tokio::time::timeout;
 
 use crate::redaction::SecretRedactor;
 use crate::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverError,
-    DriverHealth, DriverProbeSpec, SessionStartSpec,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverError, DriverHealth,
+    DriverInstanceProfile, DriverProbeSpec, SessionStartSpec,
 };
 
-use super::config::{AcpDriverConfig, AcpLaunch};
+use super::config::{AcpDriverConfig, AcpLaunch, AcpVendorPreset};
 use super::session::AcpSession;
 use super::state::{SessionState, mcp_servers};
 use super::transport::{ACP_ERR_AUTH_REQUIRED, Connection, runtime};
@@ -95,15 +95,23 @@ impl AcpDriver {
                 },
                 Err(err) => return Err(err),
             };
+            let preset = AcpVendorPreset::lookup(spec.acp_registry_id.as_deref());
+            let models = state.models();
             Ok(DriverHealth {
                 kind: DriverKind::Acp,
                 agent_name: Some(name),
                 cli_version: init.agent_info.map(|info| info.version),
-                supports_system_prompt_append: (spec.acp_registry_id.as_deref() == Some("agy"))
+                supports_system_prompt_append: preset
+                    .accepts_system_prompt_append
                     .then(|| super::agy::supports_append(&init.agent_capabilities)),
+                quota_support: preset.quota_support,
+                supports_per_model_effort_probe: preset.eager_per_model_effort_probe
+                    || models
+                        .iter()
+                        .any(|model| !model.supported_reasoning_efforts.is_empty()),
                 tier,
                 auth,
-                models: state.models(),
+                models,
                 allowed_permission_modes: state.permission_modes(),
                 default_permission_mode: state.default_permission_mode(),
                 quota: None,
@@ -116,6 +124,7 @@ impl AcpDriver {
     }
 
     async fn start(&self, spec: SessionStartSpec) -> Result<AcpSession, DriverError> {
+        crate::mcp::validate_mcp_servers(&spec.shared_mcp_servers)?;
         let launch = self.config.resolve(spec.acp_registry_id.as_deref())?;
         let mut connection = Connection::spawn(
             &launch,
@@ -124,16 +133,14 @@ impl AcpDriver {
             spec.isolated_home_dir.as_deref(),
             SecretRedactor::from_mcp_servers(&spec.shared_mcp_servers),
         )?;
-        // Agy reports each prompt's own token counts despite ACP v1's cumulative field docs.
-        if spec.acp_registry_id.as_deref() == Some("agy") {
-            connection.accounting = super::transport::PromptAccounting::AgyTurn;
-        }
+        connection.accounting =
+            AcpVendorPreset::lookup(spec.acp_registry_id.as_deref()).prompt_accounting;
         let mut state = SessionState::default();
         let handshake = timeout(self.config.handshake_timeout, async {
             let init = initialize(&mut connection, &mut state).await?;
             let capabilities = init.agent_capabilities.clone();
             let session = setup_session(&mut connection, &mut state, &spec, &capabilities).await;
-            let id = match session {
+            let (id, start_kind) = match session {
                 Err(DriverError::ProviderRpc {
                     code: ACP_ERR_AUTH_REQUIRED,
                     message,
@@ -147,7 +154,8 @@ impl AcpDriver {
                 }
                 result => result?,
             };
-            let configured = configure_session(&mut connection, &mut state, &id, &spec).await;
+            let configured =
+                configure_session(&mut connection, &mut state, &id, &spec, start_kind).await;
             if configured.is_err() && capabilities.session_capabilities.close.is_some() {
                 let _ = connection
                     .call(acp::CloseSessionRequest::new(id.clone()), &mut state)
@@ -177,12 +185,12 @@ impl AgentDriver for AcpDriver {
         DriverKind::Acp
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: true,
-            supports_usage_reporting: true,
+    fn instance_profile(&self, acp_registry_id: Option<&str>) -> DriverInstanceProfile {
+        DriverInstanceProfile {
+            accepts_system_prompt_append: AcpVendorPreset::lookup(acp_registry_id)
+                .accepts_system_prompt_append,
+            supports_model_scoped_probe: true,
+            static_default_permission_mode: None,
         }
     }
 
@@ -198,7 +206,9 @@ impl AgentDriver for AcpDriver {
         spec: DriverProbeSpec,
     ) -> BoxFuture<'_, Result<Option<QuotaSnapshot>, DriverError>> {
         Box::pin(async move {
-            if spec.acp_registry_id.as_deref() != Some("agy") {
+            if AcpVendorPreset::lookup(spec.acp_registry_id.as_deref()).quota_support
+                != ProviderQuotaSupport::Independent
+            {
                 return Ok(None);
             }
             let launch = self.config.resolve(spec.acp_registry_id.as_deref())?;
@@ -273,12 +283,18 @@ fn login_hint(init: &acp::InitializeResponse, name: &str) -> String {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum SessionStartKind {
+    Created,
+    Resumed,
+}
+
 async fn setup_session(
     connection: &mut Connection,
     state: &mut SessionState,
     spec: &SessionStartSpec,
     capabilities: &acp::AgentCapabilities,
-) -> Result<acp::SessionId, DriverError> {
+) -> Result<(acp::SessionId, SessionStartKind), DriverError> {
     let servers = mcp_servers(&spec.shared_mcp_servers, &capabilities.mcp_capabilities);
     let meta = super::agy::session_meta(spec, capabilities);
     if meta.is_some() {
@@ -300,7 +316,7 @@ async fn setup_session(
                 )
                 .await?;
             state.initialize(response.modes, response.config_options);
-            return Ok(id);
+            return Ok((id, SessionStartKind::Resumed));
         }
         if capabilities.load_session {
             let response = connection
@@ -312,7 +328,7 @@ async fn setup_session(
                 )
                 .await?;
             state.initialize(response.modes, response.config_options);
-            return Ok(id);
+            return Ok((id, SessionStartKind::Resumed));
         }
     }
     let response = connection
@@ -324,7 +340,7 @@ async fn setup_session(
         )
         .await?;
     state.initialize(response.modes, response.config_options);
-    Ok(response.session_id)
+    Ok((response.session_id, SessionStartKind::Created))
 }
 
 async fn configure_session(
@@ -332,6 +348,7 @@ async fn configure_session(
     state: &mut SessionState,
     id: &acp::SessionId,
     spec: &SessionStartSpec,
+    start_kind: SessionStartKind,
 ) -> Result<(), DriverError> {
     if let Some(model) = &spec.model_id {
         state
@@ -346,61 +363,61 @@ async fn configure_session(
 
     let modes = state.permission_modes();
     let mode = &spec.permission_mode;
-    if !modes.is_empty() && !modes.iter().any(|entry| &entry.id == mode) {
+    if modes.is_empty() {
+        return Ok(());
+    }
+    if !modes.iter().any(|entry| &entry.id == mode) {
         return Err(DriverError::UnsupportedPermissionMode {
             mode: mode.clone(),
             reason: "mode is not advertised by this ACP agent".to_owned(),
         });
     }
-    // Explicit mode selection prevents agents such as Qwen from staying in default
-    // "auto" mode and bypassing human approval.
-    if !modes.is_empty() && state.current_mode.as_ref() != Some(mode) {
-        if state.modes.as_ref().is_some_and(|state| {
-            state
-                .available_modes
-                .iter()
-                .any(|entry| entry.id.0.as_ref() == mode)
-        }) {
-            // A successful set_mode may omit an update. A changed revision with
-            // a different mode confirms an explicit mismatch.
-            let previous_revision = state.mode_revision;
-            connection
-                .call(
-                    acp::SetSessionModeRequest::new(
-                        id.clone(),
-                        acp::SessionModeId::new(mode.clone()),
-                    ),
-                    state,
-                )
-                .await?;
-            if state.mode_revision != previous_revision && state.current_mode.as_ref() != Some(mode)
-            {
-                return Err(DriverError::UnsupportedPermissionMode {
-                    mode: mode.clone(),
-                    reason: "ACP agent reported a different current mode after session/set_mode"
-                        .to_owned(),
-                });
-            }
-            state.current_mode = Some(mode.clone());
-        } else if let Some((option, _)) = state.selector(&acp::SessionConfigOptionCategory::Mode) {
-            let response = connection
-                .call(
-                    acp::SetSessionConfigOptionRequest::new(
-                        id.clone(),
-                        option.id.clone(),
-                        acp::SessionConfigValueId::new(mode.clone()),
-                    ),
-                    state,
-                )
-                .await?;
-            state.set_config_options(response.config_options);
-            if state.current_mode.as_ref() != Some(mode) {
-                return Err(DriverError::UnsupportedPermissionMode {
-                    mode: mode.clone(),
-                    reason: "ACP agent did not select requested mode".to_owned(),
-                });
-            }
+    // Resume and load can report a stale mode while the agent resets to auto-approval.
+    if start_kind == SessionStartKind::Created && state.current_mode.as_ref() == Some(mode) {
+        return Ok(());
+    }
+    if let Some((option, selector)) = state.selector(&acp::SessionConfigOptionCategory::Mode)
+        && super::state::values(selector)
+            .iter()
+            .any(|entry| entry.value.0.as_ref() == mode)
+    {
+        let response = connection
+            .call(
+                acp::SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    option.id.clone(),
+                    acp::SessionConfigValueId::new(mode.clone()),
+                ),
+                state,
+            )
+            .await?;
+        // Only the response can confirm selection, even after a matching update.
+        state.current_mode = None;
+        state.set_config_options(response.config_options);
+        if state.current_mode.as_ref() != Some(mode) {
+            return Err(DriverError::UnsupportedPermissionMode {
+                mode: mode.clone(),
+                reason: "ACP agent did not select requested mode".to_owned(),
+            });
         }
+    } else {
+        // A successful set_mode may omit an update. A changed revision with
+        // a different mode confirms an explicit mismatch.
+        let previous_revision = state.mode_revision;
+        connection
+            .call(
+                acp::SetSessionModeRequest::new(id.clone(), acp::SessionModeId::new(mode.clone())),
+                state,
+            )
+            .await?;
+        if state.mode_revision != previous_revision && state.current_mode.as_ref() != Some(mode) {
+            return Err(DriverError::UnsupportedPermissionMode {
+                mode: mode.clone(),
+                reason: "ACP agent reported a different current mode after session/set_mode"
+                    .to_owned(),
+            });
+        }
+        state.current_mode = Some(mode.clone());
     }
     Ok(())
 }

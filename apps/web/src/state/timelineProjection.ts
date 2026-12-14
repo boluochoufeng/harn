@@ -20,6 +20,7 @@ import type {
   ToolCallKind,
   UsageReport,
 } from "@/generated/protocol";
+import { isDenial } from "@/lib/approval";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizeToolStep } from "@/lib/toolSummary";
 
@@ -73,7 +74,7 @@ export type WorkRailStep =
       id: string;
       seq: EventSeq;
       label: string;
-      outcome: "allowed" | "denied" | "answered";
+      outcome: "allowed" | "denied" | "unknown" | "answered";
       detail?: string;
     };
 
@@ -366,8 +367,8 @@ function extractToolInputFields(input: ToolCallInput): {
   }
 }
 
-function summarizeDecision(resolution: ApprovalResolution): {
-  outcome: "allowed" | "denied";
+function summarizeDecision(resolution: ApprovalResolution, options?: ApprovalOption[]): {
+  outcome: "allowed" | "denied" | "unknown";
   label: string;
 } {
   if (resolution.by === "provider") {
@@ -379,15 +380,12 @@ function summarizeDecision(resolution: ApprovalResolution): {
       return { outcome: "allowed", label: "Allowed once" };
     case "allow_session":
       return { outcome: "allowed", label: "Allowed for session" };
-    case "select_option":
-      return {
-        outcome:
-          decision.option_id.toLowerCase().includes("deny") ||
-          decision.option_id.toLowerCase().includes("decline")
-            ? "denied"
-            : "allowed",
-        label: `Selected "${decision.option_id}"`,
-      };
+    case "select_option": {
+      const matched = options?.find((option) => option.option_id === decision.option_id);
+      return matched
+        ? { outcome: isDenial(matched.kind) ? "denied" : "allowed", label: matched.label }
+        : { outcome: "unknown", label: `Selected "${decision.option_id}"` };
+    }
     case "deny":
       return {
         outcome: "denied",
@@ -1074,7 +1072,7 @@ function applyTurnEvents(
       case "approval_resolved": {
         const payload = ev.payload;
         const req = state.requestedApprovals.get(payload.approval_id);
-        const summary = summarizeDecision(payload.resolution);
+        const summary = summarizeDecision(payload.resolution, req?.options);
         const railIndex = ensureWorkRailIndex(ev.seq);
         const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
         rail.steps.push({

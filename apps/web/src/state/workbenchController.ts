@@ -33,6 +33,7 @@ import {
   type AnnotationSendBatchResult,
   type ApprovalDecision,
   type ApprovalId,
+  type ApprovalOptionKind,
   type DiffAnnotation,
   type DiffScope,
   type DriverKind,
@@ -64,8 +65,10 @@ import {
   type WorkspaceId,
   type WorkspaceRemoveResult,
 } from "@/generated/protocol";
+import { isDenial } from "@/lib/approval";
 import { truncateCodePoints } from "@/lib/format";
 import { promptContext, serializeComposerPrompt } from "@/lib/promptAttachments";
+import { nextAttentionThread } from "@/lib/threadAttention";
 import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
 import {
   createRpcTransport,
@@ -239,7 +242,6 @@ export class WorkbenchController {
   private composingNewThread = false;
   private prevJumpOrigin: JumpOrigin | null = null;
   private focusJumpNonce = 0;
-  private focusCycleIdx = 0;
   private activeModal: ActiveModal = null;
   private quotaPopoverOpen = false;
   private toastMessage: string | null = null;
@@ -450,27 +452,12 @@ export class WorkbenchController {
   };
 
   readonly jumpNextFocus = (preferredState?: "needs_decision" | "ready" | "error"): void => {
-    const order: ("needs_decision" | "error" | "ready")[] = preferredState
-      ? [preferredState]
-      : ["needs_decision", "error", "ready"];
-    const candidates: Thread[] = [];
-    for (const st of order) {
-      for (const t of this.catalog.threads) {
-        if (t.status.state === st) candidates.push(t);
-      }
-    }
-    if (candidates.length === 0) {
+    const target = nextAttentionThread(this.catalog.threads, this.getActiveThreadId(), preferredState);
+    if (!target) {
       this.notify("All clear: no threads awaiting attention");
       return;
     }
-    const nextIdx = this.focusCycleIdx % candidates.length;
-    this.focusCycleIdx += 1;
-    const activeThreadId = this.getActiveThreadId();
-    const target =
-      candidates.find((c) => c.id !== activeThreadId) ?? candidates[nextIdx] ?? candidates[0];
-    if (target) {
-      this.selectThread(target.workspace_id, target.id, { fromFocusJump: true });
-    }
+    this.selectThread(target.workspace_id, target.id, { fromFocusJump: true });
   };
 
   readonly returnToPrevOrigin = (): void => {
@@ -936,6 +923,7 @@ export class WorkbenchController {
     threadId: ThreadId,
     approvalId: ApprovalId,
     decision: ApprovalDecision,
+    optionKind: ApprovalOptionKind,
   ): Promise<void> => {
     try {
       await this.transport.call(METHOD_THREAD_RESOLVE_APPROVAL, {
@@ -944,7 +932,7 @@ export class WorkbenchController {
         decision,
       });
       this.notify(
-        decision.decision === "deny"
+        isDenial(optionKind)
           ? "Approval denied: agent notified"
           : "Approval granted: thread resuming",
       );
@@ -1251,7 +1239,7 @@ export class WorkbenchController {
     );
   };
 
-  readonly probeProviderHealth = async (instanceId?: ProviderInstanceId): Promise<void> => {
+  readonly probeProviderHealth = async (instanceId?: ProviderInstanceId): Promise<ProviderInstanceHealth[]> => {
     const callTransport = this.transport;
     try {
       const probeSeq = ++this.healthProbeSeq;
@@ -1259,12 +1247,13 @@ export class WorkbenchController {
         instance_id: instanceId ?? null,
         freshness: "force_refresh",
       });
-      if (this.transport === callTransport) {
-        this.applyHealthInstances(healthRes.instances, probeSeq);
-      }
+      if (this.transport !== callTransport) return [];
+      this.applyHealthInstances(healthRes.instances, probeSeq);
       this.notify("Provider health refreshed");
+      return healthRes.instances;
     } catch (err) {
       this.notify(err instanceof Error ? err.message : "Failed to probe provider health");
+      return [];
     }
   };
 

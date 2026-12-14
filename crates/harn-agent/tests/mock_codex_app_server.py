@@ -67,6 +67,7 @@ if scenario == "ignore_eof_on_close":
 
 recorded = {
     "argv": argv,
+    "received_mcp_secret": os.environ.get("MCP_SECRET") == "env-val-123",
     "codex_home": os.environ.get("CODEX_HOME"),
     "inbound": [],
 }

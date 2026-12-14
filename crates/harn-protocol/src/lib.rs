@@ -82,7 +82,7 @@ pub use provider::{
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_SET_SYSTEM_PROMPT,
     ProbeFreshness, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
     ProviderInstance, ProviderInstanceHealth, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry, ProviderQuotaSupport,
     ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
     SubscriptionTier,
 };

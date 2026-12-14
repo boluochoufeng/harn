@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harn_agent::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverError, DriverEvent,
-    DriverHealth, DriverProbeSpec, EventStream, ModelInfo, QuestionItem, QuestionOption,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverError, DriverEvent, DriverHealth,
+    DriverInstanceProfile, DriverProbeSpec, EventStream, ModelInfo, QuestionItem, QuestionOption,
     SessionStartSpec, ToolCallInput, ToolCallKind, ToolCallResult, ToolCallStatus, TurnFailure,
     TurnFailureKind, TurnRequest,
 };
@@ -307,26 +307,8 @@ impl AgentDriver for ScriptedFakeDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: vec![
-                PermissionModeOption {
-                    id: "own".to_owned(),
-                    label: "Own".to_owned(),
-                    description: None,
-                    is_read_only_hint: None,
-                },
-                PermissionModeOption {
-                    id: "ask".to_owned(),
-                    label: "Ask".to_owned(),
-                    description: None,
-                    is_read_only_hint: Some(false),
-                },
-            ],
-            supports_plan_mode: true,
-            supports_reasoning_stream: true,
-            supports_usage_reporting: true,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -340,6 +322,8 @@ impl AgentDriver for ScriptedFakeDriver {
         Box::pin(async move {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),
@@ -356,7 +340,20 @@ impl AgentDriver for ScriptedFakeDriver {
                     reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: Some("medium".to_owned()),
                 }],
-                allowed_permission_modes: self.capabilities().native_permission_modes,
+                allowed_permission_modes: vec![
+                    PermissionModeOption {
+                        id: "own".to_owned(),
+                        label: "Own".to_owned(),
+                        description: None,
+                        is_read_only_hint: None,
+                    },
+                    PermissionModeOption {
+                        id: "ask".to_owned(),
+                        label: "Ask".to_owned(),
+                        description: None,
+                        is_read_only_hint: Some(false),
+                    },
+                ],
                 default_permission_mode: Some("own".to_owned()),
                 quota: Some(QuotaSnapshot {
                     model_groups: Vec::new(),
@@ -3138,12 +3135,11 @@ impl AgentDriver for BarrierProbeDriver {
         self.kind
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        if self.kind == DriverKind::Acp {
+            harn_agent::acp::AcpDriver::new().instance_profile(registry_id)
+        } else {
+            harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
         }
     }
 
@@ -3184,6 +3180,8 @@ impl AgentDriver for BarrierProbeDriver {
                 .expect("probe_quota_percent mutex poisoned");
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind,
                 agent_name: Some(format!("{kind:?}")),
@@ -3516,13 +3514,8 @@ impl AgentDriver for ConfigurableAcpProbeDriver {
         DriverKind::Acp
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::acp::AcpDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -3792,6 +3785,8 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         agent_name: Some("Cursor".to_owned()),
         cli_version: Some("1.0".to_owned()),
         supports_system_prompt_append: None,
+        quota_support: harn_protocol::ProviderQuotaSupport::None,
+        supports_per_model_effort_probe: false,
         tier: None,
         auth: AuthStatus::Unknown,
         models: Vec::new(),
@@ -4180,13 +4175,8 @@ impl AgentDriver for ScriptedShutdownDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -4206,6 +4196,8 @@ impl AgentDriver for ScriptedShutdownDriver {
                 agent_name: Some("Codex".to_owned()),
                 cli_version: Some(ver),
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 auth: AuthStatus::Authenticated {
                     auth_mode: "chatgpt".to_owned(),

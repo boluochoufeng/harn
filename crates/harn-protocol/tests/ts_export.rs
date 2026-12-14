@@ -99,6 +99,7 @@ const EXPECTED_TYPES: &[&str] = &[
     "ProviderAddInstanceResult",
     "ProviderSetSystemPromptParams",
     "ProviderHealthStatus",
+    "ProviderQuotaSupport",
     "ProviderInstance",
     "ProviderInstanceHealth",
     "ProviderInstanceId",

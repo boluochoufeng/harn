@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harn_agent::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture as AgentBoxFuture, DriverCapabilities,
-    DriverError, DriverEvent, DriverHealth, DriverProbeSpec, EventStream, SessionStartSpec,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture as AgentBoxFuture, DriverError, DriverEvent,
+    DriverHealth, DriverInstanceProfile, DriverProbeSpec, EventStream, SessionStartSpec,
     TurnRequest,
 };
 use harn_daemon::{BoundedLineReader, DaemonConfig, DaemonServer, DriverRegistry};
@@ -352,13 +352,8 @@ impl AgentDriver for HoldingFakeDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -368,6 +363,8 @@ impl AgentDriver for HoldingFakeDriver {
         Box::pin(async {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Fake Codex".to_owned()),
@@ -710,9 +707,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
     let temp = ShortTempDir::new("catalog");
     let repo = init_git_repo(&temp.path("repo"), "main");
     let config = DaemonConfig::from_data_dir(temp.data_dir());
-    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
-        .await
-        .unwrap();
+    let server = DaemonServer::start(&config).await.unwrap();
     let mut caller = RpcClient::connect(server.socket_path()).await;
     let mut sibling = RpcClient::connect(server.socket_path()).await;
     caller.subscribe_catalog().await;
@@ -823,9 +818,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
 async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let temp = ShortTempDir::new("prompts");
     let config = DaemonConfig::from_data_dir(temp.data_dir());
-    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
-        .await
-        .unwrap();
+    let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
     let account: ProviderAddInstanceResult = client
         .call(

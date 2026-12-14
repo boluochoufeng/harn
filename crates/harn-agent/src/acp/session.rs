@@ -174,12 +174,7 @@ impl SessionActor {
                         failed_reply = Some(reply);
                         err
                     }),
-                    // Dropping the session closes the command channel. Terminate the child
-                    // and its process group before asynchronous reaping.
-                    None => {
-                        self.connection.kill();
-                        break Ok(());
-                    }
+                    None => break Err(DriverError::SessionClosed),
                 },
                 frame = self.connection.read() => match frame {
                     Ok(frame) => self.frame(frame).await,
@@ -192,9 +187,6 @@ impl SessionActor {
         };
         // Reject new commands immediately, even if process teardown needs to wait.
         drop(commands);
-        if matches!(result, Err(DriverError::SessionClosed)) {
-            self.connection.kill();
-        }
         let result = self.connection.shutdown(result).await;
         if let Some(reply) = failed_reply {
             send_failure(

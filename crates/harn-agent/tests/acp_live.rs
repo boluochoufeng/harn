@@ -42,6 +42,11 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
     assert_eq!(health.agent_name.as_deref(), Some("Mock ACP"));
     assert_eq!(health.cli_version.as_deref(), Some("1.2.3"));
     assert_eq!(health.models.len(), 2);
+    assert_eq!(
+        health.quota_support,
+        harn_protocol::ProviderQuotaSupport::None
+    );
+    assert!(!health.supports_per_model_effort_probe);
     assert!(health.models[0].is_default);
     assert_eq!(health.allowed_permission_modes[1].id, "interactive");
     assert_eq!(
@@ -170,9 +175,11 @@ cat "$HOME/usage.json"
 async fn model_probe_preserves_default_and_scopes_effort_to_the_requested_model() {
     let root = TempDir::new().unwrap();
     let (driver, _) = mock(root.path(), "effort");
-    let mut spec = probe_spec(root.path(), "agy");
+    let mut spec = probe_spec(root.path(), "mock");
     spec.model_id = Some("model-b".into());
-    let models = driver.probe_health(spec).await.unwrap().models;
+    let health = driver.probe_health(spec).await.unwrap();
+    assert!(health.supports_per_model_effort_probe);
+    let models = health.models;
     assert!(models[0].is_default);
     assert!(models[0].supported_reasoning_efforts.is_empty());
     assert!(!models[1].is_default);
@@ -238,8 +245,7 @@ async fn resumed_session_applies_each_effort_before_prompt_and_tracks_config_upd
     let order: Vec<_> = frames
         .iter()
         .filter_map(|frame| match frame["method"].as_str()? {
-            "session/set_config_option" => {
-                assert_eq!(frame["params"]["configId"], "thinking");
+            "session/set_config_option" if frame["params"]["configId"] == "thinking" => {
                 frame["params"]["value"].as_str()
             }
             "session/prompt" => frame["params"]["prompt"][0]["text"].as_str(),
@@ -277,6 +283,26 @@ async fn missing_or_stale_effort_rejects_the_turn_before_sending() {
                 .any(|frame| frame["method"] == "session/prompt")
         );
     }
+}
+
+#[tokio::test]
+async fn rejects_invalid_remote_mcp_before_spawning_even_without_transport_support() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), "basic");
+    let mut spec = session_spec(root.path(), "mock", "interactive");
+    spec.shared_mcp_servers.push(McpServerSpec::Sse {
+        name: "remote".into(),
+        url: "https://example.invalid".into(),
+        headers: ["Token", "token"]
+            .map(|name| HttpHeader {
+                name: name.into(),
+                value: "secret".into(),
+            })
+            .into(),
+    });
+    assert!(matches!(driver.start_session(spec).await,
+        Err(DriverError::Protocol { message, .. }) if !message.contains("secret")));
+    assert!(!record.exists());
 }
 
 #[tokio::test]
@@ -327,8 +353,9 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
     assert_eq!(frames[2]["method"], "session/set_config_option");
     assert_eq!(frames[2]["params"]["configId"], "model-selector");
     assert_eq!(frames[2]["params"]["value"], "model-b");
-    assert_eq!(frames[3]["method"], "session/set_mode");
-    assert_eq!(frames[3]["params"]["modeId"], "interactive");
+    assert_eq!(frames[3]["method"], "session/set_config_option");
+    assert_eq!(frames[3]["params"]["configId"], "mode");
+    assert_eq!(frames[3]["params"]["value"], "interactive");
     assert_eq!(frames[4]["method"], "session/close");
 
     let (driver, record) = mock(root.path(), "remote-mcp");
@@ -365,15 +392,17 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
         Err(DriverError::Protocol { .. })
     ));
     spec.model_id = None;
-    let (driver, _) = mock(root.path(), "mode-mismatch");
-    assert!(matches!(
-        driver.start_session(spec).await,
-        Err(DriverError::UnsupportedPermissionMode { .. })
-    ));
+    for scenario in ["mode-mismatch", "missing-mode-readback"] {
+        let (driver, _) = mock(root.path(), scenario);
+        assert!(matches!(
+            driver.start_session(spec.clone()).await,
+            Err(DriverError::UnsupportedPermissionMode { .. })
+        ));
+    }
 }
 
 #[tokio::test]
-async fn requested_model_requires_selector_and_config_only_modes_use_config_rpc() {
+async fn requested_model_requires_selector_and_mode_rpc_follows_advertised_choices() {
     let root = TempDir::new().unwrap();
     let mut spec = session_spec(root.path(), "mock", "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
@@ -385,6 +414,18 @@ async fn requested_model_requires_selector_and_config_only_modes_use_config_rpc(
     ));
 
     spec.model_id = None;
+    let (driver, record) = mock(root.path(), "legacy-mode");
+    driver
+        .start_session(spec.clone())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let rec = recorded(&record);
+    assert_eq!(rec["inbound"][2]["method"], "session/set_mode");
+    assert_eq!(rec["inbound"][2]["params"]["modeId"], "interactive");
+
     let (driver, record) = mock(root.path(), "config-only-mode");
     driver
         .start_session(spec)
@@ -437,6 +478,11 @@ async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
         .await
         .unwrap();
     assert_eq!(health.supports_system_prompt_append, Some(true));
+    assert!(health.supports_per_model_effort_probe);
+    assert_eq!(
+        health.quota_support,
+        harn_protocol::ProviderQuotaSupport::Independent
+    );
     assert!(
         recorded(&record)["inbound"][1]["params"]
             .get("_meta")
@@ -490,7 +536,11 @@ async fn resumes_or_loads_existing_sessions_when_advertised() {
         let session = driver.start_session(spec.clone()).await.unwrap();
         assert_eq!(session.provider_session_id(), Some(native_id));
         session.close().await.unwrap();
-        assert_eq!(recorded(&record)["inbound"][1]["method"], method);
+        let rec = recorded(&record);
+        assert_eq!(rec["inbound"][1]["method"], method);
+        assert_eq!(rec["inbound"][2]["method"], "session/set_config_option");
+        assert_eq!(rec["inbound"][2]["params"]["configId"], "mode");
+        assert_eq!(rec["inbound"][2]["params"]["value"], "interactive");
     }
 }
 
@@ -947,6 +997,38 @@ async fn malformed_optional_end_turn_usage_does_not_fabricate_counts() {
         Some(DriverEvent::TurnCompleted { .. })
     ));
     session.close().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn close_and_drop_sweep_descendants() {
+    let root = TempDir::new().unwrap();
+    for close in [true, false] {
+        let (driver, record) = mock(root.path(), "descendant");
+        let session = driver
+            .start_session(session_spec(root.path(), "mock", "interactive"))
+            .await
+            .unwrap();
+        let pid = recorded(&record)["child"].as_u64().unwrap();
+        let status = PathBuf::from(format!("/proc/{pid}/status"));
+        assert!(status.exists());
+        if close {
+            session.close().await.unwrap();
+        } else {
+            drop(session);
+        }
+        // The OS may leave a dead orphan as a zombie until its new parent reaps it.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(text) = std::fs::read_to_string(&status) {
+                if text.contains("State:\tZ") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]

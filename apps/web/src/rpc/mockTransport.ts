@@ -72,6 +72,7 @@ import {
   type Workspace,
   type WorkspaceId,
 } from "@/generated/protocol";
+import { isDenial } from "@/lib/approval";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
 import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
 import {
@@ -1150,8 +1151,12 @@ export class MockTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.providerInstances.push(inst);
+        const agy = p.driver_kind === "acp" && p.acp_registry_id === "agy";
         this.providerHealth.set(id, {
           state: "healthy",
+          quota_support: p.driver_kind === "codex" ? "included_in_health_probe" : agy ? "independent" : "none",
+          supports_system_prompt_append: agy ? true : undefined,
+          supports_per_model_effort_probe: agy,
           cli_version: p.driver_kind === "codex" ? "codex-cli 0.173.0" : "acp 1.4.0",
           auth: {
             state: "unauthenticated",
@@ -1193,10 +1198,11 @@ export class MockTransport implements RpcTransport {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
         const index = this.providerInstances.findIndex((item) => item.id === p.instance_id);
         const inst = this.providerInstances[index];
-        if (!inst || inst.driver_kind !== "acp" || inst.acp_registry_id !== "agy") {
+        const health = this.providerHealth.get(p.instance_id);
+        if (!inst || health?.state !== "healthy" || health.supports_system_prompt_append == null) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
-            message: "System instructions require an Agy instance",
+            message: "provider instance does not support additional system instructions",
           });
         }
         const updated = {
@@ -1281,20 +1287,13 @@ export class MockTransport implements RpcTransport {
           });
         }
         const now = Date.now();
-        const health = this.providerHealth.get(inst.id);
-        const defaultMode =
-          inst.driver_kind === "codex"
-            ? "own"
-            : health?.state === "healthy"
-              ? health.default_permission_mode ?? ""
-              : "default";
         const thread: Thread = {
           id: this.genId("thr"),
           workspace_id: ws.id,
           parent_thread_id: null,
           provider_instance_id: inst.id,
           model_id: p.model_id ?? "",
-          permission_mode: p.permission_mode ?? defaultMode,
+          permission_mode: p.permission_mode ?? this.defaultPermissionMode(inst.id),
           provider_session_id: null,
           title: p.title?.trim() || `${inst.driver_kind === "codex" ? "Codex" : "ACP"} session`,
           status: { state: "idle" },
@@ -1413,7 +1412,11 @@ export class MockTransport implements RpcTransport {
         }
         const turnId = thread.status.turn_id;
         const queue = this.pendingDecisions.get(thread.id) ?? [];
-        queue.shift();
+        const request = queue.shift();
+        const decision = p.decision;
+        const selected = request?.kind === "approval" && decision.decision === "select_option"
+          ? request.options.find((option) => option.option_id === decision.option_id)
+          : undefined;
         this.appendEvent(thread, turnId, {
           kind: "approval_resolved",
           payload: {
@@ -1421,7 +1424,8 @@ export class MockTransport implements RpcTransport {
             resolution: { by: "user", decision: p.decision },
           },
         });
-        this.advanceAfterDecision(thread, turnId, queue, p.decision.decision === "deny");
+        const denied = selected ? isDenial(selected.kind) : decision.decision === "deny";
+        this.advanceAfterDecision(thread, turnId, queue, denied);
         return { ok: true } as RpcMethodMap[M]["result"];
       }
 
@@ -1591,7 +1595,7 @@ export class MockTransport implements RpcTransport {
         parent_thread_id: null,
         provider_instance_id: defaultProvider.id,
         model_id: "gpt-5.4",
-        permission_mode: "ask",
+        permission_mode: this.defaultPermissionMode(defaultProvider.id),
         provider_session_id: null,
         title: "Session 1",
         status: { state: "idle" },
@@ -1974,6 +1978,11 @@ export class MockTransport implements RpcTransport {
     return ws;
   }
 
+  private defaultPermissionMode(id: ProviderInstanceId): string {
+    const health = this.providerHealth.get(id);
+    return health?.state === "healthy" ? health.default_permission_mode ?? "" : "";
+  }
+
   private requireThread(threadId: ThreadId): Thread {
     const t = this.threads.find((th) => th.id === threadId);
     if (!t) {
@@ -2144,7 +2153,7 @@ export class MockTransport implements RpcTransport {
           parent_thread_id: null,
           provider_instance_id: "prov_codex_work",
           model_id: "gpt-5.4",
-          permission_mode: "ask",
+          permission_mode: this.defaultPermissionMode("prov_codex_work"),
           provider_session_id: null,
           title: "Remote setup",
           status: { state: "idle" },
@@ -2215,8 +2224,7 @@ export class MockTransport implements RpcTransport {
         }
 
         // Strict permission safety invariant: NEVER inherit elevated/unknown modes on handoff
-        const effectivePermissionMode =
-          targetProvider.driver_kind === "codex" ? "ask" : "default";
+        const effectivePermissionMode = this.defaultPermissionMode(targetProvider.id);
         const downgradedFrom =
           src.permission_mode !== effectivePermissionMode ? src.permission_mode : undefined;
 

@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema as acp;
@@ -13,11 +13,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
 use crate::DriverError;
-use crate::io::{BoundedLineReader, StderrDrainer, attach_stderr_if_runtime};
+use crate::io::{BoundedLineReader, ProcessGroupChild, StderrDrainer, attach_stderr_if_runtime};
 use crate::redaction::SecretRedactor;
 
 use super::config::{AcpDriverConfig, AcpLaunch, unavailable};
@@ -50,9 +50,7 @@ pub(super) enum PromptAccounting {
 pub(super) struct Connection {
     /// Interprets prompt usage independently of context occupancy updates.
     pub(super) accounting: PromptAccounting,
-    child: Child,
-    #[cfg(unix)]
-    group: Option<rustix::process::Pid>,
+    child: ProcessGroupChild,
     stdin: Option<ChildStdin>,
     stdout: BoundedLineReader<BufReader<ChildStdout>>,
     stderr: StderrDrainer,
@@ -77,9 +75,7 @@ impl Connection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command.spawn().map_err(|err| {
+        let mut child = ProcessGroupChild::spawn(command).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
                 unavailable(format!(
                     "could not launch ACP executable {}: {err}",
@@ -89,27 +85,18 @@ impl Connection {
                 runtime(format!("could not launch ACP process: {err}"))
             }
         })?;
-        #[cfg(unix)]
-        let group = child
-            .id()
-            .and_then(|id| rustix::process::Pid::from_raw(id.cast_signed()));
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .expect("ACP process spawned with piped stdin");
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .expect("ACP process spawned with piped stdout");
         let stderr = child
-            .stderr
-            .take()
+            .take_stderr()
             .expect("ACP process spawned with piped stderr");
         Ok(Self {
             accounting: PromptAccounting::Session,
             child,
-            #[cfg(unix)]
-            group,
             stdin: Some(stdin),
             stdout: BoundedLineReader::new(BufReader::new(stdout), MAX_FRAME_BYTES),
             stderr: StderrDrainer::spawn(stderr),
@@ -321,42 +308,19 @@ impl Connection {
 
     /// Finish process cleanup and enrich failures with redacted subprocess diagnostics.
     pub async fn shutdown<T>(&mut self, result: Result<T, DriverError>) -> Result<T, DriverError> {
-        let exit = self.reap().await;
-        let status = exit.as_ref().ok().copied();
+        let exit = if matches!(result, Err(DriverError::SessionClosed)) {
+            self.child.force_kill_and_reap().await
+        } else {
+            self.child
+                .terminate_gracefully(&mut self.stdin, self.shutdown_timeout)
+                .await
+        };
+        let status = exit.as_ref().ok().copied().flatten();
         let stderr = self.stderr.collect_tail().await;
         result.and_then(|value| exit.map(|_| value)).map_err(|err| {
             self.redactor
                 .redact_error(attach_stderr_if_runtime(err, status, &stderr))
         })
-    }
-
-    async fn reap(&mut self) -> Result<ExitStatus, DriverError> {
-        self.stdin.take();
-        let exit = if let Ok(result) = timeout(self.shutdown_timeout, self.child.wait()).await {
-            result
-        } else {
-            self.kill();
-            timeout(self.shutdown_timeout, self.child.wait())
-                .await
-                .map_err(|_| runtime("ACP child did not exit after termination"))?
-        };
-        let status = exit.map_err(|err| runtime(format!("could not reap ACP child: {err}")))?;
-        // Once the leader has been reaped, its process-group ID may be reused.
-        #[cfg(unix)]
-        {
-            self.group = None;
-        }
-        Ok(status)
-    }
-
-    pub fn kill(&mut self) {
-        #[cfg(unix)]
-        if let Some(group) = self.group.take() {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        }
-        if self.child.id().is_some() {
-            let _ = self.child.start_kill();
-        }
     }
 
     fn json_error(&self, message: impl Into<String>, source: serde_json::Error) -> DriverError {
@@ -371,12 +335,6 @@ impl Connection {
 
     fn encode<T: Serialize>(&self, value: T, message: &str) -> Result<Value, DriverError> {
         serde_json::to_value(value).map_err(|source| self.json_error(message, source))
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.kill();
     }
 }
 

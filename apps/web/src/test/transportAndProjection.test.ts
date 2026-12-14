@@ -797,6 +797,37 @@ describe("isQuotaSnapshotRateLimited parity with harn-ledger", () => {
 });
 
 describe("projectThreadTimeline delta merging and phase projection", () => {
+  it.each([
+    ["deny_always", "reject_always", "Reject always", "denied"],
+    ["cancel_turn", "abort", "Stop turn", "denied"],
+    ["allow_always", "proceed_always_and_save", "Save and allow", "allowed"],
+  ] as const)("uses the advertised %s kind and label in the audit", (kind, option_id, label, outcome) => {
+    const base = { thread_id: "thr", turn_id: "turn", created_at_ms: 1 };
+    const events: ThreadEvent[] = [
+      { ...base, seq: 1, kind: "approval_requested", payload: {
+        approval_id: "req", action: { kind: "command_execution", command: "cargo test" },
+        options: [{ option_id, kind, label }],
+      } },
+      { ...base, seq: 2, kind: "approval_resolved", payload: {
+        approval_id: "req", resolution: { by: "user", decision: { decision: "select_option", option_id } },
+      } },
+    ];
+    const timeline = projectThreadTimeline(events, { state: "ready" });
+    const rail = timeline.turns[0]?.items.find((item) => item.kind === "work_rail");
+    expect(rail?.steps[0]).toMatchObject({ kind: "decision_audit", outcome, label });
+  });
+
+  it("keeps an unmatched option neutral when the request is outside the event page", () => {
+    const timeline = projectThreadTimeline([{
+      thread_id: "thr", turn_id: "turn", created_at_ms: 1, seq: 2, kind: "approval_resolved",
+      payload: {
+        approval_id: "req", resolution: { by: "user", decision: { decision: "select_option", option_id: "deny" } },
+      },
+    }], { state: "ready" });
+    const rail = timeline.turns[0]?.items.find((item) => item.kind === "work_rail");
+    expect(rail?.steps[0]).toMatchObject({ outcome: "unknown", label: 'Selected "deny"' });
+  });
+
   it("keeps the review on its tool after a decision and never infers one from success", () => {
     const base = { thread_id: "thr", turn_id: "turn", created_at_ms: 1 };
     const approved = { decision: "approved" as const, mode: "accept-edits" };

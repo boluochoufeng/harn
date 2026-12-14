@@ -179,6 +179,8 @@ export function createInitialMockState(): InitialMockState {
       "prov_codex_work",
       {
         state: "healthy",
+        quota_support: "included_in_health_probe",
+        supports_per_model_effort_probe: false,
         cli_version: "codex-cli 0.173.0",
         auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
         models: [
@@ -205,6 +207,8 @@ export function createInitialMockState(): InitialMockState {
       "prov_codex_backup",
       {
         state: "healthy",
+        quota_support: "included_in_health_probe",
+        supports_per_model_effort_probe: false,
         cli_version: "codex-cli 0.173.0",
         auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "plus" },
         models: [
@@ -224,6 +228,8 @@ export function createInitialMockState(): InitialMockState {
       "prov_acp_gemini",
       {
         state: "healthy",
+        quota_support: "none",
+        supports_per_model_effort_probe: false,
         cli_version: "acp-agent 1.5.23",
         auth: { state: "authenticated", auth_mode: "oauth-personal", plan_type: null },
         models: [{ id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro", is_default: true }],
@@ -235,6 +241,8 @@ export function createInitialMockState(): InitialMockState {
       "prov_acp_opencode",
       {
         state: "healthy",
+        quota_support: "none",
+        supports_per_model_effort_probe: false,
         cli_version: "opencode 0.9.4",
         auth: {
           state: "unauthenticated",

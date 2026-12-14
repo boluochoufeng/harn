@@ -224,17 +224,22 @@ pub struct CodexTranslator {
     harn_to_provider_turn: HashMap<TurnId, String>,
     pending_server_requests: HashMap<CodexWireId, PendingServerRequest>,
     approval_to_server_request: HashMap<ApprovalId, CodexWireId>,
+    turn: TurnTranslationState,
+    synthetic_compaction_seq: u64,
+    outbound_responses: VecDeque<CodexOutboundFrame>,
+}
+
+#[derive(Debug, Default)]
+struct TurnTranslationState {
     in_flight_file_changes: HashMap<String, Vec<FileChangeEntry>>,
     in_flight_agent_phases: HashMap<String, AssistantMessagePhase>,
     in_flight_tool_items: HashMap<String, (ToolCallKind, String, Option<Value>)>,
     in_flight_compaction_items: Vec<(String, TurnId)>,
     context_compaction_item_turns: HashSet<String>,
     emitted_sub_agent_activities: HashMap<String, AgentActivity>,
-    synthetic_compaction_seq: u64,
     completed_auto_reviews: HashMap<(DirectAutoReviewScope, String), RecordedAutoReview>,
     completed_stdin_auto_reviews: HashMap<(String, String, String), RecordedAutoReview>,
     pending_terminal_errors: HashMap<String, TurnFailure>,
-    outbound_responses: VecDeque<CodexOutboundFrame>,
 }
 
 impl CodexTranslator {
@@ -514,7 +519,7 @@ impl CodexTranslator {
     #[must_use]
     pub fn take_pending_terminal_error(&mut self, turn_id: &TurnId) -> Option<TurnFailure> {
         let provider_id = self.harn_to_provider_turn.get(turn_id)?.clone();
-        self.pending_terminal_errors.remove(&provider_id)
+        self.turn.pending_terminal_errors.remove(&provider_id)
     }
 
     /// Decodes a single inbound NDJSON line and feeds it into the state machine.
@@ -757,7 +762,7 @@ impl CodexTranslator {
         let (auto_review, tool_call_id) = if is_write_stdin {
             let review = callback_approval_id
                 .and_then(|cb_id| {
-                    self.completed_stdin_auto_reviews.remove(&(
+                    self.turn.completed_stdin_auto_reviews.remove(&(
                         parsed.turn_id.clone(),
                         parsed.item_id.clone(),
                         cb_id.to_owned(),
@@ -811,6 +816,7 @@ impl CodexTranslator {
         let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
         let approval_id = approval_id_for_server_request(&turn_id, &id);
         let changes = self
+            .turn
             .in_flight_file_changes
             .get(&parsed.item_id)
             .cloned()
@@ -1059,7 +1065,7 @@ impl CodexTranslator {
                         )
                     })?;
                 if let Some(phase) = parse_message_phase(item.phase.as_deref()) {
-                    self.in_flight_agent_phases.insert(item.id, phase);
+                    self.turn.in_flight_agent_phases.insert(item.id, phase);
                 }
                 Ok(Vec::new())
             }
@@ -1100,7 +1106,8 @@ impl CodexTranslator {
                     .into_iter()
                     .map(RawFileChangeEntry::into_entry)
                     .collect();
-                self.in_flight_file_changes
+                self.turn
+                    .in_flight_file_changes
                     .insert(item.id.clone(), changes.clone());
                 Ok(vec![DriverEvent::ToolCallStarted {
                     turn_id,
@@ -1111,15 +1118,18 @@ impl CodexTranslator {
             }
             "contextCompaction" => {
                 let id = decode_context_compaction_id(parsed.item)?;
-                self.context_compaction_item_turns
+                self.turn
+                    .context_compaction_item_turns
                     .insert(parsed.turn_id.clone());
                 let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
                 if !self
+                    .turn
                     .in_flight_compaction_items
                     .iter()
                     .any(|(existing, _)| existing == &id)
                 {
-                    self.in_flight_compaction_items
+                    self.turn
+                        .in_flight_compaction_items
                         .push((id.clone(), turn_id.clone()));
                 }
                 Ok(vec![DriverEvent::AgentActivity {
@@ -1135,7 +1145,8 @@ impl CodexTranslator {
                     return Ok(Vec::new());
                 };
                 let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
-                self.emitted_sub_agent_activities
+                self.turn
+                    .emitted_sub_agent_activities
                     .insert(id.clone(), activity.clone());
                 Ok(vec![DriverEvent::AgentActivity {
                     turn_id,
@@ -1148,7 +1159,7 @@ impl CodexTranslator {
                     let decoded = decode_tier1_tool_item(tier1_kind, parsed.item)?;
                     let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
                     let input = decoded.to_generic_input();
-                    self.in_flight_tool_items.insert(
+                    self.turn.in_flight_tool_items.insert(
                         decoded.id.clone(),
                         (decoded.kind, decoded.title, decoded.arguments),
                     );
@@ -1176,7 +1187,11 @@ impl CodexTranslator {
             DriverError::protocol_json("failed to decode item/agentMessage/delta params", err)
         })?;
         let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
-        let phase = self.in_flight_agent_phases.get(&parsed.item_id).copied();
+        let phase = self
+            .turn
+            .in_flight_agent_phases
+            .get(&parsed.item_id)
+            .copied();
         Ok(vec![DriverEvent::AssistantMessageDelta {
             turn_id,
             item_id: parsed.item_id,
@@ -1240,7 +1255,7 @@ impl CodexTranslator {
                         )
                     })?;
                 let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
-                let cached_phase = self.in_flight_agent_phases.remove(&item.id);
+                let cached_phase = self.turn.in_flight_agent_phases.remove(&item.id);
                 let phase = parse_message_phase(item.phase.as_deref()).or(cached_phase);
                 Ok(vec![DriverEvent::AssistantMessageCompleted {
                     turn_id,
@@ -1265,9 +1280,11 @@ impl CodexTranslator {
             "fileChange" => self.complete_file_change_item(&parsed.turn_id, parsed.item),
             "contextCompaction" => {
                 let id = decode_context_compaction_id(parsed.item)?;
-                self.context_compaction_item_turns
+                self.turn
+                    .context_compaction_item_turns
                     .insert(parsed.turn_id.clone());
-                self.in_flight_compaction_items
+                self.turn
+                    .in_flight_compaction_items
                     .retain(|(existing_id, _)| existing_id != &id);
                 let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
                 Ok(vec![DriverEvent::AgentActivity {
@@ -1282,7 +1299,7 @@ impl CodexTranslator {
                 let Some((id, activity)) = decode_sub_agent_activity(parsed.item)? else {
                     return Ok(Vec::new());
                 };
-                if self.emitted_sub_agent_activities.remove(&id).as_ref() == Some(&activity) {
+                if self.turn.emitted_sub_agent_activities.remove(&id).as_ref() == Some(&activity) {
                     return Ok(Vec::new());
                 }
                 let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
@@ -1296,7 +1313,7 @@ impl CodexTranslator {
                 if let Some(tier1_kind) = Tier1ToolItemKind::from_wire_type(other) {
                     let mut decoded = decode_tier1_tool_item(tier1_kind, parsed.item)?;
                     let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
-                    let previous = self.in_flight_tool_items.remove(&decoded.id);
+                    let previous = self.turn.in_flight_tool_items.remove(&decoded.id);
                     let auto_review = if tier1_kind == Tier1ToolItemKind::McpToolCall {
                         self.take_auto_review(DirectAutoReviewScope::McpToolCall, &decoded.id)
                     } else {
@@ -1374,7 +1391,7 @@ impl CodexTranslator {
             DriverError::protocol_json("failed to decode completed fileChange item", err)
         })?;
         let turn_id = self.resolve_or_fallback_turn_id(provider_turn_id)?;
-        let cached = self.in_flight_file_changes.remove(&item.id);
+        let cached = self.turn.in_flight_file_changes.remove(&item.id);
         let file_changes = if item.changes.is_empty() {
             cached.unwrap_or_default()
         } else {
@@ -1429,7 +1446,11 @@ impl CodexTranslator {
         let parsed: RawThreadCompactedParams = serde_json::from_value(params).map_err(|err| {
             DriverError::protocol_json("failed to decode thread/compacted params", err)
         })?;
-        if self.context_compaction_item_turns.contains(&parsed.turn_id) {
+        if self
+            .turn
+            .context_compaction_item_turns
+            .contains(&parsed.turn_id)
+        {
             return Ok(Vec::new());
         }
         let turn_id = self.resolve_or_fallback_turn_id(&parsed.turn_id)?;
@@ -1497,13 +1518,13 @@ impl CodexTranslator {
         if let Some(scope) = direct_scope {
             let key = (scope, target_item_id);
             // Keep an existing human escalation intact if a parent item runs another review.
-            if let Some(existing) = self.completed_auto_reviews.get(&key)
+            if let Some(existing) = self.turn.completed_auto_reviews.get(&key)
                 && existing.escalated_to_user
                 && recorded.status == "approved"
             {
                 return Ok(Vec::new());
             }
-            self.completed_auto_reviews.insert(key, recorded);
+            self.turn.completed_auto_reviews.insert(key, recorded);
         } else if action.action_type == "writeStdin" {
             // Child stdin reviews share the parent command's `targetItemId`; scope them by
             // `(turnId, targetItemId, approvalId)` so they never overwrite parent results.
@@ -1511,7 +1532,7 @@ impl CodexTranslator {
                 non_empty_trimmed_opt(parsed.turn_id.as_deref()),
                 non_empty_trimmed_opt(action.approval_id.as_deref()),
             ) {
-                self.completed_stdin_auto_reviews.insert(
+                self.turn.completed_stdin_auto_reviews.insert(
                     (turn_id.to_owned(), target_item_id, cb_id.to_owned()),
                     recorded,
                 );
@@ -1538,6 +1559,7 @@ impl CodexTranslator {
         item_id: &str,
     ) -> Option<ToolAutoReview> {
         let review = self
+            .turn
             .completed_auto_reviews
             .get_mut(&(scope, item_id.to_owned()))?;
         let escalated = review.to_escalated_review()?;
@@ -1550,7 +1572,8 @@ impl CodexTranslator {
         scope: DirectAutoReviewScope,
         item_id: &str,
     ) -> Option<ToolAutoReview> {
-        self.completed_auto_reviews
+        self.turn
+            .completed_auto_reviews
             .remove(&(scope, item_id.to_owned()))
             .and_then(RecordedAutoReview::into_completed_review)
     }
@@ -1632,7 +1655,8 @@ impl CodexTranslator {
             .and_then(QuotaSnapshot::earliest_reset_at_ms);
         let failure = parsed.error.into_turn_failure(cached_reset);
         if let Some(provider_turn_id) = parsed.turn_id {
-            self.pending_terminal_errors
+            self.turn
+                .pending_terminal_errors
                 .insert(provider_turn_id, failure);
         }
         Ok(Vec::new())
@@ -1644,18 +1668,11 @@ impl CodexTranslator {
         })?;
         let provider_turn_id = parsed.turn.id;
         let turn_id = self.resolve_or_fallback_turn_id(&provider_turn_id)?;
-        let buffered_failure = self.pending_terminal_errors.remove(&provider_turn_id);
+        let buffered_failure = self.turn.pending_terminal_errors.remove(&provider_turn_id);
         let duration_ms = parsed.turn.duration_ms;
 
-        // Clean up any leftover in-flight item caches and stale approvals scoped to the finished turn.
-        self.in_flight_file_changes.clear();
-        self.in_flight_agent_phases.clear();
-        self.in_flight_tool_items.clear();
-        let lingering_compactions = std::mem::take(&mut self.in_flight_compaction_items);
-        self.context_compaction_item_turns.remove(&provider_turn_id);
-        self.emitted_sub_agent_activities.clear();
-        self.completed_auto_reviews.clear();
-        self.completed_stdin_auto_reviews.clear();
+        let lingering_compactions = std::mem::take(&mut self.turn.in_flight_compaction_items);
+        self.turn = TurnTranslationState::default();
         self.pending_server_requests.retain(|_, pending| {
             if pending.turn_id.as_ref() == Some(&turn_id) {
                 self.approval_to_server_request.remove(&pending.approval_id);

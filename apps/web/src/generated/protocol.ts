@@ -1491,9 +1491,17 @@ export type ProviderHealthStatus = { "state": "healthy",
  */
 cli_version?: string | null,
 /**
- * Reports whether Agy advertises appended system instructions.
+ * Reports CLI support for appended instructions when applicable.
  */
 supports_system_prompt_append?: boolean | null,
+/**
+ * Identifies how to refresh quota for this account.
+ */
+quota_support: ProviderQuotaSupport,
+/**
+ * Indicates whether selecting a model can reveal more reasoning efforts.
+ */
+supports_per_model_effort_probe: boolean,
 /**
  * Subscription reported by the session handshake, when available.
  */
@@ -1544,7 +1552,7 @@ label: string,
  */
 isolated_home_dir?: string | null,
 /**
- * Additional instructions applied when opening an Agy session.
+ * Supplies additional instructions when opening a supported session.
  */
 system_prompt_append?: string | null,
 /**
@@ -1608,7 +1616,7 @@ export type ProviderProbeHealthParams = {
  */
 instance_id?: ProviderInstanceId | null,
 /**
- * Selects a model in a temporary ACP session to discover its reasoning options.
+ * Selects a model in a temporary session to discover its reasoning options.
  */
 model_id?: string | null,
 /**
@@ -1651,6 +1659,11 @@ quota_snapshot?: QuotaSnapshot | null,
 updated_at_ms?: number | null, };
 
 /**
+ * Describes how an instance refreshes its quota snapshot.
+ */
+export type ProviderQuotaSupport = "none" | "included_in_health_probe" | "independent";
+
+/**
  * Parameters for `provider.refresh_quota`.
  */
 export type ProviderRefreshQuotaParams = {
@@ -1673,7 +1686,7 @@ quotas: Array<ProviderQuotaEntry>, };
  */
 export type ProviderSetSystemPromptParams = {
 /**
- * Identifies the Agy account whose instructions change.
+ * Identifies the provider account whose instructions change.
  */
 instance_id: ProviderInstanceId,
 /**

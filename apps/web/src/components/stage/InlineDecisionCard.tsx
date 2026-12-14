@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Zap } from "lucide-react";
 import type { ApprovalDecision, ApprovalOption } from "@/generated/protocol";
+import { isDenial } from "@/lib/approval";
 import type { ActiveDecision } from "@/state/timelineProjection";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ToolReviewNote } from "./ToolReviewNote";
@@ -28,23 +29,20 @@ export function InlineDecisionCard({
   const toDecision = (opt: ApprovalOption): ApprovalDecision => {
     if (opt.kind === "allow_once") return { decision: "allow_once" };
     if (opt.kind === "allow_session") return { decision: "allow_session" };
-    if (opt.kind === "deny_once" || opt.kind === "deny_always" || opt.kind === "cancel_turn") {
+    if (opt.kind === "deny_once") {
       return { decision: "deny", reason: denyReason.trim() || null };
     }
     return { decision: "select_option", option_id: opt.option_id };
   };
 
   if (decision.kind === "approval") {
-    const allowOptions = decision.options.filter(
-      (o) => o.kind === "allow_once" || o.kind === "allow_session" || o.kind === "allow_always",
-    );
-    const denyOptions = decision.options.filter(
-      (o) => o.kind === "deny_once" || o.kind === "deny_always" || o.kind === "cancel_turn",
-    );
+    const allowOptions = decision.options.filter((o) => !isDenial(o.kind));
+    const denyOptions = decision.options.filter((o) => isDenial(o.kind));
+    const canGiveReason = !denyOptions.length || denyOptions.some((opt) => opt.kind === "deny_once");
 
     const handleResolve = async (opt: ApprovalOption) => {
       setSubmitting(true);
-      await wb.resolveApproval(threadId, decision.approvalId, toDecision(opt));
+      await wb.resolveApproval(threadId, decision.approvalId, toDecision(opt), opt.kind);
       setSubmitting(false);
     };
 
@@ -161,7 +159,7 @@ export function InlineDecisionCard({
           ))}
 
           <div className="ml-auto flex items-center gap-1.5">
-            {!denyReasonOpen && (
+            {!denyReasonOpen && canGiveReason && (
               <button
                 type="button"
                 onClick={() => setDenyReasonOpen(true)}

@@ -39,7 +39,7 @@ impl PendingPermission {
                 .iter()
                 .find(|option| option.option_id == option_id),
             ApprovalDecision::AllowOnce => by_kind(ApprovalOptionKind::AllowOnce),
-            ApprovalDecision::AllowSession => by_kind(ApprovalOptionKind::AllowAlways)
+            ApprovalDecision::AllowSession => by_kind(ApprovalOptionKind::AllowSession)
                 .or_else(|| by_kind(ApprovalOptionKind::AllowOnce)),
             ApprovalDecision::Deny { .. } => {
                 let rejected = by_kind(ApprovalOptionKind::DenyOnce)
@@ -860,11 +860,18 @@ mod tests {
         let mut pending = PendingPermission {
             request_id: acp::RequestId::Number(1),
             tool_id: "opaque".to_owned(),
-            options: vec![ApprovalOption {
-                option_id: "temporary".to_owned(),
-                label: "Allow once".to_owned(),
-                kind: ApprovalOptionKind::AllowOnce,
-            }],
+            options: vec![
+                ApprovalOption {
+                    option_id: "persistent".to_owned(),
+                    label: "Always allow".to_owned(),
+                    kind: ApprovalOptionKind::AllowAlways,
+                },
+                ApprovalOption {
+                    option_id: "temporary".to_owned(),
+                    label: "Allow once".to_owned(),
+                    kind: ApprovalOptionKind::AllowOnce,
+                },
+            ],
         };
         let (outcome, status) = pending
             .decision(&id, ApprovalDecision::AllowSession)
@@ -881,6 +888,12 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, acp::RequestPermissionOutcome::Cancelled);
         assert_eq!(status, Some(ToolCallStatus::Declined));
+
+        pending.options.pop();
+        assert!(matches!(
+            pending.decision(&id, ApprovalDecision::AllowSession),
+            Err(DriverError::InvalidApproval { .. })
+        ));
 
         pending.options = vec![ApprovalOption {
             option_id: "never".to_owned(),

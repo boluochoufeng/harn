@@ -6,10 +6,11 @@ mod driver;
 mod error;
 mod event;
 mod io;
+mod mcp;
 mod redaction;
 
 pub use driver::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverHealth,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverHealth, DriverInstanceProfile,
     DriverProbeSpec, EventStream, ModelInfo, SandboxLaunchPolicy, SessionStartSpec, TurnRequest,
 };
 pub use error::DriverError;

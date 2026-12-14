@@ -1295,6 +1295,8 @@ fn provider_dtos_round_trip() {
                 label: "Work Account".to_owned(),
                 health: ProviderHealthStatus::Healthy {
                     supports_system_prompt_append: None,
+                    quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                    supports_per_model_effort_probe: false,
                     tier: None,
                     cli_version: Some("0.174.0".to_owned()),
                     auth: AuthStatus::Authenticated {

@@ -286,6 +286,8 @@ mod tests {
         ProviderHealthStatus::Healthy {
             cli_version: Some(version.to_owned()),
             supports_system_prompt_append: None,
+            quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+            supports_per_model_effort_probe: false,
             tier: None,
             auth: AuthStatus::Authenticated {
                 auth_mode: "chatgpt".to_owned(),

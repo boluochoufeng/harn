@@ -14,10 +14,8 @@ use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexRpcError, CodexRpcResponse, CodexWireId,
     decode_inbound_line,
 };
-use crate::codex::io::{ProcessGroupChild, extract_cli_version, write_outbound_frame_with_timeout};
-use crate::codex::permission::{
-    CodexPermissionMode, codex_baseline_capabilities, resolve_allowed_permission_modes,
-};
+use crate::codex::io::{extract_cli_version, write_outbound_frame_with_timeout};
+use crate::codex::permission::{CodexPermissionMode, resolve_allowed_permission_modes};
 use crate::codex::protocol::{
     CodexAccountReadResult, CodexInitializeResult, CodexModelListResult, CodexThreadResumeParams,
     CodexThreadStartParams, ThreadPersistence, build_account_rate_limits_read_request,
@@ -29,12 +27,13 @@ use crate::codex::protocol::{
 use crate::codex::session::{CodexSession, SessionRuntimeParts};
 use crate::codex::translator::CodexTranslator;
 use crate::driver::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverHealth,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverHealth, DriverInstanceProfile,
     DriverProbeSpec, ModelInfo, SandboxLaunchPolicy, SessionStartSpec,
 };
 use crate::error::DriverError;
 use crate::io::{
-    BoundedLineReader, StderrDrainer, attach_stderr_if_runtime, format_exit_diagnostic,
+    BoundedLineReader, ProcessGroupChild, StderrDrainer, attach_stderr_if_runtime,
+    format_exit_diagnostic,
 };
 
 /// Guard preventing infinite loops if a malformed `model/list` response repeats pagination cursors.
@@ -212,8 +211,12 @@ impl AgentDriver for CodexDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        codex_baseline_capabilities()
+    fn instance_profile(&self, _: Option<&str>) -> DriverInstanceProfile {
+        DriverInstanceProfile {
+            accepts_system_prompt_append: false,
+            supports_model_scoped_probe: false,
+            static_default_permission_mode: Some(CodexPermissionMode::Own.mode_id()),
+        }
     }
 
     fn probe_health(
@@ -368,6 +371,9 @@ fn spawn_codex_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    for (name, value) in &launch_args.mcp_env {
+        cmd.env(name, value);
+    }
     // Inject CODEX_HOME strictly into the child process; never mutate parent process env.
     if let Some(home) = isolated_home {
         cmd.env(ENV_CODEX_HOME, home);
@@ -469,12 +475,14 @@ async fn run_health_probe(
         resolve_allowed_permission_modes(&profiles, requirements.as_ref());
     let default_permission_mode = allowed_permission_modes
         .iter()
-        .find(|mode| mode.id == "own")
+        .find(|mode| mode.id == CodexPermissionMode::Own.mode_id())
         .or_else(|| allowed_permission_modes.first())
         .map(|mode| mode.id.clone());
 
     Ok(DriverHealth {
         supports_system_prompt_append: None,
+        quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+        supports_per_model_effort_probe: false,
         tier: None,
         kind: DriverKind::Codex,
         agent_name: Some("Codex".to_owned()),

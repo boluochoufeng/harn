@@ -13,6 +13,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use super::config::AcpVendorPreset;
 use super::transport::runtime;
 use crate::DriverError;
 
@@ -51,7 +52,9 @@ pub(super) fn session_meta(
     capabilities: &acp::AgentCapabilities,
 ) -> Option<acp::Meta> {
     let append = spec.system_prompt_append.as_deref()?;
-    if spec.acp_registry_id.as_deref() != Some("agy") || append.trim().is_empty() {
+    if !AcpVendorPreset::lookup(spec.acp_registry_id.as_deref()).accepts_system_prompt_append
+        || append.trim().is_empty()
+    {
         return None;
     }
     if !supports_append(capabilities) {

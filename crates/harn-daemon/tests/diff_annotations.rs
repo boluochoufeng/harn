@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harn_agent::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture as AgentBoxFuture, DriverCapabilities,
-    DriverError, DriverEvent, DriverHealth, DriverProbeSpec, EventStream, SessionStartSpec,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture as AgentBoxFuture, DriverError, DriverEvent,
+    DriverHealth, DriverInstanceProfile, DriverProbeSpec, EventStream, SessionStartSpec,
     TurnRequest,
 };
 use harn_daemon::{BoundedLineReader, DaemonConfig, DaemonServer, DriverRegistry};
@@ -276,13 +276,8 @@ impl AgentDriver for CapturingFakeDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -292,6 +287,8 @@ impl AgentDriver for CapturingFakeDriver {
         Box::pin(async {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Capturing Fake Codex".to_owned()),

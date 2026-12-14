@@ -157,15 +157,13 @@ export function WorkspaceStage() {
     (isComposingNew || !activeThread?.model_id ? defaultModel : undefined);
   const sessionModel = activeThreadId ? wb.sessionModels[activeThreadId] : null;
   const effectiveModelInfo = sessionModel ?? catalogModel;
-  // Agy can start on a model without an effort selector (e.g. Orchestrator).
   const needsProbe =
     !sessionModel &&
-    effectiveProvider?.driver_kind === "acp" &&
+    effectiveHealth?.state === "healthy" &&
+    effectiveHealth.supports_per_model_effort_probe &&
     catalogModel !== undefined &&
     !catalogModel.is_default &&
-    catalogModel.supported_reasoning_efforts === undefined &&
-    (effectiveProvider.acp_registry_id === "agy" ||
-      nativeModels.some((m) => m.supported_reasoning_efforts?.length));
+    catalogModel.supported_reasoning_efforts === undefined;
   const [probeFailure, setProbeFailure] = useState<{ model: ModelInfo; message: string } | null>(null);
   const [retryProbeModel, setRetryProbeModel] = useState<ModelInfo | null>(null);
   const probeError = needsProbe && probeFailure?.model === catalogModel ? probeFailure.message : null;
@@ -225,17 +223,7 @@ export function WorkspaceStage() {
       ? draftModeOverride.modeId
       : undefined;
   const resolvedDefaultMode =
-    effectiveProvider?.driver_kind === "codex"
-      ? effectiveHealth?.state === "healthy"
-        ? effectiveHealth.allowed_permission_modes.some((m) => m.id === "ask")
-          ? "ask"
-          : effectiveHealth.default_permission_mode ??
-            effectiveHealth.allowed_permission_modes[0]?.id ??
-            "ask"
-        : "ask"
-      : effectiveHealth?.state === "healthy"
-        ? effectiveHealth.default_permission_mode ?? undefined
-        : undefined;
+    effectiveHealth?.state === "healthy" ? effectiveHealth.default_permission_mode ?? undefined : undefined;
   const effectiveModeId = isComposingNew
     ? explicitDraftMode ?? resolvedDefaultMode ?? ""
     : activeThread?.permission_mode ?? resolvedDefaultMode ?? "";

@@ -249,10 +249,13 @@ class Phase1TestTransport implements RpcTransport {
             label: inst.label,
             health: {
               state: "healthy" as const,
+              quota_support: "included_in_health_probe",
+              supports_per_model_effort_probe: false,
               cli_version: "0.173.0",
               auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "pro" },
               models: [{ id: "gpt-5.4", display_name: "gpt-5.4", is_default: true }],
               allowed_permission_modes: [
+                { id: "own", label: "Own" },
                 { id: "ask", label: "Ask", description: "Ask before shell" },
                 { id: "auto", label: "Auto", description: "Auto-approve workspace edits" },
               ],
@@ -345,7 +348,7 @@ class Phase1TestTransport implements RpcTransport {
           parent_thread_id: null,
           provider_instance_id: p.provider_instance_id,
           model_id: p.model_id ?? "gpt-5.4",
-          permission_mode: p.permission_mode ?? "ask",
+          permission_mode: p.permission_mode ?? "own",
           provider_session_id: null,
           title: p.title ?? "New thread",
           status: { state: "idle" },

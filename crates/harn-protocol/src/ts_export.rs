@@ -65,7 +65,7 @@ use crate::provider::{
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_SET_SYSTEM_PROMPT,
     ProbeFreshness, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
     ProviderInstance, ProviderInstanceHealth, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry, ProviderQuotaSupport,
     ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
     SubscriptionTier,
 };
@@ -414,6 +414,7 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ProviderAddInstanceResult>();
     collector.collect::<ProbeFreshness>();
     collector.collect::<ProviderProbeHealthParams>();
+    collector.collect::<ProviderQuotaSupport>();
     collector.collect::<ProviderHealthStatus>();
     collector.collect::<ProviderInstanceHealth>();
     collector.collect::<ProviderProbeHealthResult>();

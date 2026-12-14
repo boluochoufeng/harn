@@ -41,8 +41,12 @@ export function HandOffModal({
 
   if (!srcThread) return null;
 
-  const targetProv = wb.providerInstances.find((p) => p.id === targetProviderId);
-  const resetModeLabel = targetProv?.driver_kind === "acp" ? "ACP default (Ask)" : "Codex ask";
+  const targetHealth = wb.providerHealthById[targetProviderId]?.health;
+  const health = targetHealth?.state === "healthy" ? targetHealth : undefined;
+  const resetModeLabel =
+    health?.allowed_permission_modes.find((mode) => mode.id === health.default_permission_mode)?.label ||
+    health?.default_permission_mode ||
+    "provider default";
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();

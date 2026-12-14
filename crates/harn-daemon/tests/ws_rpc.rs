@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use harn_agent::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverError,
-    DriverHealth, DriverProbeSpec, SessionStartSpec,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverError, DriverHealth,
+    DriverInstanceProfile, DriverProbeSpec, SessionStartSpec,
 };
 use harn_daemon::{DaemonConfig, DaemonError, DaemonServer, DriverRegistry};
 use harn_protocol::{
@@ -635,13 +635,8 @@ impl AgentDriver for BlockingProbeDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            native_permission_modes: Vec::new(),
-            supports_plan_mode: false,
-            supports_reasoning_stream: false,
-            supports_usage_reporting: false,
-        }
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -655,6 +650,8 @@ impl AgentDriver for BlockingProbeDriver {
             release.notified().await;
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),

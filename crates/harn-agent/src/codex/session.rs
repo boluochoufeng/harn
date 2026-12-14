@@ -15,9 +15,7 @@ use crate::codex::config::SecretRedactor;
 use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexWireId, decode_inbound_line,
 };
-#[cfg(unix)]
-use crate::codex::io::await_leader_exit_unreaped;
-use crate::codex::io::{ProcessGroupChild, write_outbound_frame_with_timeout};
+use crate::codex::io::write_outbound_frame_with_timeout;
 use crate::codex::permission::CodexPermissionMode;
 use crate::codex::protocol::{
     CodexTurnStartParams, build_turn_interrupt_request, build_turn_start_request,
@@ -26,7 +24,11 @@ use crate::codex::translator::CodexTranslator;
 use crate::driver::{AgentSession, BoxFuture, EventStream, TurnRequest};
 use crate::error::DriverError;
 use crate::event::DriverEvent;
-use crate::io::{BoundedLineReader, LineReadError, StderrDrainer, format_exit_diagnostic};
+#[cfg(unix)]
+use crate::io::await_leader_exit_unreaped;
+use crate::io::{
+    BoundedLineReader, LineReadError, ProcessGroupChild, StderrDrainer, format_exit_diagnostic,
+};
 
 /// Capacity of the command channel from [`CodexSession`] handles to the I/O actor.
 const COMMAND_CHANNEL_CAPACITY: usize = 32;

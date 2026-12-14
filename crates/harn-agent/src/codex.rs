@@ -28,8 +28,8 @@ pub use permission::{
     CodexAutoReviewRequirements, CodexConfigRequirements, CodexExpectedPermissions,
     CodexPermissionAxes, CodexPermissionMode, CodexPermissionProfileEntry, CodexSandboxMode,
     PROFILE_DANGER_FULL_ACCESS, PROFILE_READ_ONLY, PROFILE_WORKSPACE, codex_approval_options,
-    codex_baseline_capabilities, codex_decision_wire_str, reported_codex_permission_mode,
-    resolve_allowed_permission_modes, resolve_allowed_permission_modes_for_model,
+    codex_decision_wire_str, reported_codex_permission_mode, resolve_allowed_permission_modes,
+    resolve_allowed_permission_modes_for_model,
 };
 pub use protocol::{
     CodexAccountReadResult, CodexClientInfo, CodexInitializeResult, CodexModelListResult,

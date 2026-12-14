@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use harn_agent::{
-    AgentSession, DriverError, DriverEvent, DriverProbeSpec, EventStream, SandboxLaunchPolicy,
-    SessionStartSpec, TurnFailure, TurnFailureKind, TurnRequest,
+    AgentSession, DriverError, DriverEvent, DriverInstanceProfile, DriverProbeSpec, EventStream,
+    SandboxLaunchPolicy, SessionStartSpec, TurnFailure, TurnFailureKind, TurnRequest,
 };
 use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger, UsageTotals};
 use harn_protocol::{
@@ -495,16 +495,33 @@ impl DaemonRuntime {
         .await
     }
 
+    fn instance_profile(
+        &self,
+        instance: &ProviderInstanceRecord,
+    ) -> Result<DriverInstanceProfile, RpcErrorObject> {
+        let driver = self.drivers.get(instance.driver_kind).ok_or_else(|| {
+            RpcErrorObject::from_kind(
+                RpcErrorKind::DriverUnavailable { install_hint: None },
+                format!(
+                    "agent driver `{}` is not registered in harnd",
+                    instance.driver_kind
+                ),
+            )
+        })?;
+        Ok(driver.instance_profile(instance.acp_registry_id.as_deref()))
+    }
+
     pub(crate) async fn provider_set_system_prompt(
         self: &Arc<Self>,
         params: ProviderSetSystemPromptParams,
     ) -> Result<ProviderInstance, RpcErrorObject> {
         let mut instance = self.provider_record(&params.instance_id).await?;
-        if instance.driver_kind != DriverKind::Acp
-            || instance.acp_registry_id.as_deref() != Some("agy")
+        if !self
+            .instance_profile(&instance)?
+            .accepts_system_prompt_append
         {
             return Err(RpcErrorObject::invalid_params(
-                "System instructions require an Agy instance",
+                "provider instance does not support additional system instructions",
             ));
         }
         instance.system_prompt_append =
@@ -542,12 +559,12 @@ impl DaemonRuntime {
             .await?;
         if params.model_id.is_some()
             && (params.instance_id.is_none()
-                || targets
-                    .iter()
-                    .any(|inst| inst.driver_kind != DriverKind::Acp))
+                || !self
+                    .instance_profile(&targets[0])?
+                    .supports_model_scoped_probe)
         {
             return Err(RpcErrorObject::invalid_params(
-                "model_id requires a single ACP instance",
+                "model_id requires a single provider that supports model-scoped probes",
             ));
         }
 
@@ -639,6 +656,8 @@ impl DaemonRuntime {
                 ProviderHealthStatus::Healthy {
                     cli_version: probe.cli_version,
                     supports_system_prompt_append: probe.supports_system_prompt_append,
+                    quota_support: probe.quota_support,
+                    supports_per_model_effort_probe: probe.supports_per_model_effort_probe,
                     tier: probe.tier,
                     auth: probe.auth,
                     models: probe.models,
@@ -890,54 +909,54 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         provider: &ProviderInstanceRecord,
     ) -> Result<String, RpcErrorObject> {
-        match provider.driver_kind {
-            DriverKind::Codex => Ok("own".to_owned()),
-            DriverKind::Acp => {
-                let health = self
-                    .probe_single_instance(provider, None, ProbeFreshness::CachedOrProbe)
-                    .await;
-                match health {
-                    ProviderHealthStatus::Healthy {
-                        auth: AuthStatus::Unauthenticated { login_hint },
-                        ..
-                    } => Err(RpcErrorObject::from_kind(
-                        RpcErrorKind::DriverUnavailable {
-                            install_hint: login_hint,
-                        },
-                        format!(
-                            "provider `{}` requires authentication before creating a thread without an explicit permission_mode",
-                            provider.label
-                        ),
-                    )),
-                    ProviderHealthStatus::Healthy {
-                        allowed_permission_modes,
-                        default_permission_mode,
-                        ..
-                    } => {
-                        if let Some(default_mode) = default_permission_mode {
-                            Ok(default_mode)
-                        } else if allowed_permission_modes.is_empty() {
-                            // Agent exposes no mode selector; empty mode skips `session/set_mode`.
-                            Ok(String::new())
-                        } else {
-                            let choices: Vec<&str> = allowed_permission_modes
-                                .iter()
-                                .map(|mode| mode.id.as_str())
-                                .collect();
-                            Err(RpcErrorObject::invalid_params(format!(
-                                "provider `{}` has no safe default permission mode; specify permission_mode explicitly (available: {})",
-                                provider.label,
-                                choices.join(", ")
-                            )))
-                        }
-                    }
-                    ProviderHealthStatus::Unavailable { error } => Err(error),
-                    _ => Err(RpcErrorObject::internal_error(
-                        "unexpected provider health status variant",
-                    )),
+        if let Some(mode) = self
+            .instance_profile(provider)?
+            .static_default_permission_mode
+        {
+            return Ok(mode.to_owned());
+        }
+        let health = self
+            .probe_single_instance(provider, None, ProbeFreshness::CachedOrProbe)
+            .await;
+        match health {
+            ProviderHealthStatus::Healthy {
+                auth: AuthStatus::Unauthenticated { login_hint },
+                ..
+            } => Err(RpcErrorObject::from_kind(
+                RpcErrorKind::DriverUnavailable {
+                    install_hint: login_hint,
+                },
+                format!(
+                    "provider `{}` requires authentication before creating a thread without an explicit permission_mode",
+                    provider.label
+                ),
+            )),
+            ProviderHealthStatus::Healthy {
+                allowed_permission_modes,
+                default_permission_mode,
+                ..
+            } => {
+                if let Some(default_mode) = default_permission_mode {
+                    Ok(default_mode)
+                } else if allowed_permission_modes.is_empty() {
+                    // Agent exposes no mode selector; empty mode skips `session/set_mode`.
+                    Ok(String::new())
+                } else {
+                    let choices: Vec<&str> = allowed_permission_modes
+                        .iter()
+                        .map(|mode| mode.id.as_str())
+                        .collect();
+                    Err(RpcErrorObject::invalid_params(format!(
+                        "provider `{}` has no safe default permission mode; specify permission_mode explicitly (available: {})",
+                        provider.label,
+                        choices.join(", ")
+                    )))
                 }
             }
-            _ => Ok("default".to_owned()),
+            ProviderHealthStatus::Unavailable { error } => Err(error),
+            _ => Err(RpcErrorObject::internal_error(
+                "unexpected provider health status variant",
+            )),
         }
     }
 
@@ -1763,11 +1782,22 @@ impl DaemonRuntime {
             mcp_servers: Vec<McpServerSpec>,
         }
 
-        let Ok(Some(project)) = self.store.get_project(project_id).await else {
-            return Vec::new();
+        let project = match self.store.get_project(project_id).await {
+            Ok(Some(project)) => project,
+            Ok(None) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%project_id, %error, "failed to load project MCP configuration");
+                return Vec::new();
+            }
         };
-        serde_json::from_str::<SharedConfig>(&project.shared_config_json)
-            .map_or_default(|cfg| cfg.mcp_servers)
+        match serde_json::from_str::<SharedConfig>(&project.shared_config_json) {
+            Ok(config) => config.mcp_servers,
+            Err(error) => {
+                // Serde's display text can include the offending secret value.
+                tracing::warn!(%project_id, error = ?error.classify(), line = error.line(), column = error.column(), "invalid shared project configuration");
+                Vec::new()
+            }
+        }
     }
 
     async fn ensure_live_session(
@@ -3456,7 +3486,7 @@ mod tests {
         store.migrate().await.unwrap();
         let runtime = DaemonRuntime::initialize(
             store,
-            DriverRegistry::empty(),
+            DriverRegistry::default_live(),
             Arc::new(harn_vcs::GitVcs::new()),
             AccountHomes::new(env.root.join("accounts")),
             env.root.join("worktrees"),
@@ -3477,6 +3507,27 @@ mod tests {
             .unwrap()
             .instance;
         (env, runtime, inst)
+    }
+
+    #[tokio::test]
+    async fn malformed_shared_configuration_skips_project_mcp_servers() {
+        let (env, runtime, _) = runtime_with_provider("malformed-config").await;
+        let id = ProjectId::try_new("prj_malformed").unwrap();
+        runtime
+            .store
+            .create_project(harn_store::NewProject {
+                id: id.clone(),
+                environment_id: harn_protocol::EnvironmentId::local(),
+                name: "malformed".to_owned(),
+                root_path: env.root.to_string_lossy().into_owned(),
+                default_base_ref: "main".to_owned(),
+                shared_config_json: r#"{"mcp_servers":"invalid"}"#.to_owned(),
+                created_at_ms: 1000,
+            })
+            .await
+            .unwrap();
+        assert!(runtime.load_project_mcp_servers(&id).await.is_empty());
+        close_runtime(runtime).await;
     }
 
     async fn close_runtime(runtime: Arc<DaemonRuntime>) {
@@ -3634,6 +3685,9 @@ mod tests {
                         ProviderHealthStatus::Healthy {
                             cli_version: Some("1.0".to_owned()),
                             supports_system_prompt_append: None,
+                            quota_support:
+                                harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                            supports_per_model_effort_probe: false,
                             tier: None,
                             auth: AuthStatus::Unknown,
                             models: Vec::new(),

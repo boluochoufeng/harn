@@ -4,10 +4,54 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use harn_ledger::IsolatedLaunchSpec;
-use harn_protocol::DriverKind;
+use harn_protocol::{DriverKind, ProviderQuotaSupport};
 use tokio::process::Command;
 
+use super::transport::PromptAccounting;
 use crate::DriverError;
+
+/// Associates a registry launch command with its ACP extensions.
+pub(super) struct AcpVendorPreset {
+    /// Supplies the built-in command when the registry ID names a known agent.
+    pub(super) command: Option<&'static str>,
+    /// Defines the scope of token counters reported by the agent.
+    pub(super) prompt_accounting: PromptAccounting,
+    /// Allows saved instructions to be applied if the CLI advertises support.
+    pub(super) accepts_system_prompt_append: bool,
+    /// Identifies the available account quota query.
+    pub(super) quota_support: ProviderQuotaSupport,
+    /// Enables model probes even when the default model has no effort selector.
+    pub(super) eager_per_model_effort_probe: bool,
+}
+
+impl AcpVendorPreset {
+    /// Resolves known IDs and treats custom commands as standard ACP agents.
+    pub(super) fn lookup(registry_id: Option<&str>) -> Self {
+        let command = match registry_id.map(str::trim) {
+            Some("agy") => {
+                return Self {
+                    command: Some("agy acp --disable-telemetry"),
+                    prompt_accounting: PromptAccounting::AgyTurn,
+                    accepts_system_prompt_append: true,
+                    quota_support: ProviderQuotaSupport::Independent,
+                    eager_per_model_effort_probe: true,
+                };
+            }
+            // Qwen rejects --experimental-acp.
+            Some("qwen") => Some("qwen --acp"),
+            Some("cursor" | "cursor-agent") => Some("cursor-agent acp"),
+            Some("opencode") => Some("opencode acp"),
+            _ => None,
+        };
+        Self {
+            command,
+            prompt_accounting: PromptAccounting::Session,
+            accepts_system_prompt_append: false,
+            quota_support: ProviderQuotaSupport::None,
+            eager_per_model_effort_probe: false,
+        }
+    }
+}
 
 /// Executable and arguments for an ACP stdio agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,14 +113,7 @@ impl AcpDriverConfig {
         if let Some(launch) = &self.launch_override {
             return Ok(launch.clone());
         }
-        let command = match id {
-            "agy" => "agy acp --disable-telemetry",
-            // Qwen exposes the undocumented --acp flag and rejects --experimental-acp.
-            "qwen" => "qwen --acp",
-            "cursor" | "cursor-agent" => "cursor-agent acp",
-            "opencode" => "opencode acp",
-            other => other,
-        };
+        let command = AcpVendorPreset::lookup(Some(id)).command.unwrap_or(id);
         let mut words = shell_words::split(command)
             .map_err(|_| unavailable("invalid ACP command string".to_owned()))?
             .into_iter();

@@ -177,7 +177,12 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
     let driver = mock_driver("basic", Some(&record_path), None);
     let dyn_driver: &dyn AgentDriver = &driver;
     assert_eq!(dyn_driver.kind(), DriverKind::Codex);
-    assert!(!dyn_driver.capabilities().supports_plan_mode);
+    assert_eq!(
+        dyn_driver
+            .instance_profile(None)
+            .static_default_permission_mode,
+        Some("own")
+    );
 
     let health = dyn_driver
         .probe_health(DriverProbeSpec {
@@ -188,6 +193,11 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
         .await
         .unwrap();
     assert_eq!(health.cli_version.as_deref(), Some("0.174.0"));
+    assert_eq!(
+        health.quota_support,
+        harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe
+    );
+    assert!(!health.supports_per_model_effort_probe);
     assert_eq!(
         health.auth,
         AuthStatus::Authenticated {
@@ -289,6 +299,9 @@ fn assert_recorded_mcp_and_codex_home(record_path: &Path, expected_home: &Path) 
         .iter()
         .find(|arg| arg.starts_with("mcp_servers="))
         .expect("mcp_servers -c override must be passed");
+    assert_eq!(recorded["received_mcp_secret"], true);
+    assert!(!argv.iter().any(|arg| arg.contains("env-val-123")));
+    assert!(mcp_arg.contains(r#"env_vars=["MCP_SECRET"]"#));
     assert!(mcp_arg.contains(r#""local.tools"={command="echo""#));
     assert!(mcp_arg.contains(r#""remote-http"={url="https://example.com/mcp""#));
 }

@@ -14,7 +14,7 @@ pub const METHOD_PROVIDER_LIST_INSTANCES: &str = "provider.list_instances";
 /// JSON-RPC method name for creating a new provider account instance.
 pub const METHOD_PROVIDER_ADD_INSTANCE: &str = "provider.add_instance";
 
-/// Replaces the optional system instructions for future Agy sessions.
+/// Replaces the optional system instructions for future provider sessions.
 pub const METHOD_PROVIDER_SET_SYSTEM_PROMPT: &str = "provider.set_system_prompt";
 
 /// JSON-RPC method name for probing provider CLI health, auth, models, and permission modes.
@@ -55,7 +55,7 @@ pub struct ProviderInstance {
     /// Optional isolated credential home directory (`None` inherits the host default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated_home_dir: Option<String>,
-    /// Additional instructions applied when opening an Agy session.
+    /// Supplies additional instructions when opening a supported session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_append: Option<String>,
     /// Latest persisted quota snapshot, if available.
@@ -102,7 +102,7 @@ pub struct ProviderAddInstanceResult {
 /// Parameters for `provider.set_system_prompt`, returning the updated [`ProviderInstance`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderSetSystemPromptParams {
-    /// Identifies the Agy account whose instructions change.
+    /// Identifies the provider account whose instructions change.
     pub instance_id: ProviderInstanceId,
     /// Replaces the appended instructions. Empty or whitespace-only text clears them.
     pub system_prompt_append: String,
@@ -126,7 +126,7 @@ pub struct ProviderProbeHealthParams {
     /// Optional target provider instance (`None` probes all registered instances).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<ProviderInstanceId>,
-    /// Selects a model in a temporary ACP session to discover its reasoning options.
+    /// Selects a model in a temporary session to discover its reasoning options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     /// Cache freshness policy (defaults to [`ProbeFreshness::CachedOrProbe`]).
@@ -143,6 +143,20 @@ pub struct SubscriptionTier {
     pub name: String,
 }
 
+/// Describes how an instance refreshes its quota snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProviderQuotaSupport {
+    /// Provides no quota information.
+    #[default]
+    None,
+    /// Returns quota during a health probe.
+    IncludedInHealthProbe,
+    /// Requires a separate quota request.
+    Independent,
+}
+
 /// Health probe outcome for a single provider account instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -153,9 +167,15 @@ pub enum ProviderHealthStatus {
         /// Resolved CLI or runtime version string, if reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cli_version: Option<String>,
-        /// Reports whether Agy advertises appended system instructions.
+        /// Reports CLI support for appended instructions when applicable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supports_system_prompt_append: Option<bool>,
+        /// Identifies how to refresh quota for this account.
+        #[serde(default)]
+        quota_support: ProviderQuotaSupport,
+        /// Indicates whether selecting a model can reveal more reasoning efforts.
+        #[serde(default)]
+        supports_per_model_effort_probe: bool,
         /// Subscription reported by the session handshake, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tier: Option<SubscriptionTier>,

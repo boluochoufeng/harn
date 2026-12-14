@@ -9,7 +9,7 @@ import {
   RefreshCw,
   Terminal,
 } from "lucide-react";
-import type { ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
+import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
 import { formatCountdown } from "@/lib/format";
 import { isQuotaSnapshotRateLimited } from "@/lib/quota";
 import { useWorkbench } from "@/state/workbenchStore";
@@ -63,7 +63,11 @@ function buildAcpIsolatedEnvPrefix(isolatedHomeDir: string): string {
   ].join(" ");
 }
 
-function AgyInstructions({ instance }: { instance: ProviderInstance }) {
+function hasIndependentQuota(health: ProviderHealthStatus | undefined) {
+  return health?.state === "healthy" && health.quota_support === "independent";
+}
+
+function ProviderInstructions({ instance }: { instance: ProviderInstance }) {
   const { providerHealthById, setProviderSystemPrompt } = useWorkbench();
   const health = providerHealthById[instance.id]?.health;
   const unsupported = health?.state === "healthy" && health.supports_system_prompt_append === false;
@@ -108,7 +112,7 @@ function AgyInstructions({ instance }: { instance: ProviderInstance }) {
         value={value}
         disabled={saving}
         onChange={(event) => setDraft(event.target.value)}
-        placeholder="Optional instructions for this Agy account"
+        placeholder="Optional instructions for this provider account"
         className="w-full resize-y rounded-[6px] px-2.5 py-2 leading-5"
         style={{ background: "var(--harn-canvas)", border: "1px solid var(--harn-border)" }}
       />
@@ -117,7 +121,7 @@ function AgyInstructions({ instance }: { instance: ProviderInstance }) {
       </p>
       {unsupported && (saved || value.trim()) && (
         <p role="alert" style={{ color: "var(--harn-decision-fg)" }}>
-          This Agy version does not support additional instructions. They won’t be applied.
+          This provider version does not support additional instructions. They won’t be applied.
         </p>
       )}
       {error && <p role="alert" style={{ color: "var(--harn-error)" }}>{error}</p>}
@@ -173,22 +177,30 @@ export function ProvidersSettingsSection({
   }, [refreshQuotas]);
 
   useEffect(() => {
+    if (refreshingAll) return;
     for (const inst of wb.providerInstances) {
-      if (inst.acp_registry_id === "agy" && !inst.quota_snapshot && !requested.current.has(inst.id)) {
+      if (
+        hasIndependentQuota(wb.providerHealthById[inst.id]?.health) &&
+        !inst.quota_snapshot &&
+        !requested.current.has(inst.id)
+      ) {
         void refreshQuota(inst.id);
       }
     }
-  }, [wb.providerInstances, refreshQuota]);
+  }, [wb.providerInstances, wb.providerHealthById, refreshQuota, refreshingAll]);
 
   const handleRefreshAll = async () => {
     if (isProbeBusy) return;
     setRefreshingAll(true);
     try {
-      await wb.probeProviderHealth();
-      // Codex already returns quota during its health probe.
-      await Promise.all(wb.providerInstances
-        .filter((inst) => inst.acp_registry_id === "agy" && quotaStatus[inst.id] !== "loading")
-        .map((inst) => refreshQuota(inst.id)));
+      const results = await wb.probeProviderHealth();
+      await Promise.all(
+        results
+          .filter(({ health, instance_id }) =>
+            hasIndependentQuota(health) && quotaStatus[instance_id] !== "loading",
+          )
+          .map(({ instance_id }) => refreshQuota(instance_id)),
+      );
     } finally {
       setRefreshingAll(false);
     }
@@ -560,7 +572,7 @@ export function ProvidersSettingsSection({
                   </div>
                 )}
 
-                {inst.acp_registry_id === "agy" && (
+                {hasIndependentQuota(health) && (
                   <div className="flex flex-col gap-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                       <span style={{ color: "var(--harn-fg-muted)" }}>
@@ -584,12 +596,15 @@ export function ProvidersSettingsSection({
                         Quota refresh failed. {quota.error}
                       </div>
                     )}
-                    <ModelQuotaGroups groups={inst.quota_snapshot?.model_groups} />
                   </div>
                 )}
+                {!!inst.quota_snapshot?.model_groups?.length && (
+                  <ModelQuotaGroups groups={inst.quota_snapshot.model_groups} />
+                )}
 
-                {inst.driver_kind === "acp" && inst.acp_registry_id === "agy" && (
-                  <AgyInstructions instance={inst} />
+                {((health?.state === "healthy" && health.supports_system_prompt_append != null) ||
+                  Boolean(inst.system_prompt_append)) && (
+                  <ProviderInstructions instance={inst} />
                 )}
 
                 {/* Quota Windows (all reported buckets) */}

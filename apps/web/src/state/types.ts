@@ -4,6 +4,7 @@ import type {
   AnnotationStatus,
   ApprovalDecision,
   ApprovalId,
+  ApprovalOptionKind,
   DiffAnnotation,
   DiffNoteAttachmentRef,
   DiffScope,
@@ -359,6 +360,7 @@ export interface WorkbenchContextValue {
     threadId: ThreadId,
     approvalId: ApprovalId,
     decision: ApprovalDecision,
+    optionKind: ApprovalOptionKind,
   ) => Promise<void>;
   answerQuestion: (
     threadId: ThreadId,
@@ -393,7 +395,7 @@ export interface WorkbenchContextValue {
     isolation: HomeIsolation;
   }) => Promise<ProviderInstance>;
   setProviderSystemPrompt: (instanceId: ProviderInstanceId, append: string) => Promise<void>;
-  probeProviderHealth: (instanceId?: ProviderInstanceId) => Promise<void>;
+  probeProviderHealth: (instanceId?: ProviderInstanceId) => Promise<ProviderInstanceHealth[]>;
   refreshQuotas: (instanceId?: ProviderInstanceId) => Promise<string | null>;
   listDirectory: (params?: Partial<FsListDirParams>) => Promise<FsListDirResult>;
   registerLocalWorkspace: (req: RegisterLocalWorkspaceRequest) => Promise<Workspace>;

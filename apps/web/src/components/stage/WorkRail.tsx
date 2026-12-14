@@ -584,7 +584,7 @@ const WorkStep = memo(function WorkStep({
       style={{ color: "var(--harn-fg-2)" }}
     >
       <span className="inline-flex min-w-0 items-center gap-1.5">
-        {step.outcome === "denied" ? (
+        {step.outcome === "unknown" ? null : step.outcome === "denied" ? (
           <ShieldX size={12.5} className="shrink-0" style={{ color: "var(--harn-error)" }} />
         ) : (
           <ShieldCheck size={12.5} className="shrink-0" style={{ color: "var(--harn-ready)" }} />

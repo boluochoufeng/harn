@@ -16,16 +16,15 @@ use harn_agent::codex::{
     build_initialized_notification, build_model_list_request,
     build_permission_profile_list_request, build_thread_delete_request,
     build_thread_resume_request, build_thread_start_request, build_turn_interrupt_request,
-    build_turn_start_request, codex_baseline_capabilities, decode_inbound_line,
-    decode_outbound_line, encode_outbound_frame, encode_outbound_line, outbound_frame_to_value,
-    parse_config_requirements, parse_permission_profile_list, parse_quota_snapshot,
-    reported_codex_permission_mode, resolve_allowed_permission_modes,
-    resolve_allowed_permission_modes_for_model,
+    build_turn_start_request, decode_inbound_line, decode_outbound_line, encode_outbound_frame,
+    encode_outbound_line, outbound_frame_to_value, parse_config_requirements,
+    parse_permission_profile_list, parse_quota_snapshot, reported_codex_permission_mode,
+    resolve_allowed_permission_modes, resolve_allowed_permission_modes_for_model,
 };
 use harn_agent::{
-    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverError, DriverEvent,
-    DriverHealth, DriverProbeSpec, EventStream, ModelInfo, SandboxLaunchPolicy, SessionStartSpec,
-    TurnFailureKind, TurnRequest,
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverError, DriverEvent, DriverHealth,
+    DriverInstanceProfile, DriverProbeSpec, EventStream, ModelInfo, SandboxLaunchPolicy,
+    SessionStartSpec, TurnFailureKind, TurnRequest,
 };
 use harn_protocol::{
     ApprovalAction, ApprovalDecision, ApprovalId, DriverKind, McpServerSpec,
@@ -125,8 +124,8 @@ impl AgentDriver for FakeDriver {
         DriverKind::Codex
     }
 
-    fn capabilities(&self) -> DriverCapabilities {
-        codex_baseline_capabilities()
+    fn instance_profile(&self, registry_id: Option<&str>) -> DriverInstanceProfile {
+        harn_agent::codex::CodexDriver::new().instance_profile(registry_id)
     }
 
     fn probe_health(
@@ -136,6 +135,8 @@ impl AgentDriver for FakeDriver {
         Box::pin(async {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
+                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),
@@ -152,7 +153,7 @@ impl AgentDriver for FakeDriver {
                     reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: Some("medium".to_owned()),
                 }],
-                allowed_permission_modes: codex_baseline_capabilities().native_permission_modes,
+                allowed_permission_modes: resolve_allowed_permission_modes(&[], None),
                 default_permission_mode: Some("own".to_owned()),
                 quota: None,
             })
@@ -216,7 +217,10 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
     });
 
     assert_eq!(driver.kind(), DriverKind::Codex);
-    assert!(!driver.capabilities().supports_plan_mode);
+    assert_eq!(
+        driver.instance_profile(None).static_default_permission_mode,
+        Some("own")
+    );
 
     let health = poll_ready(driver.probe_health(DriverProbeSpec::default())).unwrap();
     assert_eq!(health.cli_version.as_deref(), Some("0.173.0"));
@@ -260,17 +264,6 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
 
 #[test]
 fn codex_permission_modes_mapping_and_honest_readback() {
-    let caps = codex_baseline_capabilities();
-    assert!(!caps.supports_plan_mode);
-    assert!(caps.supports_reasoning_stream);
-    assert!(caps.supports_usage_reporting);
-    let baseline_ids: Vec<&str> = caps
-        .native_permission_modes
-        .iter()
-        .map(|m| m.id.as_str())
-        .collect();
-    assert_eq!(baseline_ids, vec!["own", "ask", "auto"]);
-
     // `own` is default and emits no wire overrides so Codex inherits `~/.codex/config.toml`.
     assert_eq!(CodexPermissionMode::default(), CodexPermissionMode::Own);
     assert_eq!(

@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -19,6 +20,12 @@ record = {
             ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]},
     "inbound": [],
 }
+
+
+if args.scenario == "descendant":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    record["child"] = child.pid
 
 
 def save():
@@ -58,6 +65,8 @@ def replay():
     with open(args.fixture) as file:
         entries = [json.loads(line) for line in file]
     client_ids = {}
+    mode_request = None
+    mode_options = None
     for entry in entries:
         frame = entry["frame"]
         if entry["direction"] == "client_to_server":
@@ -65,17 +74,29 @@ def replay():
             if close_if_requested(actual):
                 return
             if "method" in frame:
+                # Replay the captured Qwen mode update as the synchronous v1 response.
+                if frame["method"] == "session/set_mode":
+                    mode_request = frame["id"]
+                    params = frame["params"]
+                    frame["method"] = "session/set_config_option"
+                    frame["params"] = {"sessionId": params["sessionId"], "configId": "mode",
+                                       "value": params["modeId"]}
                 assert actual["method"] == frame["method"], (actual, frame)
                 if "id" in frame:
                     client_ids[frame["id"]] = actual["id"]
                 if frame["method"] in ("session/new", "session/resume", "session/load"):
                     assert "antigravity" not in actual["params"].get("_meta", {})
-                if frame["method"] in ("session/prompt", "session/set_mode", "session/cancel"):
+                if frame["method"] in ("session/prompt", "session/set_config_option", "session/cancel"):
                     assert actual["params"] == frame["params"], (actual, frame)
             else:
                 assert actual == frame, (actual, frame)
         else:
+            if mode_request and frame.get("method") == "session/update":
+                mode_options = frame["params"]["update"].get("configOptions", mode_options)
             if "result" in frame:
+                if frame["id"] == mode_request:
+                    frame["result"] = {"configOptions": mode_options}
+                    mode_request = None
                 frame["id"] = client_ids[frame["id"]]
             send(frame)
     close_if_requested(read())
@@ -115,6 +136,8 @@ def configs():
             options.append({"value": "xhigh", "name": "Extra"})
         result.append({"id": "thinking", "category": "thought_level", "name": "Thinking",
                        "type": "select", "currentValue": effort, "options": options})
+    if args.scenario in ("legacy-mode", "closed-stdin"):
+        result.pop(1)
     if args.scenario == "no-model-selector":
         result.pop(0)
     return result
@@ -264,6 +287,7 @@ def serve():
                 sys.exit(37)
             if method != "session/new":
                 session_id = params["sessionId"]
+                mode = "interactive"
             assert params["cwd"] == os.getcwd()
             result = {"sessionId": session_id, "modes": modes(), "configOptions": configs()}
             if args.scenario == "tier":
@@ -291,9 +315,14 @@ def serve():
                 if params["value"] != "high":
                     effort = params["value"]
             else:
-                assert args.scenario == "config-only-mode" and params["configId"] == "mode"
-                mode = params["value"]
-            reply(frame, {"configOptions": configs()})
+                assert params["configId"] == "mode"
+                if args.scenario != "mode-mismatch":
+                    mode = params["value"]
+            if args.scenario == "missing-mode-readback":
+                update("current_mode_update", currentModeId=mode)
+                reply(frame, {"configOptions": []})
+            else:
+                reply(frame, {"configOptions": configs()})
         elif method == "session/prompt":
             if args.scenario == "effort":
                 if params["prompt"][0]["text"] == "reset":

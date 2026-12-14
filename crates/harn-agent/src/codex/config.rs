@@ -1,6 +1,6 @@
 //! Launch configuration and secret-safe `-c key=value` overlay builders for `codex app-server`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -149,6 +149,8 @@ impl CodexDriverConfig {
 pub(crate) struct CodexLaunchArgs {
     args: Vec<String>,
     redacted_indices: BTreeSet<usize>,
+    /// Carries stdio credentials only in the spawned child's environment.
+    pub(super) mcp_env: BTreeMap<String, String>,
 }
 
 impl CodexLaunchArgs {
@@ -183,9 +185,31 @@ impl CodexLaunchArgs {
             args.push(CODEX_FILE_CREDENTIAL_STORE_OVERRIDE.to_owned());
         }
 
+        let mut mcp_env = BTreeMap::new();
+        for server in shared_mcp_servers {
+            if let McpServerSpec::Stdio { env, .. } = server {
+                for var in env {
+                    if var.name == ENV_CODEX_HOME {
+                        return Err(DriverError::protocol(
+                            "MCP servers cannot override CODEX_HOME",
+                        ));
+                    }
+                    if let Some(previous) = mcp_env.insert(var.name.clone(), var.value.clone())
+                        && previous != var.value
+                    {
+                        return Err(DriverError::protocol(format!(
+                            "conflicting MCP environment values for `{}`",
+                            var.name
+                        )));
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             args,
             redacted_indices,
+            mcp_env,
         })
     }
 
@@ -210,7 +234,7 @@ impl fmt::Debug for CodexLaunchArgs {
 
 /// Encodes shared [`McpServerSpec`] entries into a single Codex `-c` TOML overlay expression
 /// (`mcp_servers={...}`) that merges per-field with existing `config.toml` servers without
-/// mutating disk.
+/// mutating disk. Stdio environment names reference values supplied by the child environment.
 ///
 /// Codex supports `stdio` and `streamable_http` (`McpServerSpec::Http`) MCP transports only;
 /// legacy [`McpServerSpec::Sse`] entries are rejected honestly rather than silently misconfigured
@@ -231,20 +255,11 @@ pub fn encode_mcp_servers_override(
         return Ok(None);
     }
 
-    let mut seen_servers = BTreeSet::new();
+    crate::mcp::validate_mcp_servers(servers)?;
     let mut out = String::from("mcp_servers={");
 
     for (idx, server) in servers.iter().enumerate() {
         let name = server.name();
-        if name.trim().is_empty() {
-            return Err(DriverError::protocol("MCP server name must not be empty"));
-        }
-        if !seen_servers.insert(name) {
-            return Err(DriverError::protocol(format!(
-                "duplicate MCP server name `{name}` in shared_mcp_servers"
-            )));
-        }
-
         if idx > 0 {
             out.push_str(", ");
         }
@@ -260,16 +275,8 @@ pub fn encode_mcp_servers_override(
 fn write_mcp_server_entry(out: &mut String, server: &McpServerSpec) -> Result<(), DriverError> {
     match server {
         McpServerSpec::Stdio {
-            name,
-            command,
-            args,
-            env,
+            command, args, env, ..
         } => {
-            if command.trim().is_empty() {
-                return Err(DriverError::protocol(format!(
-                    "stdio MCP server `{name}` command must not be empty"
-                )));
-            }
             out.push_str("{command=");
             write_toml_basic_string(out, command);
             if !args.is_empty() {
@@ -283,55 +290,24 @@ fn write_mcp_server_entry(out: &mut String, server: &McpServerSpec) -> Result<()
                 out.push(']');
             }
             if !env.is_empty() {
-                out.push_str(", env={");
-                let mut seen_env = BTreeSet::new();
+                out.push_str(", env_vars=[");
                 for (idx, var) in env.iter().enumerate() {
-                    if var.name.trim().is_empty() {
-                        return Err(DriverError::protocol(format!(
-                            "stdio MCP server `{name}` contains an empty env variable name"
-                        )));
-                    }
-                    if !seen_env.insert(var.name.as_str()) {
-                        return Err(DriverError::protocol(format!(
-                            "stdio MCP server `{name}` contains duplicate env variable `{}`",
-                            var.name
-                        )));
-                    }
                     if idx > 0 {
                         out.push_str(", ");
                     }
                     write_toml_basic_string(out, &var.name);
-                    out.push('=');
-                    write_toml_basic_string(out, &var.value);
                 }
-                out.push('}');
+                out.push(']');
             }
             out.push('}');
             Ok(())
         }
-        McpServerSpec::Http { name, url, headers } => {
-            if url.trim().is_empty() {
-                return Err(DriverError::protocol(format!(
-                    "streamable HTTP MCP server `{name}` url must not be empty"
-                )));
-            }
+        McpServerSpec::Http { url, headers, .. } => {
             out.push_str("{url=");
             write_toml_basic_string(out, url);
             if !headers.is_empty() {
                 out.push_str(", http_headers={");
-                let mut seen_headers = BTreeSet::new();
                 for (idx, header) in headers.iter().enumerate() {
-                    if header.name.trim().is_empty() {
-                        return Err(DriverError::protocol(format!(
-                            "streamable HTTP MCP server `{name}` contains an empty HTTP header name"
-                        )));
-                    }
-                    if !seen_headers.insert(header.name.as_str()) {
-                        return Err(DriverError::protocol(format!(
-                            "streamable HTTP MCP server `{name}` contains duplicate HTTP header `{}`",
-                            header.name
-                        )));
-                    }
                     if idx > 0 {
                         out.push_str(", ");
                     }
@@ -418,7 +394,7 @@ mod tests {
         assert_eq!(
             encoded,
             concat!(
-                r#"mcp_servers={"my.stdio"={command="npx", args=["-y", "pkg\"quoted"], env={"API_TOKEN"="super-secret-env-token"}}, "#,
+                r#"mcp_servers={"my.stdio"={command="npx", args=["-y", "pkg\"quoted"], env_vars=["API_TOKEN"]}, "#,
                 r#""remote-http"={url="https://example.com/mcp", http_headers={"Authorization"="Bearer super-secret-header"}}}"#,
             )
         );
@@ -429,7 +405,13 @@ mod tests {
         ]);
         let launch =
             CodexLaunchArgs::build(&cfg, Some(Path::new("/tmp/codex-home")), &servers).unwrap();
+        assert_eq!(launch.mcp_env["API_TOKEN"], "super-secret-env-token");
         let slice = launch.as_slice();
+        assert!(
+            !slice
+                .iter()
+                .any(|arg| arg.contains("super-secret-env-token"))
+        );
         assert_eq!(
             slice.last().map(String::as_str),
             Some(CODEX_FILE_CREDENTIAL_STORE_OVERRIDE),
@@ -448,6 +430,35 @@ mod tests {
         assert!(!scrubbed.contains("super-secret-header"));
         assert!(!scrubbed.contains("super-secret-env-token"));
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn stdio_environment_must_be_consistent_across_servers_and_preserve_codex_home() {
+        let server = |name: &str, key: &str, value: &str| McpServerSpec::Stdio {
+            name: name.to_owned(),
+            command: "echo".to_owned(),
+            args: Vec::new(),
+            env: vec![EnvVar {
+                name: key.to_owned(),
+                value: value.to_owned(),
+            }],
+        };
+        let config = CodexDriverConfig::new();
+        let shared = server("first", "KEY", "secret-a");
+        let same = server("second", "KEY", "secret-a");
+        let args = CodexLaunchArgs::build(&config, None, &[shared.clone(), same]).unwrap();
+        assert_eq!(args.mcp_env.len(), 1);
+        let different = server("second", "KEY", "secret-b");
+        let conflict = CodexLaunchArgs::build(&config, None, &[shared, different]).unwrap_err();
+        assert!(matches!(conflict, DriverError::Protocol { .. }));
+        assert!(!conflict.to_string().contains("secret"));
+        let servers = [server("home", ENV_CODEX_HOME, "secret")];
+        for home in [None, Some(Path::new("account"))] {
+            let conflict = CodexLaunchArgs::build(&config, home, &servers).unwrap_err();
+            assert!(matches!(conflict, DriverError::Protocol { .. }));
+            assert!(conflict.to_string().contains(ENV_CODEX_HOME));
+            assert!(!conflict.to_string().contains("secret"));
+        }
     }
 
     #[test]

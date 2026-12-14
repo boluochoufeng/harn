@@ -231,7 +231,8 @@ impl SessionState {
     }
 }
 
-fn values(selector: &acp::SessionConfigSelect) -> Vec<&acp::SessionConfigSelectOption> {
+/// Flattens grouped and ungrouped selector choices.
+pub(super) fn values(selector: &acp::SessionConfigSelect) -> Vec<&acp::SessionConfigSelectOption> {
     match &selector.options {
         acp::SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
         acp::SessionConfigSelectOptions::Grouped(groups) => {
