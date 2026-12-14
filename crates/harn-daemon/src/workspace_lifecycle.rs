@@ -75,7 +75,7 @@ impl DaemonRuntime {
             created_at_ms: now_unix_ms(),
         };
         self.run_owned(move |runtime| async move {
-            let _catalog = runtime.lock_catalog_mutation().await;
+            let catalog = runtime.lock_catalog_mutation().await;
             let record = runtime
                 .store
                 .create_project(new)
@@ -83,11 +83,9 @@ impl DaemonRuntime {
                 .map_err(|err| map_create_error(&err, "project"))?;
 
             let project = project_to_dto(record);
-            runtime.event_bus.publish_catalog_changed(
-                CatalogChangedNotification::ProjectUpserted {
-                    project: project.clone(),
-                },
-            );
+            catalog.publish_catalog_changed(CatalogChangedNotification::ProjectUpserted {
+                project: project.clone(),
+            });
             Ok(ProjectAddResult { project })
         })
         .await
@@ -162,7 +160,9 @@ impl DaemonRuntime {
         let thread_ids = self
             .collect_threads_for_workspaces(&removed_workspace_ids)
             .await?;
-        self.teardown_sessions_for_threads(&thread_ids).await;
+        self.threads
+            .teardown_sessions_for_threads(&thread_ids)
+            .await;
 
         // Remove linked worktrees on disk; never delete primary `GitBranch` checkouts or `root_path`.
         for ws in &workspaces {
@@ -182,15 +182,14 @@ impl DaemonRuntime {
             .delete_project(&project.id)
             .await
             .map_err(|err| map_store_error(&err))?;
-        self.event_bus
-            .publish_catalog_changed(CatalogChangedNotification::ProjectRemoved {
-                project_id: project.id.clone(),
-                removed_workspace_ids: removed_workspace_ids.clone(),
-            });
-        self.publish_focus_counts_now().await;
+        catalog.publish_catalog_changed(CatalogChangedNotification::ProjectRemoved {
+            project_id: project.id.clone(),
+            removed_workspace_ids: removed_workspace_ids.clone(),
+        });
+        catalog.publish_focus(self.store()).await;
         drop(catalog);
 
-        self.prune_thread_locks(&thread_ids).await;
+        self.threads.prune_thread_locks(&thread_ids).await;
         self.prune_annotation_locks(&removed_workspace_ids).await;
         self.prune_project_lock(&project.id, project_guard).await;
 
@@ -575,7 +574,9 @@ impl DaemonRuntime {
         let thread_ids = self
             .collect_threads_for_workspaces(&removed_workspace_ids)
             .await?;
-        self.teardown_sessions_for_threads(&thread_ids).await;
+        self.threads
+            .teardown_sessions_for_threads(&thread_ids)
+            .await;
 
         for ws in &to_remove_leaves_first {
             if ws.vcs_kind == VcsKind::GitWorktree {
@@ -605,15 +606,14 @@ impl DaemonRuntime {
             _ => {}
         }
 
-        self.event_bus
-            .publish_catalog_changed(CatalogChangedNotification::WorkspacesRemoved {
-                removed_workspace_ids: removed_workspace_ids.clone(),
-                detached_child_ids: detached_child_ids.clone(),
-            });
-        self.publish_focus_counts_now().await;
+        catalog.publish_catalog_changed(CatalogChangedNotification::WorkspacesRemoved {
+            removed_workspace_ids: removed_workspace_ids.clone(),
+            detached_child_ids: detached_child_ids.clone(),
+        });
+        catalog.publish_focus(self.store()).await;
         drop(catalog);
 
-        self.prune_thread_locks(&thread_ids).await;
+        self.threads.prune_thread_locks(&thread_ids).await;
         self.prune_annotation_locks(&removed_workspace_ids).await;
 
         Ok(WorkspaceRemoveResult {
@@ -627,17 +627,16 @@ impl DaemonRuntime {
     // -------------------------------------------------------------------------
 
     async fn insert_workspace(&self, new: NewWorkspace) -> Result<Workspace, RpcErrorObject> {
-        let _catalog = self.lock_catalog_mutation().await;
+        let catalog = self.lock_catalog_mutation().await;
         let record = self
             .store
             .create_workspace(new)
             .await
             .map_err(|err| map_create_error(&err, "workspace"))?;
         let workspace = workspace_to_dto(record);
-        self.event_bus
-            .publish_catalog_changed(CatalogChangedNotification::WorkspaceUpserted {
-                workspace: workspace.clone(),
-            });
+        catalog.publish_catalog_changed(CatalogChangedNotification::WorkspaceUpserted {
+            workspace: workspace.clone(),
+        });
         Ok(workspace)
     }
 

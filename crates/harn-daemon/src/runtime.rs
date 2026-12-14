@@ -1,14 +1,16 @@
 //! Daemon runtime coordinating drivers, deterministic thread state machine, ledger, and events.
 
 mod health_cache;
+mod projection_hub;
 mod queue;
+mod quotas;
+mod thread_runtime;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,46 +19,47 @@ use harn_agent::{
     AgentSession, DriverError, DriverEvent, DriverProbeSpec, EventStream, SandboxLaunchPolicy,
     SessionStartSpec, TurnFailure, TurnFailureKind, TurnRequest,
 };
-use harn_ledger::{AccountHomes, QuotaAvailability, QuotaTracker, UsageLedger, UsageTotals};
+use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger, UsageTotals};
 use harn_protocol::{
     AgentActivityEvent, ApprovalId, ApprovalRequestedEvent, ApprovalResolution,
     ApprovalResolvedEvent, AssistantMessageEvent, AuthStatus, CatalogChangedNotification,
-    CatalogSnapshotNotification, DriverKind, ErrorEvent, EventAppendedNotification, EventKind,
-    EventPayload, EventSeq, FocusCountsChangedNotification, HomeIsolation, McpServerSpec,
-    PlanUpdatedEvent, ProbeFreshness, Project, ProjectId, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
-    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, QuestionAnsweredEvent,
-    QuestionAskedEvent, QueuedMessage, QuotaSnapshot, QuotaUpdatedNotification, ReasoningEvent,
+    DriverKind, ErrorEvent, EventAppendedNotification, EventKind, EventPayload, EventSeq,
+    HomeIsolation, McpServerSpec, PlanUpdatedEvent, ProbeFreshness, Project, ProjectId,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
+    ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
+    QuestionAnsweredEvent, QuestionAskedEvent, QueuedMessage, QuotaSnapshot, ReasoningEvent,
     RpcErrorKind, RpcErrorObject, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
     ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams,
-    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadModelChangedNotification,
-    ThreadQueue, ThreadQueueChangedNotification, ThreadResolveApprovalParams,
-    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ThreadStatusChangedNotification, ToolCallEvent, ToolResultEvent, TurnCancelledEvent,
+    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueue,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult, ThreadStatus, ToolCallEvent, ToolResultEvent, TurnCancelledEvent,
     TurnCompletedEvent, TurnId, TurnStartedEvent, UsageReport, UsageReportedEvent, UsageScope,
     UserMessageEvent, Workspace, WorkspaceId,
 };
 use harn_store::{
     NewEvent, NewProviderInstance, NewThread, ProjectRecord, ProviderInstanceRecord, Store,
-    StoreError, StoredEvent, ThreadRecord, TursoStore, WorkspaceRecord,
+    StoreError, StoredEvent, ThreadRecord, ThreadTransitionCommit, TursoStore, WorkspaceRecord,
 };
 use harn_vcs::WorkspaceVcs;
 use serde::Deserialize;
-use tokio::sync::{
-    Mutex as AsyncMutex, MutexGuard, Notify, OwnedMutexGuard, RwLock, RwLockReadGuard, broadcast,
-    oneshot, watch,
-};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time;
 
 use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
-use crate::events::{BroadcastEnvelope, BroadcastMessage, EventBus};
+use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::ids::{next_provider_instance_id, next_thread_id, next_turn_id, now_unix_ms};
-use crate::runtime::health_cache::{HealthProbeCache, ProbeCacheKey, ProbeFlightToken};
+use health_cache::{HealthProbeCache, ProbeCacheKey};
+use projection_hub::{CatalogOrder, ProjectionHub, Publication};
+use quotas::{QuotaCommitOrder, Quotas};
+use thread_runtime::{
+    ActiveTurnCountGuard, CancelOwner, SessionSlot, ThreadRuntime, close_session_bounded,
+    take_slot_if_generation,
+};
 
 /// Default maximum event count returned by `thread.events` when `limit` is omitted.
 const DEFAULT_THREAD_EVENTS_LIMIT: usize = 100;
@@ -67,18 +70,6 @@ const MAX_THREAD_EVENTS_LIMIT: usize = 1_000;
 /// Maximum serialized payload byte budget for a single `thread.events` response so the encoded
 /// JSON-RPC envelope stays comfortably below [`harn_protocol::MAX_FRAME_BYTES`] (16 MiB).
 const MAX_THREAD_EVENTS_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
-
-/// Maximum time waited for active `AgentSession::close()` calls during daemon shutdown or
-/// workspace/project teardown. Exceeds `CodexDriverConfig::DEFAULT_SHUTDOWN_TIMEOUT` (5s) so
-/// graceful exit + SIGKILL reaping completes cleanly before timing out.
-const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// Maximum time waited for best-effort `AgentSession::cancel_turn()` notification before closing a
-/// session during workspace or project removal.
-const SESSION_CANCEL_BEFORE_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// Maximum time waited for background turn stream tasks to finish after sessions close.
-const TURN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Maximum time waited for accepted runtime-owned operations (`workspace.create` / `remove`,
 /// lock-guarded mutations) to finish during daemon shutdown before aborting. Matches the CLI's
@@ -94,22 +85,6 @@ const BOOT_RECONCILE_ERROR_CODE: &str = "daemon_restarted";
 
 /// Human-readable message persisted when a thread is reconciled on daemon boot.
 const BOOT_RECONCILE_ERROR_MESSAGE: &str = "daemon restarted while turn was active";
-
-/// Whether a quota update replaces the snapshot (full probe) or sparse-merges onto cached state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuotaUpdateMode {
-    Replace,
-    SparseMerge,
-}
-
-/// Ordering guard preventing slow in-flight quota fetches from rolling back newer snapshots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuotaCommitOrder {
-    /// Request-initiated fetch (`probe_health` or `refresh_quota`) ordered by its start ticket.
-    RequestTicket(u64),
-    /// Live turn-stream update that monotonically advances the per-account accepted ticket.
-    LiveStreamPush,
-}
 
 struct OwnedOpsState {
     shutting_down: bool,
@@ -132,29 +107,6 @@ struct PendingDecisionItem {
     event_payload: EventPayload,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnPhase {
-    /// `thread.send_message` claimed the thread and is launching/resuming the session or calling
-    /// `send_turn`. Only the launcher owns finalization while in this phase.
-    Launching,
-    /// `EventStream` is established and owned by the spawned consumer task.
-    Streaming,
-}
-
-#[derive(Debug)]
-struct ActiveTurnState {
-    turn_id: TurnId,
-    phase: TurnPhase,
-    cancel_requested: bool,
-    /// Notified once a `Launching` turn either transitions to `Streaming` (with its task recorded
-    /// in `turn_tasks`) or terminates and leaves `active_turns`.
-    launch_done: Arc<Notify>,
-    /// FIFO queue of pending blocking decisions. The front entry is always the one currently
-    /// mirrored in persisted `ThreadStatus::NeedsDecision`.
-    pending_decisions: VecDeque<PendingDecisionItem>,
-    resolved_approvals: HashSet<ApprovalId>,
-}
-
 /// Non-blocking RAII guard marking a set of workspaces as actively undergoing teardown so
 /// concurrent `thread.create` / `thread.send_message` calls cannot spawn new agent sessions inside
 /// directories about to be removed.
@@ -172,23 +124,6 @@ impl Drop for RemovingWorkspacesGuard<'_> {
     }
 }
 
-struct ActiveTurnCountGuard {
-    counter: Arc<AtomicU32>,
-}
-
-impl Drop for ActiveTurnCountGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct SessionRecord {
-    generation: u64,
-    session: Box<dyn AgentSession>,
-}
-
-type SessionSlot = Arc<RwLock<Option<SessionRecord>>>;
-
 /// Shared runtime state owned by a running [`crate::DaemonServer`].
 pub(crate) struct DaemonRuntime {
     pub(crate) store: Arc<TursoStore>,
@@ -196,12 +131,7 @@ pub(crate) struct DaemonRuntime {
     pub(crate) vcs: Arc<dyn WorkspaceVcs>,
     account_homes: AccountHomes,
     pub(crate) worktrees_dir: PathBuf,
-    quota_tracker: Mutex<QuotaTracker>,
-    /// Monotonic counter allocating start tickets for quota fetches and live stream pushes.
-    next_quota_ticket: AtomicU64,
-    /// Serializes `quota_tracker` merge + DB write + `quota.updated` broadcast and stores the
-    /// highest accepted quota ticket per account so stale probes cannot overwrite newer snapshots.
-    quota_update_lock: AsyncMutex<HashMap<ProviderInstanceId, u64>>,
+    quotas: Quotas,
     /// In-memory TTL cache and singleflight coordinator for `provider.probe_health`.
     health_cache: HealthProbeCache,
     /// Runtime-owned side-effecting operations that survive client disconnects and are drained on
@@ -214,38 +144,20 @@ pub(crate) struct DaemonRuntime {
     project_locks: AsyncMutex<HashMap<ProjectId, Arc<AsyncMutex<()>>>>,
     /// Workspaces currently tearing down sessions and directories; prevents concurrent launches.
     removing_workspaces: Mutex<HashSet<WorkspaceId>>,
-    /// Per-thread async mutexes serializing DB status transitions, decision queues, and
-    /// status/event publication without blocking across slow driver startup I/O.
-    thread_locks: AsyncMutex<HashMap<ThreadId, Arc<AsyncMutex<()>>>>,
+    /// Owns live turns and session teardown across workspace and daemon shutdown.
+    pub(crate) threads: ThreadRuntime,
     /// Per-workspace async mutexes serializing `annotation.*` read-validate-mutate and
     /// dispatch-then-mark flows without blocking unrelated workspaces or `project_locks`.
     /// Lock ordering: always acquired before `thread_locks`, never while holding `thread_locks`.
     annotation_locks: AsyncMutex<HashMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
-    sessions: AsyncMutex<HashMap<ThreadId, SessionSlot>>,
-    next_session_generation: AtomicU64,
-    active_turns: AsyncMutex<HashMap<ThreadId, ActiveTurnState>>,
-    turn_tasks: AsyncMutex<HashMap<TurnId, (ThreadId, JoinHandle<()>)>>,
-    active_turn_count: Arc<AtomicU32>,
-    /// Serializes `store.append_event` + `event_bus.publish_event` so subscribers always observe
-    /// `EventAppended` notifications in strictly increasing global `EventSeq` order.
-    event_append_lock: AsyncMutex<()>,
-    /// Serializes `store.focus_counts` + `event_bus.publish_focus_counts` so Focus Bar aggregates
-    /// are never published in reverse order.
-    focus_publish_lock: AsyncMutex<()>,
-    /// Keeps catalog deltas in commit order when the store wakes concurrent RPC handlers.
-    catalog_publish_lock: AsyncMutex<()>,
-    /// Linearizes non-event projection mutations (`.read()`) against subscriber resync snapshots
-    /// (`.write()`) so each snapshot pairs cleanly with an exact `EventBus::current_seq()` cut.
-    projection_barrier: RwLock<()>,
-    /// Broadcasts committed events and projections to subscribed connections.
-    pub(crate) event_bus: EventBus,
+    projections: Arc<ProjectionHub>,
     shutdown_rx: watch::Receiver<bool>,
     cgroup_available: bool,
 }
 
 impl DaemonRuntime {
     /// Initializes runtime state, reconciles interrupted threads from prior crashes, and hydrates
-    /// [`QuotaTracker`] from persisted provider account instances.
+    /// [`harn_ledger::QuotaTracker`] from persisted provider account instances.
     pub(crate) async fn initialize(
         store: Arc<TursoStore>,
         drivers: DriverRegistry,
@@ -269,52 +181,21 @@ impl DaemonRuntime {
         }
 
         let instances = store.list_provider_instances().await?;
-        let mut tracker = QuotaTracker::new();
-        for inst in instances {
-            tracker.register_account(inst.id.clone(), inst.driver_kind);
-            if let Some(raw_json) = inst.quota_snapshot_json.as_deref() {
-                match serde_json::from_str::<QuotaSnapshot>(raw_json) {
-                    Ok(snapshot) => {
-                        let ts = inst.quota_updated_at_ms.unwrap_or(inst.updated_at_ms);
-                        tracker.replace_snapshot(inst.id, inst.driver_kind, snapshot, ts);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            instance_id = %inst.id,
-                            error = %err,
-                            "ignoring malformed persisted quota_snapshot_json on boot"
-                        );
-                    }
-                }
-            }
-        }
-
         Ok(Arc::new(Self {
             store,
             drivers,
             vcs,
             account_homes,
             worktrees_dir,
-            quota_tracker: Mutex::new(tracker),
-            next_quota_ticket: AtomicU64::new(1),
-            quota_update_lock: AsyncMutex::new(HashMap::new()),
+            quotas: Quotas::hydrate(instances),
             health_cache: HealthProbeCache::new(),
             owned_ops: Mutex::new(OwnedOpsState::new()),
             usage_ledger: Mutex::new(UsageLedger::new()),
             project_locks: AsyncMutex::new(HashMap::new()),
             removing_workspaces: Mutex::new(HashSet::new()),
-            thread_locks: AsyncMutex::new(HashMap::new()),
+            threads: ThreadRuntime::new(),
             annotation_locks: AsyncMutex::new(HashMap::new()),
-            sessions: AsyncMutex::new(HashMap::new()),
-            next_session_generation: AtomicU64::new(1),
-            active_turns: AsyncMutex::new(HashMap::new()),
-            turn_tasks: AsyncMutex::new(HashMap::new()),
-            active_turn_count: Arc::new(AtomicU32::new(0)),
-            event_append_lock: AsyncMutex::new(()),
-            focus_publish_lock: AsyncMutex::new(()),
-            catalog_publish_lock: AsyncMutex::new(()),
-            projection_barrier: RwLock::new(()),
-            event_bus: EventBus::new(),
+            projections: Arc::new(ProjectionHub::new()),
             shutdown_rx,
             cgroup_available,
         }))
@@ -332,21 +213,17 @@ impl DaemonRuntime {
 
     #[must_use]
     pub(crate) fn active_turn_count(&self) -> u32 {
-        self.active_turn_count.load(Ordering::Acquire)
+        self.threads.active_turn_count()
     }
 
     #[must_use]
     pub(crate) fn subscribe_broadcast(&self) -> broadcast::Receiver<BroadcastEnvelope> {
-        self.event_bus.subscribe()
+        self.projections.subscribe()
     }
 
     #[must_use]
     pub(crate) fn quota_availability(&self, instance_id: &ProviderInstanceId) -> QuotaAvailability {
-        let tracker = self
-            .quota_tracker
-            .lock()
-            .expect("quota tracker mutex poisoned");
-        tracker.availability(instance_id, now_unix_ms())
+        self.quotas.availability(instance_id)
     }
 
     /// Captures all applicable projections and the last bus sequence they supersede.
@@ -354,90 +231,14 @@ impl DaemonRuntime {
         &self,
         workspace_filter: Option<&WorkspaceId>,
     ) -> Result<(u64, Vec<BroadcastMessage>), StoreError> {
-        let _barrier = self.projection_barrier.write().await;
-        let mut out = Vec::new();
-        let threads = self.store.list_threads(workspace_filter).await?;
-        let mut queues = self.store.thread_queues(None).await?;
-        for thr in &threads {
-            if let Some(slot) = self.get_existing_session_slot(&thr.id).await
-                && let Some(record) = slot.read().await.as_ref()
-                && let Some(rx) = record.session.model_updates()
-                && rx.has_changed().is_ok()
-            {
-                out.push(BroadcastMessage::ThreadModelChanged(
-                    ThreadModelChangedNotification {
-                        thread_id: thr.id.clone(),
-                        workspace_id: thr.workspace_id.clone(),
-                        model: rx.borrow().clone(),
-                    },
-                ));
-            }
-            if let Some(queue) = queues.remove(&thr.id) {
-                out.push(BroadcastMessage::ThreadQueueChanged(
-                    ThreadQueueChangedNotification {
-                        thread_id: thr.id.clone(),
-                        workspace_id: thr.workspace_id.clone(),
-                        queue,
-                    },
-                ));
-            }
-            out.push(BroadcastMessage::ThreadStatusChanged(
-                ThreadStatusChangedNotification {
-                    thread_id: thr.id.clone(),
-                    workspace_id: thr.workspace_id.clone(),
-                    status: thr.status.clone(),
-                },
-            ));
-        }
-        if workspace_filter.is_none() {
-            let projects = self.store.list_projects(None).await?;
-            let workspaces = self.store.list_workspaces(None).await?;
-            let instances = self.store.list_provider_instances().await?;
-            out.insert(
-                0,
-                BroadcastMessage::CatalogSnapshot(CatalogSnapshotNotification {
-                    projects: projects.into_iter().map(project_to_dto).collect(),
-                    workspaces: workspaces.into_iter().map(workspace_to_dto).collect(),
-                    threads: threads.into_iter().map(thread_to_dto).collect(),
-                    provider_instances: instances.into_iter().map(provider_to_dto).collect(),
-                }),
-            );
-        }
-        let counts = self.store.focus_counts().await?;
-        out.push(BroadcastMessage::FocusCountsChanged(
-            FocusCountsChangedNotification::from(counts),
-        ));
-        let quotas: Vec<QuotaUpdatedNotification> = {
-            let tracker = self
-                .quota_tracker
-                .lock()
-                .expect("quota tracker mutex poisoned");
-            tracker
-                .iter()
-                .filter_map(|entry| {
-                    let snapshot = entry.snapshot()?.clone();
-                    let updated_at_ms = entry.updated_at_ms().unwrap_or_else(now_unix_ms);
-                    Some(QuotaUpdatedNotification {
-                        provider_instance_id: entry.instance_id().clone(),
-                        quota_snapshot: snapshot,
-                        updated_at_ms,
-                    })
-                })
-                .collect()
-        };
-        for quota in quotas {
-            out.push(BroadcastMessage::QuotaUpdated(quota));
-        }
-        let cut_bus_seq = self.event_bus.current_seq();
-        Ok((cut_bus_seq, out))
+        self.projections
+            .snapshot(self.store(), &self.threads, &self.quotas, workspace_filter)
+            .await
     }
 
     /// Serializes catalog writes through publication and excludes snapshots during that interval.
-    pub(crate) async fn lock_catalog_mutation(
-        &self,
-    ) -> (MutexGuard<'_, ()>, RwLockReadGuard<'_, ()>) {
-        let catalog = self.catalog_publish_lock.lock().await;
-        (catalog, self.projection_barrier.read().await)
+    pub(crate) async fn lock_catalog_mutation(&self) -> Publication<'_, CatalogOrder<'_>> {
+        self.projections.catalog().await
     }
 
     pub(crate) async fn lock_project(&self, project_id: &ProjectId) -> OwnedMutexGuard<()> {
@@ -493,32 +294,6 @@ impl DaemonRuntime {
             .contains(workspace_id)
     }
 
-    async fn lock_thread(&self, thread_id: &ThreadId) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut map = self.thread_locks.lock().await;
-            Arc::clone(
-                map.entry(thread_id.clone())
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-            )
-        };
-        lock.lock_owned().await
-    }
-
-    pub(crate) async fn prune_thread_locks(&self, thread_ids: &[ThreadId]) {
-        if thread_ids.is_empty() {
-            return;
-        }
-        let mut map = self.thread_locks.lock().await;
-        for thread_id in thread_ids {
-            if map
-                .get(thread_id)
-                .is_some_and(|arc| Arc::strong_count(arc) == 1)
-            {
-                map.remove(thread_id);
-            }
-        }
-    }
-
     pub(crate) async fn lock_workspace_annotations(
         &self,
         workspace_id: &WorkspaceId,
@@ -544,156 +319,6 @@ impl DaemonRuntime {
                 .is_some_and(|arc| Arc::strong_count(arc) == 1)
             {
                 map.remove(workspace_id);
-            }
-        }
-    }
-
-    /// Cancels launching/streaming turns, closes all live [`AgentSession`] instances, and drains
-    /// background turn tasks for `thread_ids` BEFORE worktree directories or DB rows are removed.
-    pub(crate) async fn teardown_sessions_for_threads(&self, thread_ids: &[ThreadId]) {
-        if thread_ids.is_empty() {
-            return;
-        }
-        let id_set: HashSet<ThreadId> = thread_ids.iter().cloned().collect();
-
-        // 1. Wait for any in-flight `TurnPhase::Launching` turns to finish launching/cancelling so
-        // no newly created session escapes eviction below.
-        for thread_id in thread_ids {
-            loop {
-                let maybe_notify = {
-                    let mut active = self.active_turns.lock().await;
-                    active
-                        .get_mut(thread_id)
-                        .filter(|state| state.phase == TurnPhase::Launching)
-                        .map(|state| {
-                            state.cancel_requested = true;
-                            Arc::clone(&state.launch_done)
-                        })
-                };
-                let Some(notify) = maybe_notify else {
-                    break;
-                };
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                // Register waiter before re-checking phase so a concurrent notify cannot be missed.
-                notified.as_mut().enable();
-                let still_launching = {
-                    let active = self.active_turns.lock().await;
-                    active
-                        .get(thread_id)
-                        .is_some_and(|state| state.phase == TurnPhase::Launching)
-                };
-                if !still_launching {
-                    break;
-                }
-                if time::timeout(SESSION_CLOSE_TIMEOUT, notified)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        thread_id = %thread_id,
-                        "timed out waiting for launching turn during workspace teardown"
-                    );
-                    break;
-                }
-            }
-        }
-
-        // 2. Mark all remaining active turns for these threads as cancelled and record active turn IDs.
-        let active_turn_ids: HashMap<ThreadId, TurnId> = {
-            let mut active = self.active_turns.lock().await;
-            let mut out = HashMap::new();
-            for thread_id in thread_ids {
-                if let Some(state) = active.get_mut(thread_id) {
-                    state.cancel_requested = true;
-                    out.insert(thread_id.clone(), state.turn_id.clone());
-                }
-            }
-            out
-        };
-
-        // 3. Evict all live sessions for affected threads and close them concurrently so child
-        // processes exit and release working directory handles before disk deletion.
-        let slots: Vec<(ThreadId, SessionSlot, Option<TurnId>)> = {
-            let mut guard = self.sessions.lock().await;
-            thread_ids
-                .iter()
-                .filter_map(|tid| {
-                    guard
-                        .remove(tid)
-                        .map(|slot| (tid.clone(), slot, active_turn_ids.get(tid).cloned()))
-                })
-                .collect()
-        };
-
-        let mut close_set = JoinSet::new();
-        for (thread_id, slot, active_turn_id) in slots {
-            close_set.spawn(async move {
-                let maybe_record = {
-                    let mut guard = slot.write().await;
-                    guard.take()
-                };
-                if let Some(record) = maybe_record {
-                    if let Some(turn_id) = active_turn_id {
-                        let _ = time::timeout(
-                            SESSION_CANCEL_BEFORE_CLOSE_TIMEOUT,
-                            record.session.cancel_turn(&turn_id),
-                        )
-                        .await;
-                    }
-                    close_session_bounded(&thread_id, record.session).await;
-                }
-            });
-        }
-        while let Some(res) = close_set.join_next().await {
-            if let Err(err) = res {
-                tracing::warn!(error = %err, "session close task panicked during workspace teardown");
-            }
-        }
-
-        // 4. Drain all background turn consumer tasks belonging to the removed threads.
-        let handles: Vec<JoinHandle<()>> = {
-            let mut tasks = self.turn_tasks.lock().await;
-            let matching_turns: Vec<TurnId> = tasks
-                .iter()
-                .filter(|(_, (tid, _))| id_set.contains(tid))
-                .map(|(turn_id, _)| turn_id.clone())
-                .collect();
-            matching_turns
-                .into_iter()
-                .filter_map(|turn_id| tasks.remove(&turn_id).map(|(_, handle)| handle))
-                .collect()
-        };
-
-        for mut handle in handles {
-            if time::timeout(TURN_TASK_DRAIN_TIMEOUT, &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
-            }
-        }
-
-        // 5. Clear any residual active_turns entries for aborted consumers.
-        let mut active = self.active_turns.lock().await;
-        for thread_id in thread_ids {
-            if let Some(state) = active.remove(thread_id) {
-                state.launch_done.notify_waiters();
-            }
-        }
-    }
-
-    /// Recomputes focus counts while the caller holds the projection barrier.
-    pub(crate) async fn publish_focus_counts_now(&self) {
-        let _focus_guard = self.focus_publish_lock.lock().await;
-        match self.store.focus_counts().await {
-            Ok(counts) => self.event_bus.publish_focus_counts(counts),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to recompute focus_counts after workspace/project removal"
-                );
             }
         }
     }
@@ -733,10 +358,6 @@ impl DaemonRuntime {
                 "runtime-owned operation aborted unexpectedly",
             )),
         }
-    }
-
-    fn allocate_quota_ticket(&self) -> u64 {
-        self.next_quota_ticket.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Aborts expendable health probes, drains accepted runtime-owned operations, closes every
@@ -790,49 +411,7 @@ impl DaemonRuntime {
             }
         };
 
-        let slots: Vec<(ThreadId, SessionSlot)> = {
-            let mut guard = self.sessions.lock().await;
-            guard.drain().collect()
-        };
-
-        let mut close_set = JoinSet::new();
-        for (thread_id, slot) in slots {
-            close_set.spawn(async move {
-                let maybe_record = {
-                    let mut guard = slot.write().await;
-                    guard.take()
-                };
-                if let Some(record) = maybe_record {
-                    close_session_bounded(&thread_id, record.session).await;
-                }
-            });
-        }
-        while let Some(res) = close_set.join_next().await {
-            if let Err(err) = res {
-                tracing::warn!(error = %err, "session close task panicked during shutdown");
-            }
-        }
-
-        let handles: Vec<JoinHandle<()>> = {
-            let mut guard = self.turn_tasks.lock().await;
-            guard.drain().map(|(_, (_, handle))| handle).collect()
-        };
-
-        for mut handle in handles {
-            if time::timeout(TURN_TASK_DRAIN_TIMEOUT, &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
-            }
-        }
-
-        let mut active = self.active_turns.lock().await;
-        for (_, state) in active.drain() {
-            state.launch_done.notify_waiters();
-        }
-
+        self.threads.shutdown().await;
         drain_outcome
     }
 
@@ -891,7 +470,7 @@ impl DaemonRuntime {
                 }
             };
 
-            let _catalog = runtime.lock_catalog_mutation().await;
+            let catalog = runtime.lock_catalog_mutation().await;
             let record = runtime
                 .store
                 .create_provider_instance(NewProviderInstance {
@@ -905,20 +484,12 @@ impl DaemonRuntime {
                 .await
                 .map_err(|err| map_create_error(&err, "provider_instance"))?;
 
-            {
-                let mut tracker = runtime
-                    .quota_tracker
-                    .lock()
-                    .expect("quota tracker mutex poisoned");
-                tracker.register_account(instance_id, driver_kind);
-            }
+            runtime.quotas.register(instance_id, driver_kind);
 
             let instance = provider_to_dto(record);
-            runtime.event_bus.publish_catalog_changed(
-                CatalogChangedNotification::ProviderInstanceUpserted {
-                    instance: instance.clone(),
-                },
-            );
+            catalog.publish_catalog_changed(CatalogChangedNotification::ProviderInstanceUpserted {
+                instance: instance.clone(),
+            });
             Ok(ProviderAddInstanceResult { instance })
         })
         .await
@@ -939,7 +510,7 @@ impl DaemonRuntime {
         instance.system_prompt_append =
             Some(params.system_prompt_append).filter(|s| !s.trim().is_empty());
         self.run_owned(move |runtime| async move {
-            let _catalog = runtime.lock_catalog_mutation().await;
+            let catalog = runtime.lock_catalog_mutation().await;
             instance.updated_at_ms = now_unix_ms();
             runtime
                 .store
@@ -950,7 +521,7 @@ impl DaemonRuntime {
                 )
                 .await
                 .map_err(|err| map_store_error(&err))?;
-            runtime.event_bus.publish_catalog_changed(
+            catalog.publish_catalog_changed(
                 CatalogChangedNotification::ProviderSystemPromptUpdated {
                     instance_id: instance.id.clone(),
                     system_prompt_append: instance.system_prompt_append.clone(),
@@ -1013,19 +584,23 @@ impl DaemonRuntime {
         let inst_owned = inst.clone();
         self.health_cache
             .probe_or_get(key, freshness, move |flight| async move {
-                let quota_ticket = runtime.allocate_quota_ticket();
+                let quota_ticket = runtime.quotas.allocate_ticket();
                 let (status, quota) = runtime
                     .execute_live_health_probe(&inst_owned, model_id)
                     .await;
                 if let Some(snapshot) = quota {
                     let _ = runtime
-                        .record_quota_snapshot(
+                        .quotas
+                        .record(
+                            runtime.store(),
+                            &runtime.projections,
                             &inst_owned.id,
                             inst_owned.driver_kind,
                             snapshot,
-                            QuotaUpdateMode::Replace,
-                            QuotaCommitOrder::RequestTicket(quota_ticket),
-                            Some(&flight),
+                            QuotaCommitOrder::RequestTicket {
+                                ticket: quota_ticket,
+                                flight: Some(&flight),
+                            },
                         )
                         .await;
                 }
@@ -1089,9 +664,7 @@ impl DaemonRuntime {
         let targets = self
             .load_target_instances(params.instance_id.as_ref())
             .await?;
-        let mut quotas = Vec::with_capacity(targets.len());
-
-        for inst in targets {
+        let quotas = join_all(targets.into_iter().map(|inst| async move {
             let Some(driver) = self.drivers.get(inst.driver_kind) else {
                 if explicit_target {
                     return Err(RpcErrorObject::from_kind(
@@ -1102,17 +675,16 @@ impl DaemonRuntime {
                         ),
                     ));
                 }
-                quotas.push(ProviderQuotaEntry {
+                return Ok(ProviderQuotaEntry {
                     refresh_error: Some(format!("Driver {} is unavailable", inst.driver_kind)),
                     instance_id: inst.id,
                     driver_kind: inst.driver_kind,
                     quota_snapshot: parse_optional_quota(inst.quota_snapshot_json.as_deref()),
                     updated_at_ms: inst.quota_updated_at_ms,
                 });
-                continue;
             };
 
-            let quota_ticket = self.allocate_quota_ticket();
+            let quota_ticket = self.quotas.allocate_ticket();
             let spec = DriverProbeSpec {
                 isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
                 acp_registry_id: inst.acp_registry_id.clone(),
@@ -1128,14 +700,13 @@ impl DaemonRuntime {
                         error = %err,
                         "failed to refresh quota for provider instance; falling back to cached snapshot"
                     );
-                    quotas.push(ProviderQuotaEntry {
+                    return Ok(ProviderQuotaEntry {
                         refresh_error: Some(err.to_string()),
                         instance_id: inst.id,
                         driver_kind: inst.driver_kind,
                         quota_snapshot: parse_optional_quota(inst.quota_snapshot_json.as_deref()),
                         updated_at_ms: inst.quota_updated_at_ms,
                     });
-                    continue;
                 }
             };
 
@@ -1145,13 +716,14 @@ impl DaemonRuntime {
                 match self
                     .run_owned(move |runtime| async move {
                         Ok(runtime
-                            .record_quota_snapshot(
+                            .quotas
+                            .record(
+                                runtime.store(),
+                                &runtime.projections,
                                 &inst_id,
                                 driver_kind,
                                 snapshot,
-                                QuotaUpdateMode::Replace,
-                                QuotaCommitOrder::RequestTicket(quota_ticket),
-                                None,
+                                QuotaCommitOrder::RequestTicket { ticket: quota_ticket, flight: None },
                             )
                             .await)
                     })
@@ -1172,14 +744,17 @@ impl DaemonRuntime {
                 )
             };
 
-            quotas.push(ProviderQuotaEntry {
+            Ok(ProviderQuotaEntry {
                 refresh_error: None,
                 instance_id: inst.id,
                 driver_kind: inst.driver_kind,
                 quota_snapshot,
                 updated_at_ms,
-            });
-        }
+            })
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
 
         Ok(ProviderRefreshQuotaResult { quotas })
     }
@@ -1295,7 +870,7 @@ impl DaemonRuntime {
             created_at_ms: now_unix_ms(),
         };
         self.run_owned(move |runtime| async move {
-            let _catalog = runtime.lock_catalog_mutation().await;
+            let catalog = runtime.lock_catalog_mutation().await;
             let record = runtime
                 .store
                 .create_thread(new)
@@ -1303,11 +878,9 @@ impl DaemonRuntime {
                 .map_err(|err| map_create_error(&err, "thread"))?;
 
             let thread = thread_to_dto(record);
-            runtime
-                .event_bus
-                .publish_catalog_changed(CatalogChangedNotification::ThreadUpserted {
-                    thread: thread.clone(),
-                });
+            catalog.publish_catalog_changed(CatalogChangedNotification::ThreadUpserted {
+                thread: thread.clone(),
+            });
             Ok(ThreadCreateResult { thread })
         })
         .await
@@ -1380,7 +953,7 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: ThreadSendMessageParams,
     ) -> Result<ThreadSendMessageResult, RpcErrorObject> {
-        let guard = self.lock_thread(&params.thread_id).await;
+        let guard = self.threads.lock_thread(&params.thread_id).await;
         let thread = self.load_thread(&params.thread_id).await?;
         let message =
             queue::validated_message(params.text, params.context, params.reasoning_effort)?;
@@ -1406,30 +979,15 @@ impl DaemonRuntime {
                 message,
                 user_seq,
             } = claim;
-            let SendContext {
-                workspace,
-                provider,
-                driver,
-                shared_mcp_servers,
-            } = context;
-            let slot = self.session_slot(&thread.id).await;
-            let launched = match self
-                .ensure_live_session(
-                    &slot,
-                    driver.as_ref(),
-                    &thread,
-                    &workspace,
-                    &provider,
-                    &shared_mcp_servers,
-                )
-                .await
-            {
+            let provider = &context.provider;
+            let slot = self.threads.session_slot(&thread.id).await;
+            let launched = match self.ensure_live_session(&slot, &thread, &context).await {
                 Ok(info) => info,
                 Err(driver_err) => {
                     let err = self
                         .fail_turn_startup(
                             &thread,
-                            &provider,
+                            provider,
                             &turn_id,
                             &running_status,
                             &driver_err,
@@ -1469,11 +1027,8 @@ impl DaemonRuntime {
                 .send_turn_with_stale_session_retry(
                     &slot,
                     launched,
-                    driver.as_ref(),
                     &thread,
-                    &workspace,
-                    &provider,
-                    &shared_mcp_servers,
+                    &context,
                     turn_request,
                 )
                 .await
@@ -1483,17 +1038,25 @@ impl DaemonRuntime {
                     session_generation,
                     provider_session_id,
                 }) => {
-                    self.promote_turn_to_streaming_and_spawn(
-                        &thread,
-                        &provider,
-                        &turn_id,
-                        slot,
-                        session_generation,
-                        provider_session_id,
-                        stream,
-                        turn_guard,
-                    )
-                    .await;
+                    self.threads
+                        .start_stream(
+                            Arc::clone(self),
+                            TurnStream {
+                                thread_id: thread.id,
+                                workspace_id: thread.workspace_id,
+                                instance_id: context.provider.id,
+                                driver_kind: context.provider.driver_kind,
+                                model_id: (!thread.model_id.trim().is_empty())
+                                    .then_some(thread.model_id),
+                                turn_id: turn_id.clone(),
+                                slot,
+                                session_generation,
+                                provider_session_id,
+                                stream,
+                                turn_guard,
+                            },
+                        )
+                        .await;
                     Ok(ThreadSendMessageResult {
                         turn_id,
                         event_seq: user_event_seq,
@@ -1509,7 +1072,7 @@ impl DaemonRuntime {
                     let err = self
                         .fail_turn_startup(
                             &thread,
-                            &provider,
+                            provider,
                             &turn_id,
                             &running_status,
                             &driver_err,
@@ -1537,10 +1100,7 @@ impl DaemonRuntime {
                 ),
             ));
         }
-        if !matches!(
-            current.status,
-            ThreadStatus::Idle | ThreadStatus::Ready | ThreadStatus::Error { .. }
-        ) {
+        if !current.status.is_launchable() {
             return Err(RpcErrorObject::from_kind(
                 RpcErrorKind::InvalidStateTransition,
                 format!(
@@ -1555,47 +1115,40 @@ impl DaemonRuntime {
         let running_status = ThreadStatus::Running {
             turn_id: turn_id.clone(),
         };
-        let user_seq = if queue.is_some() {
+        let user_seq = if let Some(queue) = queue {
             // Dequeue and record the prompt together so a restart cannot replay a claimed item.
             Some(
                 self.transition_status_with_event_and_broadcast(
                     &current.id,
                     &current.workspace_id,
-                    &current.status,
-                    running_status.clone(),
-                    Some(turn_id.clone()),
-                    user_message_payload(&message),
-                    queue,
+                    TurnTransition {
+                        expected: &current.status,
+                        next: running_status.clone(),
+                        turn_id: turn_id.clone(),
+                        payload: user_message_payload(&message),
+                        queue: QueueMutation::Replace(queue),
+                    },
                 )
                 .await
                 .map_err(|err| map_store_error(&err))?,
             )
         } else {
-            let _barrier = self.projection_barrier.read().await;
+            let publication = self.projections.mutation().await;
             self.store
                 .transition_thread_status(&current.id, &current.status, running_status.clone())
                 .await
                 .map_err(|err| map_store_error(&err))?;
-            self.publish_status_and_focus(
-                &current.id,
-                &current.workspace_id,
-                running_status.clone(),
-            )
-            .await;
+            publication
+                .publish_status_and_focus(
+                    self.store(),
+                    &current.id,
+                    &current.workspace_id,
+                    running_status.clone(),
+                )
+                .await;
             None
         };
-        let turn_guard = self.acquire_active_turn_guard();
-        self.active_turns.lock().await.insert(
-            current.id.clone(),
-            ActiveTurnState {
-                turn_id: turn_id.clone(),
-                phase: TurnPhase::Launching,
-                cancel_requested: false,
-                launch_done: Arc::new(Notify::new()),
-                pending_decisions: VecDeque::new(),
-                resolved_approvals: HashSet::new(),
-            },
-        );
+        let turn_guard = self.threads.claim(&current.id, &turn_id).await;
         Ok(ClaimedTurn {
             thread: current,
             turn_id,
@@ -1613,14 +1166,12 @@ impl DaemonRuntime {
         turn_id: &TurnId,
         slot: &SessionSlot,
     ) -> bool {
-        let _thread_guard = self.lock_thread(&thread.id).await;
+        let _thread_guard = self.threads.lock_thread(&thread.id).await;
         let workspace_removing = self.is_workspace_removing(&thread.workspace_id);
-        let cancel_requested = {
-            let active = self.active_turns.lock().await;
-            active
-                .get(&thread.id)
-                .is_some_and(|state| state.turn_id == *turn_id && state.cancel_requested)
-        };
+        let cancel_requested = self
+            .threads
+            .cancel_requested(&thread.id, Some(turn_id))
+            .await;
         if !cancel_requested && !workspace_removing {
             return false;
         }
@@ -1786,8 +1337,8 @@ impl DaemonRuntime {
             {
                 Ok(seq) => seq,
                 Err(store_err) => {
-                    let _thread_guard = self.lock_thread(&thread.id).await;
-                    self.cleanup_active_turn(&thread.id, turn_id).await;
+                    let _thread_guard = self.threads.lock_thread(&thread.id).await;
+                    self.threads.cleanup_active_turn(&thread.id, turn_id).await;
                     let _ = self
                         .transition_to_error_and_broadcast(
                             &thread.id,
@@ -1813,8 +1364,8 @@ impl DaemonRuntime {
             )
             .await
         {
-            let _thread_guard = self.lock_thread(&thread.id).await;
-            self.cleanup_active_turn(&thread.id, turn_id).await;
+            let _thread_guard = self.threads.lock_thread(&thread.id).await;
+            self.threads.cleanup_active_turn(&thread.id, turn_id).await;
             let _ = self
                 .transition_to_error_and_broadcast(
                     &thread.id,
@@ -1830,87 +1381,12 @@ impl DaemonRuntime {
         Ok(user_seq)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "handoff from launch phase to background consumer threads turn identity and guards"
-    )]
-    async fn promote_turn_to_streaming_and_spawn(
-        self: &Arc<Self>,
-        thread: &ThreadRecord,
-        provider: &ProviderInstanceRecord,
-        turn_id: &TurnId,
-        slot: SessionSlot,
-        session_generation: u64,
-        provider_session_id: Option<String>,
-        stream: EventStream,
-        turn_guard: ActiveTurnCountGuard,
-    ) {
-        let _thread_guard = self.lock_thread(&thread.id).await;
-        let (cancel_requested, launch_done) = {
-            let mut active = self.active_turns.lock().await;
-            if let Some(state) = active.get_mut(&thread.id)
-                && state.turn_id == *turn_id
-            {
-                state.phase = TurnPhase::Streaming;
-                (state.cancel_requested, Some(Arc::clone(&state.launch_done)))
-            } else {
-                (false, None)
-            }
-        };
-        if cancel_requested {
-            let guard = slot.read().await;
-            if let Some(record) = guard.as_ref()
-                && record.generation == session_generation
-            {
-                let _ = record.session.cancel_turn(turn_id).await;
-            }
-        }
-
-        let runtime = Arc::clone(self);
-        let thread_id = thread.id.clone();
-        let workspace_id = thread.workspace_id.clone();
-        let instance_id = provider.id.clone();
-        let driver_kind = provider.driver_kind;
-        let model_id = (!thread.model_id.trim().is_empty()).then(|| thread.model_id.clone());
-        let consumer_turn_id = turn_id.clone();
-        let task_turn_id = turn_id.clone();
-        let task_thread_id = thread.id.clone();
-
-        // Insert handle while holding `turn_tasks` lock BEFORE waking `launch_done` so both
-        // shutdown and workspace teardown always see and drain every spawned consumer.
-        let mut tasks = self.turn_tasks.lock().await;
-        tasks.retain(|_, (_, existing)| !existing.is_finished());
-        let handle = tokio::spawn(async move {
-            runtime
-                .consume_turn_stream(
-                    thread_id,
-                    workspace_id,
-                    instance_id,
-                    driver_kind,
-                    model_id,
-                    provider_session_id,
-                    consumer_turn_id,
-                    slot,
-                    session_generation,
-                    stream,
-                    turn_guard,
-                )
-                .await;
-        });
-        tasks.insert(task_turn_id, (task_thread_id, handle));
-        drop(tasks);
-
-        if let Some(notify) = launch_done {
-            notify.notify_waiters();
-        }
-    }
-
     pub(crate) async fn thread_resolve_approval(
         self: &Arc<Self>,
         params: ThreadResolveApprovalParams,
     ) -> Result<ThreadResolveApprovalResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
-            let _thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let _thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let (thread, turn_id, slot, _) = runtime
                 .validate_pending_decision_locked(
                     &params.thread_id,
@@ -1958,7 +1434,7 @@ impl DaemonRuntime {
         params: ThreadAnswerQuestionParams,
     ) -> Result<ThreadAnswerQuestionResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
-            let _thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let _thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let (thread, turn_id, slot, secret_ids) = runtime
                 .validate_pending_decision_locked(
                     &params.thread_id,
@@ -2037,34 +1513,13 @@ impl DaemonRuntime {
             ));
         }
 
-        let secret_ids = {
-            let active = self.active_turns.lock().await;
-            let front = active
-                .get(thread_id)
-                .filter(|state| state.turn_id == *turn_id)
-                .and_then(|state| state.pending_decisions.front())
-                .filter(|item| item.approval_id == *approval_id)
-                .ok_or_else(|| {
-                    RpcErrorObject::from_kind(
-                        RpcErrorKind::InvalidStateTransition,
-                        "missing pending decision metadata",
-                    )
-                })?;
-            if front.event_payload.kind() != expected_kind {
-                let message = if front.event_payload.kind() == EventKind::QuestionAsked {
-                    "pending decision is a user question; use thread.answer_question"
-                } else {
-                    "pending decision is an approval request; use thread.resolve_approval"
-                };
-                return Err(RpcErrorObject::from_kind(
-                    RpcErrorKind::InvalidStateTransition,
-                    message,
-                ));
-            }
-            front.secret_ids.clone()
-        };
+        let secret_ids = self
+            .threads
+            .decision_secrets(thread_id, turn_id, approval_id, expected_kind)
+            .await?;
 
         let slot = self
+            .threads
             .get_existing_session_slot(&thread.id)
             .await
             .ok_or_else(|| {
@@ -2088,36 +1543,23 @@ impl DaemonRuntime {
         approval_id: &ApprovalId,
         resolved_payload: EventPayload,
     ) -> Result<(), RpcErrorObject> {
-        let next_queued = {
-            let mut active = self.active_turns.lock().await;
-            if let Some(state) = active.get_mut(&thread.id)
-                && state.turn_id == *turn_id
-            {
-                state.resolved_approvals.insert(approval_id.clone());
-                if let Some(pos) = state
-                    .pending_decisions
-                    .iter()
-                    .position(|item| &item.approval_id == approval_id)
-                {
-                    let _ = state.pending_decisions.remove(pos);
-                }
-                state.pending_decisions.front().cloned()
-            } else {
-                None
-            }
-        };
-
+        let next_queued = self
+            .threads
+            .resolve_user(&thread.id, turn_id, approval_id)
+            .await;
         let running = ThreadStatus::Running {
             turn_id: turn_id.clone(),
         };
         self.transition_status_with_event_and_broadcast(
             &thread.id,
             &thread.workspace_id,
-            &thread.status,
-            running.clone(),
-            Some(turn_id.clone()),
-            resolved_payload,
-            None,
+            TurnTransition {
+                expected: &thread.status,
+                next: running.clone(),
+                turn_id: turn_id.clone(),
+                payload: resolved_payload,
+                queue: QueueMutation::Unchanged,
+            },
         )
         .await
         .map_err(|err| map_store_error(&err))?;
@@ -2130,11 +1572,13 @@ impl DaemonRuntime {
             self.transition_status_with_event_and_broadcast(
                 &thread.id,
                 &thread.workspace_id,
-                &running,
-                next_status,
-                Some(turn_id.clone()),
-                next_item.event_payload,
-                None,
+                TurnTransition {
+                    expected: &running,
+                    next: next_status,
+                    turn_id: turn_id.clone(),
+                    payload: next_item.event_payload,
+                    queue: QueueMutation::Unchanged,
+                },
             )
             .await
             .map_err(|err| map_store_error(&err))?;
@@ -2148,53 +1592,35 @@ impl DaemonRuntime {
         params: ThreadCancelTurnParams,
     ) -> Result<ThreadCancelTurnResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
-            let thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let thread = runtime.load_thread(&params.thread_id).await?;
-            let turn_id = match &thread.status {
-                ThreadStatus::Running { turn_id } | ThreadStatus::NeedsDecision { turn_id, .. } => {
-                    turn_id.clone()
-                }
-                _ => {
-                    return Err(RpcErrorObject::from_kind(
-                        RpcErrorKind::InvalidStateTransition,
-                        format!(
-                            "cannot cancel turn when thread {} is in state {:?}",
-                            thread.id, thread.status
-                        ),
-                    ));
-                }
+            let Some(turn_id) = thread.status.active_turn_id() else {
+                return Err(RpcErrorObject::from_kind(
+                    RpcErrorKind::InvalidStateTransition,
+                    format!(
+                        "cannot cancel turn when thread {} is in state {:?}",
+                        thread.id, thread.status
+                    ),
+                ));
             };
 
             runtime
                 .pause_queue_locked(&thread.id, &thread.workspace_id)
                 .await
                 .map_err(|err| map_store_error(&err))?;
-            let phase = {
-                let mut active = runtime.active_turns.lock().await;
-                if let Some(state) = active.get_mut(&thread.id)
-                    && state.turn_id == turn_id
-                {
-                    state.cancel_requested = true;
-                    Some(state.phase)
-                } else {
-                    None
-                }
-            };
+            let owner = runtime.threads.request_cancel(&thread.id, turn_id).await;
 
             // While launching, the `thread_send_message` owner checks `cancel_requested` and owns
             // convergence cleanly without detaching the slot or prematurely exposing `Idle`.
-            if phase == Some(TurnPhase::Launching) {
+            if owner == CancelOwner::Launcher {
                 return Ok(ThreadCancelTurnResult { ok: true });
             }
 
-            let maybe_slot = runtime.get_existing_session_slot(&thread.id).await;
+            let maybe_slot = runtime.threads.get_existing_session_slot(&thread.id).await;
             let cancel_outcome = if let Some(slot) = maybe_slot {
                 let guard = slot.read().await;
                 if let Some(record) = guard.as_ref() {
-                    Some((
-                        record.generation,
-                        record.session.cancel_turn(&turn_id).await,
-                    ))
+                    Some((record.generation, record.session.cancel_turn(turn_id).await))
                 } else {
                     None
                 }
@@ -2213,11 +1639,12 @@ impl DaemonRuntime {
                     // When a Streaming consumer owns this turn, it exclusively owns session close and
                     // terminal convergence so `Idle` is never exposed while the broken process is
                     // still closing or still draining buffered events.
-                    if phase == Some(TurnPhase::Streaming) {
+                    if owner == CancelOwner::Consumer {
                         return Ok(ThreadCancelTurnResult { ok: true });
                     }
                     let evicted = if let Some((generation, _)) = cancel_outcome {
                         runtime
+                            .threads
                             .take_session_if_generation(&thread.id, generation)
                             .await
                     } else {
@@ -2227,7 +1654,7 @@ impl DaemonRuntime {
                         .converge_turn_cancelled_locked(
                             &thread.id,
                             &thread.workspace_id,
-                            &turn_id,
+                            turn_id,
                             None,
                         )
                         .await?;
@@ -2248,19 +1675,20 @@ impl DaemonRuntime {
         params: ThreadMarkReadParams,
     ) -> Result<ThreadMarkReadResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
-            let _thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let _thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let thread = runtime.load_thread(&params.thread_id).await?;
             match thread.status {
                 ThreadStatus::Idle => Ok(ThreadMarkReadResult { ok: true }),
                 ThreadStatus::Ready | ThreadStatus::Error { .. } => {
-                    let _barrier = runtime.projection_barrier.read().await;
+                    let publication = runtime.projections.mutation().await;
                     runtime
                         .store
                         .transition_thread_status(&thread.id, &thread.status, ThreadStatus::Idle)
                         .await
                         .map_err(|err| map_store_error(&err))?;
-                    runtime
+                    publication
                         .publish_status_and_focus(
+                            runtime.store(),
                             &thread.id,
                             &thread.workspace_id,
                             ThreadStatus::Idle,
@@ -2342,116 +1770,11 @@ impl DaemonRuntime {
             .map_or_default(|cfg| cfg.mcp_servers)
     }
 
-    async fn session_slot(&self, thread_id: &ThreadId) -> SessionSlot {
-        let mut guard = self.sessions.lock().await;
-        Arc::clone(
-            guard
-                .entry(thread_id.clone())
-                .or_insert_with(|| Arc::new(RwLock::new(None))),
-        )
-    }
-
-    async fn get_existing_session_slot(&self, thread_id: &ThreadId) -> Option<SessionSlot> {
-        let guard = self.sessions.lock().await;
-        guard.get(thread_id).map(Arc::clone)
-    }
-
-    async fn take_session_if_generation(
-        &self,
-        thread_id: &ThreadId,
-        expected_generation: u64,
-    ) -> Option<Box<dyn AgentSession>> {
-        let slot = self.get_existing_session_slot(thread_id).await?;
-        take_slot_if_generation(&slot, expected_generation).await
-    }
-
-    fn allocate_session_generation(&self) -> u64 {
-        self.next_session_generation.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn acquire_active_turn_guard(&self) -> ActiveTurnCountGuard {
-        self.active_turn_count.fetch_add(1, Ordering::AcqRel);
-        ActiveTurnCountGuard {
-            counter: Arc::clone(&self.active_turn_count),
-        }
-    }
-
-    async fn cleanup_active_turn(&self, thread_id: &ThreadId, turn_id: &TurnId) {
-        let mut active = self.active_turns.lock().await;
-        if active
-            .get(thread_id)
-            .is_some_and(|state| state.turn_id == *turn_id)
-            && let Some(removed) = active.remove(thread_id)
-        {
-            removed.launch_done.notify_waiters();
-        }
-    }
-
-    async fn install_session(
-        self: &Arc<Self>,
-        slot: &SessionSlot,
-        thread: &ThreadRecord,
-        session: Box<dyn AgentSession>,
-    ) -> u64 {
-        let generation = self.allocate_session_generation();
-        let updates = session.model_updates();
-        *slot.write().await = Some(SessionRecord {
-            generation,
-            session,
-        });
-        if let Some(mut updates) = updates {
-            let runtime = Arc::downgrade(self);
-            let slot = Arc::downgrade(slot);
-            let thread_id = thread.id.clone();
-            let workspace_id = thread.workspace_id.clone();
-            tokio::spawn(async move {
-                updates.mark_changed();
-                loop {
-                    let closed = updates.changed().await.is_err();
-                    let (Some(runtime), Some(slot)) = (runtime.upgrade(), slot.upgrade()) else {
-                        break;
-                    };
-                    let _barrier = runtime.projection_barrier.read().await;
-                    let record = slot.read().await;
-                    // Eviction can empty the slot before the watch channel closes. Only a
-                    // replacement session owns a newer model that we must not clear.
-                    if record
-                        .as_ref()
-                        .is_some_and(|record| record.generation != generation)
-                    {
-                        break;
-                    }
-                    let closed = closed || record.is_none();
-                    runtime
-                        .event_bus
-                        .publish(BroadcastMessage::ThreadModelChanged(
-                            ThreadModelChangedNotification {
-                                thread_id: thread_id.clone(),
-                                workspace_id: workspace_id.clone(),
-                                model: if closed {
-                                    None
-                                } else {
-                                    updates.borrow_and_update().clone()
-                                },
-                            },
-                        ));
-                    if closed {
-                        break;
-                    }
-                }
-            });
-        }
-        generation
-    }
-
     async fn ensure_live_session(
         self: &Arc<Self>,
         slot: &SessionSlot,
-        driver: &dyn harn_agent::AgentDriver,
         thread: &ThreadRecord,
-        workspace: &WorkspaceRecord,
-        provider: &ProviderInstanceRecord,
-        shared_mcp_servers: &[McpServerSpec],
+        context: &SendContext,
     ) -> Result<LaunchedSession, DriverError> {
         {
             let guard = slot.read().await;
@@ -2469,14 +1792,10 @@ impl DaemonRuntime {
             }
         }
 
-        let spec = build_session_start_spec(
-            thread,
-            workspace,
-            provider,
-            thread.provider_session_id.clone(),
-            shared_mcp_servers,
-        );
-        let session = self.start_session_unless_shutdown(driver, spec).await?;
+        let spec = build_session_start_spec(thread, context, thread.provider_session_id.clone());
+        let session = self
+            .start_session_unless_shutdown(context.driver.as_ref(), spec)
+            .await?;
         let new_sid = session.provider_session_id().map(str::to_owned);
         self.persist_provider_session_id(
             &thread.id,
@@ -2490,7 +1809,10 @@ impl DaemonRuntime {
             return Err(DriverError::SessionClosed);
         }
 
-        let generation = self.install_session(slot, thread, session).await;
+        let generation = self
+            .threads
+            .install_session(&self.projections, slot, thread, session)
+            .await;
         Ok(LaunchedSession {
             reused_existing: false,
             generation,
@@ -2545,19 +1867,12 @@ impl DaemonRuntime {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal retry helper threads immutable launch context without cloning structs"
-    )]
     async fn send_turn_with_stale_session_retry(
         self: &Arc<Self>,
         slot: &SessionSlot,
         launched: LaunchedSession,
-        driver: &dyn harn_agent::AgentDriver,
         thread: &ThreadRecord,
-        workspace: &WorkspaceRecord,
-        provider: &ProviderInstanceRecord,
-        shared_mcp_servers: &[McpServerSpec],
+        context: &SendContext,
         request: TurnRequest,
     ) -> Result<SendTurnOutcome, DriverError> {
         let first_attempt = self
@@ -2579,14 +1894,11 @@ impl DaemonRuntime {
                 {
                     close_session_bounded(&thread.id, old_session).await;
                 }
-                let spec = build_session_start_spec(
-                    thread,
-                    workspace,
-                    provider,
-                    launched.provider_session_id.clone(),
-                    shared_mcp_servers,
-                );
-                let fresh_session = self.start_session_unless_shutdown(driver, spec).await?;
+                let spec =
+                    build_session_start_spec(thread, context, launched.provider_session_id.clone());
+                let fresh_session = self
+                    .start_session_unless_shutdown(context.driver.as_ref(), spec)
+                    .await?;
                 let fresh_sid = fresh_session.provider_session_id().map(str::to_owned);
                 self.persist_provider_session_id(
                     &thread.id,
@@ -2598,7 +1910,10 @@ impl DaemonRuntime {
                     close_session_bounded(&thread.id, fresh_session).await;
                     return Err(DriverError::SessionClosed);
                 }
-                let fresh_generation = self.install_session(slot, thread, fresh_session).await;
+                let fresh_generation = self
+                    .threads
+                    .install_session(&self.projections, slot, thread, fresh_session)
+                    .await;
 
                 // If shutdown, cancel, or workspace removal arrived while replacing the stale
                 // session, avoid submitting the prompt to the new session.
@@ -2608,12 +1923,11 @@ impl DaemonRuntime {
                     }
                     return Err(DriverError::SessionClosed);
                 }
-                let cancel_requested = self.is_workspace_removing(&thread.workspace_id) || {
-                    let active = self.active_turns.lock().await;
-                    active
-                        .get(&thread.id)
-                        .is_some_and(|st| st.turn_id == request.turn_id && st.cancel_requested)
-                };
+                let cancel_requested = self.is_workspace_removing(&thread.workspace_id)
+                    || self
+                        .threads
+                        .cancel_requested(&thread.id, Some(&request.turn_id))
+                        .await;
                 if cancel_requested {
                     return Ok(SendTurnOutcome::CancelledDuringLaunch);
                 }
@@ -2687,10 +2001,11 @@ impl DaemonRuntime {
         running_status: &ThreadStatus,
         driver_err: &DriverError,
     ) -> RpcErrorObject {
-        let _thread_guard = self.lock_thread(&thread.id).await;
+        let _thread_guard = self.threads.lock_thread(&thread.id).await;
         let (error_code, reset_at_ms) = classify_driver_error_code(driver_err);
         if matches!(driver_err, DriverError::RateLimited { .. }) {
-            self.mark_provider_rate_limited(&provider.id, provider.driver_kind, reset_at_ms)
+            self.quotas
+                .mark_rate_limited(&provider.id, provider.driver_kind, reset_at_ms)
                 .await;
         }
         if matches!(
@@ -2705,50 +2020,57 @@ impl DaemonRuntime {
             _ => None,
         };
         let message = driver_err.to_string();
-        self.cleanup_active_turn(&thread.id, turn_id).await;
+        self.threads.cleanup_active_turn(&thread.id, turn_id).await;
         let _ = self
             .transition_status_with_event_and_broadcast(
                 &thread.id,
                 &thread.workspace_id,
-                running_status,
-                ThreadStatus::Error {
-                    code: error_code.to_owned(),
-                    message: message.clone(),
+                TurnTransition {
+                    expected: running_status,
+                    next: ThreadStatus::Error {
+                        code: error_code.to_owned(),
+                        message: message.clone(),
+                    },
+                    turn_id: turn_id.clone(),
+                    payload: EventPayload::Error(ErrorEvent {
+                        code: error_code.to_owned(),
+                        message,
+                        transient: false,
+                        additional_details: None,
+                        reset_at_ms,
+                        limit_mb: None,
+                        install_hint,
+                    }),
+                    queue: QueueMutation::Pause,
                 },
-                Some(turn_id.clone()),
-                EventPayload::Error(ErrorEvent {
-                    code: error_code.to_owned(),
-                    message,
-                    transient: false,
-                    additional_details: None,
-                    reset_at_ms,
-                    limit_mb: None,
-                    install_hint,
-                }),
-                None,
             )
             .await;
         map_driver_error(driver_err)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "background stream consumer receives owned turn identity and guards across spawn boundary"
-    )]
-    async fn consume_turn_stream(
-        self: Arc<Self>,
-        thread_id: ThreadId,
-        workspace_id: WorkspaceId,
-        instance_id: ProviderInstanceId,
-        driver_kind: DriverKind,
-        model_id: Option<String>,
-        provider_session_id: Option<String>,
-        turn_id: TurnId,
-        slot: SessionSlot,
-        session_generation: u64,
-        mut stream: EventStream,
-        turn_guard: ActiveTurnCountGuard,
-    ) {
+    async fn consume_turn_stream(self: Arc<Self>, turn: TurnStream) {
+        let TurnStream {
+            thread_id,
+            workspace_id,
+            instance_id,
+            driver_kind,
+            model_id,
+            provider_session_id,
+            turn_id,
+            slot,
+            session_generation,
+            mut stream,
+            turn_guard,
+        } = turn;
+        let ctx = TurnEventContext {
+            thread_id: &thread_id,
+            workspace_id: &workspace_id,
+            instance_id: &instance_id,
+            driver_kind,
+            model_id: model_id.as_deref(),
+            provider_session_id: provider_session_id.as_deref(),
+            turn_id: &turn_id,
+        };
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut terminal_reached = false;
         let mut next_launch = None;
@@ -2770,16 +2092,7 @@ impl DaemonRuntime {
 
             match next_item {
                 Some(Ok(event)) => {
-                    let ctx = TurnEventContext {
-                        thread_id: &thread_id,
-                        workspace_id: &workspace_id,
-                        instance_id: &instance_id,
-                        driver_kind,
-                        model_id: model_id.as_deref(),
-                        provider_session_id: provider_session_id.as_deref(),
-                        turn_id: &turn_id,
-                    };
-                    let _thread_guard = self.lock_thread(&thread_id).await;
+                    let _thread_guard = self.threads.lock_thread(&thread_id).await;
                     let completed = matches!(&event, DriverEvent::TurnCompleted { .. });
                     if self.handle_driver_event_locked(&ctx, event).await {
                         if completed && !*shutdown_rx.borrow() {
@@ -2793,15 +2106,6 @@ impl DaemonRuntime {
                 }
                 Some(Err(driver_err)) => {
                     terminal_reached = true;
-                    let ctx = TurnEventContext {
-                        thread_id: &thread_id,
-                        workspace_id: &workspace_id,
-                        instance_id: &instance_id,
-                        driver_kind,
-                        model_id: model_id.as_deref(),
-                        provider_session_id: provider_session_id.as_deref(),
-                        turn_id: &turn_id,
-                    };
                     self.handle_stream_error(&ctx, &slot, session_generation, driver_err)
                         .await;
                     break;
@@ -2816,22 +2120,18 @@ impl DaemonRuntime {
             if let Some(old_session) = take_slot_if_generation(&slot, session_generation).await {
                 close_session_bounded(&thread_id, old_session).await;
             }
-            let _thread_guard = self.lock_thread(&thread_id).await;
-            let cancel_requested = {
-                let active = self.active_turns.lock().await;
-                active
-                    .get(&thread_id)
-                    .is_some_and(|state| state.turn_id == turn_id && state.cancel_requested)
-            };
+            let _thread_guard = self.threads.lock_thread(&thread_id).await;
+            let cancel_requested = self
+                .threads
+                .cancel_requested(&thread_id, Some(&turn_id))
+                .await;
             if cancel_requested {
                 let _ = self
                     .converge_turn_cancelled_locked(&thread_id, &workspace_id, &turn_id, None)
                     .await;
             } else {
                 self.converge_turn_error_locked(
-                    &thread_id,
-                    &workspace_id,
-                    &turn_id,
+                    &ctx,
                     "driver_crashed",
                     "agent session stream ended before turn completed",
                     None,
@@ -2845,14 +2145,16 @@ impl DaemonRuntime {
         drop(turn_guard);
         if let Some(claim) = next_launch {
             if *shutdown_rx.borrow() {
-                let _thread_guard = self.lock_thread(&thread_id).await;
-                self.cleanup_active_turn(&thread_id, &claim.turn_id).await;
+                let _thread_guard = self.threads.lock_thread(&thread_id).await;
+                self.threads
+                    .cleanup_active_turn(&thread_id, &claim.turn_id)
+                    .await;
             } else if let Err(err) = self.launch_turn(claim).await {
                 tracing::warn!(%thread_id, error = ?err, "queued turn failed to launch");
             }
         } else {
-            let _thread_guard = self.lock_thread(&thread_id).await;
-            self.cleanup_active_turn(&thread_id, &turn_id).await;
+            let _thread_guard = self.threads.lock_thread(&thread_id).await;
+            self.threads.cleanup_active_turn(&thread_id, &turn_id).await;
         }
     }
 
@@ -2863,13 +2165,7 @@ impl DaemonRuntime {
         ctx: &TurnEventContext<'_>,
         event: DriverEvent,
     ) -> bool {
-        let is_owner = {
-            let active = self.active_turns.lock().await;
-            active
-                .get(ctx.thread_id)
-                .is_some_and(|state| state.turn_id == *ctx.turn_id)
-        };
-        if !is_owner {
+        if !self.threads.is_streaming(ctx.thread_id, ctx.turn_id).await {
             return true;
         }
         // A resumed provider session can replay a prior turn's plan.
@@ -2945,15 +2241,16 @@ impl DaemonRuntime {
                 false
             }
             DriverEvent::QuotaUpdated { snapshot } => {
-                self.record_quota_snapshot(
-                    ctx.instance_id,
-                    ctx.driver_kind,
-                    snapshot,
-                    QuotaUpdateMode::SparseMerge,
-                    QuotaCommitOrder::LiveStreamPush,
-                    None,
-                )
-                .await;
+                self.quotas
+                    .record(
+                        self.store(),
+                        &self.projections,
+                        ctx.instance_id,
+                        ctx.driver_kind,
+                        snapshot,
+                        QuotaCommitOrder::LiveStreamPush,
+                    )
+                    .await;
                 false
             }
             DriverEvent::TurnCompleted { .. }
@@ -3003,9 +2300,12 @@ impl DaemonRuntime {
         let Ok(Some(current)) = self.store.get_thread(ctx.thread_id).await else {
             return;
         };
+        if current.status.active_turn_id() != Some(ctx.turn_id) {
+            return;
+        }
         let running_from = match &current.status {
-            ThreadStatus::Running { turn_id: cur } if cur == ctx.turn_id => Some(current.status),
-            ThreadStatus::NeedsDecision { turn_id: cur, .. } if cur == ctx.turn_id => {
+            ThreadStatus::Running { .. } => Some(current.status),
+            ThreadStatus::NeedsDecision { .. } => {
                 // Rare provider sequence where turn completed without an explicit resolve echo.
                 // Hold the read barrier across this DB status change so concurrent projection
                 // snapshots never observe `NeedsDecision` paired with post-transition focus counts,
@@ -3013,7 +2313,7 @@ impl DaemonRuntime {
                 let running = ThreadStatus::Running {
                     turn_id: ctx.turn_id.clone(),
                 };
-                let _barrier = self.projection_barrier.read().await;
+                let _publication = self.projections.mutation().await;
                 self.store
                     .transition_thread_status(ctx.thread_id, &current.status, running.clone())
                     .await
@@ -3027,17 +2327,21 @@ impl DaemonRuntime {
                 .transition_status_with_event_and_broadcast(
                     ctx.thread_id,
                     ctx.workspace_id,
-                    &expected,
-                    ThreadStatus::Ready,
-                    Some(ctx.turn_id.clone()),
-                    EventPayload::TurnCompleted(TurnCompletedEvent {
+                    TurnTransition {
+                        expected: &expected,
+                        next: ThreadStatus::Ready,
                         turn_id: ctx.turn_id.clone(),
-                        duration_ms,
-                    }),
-                    None,
+                        payload: EventPayload::TurnCompleted(TurnCompletedEvent {
+                            turn_id: ctx.turn_id.clone(),
+                            duration_ms,
+                        }),
+                        queue: QueueMutation::Unchanged,
+                    },
                 )
                 .await;
-            self.cleanup_active_turn(ctx.thread_id, ctx.turn_id).await;
+            self.threads
+                .cleanup_active_turn(ctx.thread_id, ctx.turn_id)
+                .await;
         }
     }
 
@@ -3048,16 +2352,15 @@ impl DaemonRuntime {
     ) {
         let (code, reset_at_ms) = classify_turn_failure(&failure);
         if matches!(failure.kind, TurnFailureKind::RateLimited { .. }) {
-            self.mark_provider_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
+            self.quotas
+                .mark_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
                 .await;
         }
         if matches!(failure.kind, TurnFailureKind::Unauthorized { .. }) {
             self.health_cache.invalidate_instance(ctx.instance_id);
         }
         self.converge_turn_error_locked(
-            ctx.thread_id,
-            ctx.workspace_id,
-            ctx.turn_id,
+            ctx,
             &code,
             &failure.message,
             failure.additional_details.as_deref(),
@@ -3071,20 +2374,11 @@ impl DaemonRuntime {
         ctx: &TurnEventContext<'_>,
         item: PendingDecisionItem,
     ) {
-        let is_new_front = {
-            let mut active = self.active_turns.lock().await;
-            if let Some(state) = active.get_mut(ctx.thread_id)
-                && state.turn_id == *ctx.turn_id
-            {
-                let was_empty = state.pending_decisions.is_empty();
-                state.pending_decisions.push_back(item.clone());
-                was_empty
-            } else {
-                true
-            }
-        };
-
-        if !is_new_front {
+        if !self
+            .threads
+            .enqueue(ctx.thread_id, ctx.turn_id, &item)
+            .await
+        {
             return;
         }
 
@@ -3099,11 +2393,13 @@ impl DaemonRuntime {
             .transition_status_with_event_and_broadcast(
                 ctx.thread_id,
                 ctx.workspace_id,
-                &expected,
-                next,
-                Some(ctx.turn_id.clone()),
-                item.event_payload,
-                None,
+                TurnTransition {
+                    expected: &expected,
+                    next,
+                    turn_id: ctx.turn_id.clone(),
+                    payload: item.event_payload,
+                    queue: QueueMutation::Unchanged,
+                },
             )
             .await
         {
@@ -3144,35 +2440,10 @@ impl DaemonRuntime {
         ctx: &TurnEventContext<'_>,
         approval_id: ApprovalId,
     ) {
-        let (already_resolved_via_rpc, was_front, next_queued) = {
-            let mut active = self.active_turns.lock().await;
-            if let Some(state) = active.get_mut(ctx.thread_id) {
-                if state.resolved_approvals.remove(&approval_id) {
-                    (true, false, None)
-                } else {
-                    let pos = state
-                        .pending_decisions
-                        .iter()
-                        .position(|item| item.approval_id == approval_id);
-                    if let Some(idx) = pos {
-                        let _ = state.pending_decisions.remove(idx);
-                    }
-                    let was_front = pos == Some(0);
-                    let next = if was_front {
-                        state.pending_decisions.front().cloned()
-                    } else {
-                        None
-                    };
-                    (false, was_front, next)
-                }
-            } else {
-                (false, true, None)
-            }
-        };
-        if already_resolved_via_rpc {
-            return;
-        }
-
+        let (was_front, next_queued) = self
+            .threads
+            .resolve_provider(ctx.thread_id, ctx.turn_id, &approval_id)
+            .await;
         if was_front {
             let expected = ThreadStatus::NeedsDecision {
                 turn_id: ctx.turn_id.clone(),
@@ -3185,14 +2456,16 @@ impl DaemonRuntime {
                 .transition_status_with_event_and_broadcast(
                     ctx.thread_id,
                     ctx.workspace_id,
-                    &expected,
-                    running.clone(),
-                    Some(ctx.turn_id.clone()),
-                    EventPayload::ApprovalResolved(ApprovalResolvedEvent {
-                        approval_id,
-                        resolution: ApprovalResolution::Provider,
-                    }),
-                    None,
+                    TurnTransition {
+                        expected: &expected,
+                        next: running.clone(),
+                        turn_id: ctx.turn_id.clone(),
+                        payload: EventPayload::ApprovalResolved(ApprovalResolvedEvent {
+                            approval_id,
+                            resolution: ApprovalResolution::Provider,
+                        }),
+                        queue: QueueMutation::Unchanged,
+                    },
                 )
                 .await
                 .is_ok()
@@ -3206,11 +2479,13 @@ impl DaemonRuntime {
                     .transition_status_with_event_and_broadcast(
                         ctx.thread_id,
                         ctx.workspace_id,
-                        &running,
-                        next_status,
-                        Some(ctx.turn_id.clone()),
-                        next_item.event_payload,
-                        None,
+                        TurnTransition {
+                            expected: &running,
+                            next: next_status,
+                            turn_id: ctx.turn_id.clone(),
+                            payload: next_item.event_payload,
+                            queue: QueueMutation::Unchanged,
+                        },
                     )
                     .await;
             }
@@ -3283,7 +2558,7 @@ impl DaemonRuntime {
             created_at_ms,
         };
 
-        let _order_guard = self.event_append_lock.lock().await;
+        let publication = self.projections.append().await;
         match self
             .store
             .record_thread_usage_with_event(
@@ -3295,7 +2570,7 @@ impl DaemonRuntime {
             .await
         {
             Ok(seq) => {
-                self.event_bus.publish_event(EventAppendedNotification {
+                publication.publish_event(EventAppendedNotification {
                     seq,
                     thread_id: ctx.thread_id.clone(),
                     workspace_id: ctx.workspace_id.clone(),
@@ -3328,10 +2603,11 @@ impl DaemonRuntime {
             close_session_bounded(ctx.thread_id, old_session).await;
         }
 
-        let _thread_guard = self.lock_thread(ctx.thread_id).await;
+        let _thread_guard = self.threads.lock_thread(ctx.thread_id).await;
         let (code, reset_at_ms) = classify_driver_error_code(&driver_err);
         if matches!(driver_err, DriverError::RateLimited { .. }) {
-            self.mark_provider_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
+            self.quotas
+                .mark_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
                 .await;
         }
         if matches!(
@@ -3340,12 +2616,10 @@ impl DaemonRuntime {
         ) {
             self.health_cache.invalidate_instance(ctx.instance_id);
         }
-        let cancel_requested = {
-            let active = self.active_turns.lock().await;
-            active
-                .get(ctx.thread_id)
-                .is_some_and(|state| state.turn_id == *ctx.turn_id && state.cancel_requested)
-        };
+        let cancel_requested = self
+            .threads
+            .cancel_requested(ctx.thread_id, Some(ctx.turn_id))
+            .await;
         if cancel_requested {
             let _ = self
                 .converge_turn_cancelled_locked(ctx.thread_id, ctx.workspace_id, ctx.turn_id, None)
@@ -3353,16 +2627,8 @@ impl DaemonRuntime {
             return;
         }
 
-        self.converge_turn_error_locked(
-            ctx.thread_id,
-            ctx.workspace_id,
-            ctx.turn_id,
-            code,
-            &driver_err.to_string(),
-            None,
-            reset_at_ms,
-        )
-        .await;
+        self.converge_turn_error_locked(ctx, code, &driver_err.to_string(), None, reset_at_ms)
+            .await;
     }
 
     async fn converge_turn_cancelled_locked(
@@ -3380,12 +2646,7 @@ impl DaemonRuntime {
         else {
             return Ok(());
         };
-        let matches_turn = matches!(
-            &current.status,
-            ThreadStatus::Running { turn_id: cur } | ThreadStatus::NeedsDecision { turn_id: cur, .. }
-                if cur == turn_id
-        );
-        if !matches_turn {
+        if current.status.active_turn_id() != Some(turn_id) {
             return Ok(());
         }
 
@@ -3394,47 +2655,39 @@ impl DaemonRuntime {
             .transition_status_with_event_and_broadcast(
                 thread_id,
                 workspace_id,
-                &current.status,
-                ThreadStatus::Idle,
-                Some(turn_id.clone()),
-                EventPayload::TurnCancelled(TurnCancelledEvent {
+                TurnTransition {
+                    expected: &current.status,
+                    next: ThreadStatus::Idle,
                     turn_id: turn_id.clone(),
-                    duration_ms,
-                }),
-                None,
+                    payload: EventPayload::TurnCancelled(TurnCancelledEvent {
+                        turn_id: turn_id.clone(),
+                        duration_ms,
+                    }),
+                    queue: QueueMutation::Pause,
+                },
             )
             .await
             && !matches!(err, StoreError::InvalidStateTransition { .. })
         {
             return Err(map_store_error(&err));
         }
-        self.cleanup_active_turn(thread_id, turn_id).await;
+        self.threads.cleanup_active_turn(thread_id, turn_id).await;
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "error convergence records structured diagnostics and broadcasts status change"
-    )]
     async fn converge_turn_error_locked(
         &self,
-        thread_id: &ThreadId,
-        workspace_id: &WorkspaceId,
-        turn_id: &TurnId,
+        ctx: &TurnEventContext<'_>,
         code: &str,
         message: &str,
         additional_details: Option<&str>,
         reset_at_ms: Option<i64>,
     ) {
+        let (thread_id, workspace_id, turn_id) = (ctx.thread_id, ctx.workspace_id, ctx.turn_id);
         let Ok(Some(current)) = self.store.get_thread(thread_id).await else {
             return;
         };
-        let matches_turn = matches!(
-            &current.status,
-            ThreadStatus::Running { turn_id: cur } | ThreadStatus::NeedsDecision { turn_id: cur, .. }
-                if cur == turn_id
-        );
-        if !matches_turn {
+        if current.status.active_turn_id() != Some(turn_id) {
             return;
         }
 
@@ -3442,25 +2695,27 @@ impl DaemonRuntime {
             .transition_status_with_event_and_broadcast(
                 thread_id,
                 workspace_id,
-                &current.status,
-                ThreadStatus::Error {
-                    code: code.to_owned(),
-                    message: message.to_owned(),
+                TurnTransition {
+                    expected: &current.status,
+                    next: ThreadStatus::Error {
+                        code: code.to_owned(),
+                        message: message.to_owned(),
+                    },
+                    turn_id: turn_id.clone(),
+                    payload: EventPayload::Error(ErrorEvent {
+                        code: code.to_owned(),
+                        message: message.to_owned(),
+                        transient: false,
+                        additional_details: additional_details.map(str::to_owned),
+                        reset_at_ms,
+                        limit_mb: None,
+                        install_hint: None,
+                    }),
+                    queue: QueueMutation::Pause,
                 },
-                Some(turn_id.clone()),
-                EventPayload::Error(ErrorEvent {
-                    code: code.to_owned(),
-                    message: message.to_owned(),
-                    transient: false,
-                    additional_details: additional_details.map(str::to_owned),
-                    reset_at_ms,
-                    limit_mb: None,
-                    install_hint: None,
-                }),
-                None,
             )
             .await;
-        self.cleanup_active_turn(thread_id, turn_id).await;
+        self.threads.cleanup_active_turn(thread_id, turn_id).await;
     }
 
     async fn transition_to_error_and_broadcast(
@@ -3476,11 +2731,12 @@ impl DaemonRuntime {
             message: message.to_owned(),
         };
         self.pause_queue_locked(thread_id, workspace_id).await?;
-        let _barrier = self.projection_barrier.read().await;
+        let publication = self.projections.mutation().await;
         self.store
             .transition_thread_status(thread_id, expected, next.clone())
             .await?;
-        self.publish_status_and_focus(thread_id, workspace_id, next)
+        publication
+            .publish_status_and_focus(self.store(), thread_id, workspace_id, next)
             .await;
         Ok(())
     }
@@ -3488,25 +2744,25 @@ impl DaemonRuntime {
     /// Atomically transitions thread status and appends its canonical event within a single SQLite
     /// transaction under `projection_barrier.read()` + `event_append_lock`, then publishes status,
     /// focus counts, and the appended event.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "atomic status+event commit combines CAS target, event metadata, and broadcast routing"
-    )]
     async fn transition_status_with_event_and_broadcast(
         &self,
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
-        expected: &ThreadStatus,
-        next: ThreadStatus,
-        turn_id: Option<TurnId>,
-        payload: EventPayload,
-        queue: Option<ThreadQueue>,
+        transition: TurnTransition<'_>,
     ) -> Result<EventSeq, StoreError> {
-        let queue = if matches!(next, ThreadStatus::Error { .. } | ThreadStatus::Idle) {
-            self.queue_to_pause(thread_id).await?
-        } else {
-            queue
+        let TurnTransition {
+            expected,
+            next,
+            turn_id,
+            payload,
+            queue,
+        } = transition;
+        let queue = match queue {
+            QueueMutation::Unchanged => None,
+            QueueMutation::Replace(queue) => Some(queue),
+            QueueMutation::Pause => self.queue_to_pause(thread_id).await?,
         };
+        let turn_id = Some(turn_id);
         let created_at_ms = now_unix_ms();
         let new_event = NewEvent {
             thread_id: thread_id.clone(),
@@ -3515,24 +2771,24 @@ impl DaemonRuntime {
             created_at_ms,
         };
 
-        let _barrier = self.projection_barrier.read().await;
-        let _order_guard = self.event_append_lock.lock().await;
+        let publication = self.projections.append().await;
         let seq = self
             .store
-            .transition_thread_status_with_event(
-                thread_id,
-                expected,
-                next.clone(),
-                new_event,
-                queue.clone(),
-            )
+            .transition_thread_status_with_event(ThreadTransitionCommit {
+                thread_id: thread_id.clone(),
+                expected: expected.clone(),
+                next: next.clone(),
+                event: new_event,
+                queue: queue.clone(),
+            })
             .await?;
         if let Some(queue) = queue {
-            self.publish_queue(thread_id, workspace_id, queue);
+            publication.publish_queue(thread_id, workspace_id, queue);
         }
-        self.publish_status_and_focus(thread_id, workspace_id, next)
+        publication
+            .publish_status_and_focus(self.store(), thread_id, workspace_id, next)
             .await;
-        self.event_bus.publish_event(EventAppendedNotification {
+        publication.publish_event(EventAppendedNotification {
             seq,
             thread_id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -3560,9 +2816,9 @@ impl DaemonRuntime {
 
         // Hold `event_append_lock` across DB commit + broadcast send so `EventAppended` frames
         // always enter the broadcast ring in strictly ascending global `EventSeq` order.
-        let _order_guard = self.event_append_lock.lock().await;
+        let publication = self.projections.append().await;
         let seq = self.store.append_event(new_event).await?;
-        self.event_bus.publish_event(EventAppendedNotification {
+        publication.publish_event(EventAppendedNotification {
             seq,
             thread_id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -3571,144 +2827,6 @@ impl DaemonRuntime {
             created_at_ms,
         });
         Ok(seq)
-    }
-
-    async fn publish_status_and_focus(
-        &self,
-        thread_id: &ThreadId,
-        workspace_id: &WorkspaceId,
-        status: ThreadStatus,
-    ) {
-        self.event_bus
-            .publish_thread_status(ThreadStatusChangedNotification {
-                thread_id: thread_id.clone(),
-                workspace_id: workspace_id.clone(),
-                status,
-            });
-        let _focus_guard = self.focus_publish_lock.lock().await;
-        match self.store.focus_counts().await {
-            Ok(counts) => self.event_bus.publish_focus_counts(counts),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to recompute focus_counts after status change");
-            }
-        }
-    }
-
-    fn current_quota_snapshot(
-        &self,
-        instance_id: &ProviderInstanceId,
-    ) -> Option<(QuotaSnapshot, i64)> {
-        let tracker = self
-            .quota_tracker
-            .lock()
-            .expect("quota tracker mutex poisoned");
-        tracker
-            .get(instance_id)
-            .and_then(|entry| Some((entry.snapshot()?.clone(), entry.updated_at_ms()?)))
-    }
-
-    async fn record_quota_snapshot(
-        &self,
-        instance_id: &ProviderInstanceId,
-        driver_kind: DriverKind,
-        snapshot: QuotaSnapshot,
-        mode: QuotaUpdateMode,
-        order: QuotaCommitOrder,
-        flight: Option<&ProbeFlightToken>,
-    ) -> Option<(QuotaSnapshot, i64)> {
-        let mut accepted_tickets = self.quota_update_lock.lock().await;
-        // Acquire the projection read barrier BEFORE deciding singleflight/ticket ownership so
-        // an invalidation or newer force-refresh arriving while waiting on a resync snapshot
-        // still vetoes this commit immediately before mutating the tracker.
-        let _barrier = self.projection_barrier.read().await;
-        if let Some(flight) = flight
-            && !flight.is_current()
-        {
-            return self.current_quota_snapshot(instance_id);
-        }
-
-        let ticket = match order {
-            QuotaCommitOrder::RequestTicket(ticket) => ticket,
-            QuotaCommitOrder::LiveStreamPush => self.allocate_quota_ticket(),
-        };
-        let last_accepted = accepted_tickets.get(instance_id).copied().unwrap_or(0);
-        if ticket < last_accepted {
-            return self.current_quota_snapshot(instance_id);
-        }
-
-        let now_ms = now_unix_ms();
-        let (effective_snapshot, effective_ts, should_persist) = {
-            let mut tracker = self
-                .quota_tracker
-                .lock()
-                .expect("quota tracker mutex poisoned");
-            let prev = tracker
-                .get(instance_id)
-                .and_then(|entry| Some((entry.snapshot()?.clone(), entry.updated_at_ms()?)));
-            if let Some((prev_snap, prev_ts)) = prev
-                && now_ms < prev_ts
-            {
-                (prev_snap, prev_ts, false)
-            } else {
-                let entry = match mode {
-                    QuotaUpdateMode::Replace => tracker.replace_snapshot(
-                        instance_id.clone(),
-                        driver_kind,
-                        snapshot.clone(),
-                        now_ms,
-                    ),
-                    QuotaUpdateMode::SparseMerge => tracker.merge_snapshot(
-                        instance_id.clone(),
-                        driver_kind,
-                        snapshot.clone(),
-                        now_ms,
-                    ),
-                };
-                let merged = entry.snapshot().cloned().unwrap_or(snapshot);
-                let ts = entry.updated_at_ms().unwrap_or(now_ms);
-                (merged, ts, true)
-            }
-        };
-
-        if should_persist {
-            accepted_tickets.insert(instance_id.clone(), ticket);
-            if let Ok(json_str) = serde_json::to_string(&effective_snapshot)
-                && let Err(err) = self
-                    .store
-                    .update_provider_quota(instance_id, json_str, effective_ts)
-                    .await
-            {
-                tracing::warn!(
-                    instance_id = %instance_id,
-                    error = %err,
-                    "failed to persist updated provider quota snapshot"
-                );
-            }
-            self.event_bus
-                .publish_quota_updated(QuotaUpdatedNotification {
-                    provider_instance_id: instance_id.clone(),
-                    quota_snapshot: effective_snapshot.clone(),
-                    updated_at_ms: effective_ts,
-                });
-        }
-
-        Some((effective_snapshot, effective_ts))
-    }
-
-    async fn mark_provider_rate_limited(
-        &self,
-        instance_id: &ProviderInstanceId,
-        driver_kind: DriverKind,
-        reset_at_ms: Option<i64>,
-    ) {
-        let mut accepted_tickets = self.quota_update_lock.lock().await;
-        let ticket = self.allocate_quota_ticket();
-        accepted_tickets.insert(instance_id.clone(), ticket);
-        let mut tracker = self
-            .quota_tracker
-            .lock()
-            .expect("quota tracker mutex poisoned");
-        tracker.mark_rate_limited(instance_id.clone(), driver_kind, reset_at_ms, now_unix_ms());
     }
 }
 
@@ -3800,11 +2918,15 @@ fn classify_turn_failure(failure: &TurnFailure) -> (String, Option<i64>) {
 
 fn build_session_start_spec(
     thread: &ThreadRecord,
-    workspace: &WorkspaceRecord,
-    provider: &ProviderInstanceRecord,
+    context: &SendContext,
     existing_session_id: Option<String>,
-    shared_mcp_servers: &[McpServerSpec],
 ) -> SessionStartSpec {
+    let SendContext {
+        workspace,
+        provider,
+        shared_mcp_servers,
+        ..
+    } = context;
     let model_id = (!thread.model_id.trim().is_empty()).then(|| thread.model_id.clone());
     SessionStartSpec {
         thread_id: thread.id.clone(),
@@ -3815,7 +2937,7 @@ fn build_session_start_spec(
         acp_registry_id: provider.acp_registry_id.clone(),
         system_prompt_append: provider.system_prompt_append.clone(),
         existing_session_id,
-        shared_mcp_servers: shared_mcp_servers.to_vec(),
+        shared_mcp_servers: shared_mcp_servers.clone(),
         sandbox_scope: SandboxLaunchPolicy::Direct,
     }
 }
@@ -4012,6 +3134,20 @@ pub(crate) fn stored_event_to_dto(record: StoredEvent) -> ThreadEvent {
     }
 }
 
+enum QueueMutation {
+    Unchanged,
+    Replace(ThreadQueue),
+    Pause,
+}
+
+struct TurnTransition<'a> {
+    expected: &'a ThreadStatus,
+    next: ThreadStatus,
+    turn_id: TurnId,
+    payload: EventPayload,
+    queue: QueueMutation,
+}
+
 struct ClaimedTurn {
     thread: ThreadRecord,
     turn_id: TurnId,
@@ -4051,40 +3187,18 @@ enum SendTurnOutcome {
     CancelledDuringLaunch,
 }
 
-async fn take_slot_if_generation(
-    slot: &SessionSlot,
-    expected_generation: u64,
-) -> Option<Box<dyn AgentSession>> {
-    let mut guard = slot.write().await;
-    if guard
-        .as_ref()
-        .is_some_and(|record| record.generation == expected_generation)
-    {
-        guard.take().map(|record| record.session)
-    } else {
-        None
-    }
-}
-
-async fn close_session_bounded(thread_id: &ThreadId, session: Box<dyn AgentSession>) {
-    match time::timeout(SESSION_CLOSE_TIMEOUT, session.close()).await {
-        Ok(Ok(())) => {
-            tracing::debug!(thread_id = %thread_id, "closed agent session cleanly");
-        }
-        Ok(Err(err)) => {
-            tracing::warn!(
-                thread_id = %thread_id,
-                error = %err,
-                "agent session returned error during close"
-            );
-        }
-        Err(_) => {
-            tracing::warn!(
-                thread_id = %thread_id,
-                "timed out waiting for agent session close"
-            );
-        }
-    }
+struct TurnStream {
+    thread_id: ThreadId,
+    workspace_id: WorkspaceId,
+    instance_id: ProviderInstanceId,
+    driver_kind: DriverKind,
+    model_id: Option<String>,
+    provider_session_id: Option<String>,
+    turn_id: TurnId,
+    slot: SessionSlot,
+    session_generation: u64,
+    stream: EventStream,
+    turn_guard: ActiveTurnCountGuard,
 }
 
 struct TurnEventContext<'a> {
@@ -4309,31 +3423,43 @@ mod tests {
         assert!(err.message.contains("seq 7"));
     }
 
-    #[tokio::test]
-    async fn invalidated_probe_blocked_on_projection_barrier_cannot_persist_quota() {
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
+    struct TestEnvironment {
+        root: PathBuf,
+        _shutdown_tx: watch::Sender<bool>,
+    }
+
+    impl Drop for TestEnvironment {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    async fn runtime_with_provider(
+        tag: &str,
+    ) -> (TestEnvironment, Arc<DaemonRuntime>, ProviderInstance) {
         let root = std::env::temp_dir().join(format!(
-            "harn-rt-barrier-{}-{}",
+            "harn-rt-{tag}-{}-{}",
             std::process::id(),
             now_unix_ms()
         ));
         fs::create_dir_all(&root).unwrap();
-        let _cleanup = TempDirGuard(root.clone());
-        let db_path = root.join("barrier.sqlite");
-        let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = TestEnvironment {
+            root,
+            _shutdown_tx: shutdown_tx,
+        };
+        let store = Arc::new(
+            TursoStore::open(env.root.join("runtime.sqlite"))
+                .await
+                .unwrap(),
+        );
         store.migrate().await.unwrap();
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let runtime = DaemonRuntime::initialize(
-            Arc::clone(&store),
+            store,
             DriverRegistry::empty(),
             Arc::new(harn_vcs::GitVcs::new()),
-            AccountHomes::new(root.join("accounts")),
-            root.join("worktrees"),
+            AccountHomes::new(env.root.join("accounts")),
+            env.root.join("worktrees"),
             shutdown_rx,
             false,
         )
@@ -4343,20 +3469,120 @@ mod tests {
         let inst = runtime
             .provider_add_instance(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Barrier Test".to_owned(),
+                label: tag.to_owned(),
                 acp_registry_id: None,
                 isolation: HomeIsolation::HostDefault,
             })
             .await
             .unwrap()
             .instance;
+        (env, runtime, inst)
+    }
 
+    async fn close_runtime(runtime: Arc<DaemonRuntime>) {
+        runtime.shutdown().await.unwrap();
+        let store = Arc::clone(&runtime.store);
+        drop(runtime);
+        Arc::try_unwrap(store).unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_to_idle_only_pauses_the_queue_when_requested() {
+        let (env, runtime, provider) = runtime_with_provider("queue").await;
+        let path = env.root.to_str().unwrap().to_owned();
+        let project = runtime
+            .project_add(harn_protocol::ProjectAddParams {
+                root_path: path.clone(),
+                name: None,
+                default_base_ref: Some("main".into()),
+            })
+            .await
+            .unwrap()
+            .project;
+        let workspace = runtime
+            .workspace_register_local(harn_protocol::WorkspaceRegisterLocalParams {
+                project_id: project.id,
+                path,
+                name: None,
+                branch_or_change: None,
+                base_ref: None,
+            })
+            .await
+            .unwrap()
+            .workspace;
+        let thread = runtime
+            .thread_create(ThreadCreateParams {
+                workspace_id: workspace.id,
+                provider_instance_id: provider.id,
+                model_id: None,
+                permission_mode: None,
+                title: None,
+            })
+            .await
+            .unwrap()
+            .thread;
+        let queue = ThreadQueue {
+            revision: 1,
+            paused: false,
+            items: vec![queue::validated_message("next".into(), None, None).unwrap()],
+        };
+        runtime
+            .store
+            .save_thread_queue(&thread.id, queue.clone())
+            .await
+            .unwrap();
+        for (mutation, paused, revision) in [
+            (QueueMutation::Unchanged, false, 1),
+            (QueueMutation::Pause, true, 2),
+        ] {
+            let turn_id = next_turn_id();
+            let running = ThreadStatus::Running {
+                turn_id: turn_id.clone(),
+            };
+            runtime
+                .store
+                .transition_thread_status(&thread.id, &ThreadStatus::Idle, running.clone())
+                .await
+                .unwrap();
+            runtime
+                .transition_status_with_event_and_broadcast(
+                    &thread.id,
+                    &thread.workspace_id,
+                    TurnTransition {
+                        expected: &running,
+                        next: ThreadStatus::Idle,
+                        turn_id: turn_id.clone(),
+                        payload: EventPayload::TurnCompleted(TurnCompletedEvent {
+                            turn_id,
+                            duration_ms: None,
+                        }),
+                        queue: mutation,
+                    },
+                )
+                .await
+                .unwrap();
+            let queues = runtime.store.thread_queues(Some(&thread.id)).await.unwrap();
+            assert_eq!(
+                queues[&thread.id],
+                ThreadQueue {
+                    revision,
+                    paused,
+                    ..queue.clone()
+                }
+            );
+        }
+        close_runtime(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn invalidated_probe_blocked_on_projection_barrier_cannot_persist_quota() {
+        let (_env, runtime, inst) = runtime_with_provider("barrier").await;
         let key = ProbeCacheKey {
             instance_id: inst.id.clone(),
             model_id: None,
         };
-        let barrier_write = runtime.projection_barrier.write().await;
-        let commit_entered = Arc::new(Notify::new());
+        let barrier_write = runtime.projections.snapshot_boundary().await;
+        let commit_entered = Arc::new(tokio::sync::Notify::new());
         let rt_clone = Arc::clone(&runtime);
         let inst_id = inst.id.clone();
         let entered_clone = Arc::clone(&commit_entered);
@@ -4370,7 +3596,7 @@ mod tests {
                     let id = inst_id.clone();
                     let entered = Arc::clone(&entered_clone);
                     async move {
-                        let ticket = rt.allocate_quota_ticket();
+                        let ticket = rt.quotas.allocate_ticket();
                         entered.notify_waiters();
                         let snapshot = QuotaSnapshot {
                             model_groups: Vec::new(),
@@ -4392,13 +3618,17 @@ mod tests {
                             }],
                         };
                         let _ = rt
-                            .record_quota_snapshot(
+                            .quotas
+                            .record(
+                                rt.store(),
+                                &rt.projections,
                                 &id,
                                 DriverKind::Codex,
                                 snapshot,
-                                QuotaUpdateMode::Replace,
-                                QuotaCommitOrder::RequestTicket(ticket),
-                                Some(&flight),
+                                QuotaCommitOrder::RequestTicket {
+                                    ticket,
+                                    flight: Some(&flight),
+                                },
                             )
                             .await;
                         ProviderHealthStatus::Healthy {
@@ -4424,7 +3654,8 @@ mod tests {
 
         let _ = probe_handle.await.unwrap();
 
-        let persisted = store
+        let persisted = runtime
+            .store
             .get_provider_instance(&inst.id)
             .await
             .unwrap()
@@ -4434,12 +3665,10 @@ mod tests {
             "invalidated probe blocked on projection_barrier must not persist quota"
         );
         assert!(
-            runtime.current_quota_snapshot(&inst.id).is_none(),
+            runtime.quotas.current_snapshot(&inst.id).is_none(),
             "invalidated probe must not populate QuotaTracker"
         );
 
-        runtime.shutdown().await.unwrap();
-        drop(runtime);
-        Arc::try_unwrap(store).unwrap().close().await.unwrap();
+        close_runtime(runtime).await;
     }
 }

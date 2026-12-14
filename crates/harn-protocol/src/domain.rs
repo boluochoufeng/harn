@@ -223,6 +223,99 @@ pub enum ThreadStatus {
     },
 }
 
+/// Explains why a proposed thread lifecycle change was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ThreadTransitionError {
+    /// Rejects an edge outside the thread lifecycle.
+    #[error("transition {from} -> {to} is not permitted")]
+    NotPermitted {
+        /// Names the starting state.
+        from: &'static str,
+        /// Names the requested state.
+        to: &'static str,
+    },
+    /// Prevents a decision from switching the active turn.
+    #[error(
+        "transition {from} -> {to} must preserve active turn_id (current={current}, next={next})"
+    )]
+    TurnMismatch {
+        /// Names the starting state.
+        from: &'static str,
+        /// Names the requested state.
+        to: &'static str,
+        /// Identifies the turn that owns the thread.
+        current: TurnId,
+        /// Identifies the conflicting turn.
+        next: TurnId,
+    },
+}
+
+impl ThreadStatus {
+    /// Returns the canonical state tag used on the wire and in storage.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running { .. } => "running",
+            Self::NeedsDecision { .. } => "needs_decision",
+            Self::Ready => "ready",
+            Self::Error { .. } => "error",
+        }
+    }
+
+    /// Returns whether a new turn can claim this thread.
+    #[must_use]
+    pub const fn is_launchable(&self) -> bool {
+        self.active_turn_id().is_none()
+    }
+
+    /// Identifies the executing turn, including while awaiting a decision.
+    #[must_use]
+    pub const fn active_turn_id(&self) -> Option<&TurnId> {
+        match self {
+            Self::Running { turn_id } | Self::NeedsDecision { turn_id, .. } => Some(turn_id),
+            Self::Idle | Self::Ready | Self::Error { .. } => None,
+        }
+    }
+
+    /// Checks a lifecycle transition, including turn identity across decisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rejection reason for an illegal edge or a changed active turn.
+    pub fn validate_transition(&self, next: &Self) -> Result<(), ThreadTransitionError> {
+        match (self, next) {
+            (_, Self::Running { .. }) if self.is_launchable() => Ok(()),
+            (Self::Ready | Self::Error { .. } | Self::NeedsDecision { .. }, Self::Idle)
+            | (Self::NeedsDecision { .. }, Self::Error { .. })
+            | (Self::Running { .. }, Self::Ready | Self::Idle | Self::Error { .. }) => Ok(()),
+            (Self::Running { turn_id: current }, Self::NeedsDecision { turn_id, .. })
+            | (
+                Self::NeedsDecision {
+                    turn_id: current, ..
+                },
+                Self::Running { turn_id },
+            ) => {
+                if current == turn_id {
+                    Ok(())
+                } else {
+                    Err(ThreadTransitionError::TurnMismatch {
+                        from: self.as_str(),
+                        to: next.as_str(),
+                        current: current.clone(),
+                        next: turn_id.clone(),
+                    })
+                }
+            }
+            _ => Err(ThreadTransitionError::NotPermitted {
+                from: self.as_str(),
+                to: next.as_str(),
+            }),
+        }
+    }
+}
+
 /// User decision resolving a pending agent approval or confirmation request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -266,4 +359,42 @@ pub struct FocusCounts {
     pub ready: u32,
     /// Threads currently in an error state.
     pub error: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_matrix_enforces_turn_id_continuity() {
+        let turn1 = TurnId::try_new("trn_1").unwrap();
+        let turn2 = TurnId::try_new("trn_2").unwrap();
+        let approval = ApprovalId::try_new("apr_1").unwrap();
+
+        let running_t1 = ThreadStatus::Running {
+            turn_id: turn1.clone(),
+        };
+        let needs_t1 = ThreadStatus::NeedsDecision {
+            turn_id: turn1,
+            approval_id: approval.clone(),
+        };
+        let needs_t2 = ThreadStatus::NeedsDecision {
+            turn_id: turn2.clone(),
+            approval_id: approval,
+        };
+        let running_t2 = ThreadStatus::Running { turn_id: turn2 };
+
+        assert!(running_t1.validate_transition(&needs_t1).is_ok());
+        assert!(needs_t1.validate_transition(&running_t1).is_ok());
+        assert!(matches!(
+            running_t1.validate_transition(&needs_t2),
+            Err(ThreadTransitionError::TurnMismatch { .. })
+        ));
+        assert!(needs_t1.validate_transition(&running_t2).is_err());
+        assert!(running_t1.validate_transition(&running_t1).is_err());
+        assert!(matches!(
+            running_t1.validate_transition(&running_t2),
+            Err(ThreadTransitionError::NotPermitted { .. })
+        ));
+    }
 }

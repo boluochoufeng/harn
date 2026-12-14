@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use harn_protocol::{
     PromptContext, QueueAction, QueuedMessage, RpcErrorKind, RpcErrorObject, ThreadId, ThreadQueue,
-    ThreadQueueChangedNotification, ThreadQueueParams, ThreadStatus, WorkspaceId,
+    ThreadQueueParams, ThreadStatus, WorkspaceId,
 };
 use harn_store::{Store, StoreError, ThreadRecord};
 
-use super::{BroadcastMessage, ClaimedTurn, DaemonRuntime, map_store_error};
+use super::{ClaimedTurn, DaemonRuntime, map_store_error};
 
 /// Leaves room for the envelope in a 16 MiB notification or RPC response.
 const MAX_QUEUE_BYTES: usize = 12 * 1024 * 1024;
@@ -58,7 +58,7 @@ impl DaemonRuntime {
         params: ThreadQueueParams,
     ) -> Result<ThreadQueue, RpcErrorObject> {
         if matches!(params.action, QueueAction::Get) {
-            let _guard = self.lock_thread(&params.thread_id).await;
+            let _guard = self.threads.lock_thread(&params.thread_id).await;
             let thread = self.load_thread(&params.thread_id).await?;
             return self
                 .load_queue(&thread.id)
@@ -76,7 +76,7 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: ThreadQueueParams,
     ) -> Result<ThreadQueue, RpcErrorObject> {
-        let guard = self.lock_thread(&params.thread_id).await;
+        let guard = self.threads.lock_thread(&params.thread_id).await;
         let thread = self.load_thread(&params.thread_id).await?;
         let mut queue = self
             .load_queue(&thread.id)
@@ -88,12 +88,7 @@ impl DaemonRuntime {
             ));
         }
         let items = &mut queue.items;
-        let stopping = self
-            .active_turns
-            .lock()
-            .await
-            .get(&thread.id)
-            .is_some_and(|s| s.cancel_requested);
+        let stopping = self.threads.cancel_requested(&thread.id, None).await;
         queue.revision += 1;
         match params.action {
             QueueAction::Enqueue { turn_id, message } => {
@@ -129,10 +124,7 @@ impl DaemonRuntime {
             QueueAction::Pause if !items.is_empty() => queue.paused = true,
             QueueAction::Resume if queue.paused && !stopping && !items.is_empty() => {
                 queue.paused = false;
-                if matches!(
-                    thread.status,
-                    ThreadStatus::Idle | ThreadStatus::Ready | ThreadStatus::Error { .. }
-                ) {
+                if thread.status.is_launchable() {
                     let claim = self.claim_queue_head_locked(thread, &mut queue).await?;
                     drop(guard);
                     self.launch_turn(claim).await?;
@@ -244,24 +236,9 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         queue: ThreadQueue,
     ) -> Result<(), StoreError> {
-        let _barrier = self.projection_barrier.read().await;
+        let publication = self.projections.mutation().await;
         self.store.save_thread_queue(id, queue.clone()).await?;
-        self.publish_queue(id, workspace_id, queue);
+        publication.publish_queue(id, workspace_id, queue);
         Ok(())
-    }
-
-    pub(super) fn publish_queue(
-        &self,
-        id: &ThreadId,
-        workspace_id: &WorkspaceId,
-        queue: ThreadQueue,
-    ) {
-        self.event_bus.publish(BroadcastMessage::ThreadQueueChanged(
-            ThreadQueueChangedNotification {
-                thread_id: id.clone(),
-                workspace_id: workspace_id.clone(),
-                queue,
-            },
-        ));
     }
 }

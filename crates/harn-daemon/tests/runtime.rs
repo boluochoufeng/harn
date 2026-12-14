@@ -3226,7 +3226,15 @@ impl AgentDriver for BarrierProbeDriver {
             .probe_quota_percent
             .lock()
             .expect("probe_quota_percent mutex poisoned");
+        let barrier = self
+            .concurrency_barrier
+            .lock()
+            .expect("concurrency_barrier mutex poisoned")
+            .clone();
         Box::pin(async move {
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
             Ok(Some(QuotaSnapshot {
                 model_groups: Vec::new(),
                 plan_type: Some("pro".to_owned()),
@@ -3330,6 +3338,19 @@ async fn provider_probe_health_caches_deduplicates_singleflight_and_probes_insta
     assert_eq!(all_health.instances[1].instance_id, acp_inst.instance.id);
     assert_eq!(codex_driver.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(acp_driver.probe_calls.load(Ordering::SeqCst), 1);
+
+    let refreshed: ProviderRefreshQuotaResult = time::timeout(
+        Duration::from_secs(2),
+        c1.call(
+            METHOD_PROVIDER_REFRESH_QUOTA,
+            Some(ProviderRefreshQuotaParams { instance_id: None }),
+        ),
+    )
+    .await
+    .expect("both quota refreshes must reach the two-party barrier concurrently");
+    assert_eq!(refreshed.quotas.len(), 2);
+    assert_eq!(refreshed.quotas[0].instance_id, codex_inst.instance.id);
+    assert_eq!(refreshed.quotas[1].instance_id, acp_inst.instance.id);
 
     *codex_driver.concurrency_barrier.lock().unwrap() = None;
     *acp_driver.concurrency_barrier.lock().unwrap() = None;

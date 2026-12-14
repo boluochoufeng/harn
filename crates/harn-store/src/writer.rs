@@ -19,8 +19,8 @@ use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentKind, NewAnnotation, NewEvent, NewProject,
     NewProviderInstance, NewThread, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    ReconciledThread, ThreadRecord, WorkspaceRecord, encode_thread_status, status_label,
-    validate_event_payload_json, validate_thread_status_transition,
+    ReconciledThread, ThreadRecord, ThreadTransitionCommit, WorkspaceRecord, encode_thread_status,
+    validate_event_payload_json,
 };
 
 /// Embedded DDL for initial schema migration `0001_init`.
@@ -40,6 +40,16 @@ pub(crate) enum WriteCommand {
     Migrate {
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    Catalog(CatalogWrite),
+    Thread(ThreadWrite),
+    Annotation(AnnotationWrite),
+    Shutdown {
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+}
+
+/// Serializes project, workspace and provider mutations.
+pub(crate) enum CatalogWrite {
     CreateProject {
         project: NewProject,
         reply: oneshot::Sender<Result<ProjectRecord, StoreError>>,
@@ -80,6 +90,10 @@ pub(crate) enum WriteCommand {
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+}
+
+/// Serializes thread, usage and event mutations.
+pub(crate) enum ThreadWrite {
     CreateThread {
         thread: NewThread,
         reply: oneshot::Sender<Result<ThreadRecord, StoreError>>,
@@ -100,11 +114,7 @@ pub(crate) enum WriteCommand {
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     TransitionThreadStatusWithEvent {
-        queue: Option<ThreadQueue>,
-        thread_id: ThreadId,
-        expected: ThreadStatus,
-        next: ThreadStatus,
-        event: NewEvent,
+        commit: Box<ThreadTransitionCommit>,
         reply: oneshot::Sender<Result<EventSeq, StoreError>>,
     },
     UpdateThreadProviderSession {
@@ -134,6 +144,10 @@ pub(crate) enum WriteCommand {
         event: NewEvent,
         reply: oneshot::Sender<Result<EventSeq, StoreError>>,
     },
+}
+
+/// Serializes diff annotation mutations.
+pub(crate) enum AnnotationWrite {
     CreateAnnotation {
         annotation: NewAnnotation,
         reply: oneshot::Sender<Result<AnnotationRecord, StoreError>>,
@@ -155,60 +169,58 @@ pub(crate) enum WriteCommand {
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<Vec<AnnotationRecord>, StoreError>>,
     },
-    Shutdown {
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
 }
 
 /// Runs the single-writer actor loop until `Shutdown` is received or all senders drop.
 pub(crate) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCommand>) {
     while let Some(command) = rx.recv().await {
-        if matches!(command, WriteCommand::Shutdown { .. }) {
-            if let WriteCommand::Shutdown { reply } = command {
-                debug!("flushing turso writer connection before shutdown");
-                let result = conn.cacheflush().map_err(map_turso_error);
-                let _ = reply.send(result);
+        match command {
+            WriteCommand::Migrate { reply } => {
+                let _ = reply.send(exec_migrate(&mut conn).await);
             }
-            break;
+            WriteCommand::Catalog(write) => dispatch_catalog(&mut conn, write).await,
+            WriteCommand::Thread(write) => dispatch_thread(&mut conn, write).await,
+            WriteCommand::Annotation(write) => dispatch_annotation(&mut conn, write).await,
+            WriteCommand::Shutdown { reply } => {
+                debug!("flushing turso writer connection before shutdown");
+                let _ = reply.send(conn.cacheflush().map_err(map_turso_error));
+                break;
+            }
         }
-        dispatch_write_command(&mut conn, command).await;
     }
     trace!("turso single-writer actor exited");
 }
 
-async fn dispatch_write_command(conn: &mut Connection, command: WriteCommand) {
+async fn dispatch_catalog(conn: &mut Connection, command: CatalogWrite) {
     match command {
-        WriteCommand::Migrate { reply } => {
-            let _ = reply.send(exec_migrate(conn).await);
-        }
-        WriteCommand::CreateProject { project, reply } => {
+        CatalogWrite::CreateProject { project, reply } => {
             let _ = reply.send(exec_create_project(conn, project).await);
         }
-        WriteCommand::DeleteProject { project_id, reply } => {
+        CatalogWrite::DeleteProject { project_id, reply } => {
             let _ = reply.send(exec_delete_project(conn, &project_id).await);
         }
-        WriteCommand::CreateWorkspace { workspace, reply } => {
+        CatalogWrite::CreateWorkspace { workspace, reply } => {
             let _ = reply.send(exec_create_workspace(conn, workspace).await);
         }
-        WriteCommand::DeleteWorkspace {
+        CatalogWrite::DeleteWorkspace {
             workspace_id,
             reply,
         } => {
             let _ = reply.send(exec_delete_workspace(conn, &workspace_id).await);
         }
-        WriteCommand::DeleteWorkspaces {
+        CatalogWrite::DeleteWorkspaces {
             workspace_ids,
             reply,
         } => {
             let _ = reply.send(exec_delete_workspaces(conn, &workspace_ids).await);
         }
-        WriteCommand::CreateProviderInstance { instance, reply } => {
+        CatalogWrite::CreateProviderInstance { instance, reply } => {
             let _ = reply.send(exec_create_provider_instance(conn, instance).await);
         }
-        WriteCommand::DeleteProviderInstance { instance_id, reply } => {
+        CatalogWrite::DeleteProviderInstance { instance_id, reply } => {
             let _ = reply.send(exec_delete_provider_instance(conn, &instance_id).await);
         }
-        WriteCommand::SetProviderSystemPrompt {
+        CatalogWrite::SetProviderSystemPrompt {
             instance_id,
             append,
             updated_at_ms,
@@ -218,7 +230,7 @@ async fn dispatch_write_command(conn: &mut Connection, command: WriteCommand) {
                 exec_set_provider_system_prompt(conn, &instance_id, append, updated_at_ms).await,
             );
         }
-        WriteCommand::UpdateProviderQuota {
+        CatalogWrite::UpdateProviderQuota {
             instance_id,
             quota_json,
             updated_at_ms,
@@ -228,26 +240,106 @@ async fn dispatch_write_command(conn: &mut Connection, command: WriteCommand) {
                 exec_update_provider_quota(conn, &instance_id, quota_json, updated_at_ms).await,
             );
         }
-        WriteCommand::AppendEvent { event, reply } => {
+    }
+}
+
+async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite) {
+    match command {
+        ThreadWrite::CreateThread { thread, reply } => {
+            let _ = reply.send(exec_create_thread(conn, thread).await);
+        }
+        ThreadWrite::DeleteThread { thread_id, reply } => {
+            let _ = reply.send(exec_delete_thread(conn, &thread_id).await);
+        }
+        ThreadWrite::TransitionThreadStatus {
+            thread_id,
+            expected,
+            next,
+            reply,
+        } => {
+            let _ =
+                reply.send(exec_transition_thread_status(conn, &thread_id, &expected, &next).await);
+        }
+        ThreadWrite::SaveThreadQueue {
+            thread_id,
+            queue,
+            reply,
+        } => {
+            let _ = reply.send(exec_save_thread_queue(conn, &thread_id, &queue).await);
+        }
+        ThreadWrite::TransitionThreadStatusWithEvent { commit, reply } => {
+            let _ = reply.send(exec_transition_thread_status_with_event(conn, *commit).await);
+        }
+        ThreadWrite::UpdateThreadProviderSession {
+            thread_id,
+            provider_session_id,
+            reply,
+        } => {
+            let _ = reply.send(
+                exec_update_thread_provider_session(conn, &thread_id, &provider_session_id).await,
+            );
+        }
+        ThreadWrite::AddThreadTokenUsage {
+            thread_id,
+            delta_input,
+            delta_output,
+            reply,
+        } => {
+            let _ = reply.send(
+                exec_add_thread_token_usage(conn, &thread_id, delta_input, delta_output).await,
+            );
+        }
+        ThreadWrite::RecordThreadUsageWithEvent {
+            thread_id,
+            delta_input,
+            delta_output,
+            event,
+            reply,
+        } => {
+            let _ = reply.send(
+                exec_record_thread_usage_with_event(
+                    conn,
+                    &thread_id,
+                    delta_input,
+                    delta_output,
+                    event,
+                )
+                .await,
+            );
+        }
+        ThreadWrite::ReconcileInterruptedThreads {
+            error_code,
+            error_message,
+            reply,
+        } => {
+            let _ = reply
+                .send(exec_reconcile_interrupted_threads(conn, &error_code, &error_message).await);
+        }
+        ThreadWrite::AppendEvent { event, reply } => {
             let _ = reply.send(exec_append_event(conn, event).await);
         }
-        WriteCommand::CreateAnnotation { annotation, reply } => {
+    }
+}
+
+async fn dispatch_annotation(conn: &mut Connection, command: AnnotationWrite) {
+    match command {
+        AnnotationWrite::CreateAnnotation { annotation, reply } => {
             let _ = reply.send(exec_create_annotation(conn, annotation).await);
         }
-        WriteCommand::UpdateAnnotation {
+        AnnotationWrite::UpdateAnnotation {
             annotation_id,
             patch,
             reply,
         } => {
             let _ = reply.send(exec_update_annotation(conn, &annotation_id, patch).await);
         }
-        WriteCommand::DeleteAnnotation {
+        AnnotationWrite::DeleteAnnotation {
             annotation_id,
             reply,
         } => {
             let _ = reply.send(exec_delete_annotation(conn, &annotation_id).await);
         }
-        WriteCommand::MarkAnnotationsSent {
+        AnnotationWrite::MarkAnnotationsSent {
             workspace_id,
             annotation_ids,
             sent_thread_id,
@@ -267,115 +359,6 @@ async fn dispatch_write_command(conn: &mut Connection, command: WriteCommand) {
                 .await,
             );
         }
-        other => dispatch_thread_write_command(conn, other).await,
-    }
-}
-
-async fn dispatch_thread_write_command(conn: &mut Connection, command: WriteCommand) {
-    match command {
-        WriteCommand::CreateThread { thread, reply } => {
-            let _ = reply.send(exec_create_thread(conn, thread).await);
-        }
-        WriteCommand::DeleteThread { thread_id, reply } => {
-            let _ = reply.send(exec_delete_thread(conn, &thread_id).await);
-        }
-        WriteCommand::TransitionThreadStatus {
-            thread_id,
-            expected,
-            next,
-            reply,
-        } => {
-            let _ =
-                reply.send(exec_transition_thread_status(conn, &thread_id, &expected, &next).await);
-        }
-        WriteCommand::SaveThreadQueue {
-            thread_id,
-            queue,
-            reply,
-        } => {
-            let _ = reply.send(exec_save_thread_queue(conn, &thread_id, &queue).await);
-        }
-        WriteCommand::TransitionThreadStatusWithEvent {
-            queue,
-            thread_id,
-            expected,
-            next,
-            event,
-            reply,
-        } => {
-            let _ = reply.send(
-                exec_transition_thread_status_with_event(
-                    conn,
-                    &thread_id,
-                    &expected,
-                    &next,
-                    event,
-                    queue.as_ref(),
-                )
-                .await,
-            );
-        }
-        WriteCommand::UpdateThreadProviderSession {
-            thread_id,
-            provider_session_id,
-            reply,
-        } => {
-            let _ = reply.send(
-                exec_update_thread_provider_session(conn, &thread_id, &provider_session_id).await,
-            );
-        }
-        WriteCommand::AddThreadTokenUsage {
-            thread_id,
-            delta_input,
-            delta_output,
-            reply,
-        } => {
-            let _ = reply.send(
-                exec_add_thread_token_usage(conn, &thread_id, delta_input, delta_output).await,
-            );
-        }
-        WriteCommand::RecordThreadUsageWithEvent {
-            thread_id,
-            delta_input,
-            delta_output,
-            event,
-            reply,
-        } => {
-            let _ = reply.send(
-                exec_record_thread_usage_with_event(
-                    conn,
-                    &thread_id,
-                    delta_input,
-                    delta_output,
-                    event,
-                )
-                .await,
-            );
-        }
-        WriteCommand::ReconcileInterruptedThreads {
-            error_code,
-            error_message,
-            reply,
-        } => {
-            let _ = reply
-                .send(exec_reconcile_interrupted_threads(conn, &error_code, &error_message).await);
-        }
-        WriteCommand::Migrate { .. }
-        | WriteCommand::CreateProject { .. }
-        | WriteCommand::DeleteProject { .. }
-        | WriteCommand::CreateWorkspace { .. }
-        | WriteCommand::DeleteWorkspace { .. }
-        | WriteCommand::DeleteWorkspaces { .. }
-        | WriteCommand::CreateProviderInstance { .. }
-        | WriteCommand::DeleteProviderInstance { .. }
-        | WriteCommand::SetProviderSystemPrompt { .. }
-        | WriteCommand::UpdateProviderQuota { .. }
-        | WriteCommand::AppendEvent { .. }
-        | WriteCommand::CreateAnnotation { .. }
-        | WriteCommand::UpdateAnnotation { .. }
-        | WriteCommand::DeleteAnnotation { .. }
-        | WriteCommand::MarkAnnotationsSent { .. }
-        | WriteCommand::Shutdown { .. } => {}
     }
 }
 
@@ -824,13 +807,13 @@ async fn exec_transition_thread_status(
 
     let current = decode_thread_status_at(&row, 0)?;
     if &current != expected {
-        let reason = if status_label(expected) == status_label(&current) {
+        let reason = if expected.as_str() == current.as_str() {
             format!("expected {expected:?}, found {current:?}")
         } else {
             format!(
                 "expected status {}, found {}",
-                status_label(expected),
-                status_label(&current)
+                expected.as_str(),
+                current.as_str()
             )
         };
         return Err(StoreError::InvalidStateTransition {
@@ -839,7 +822,12 @@ async fn exec_transition_thread_status(
         });
     }
 
-    validate_thread_status_transition(thread_id, &current, next)?;
+    current
+        .validate_transition(next)
+        .map_err(|reason| StoreError::InvalidStateTransition {
+            thread_id: thread_id.clone(),
+            reason: reason.to_string(),
+        })?;
 
     let cols = encode_thread_status(next)?;
     let now = now_unix_ms();
@@ -890,13 +878,16 @@ async fn exec_save_thread_queue(
 
 async fn exec_transition_thread_status_with_event(
     conn: &mut Connection,
-    thread_id: &ThreadId,
-    expected: &ThreadStatus,
-    next: &ThreadStatus,
-    event: NewEvent,
-    queue: Option<&ThreadQueue>,
+    commit: ThreadTransitionCommit,
 ) -> Result<EventSeq, StoreError> {
-    if &event.thread_id != thread_id {
+    let ThreadTransitionCommit {
+        thread_id,
+        expected,
+        next,
+        event,
+        queue,
+    } = commit;
+    if event.thread_id != thread_id {
         return Err(StoreError::ConstraintViolation {
             message: format!(
                 "event thread_id {} does not match transition thread_id {thread_id}",
@@ -910,9 +901,9 @@ async fn exec_transition_thread_status_with_event(
         .map_err(map_turso_error)?;
 
     let result = async {
-        exec_transition_thread_status(&tx, thread_id, expected, next).await?;
+        exec_transition_thread_status(&tx, &thread_id, &expected, &next).await?;
         if let Some(queue) = queue {
-            exec_save_thread_queue(&tx, thread_id, queue).await?;
+            exec_save_thread_queue(&tx, &thread_id, &queue).await?;
         }
         append_event_in_tx(&tx, event).await
     }

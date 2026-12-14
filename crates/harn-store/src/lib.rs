@@ -15,7 +15,7 @@ pub use models::{
     AnnotationPatch, AnnotationRecord, EnvironmentKind, EnvironmentRecord, NewAnnotation, NewEvent,
     NewProject, NewProviderInstance, NewThread, NewWorkspace, ProjectRecord,
     ProviderInstanceRecord, ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
-    WorkspaceRecord,
+    ThreadTransitionCommit, WorkspaceRecord,
 };
 pub use store::{BoxFuture, Store};
 pub use turso_store::TursoStore;

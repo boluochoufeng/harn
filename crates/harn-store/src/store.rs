@@ -14,7 +14,8 @@ use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
     NewProviderInstance, NewThread, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, WorkspaceRecord,
+    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
+    WorkspaceRecord,
 };
 
 /// Heap-allocated `Send` future returned by object-safe [`Store`] methods.
@@ -276,22 +277,17 @@ pub trait Store: Send + Sync {
         next: ThreadStatus,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
-    /// Atomically verifies `expected` status (CAS), transitions a thread to `next`, and appends
-    /// the accompanying canonical `event` and optional queue revision in one transaction.
+    /// Applies a [`ThreadTransitionCommit`] atomically and returns the appended event sequence.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] if `thread_id` does not exist,
     /// [`StoreError::InvalidStateTransition`] if the CAS or state machine check fails,
-    /// [`StoreError::Json`] if `event.payload_json` is invalid, or
+    /// [`StoreError::Json`] if the event or queue cannot be encoded, or
     /// [`StoreError::ConstraintViolation`] if `event.thread_id` does not match `thread_id`.
     fn transition_thread_status_with_event(
         &self,
-        thread_id: &ThreadId,
-        expected: &ThreadStatus,
-        next: ThreadStatus,
-        event: NewEvent,
-        queue: Option<ThreadQueue>,
+        commit: ThreadTransitionCommit,
     ) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
 
     /// Persists the provider-native session identifier for cross-restart thread resumption.

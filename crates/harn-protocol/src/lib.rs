@@ -40,7 +40,8 @@ pub use diff::{
     VcsHeadRef, VcsSnapshotFacts,
 };
 pub use domain::{
-    ApprovalDecision, DriverKind, EventKind, FocusCounts, RemoveMode, ThreadStatus, VcsKind,
+    ApprovalDecision, DriverKind, EventKind, FocusCounts, RemoveMode, ThreadStatus,
+    ThreadTransitionError, VcsKind,
 };
 pub use error::{
     InvalidIdReason, ParseKindError, ProtocolError, RPC_CODE_ANNOTATION_DETACHED,

@@ -84,13 +84,22 @@ impl CodexDriver {
         &self,
         isolated_home: Option<&Path>,
     ) -> Result<DriverHealth, DriverError> {
+        self.probe(isolated_home, "health", run_health_probe).await
+    }
+
+    async fn probe<T>(
+        &self,
+        isolated_home: Option<&Path>,
+        label: &str,
+        read: impl AsyncFnOnce(&mut SpawnedCodex, CodexInitializeResult) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
         let launch_args = CodexLaunchArgs::build(&self.config, isolated_home, &[])?;
         let mut proc = spawn_codex_process(&self.config, &launch_args, isolated_home)?;
 
-        let probe_res = tokio::time::timeout(
-            self.config.handshake_timeout(),
-            run_health_probe(&mut proc, &self.config),
-        )
+        let probe_res = tokio::time::timeout(self.config.handshake_timeout(), async {
+            let init = initialize_probe(&mut proc, &self.config).await?;
+            read(&mut proc, init).await
+        })
         .await;
 
         let exit_status = proc
@@ -102,11 +111,11 @@ impl CodexDriver {
         let stderr_tail = proc.stderr.collect_tail().await;
 
         match probe_res {
-            Ok(Ok(health)) => Ok(health),
+            Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(attach_stderr_if_runtime(err, exit_status, &stderr_tail)),
             Err(_) => Err(DriverError::Runtime {
                 message: format!(
-                    "codex health probe timed out after {:?} ({})",
+                    "codex {label} probe timed out after {:?} ({})",
                     self.config.handshake_timeout(),
                     format_exit_diagnostic(exit_status, &stderr_tail)
                 ),
@@ -214,6 +223,22 @@ impl AgentDriver for CodexDriver {
         Box::pin(async move {
             self.probe_health_codex(spec.isolated_home_dir.as_deref())
                 .await
+        })
+    }
+
+    fn refresh_quota(
+        &self,
+        spec: DriverProbeSpec,
+    ) -> BoxFuture<'_, Result<Option<QuotaSnapshot>, DriverError>> {
+        // Minimal 3-frame probe (`initialize` -> `initialized` -> `account/rateLimits/read`),
+        // skipping `account/read`, `model/list`, and permission probes to keep refreshes fast.
+        Box::pin(async move {
+            self.probe(
+                spec.isolated_home_dir.as_deref(),
+                "quota",
+                async |proc, _| read_quota(proc).await,
+            )
+            .await
         })
     }
 
@@ -389,20 +414,25 @@ fn spawn_codex_process(
     })
 }
 
-async fn run_health_probe(
+async fn initialize_probe(
     proc: &mut SpawnedCodex,
     config: &CodexDriverConfig,
-) -> Result<DriverHealth, DriverError> {
-    // 1. initialize -> initialized
+) -> Result<CodexInitializeResult, DriverError> {
     let init_id = proc.allocate_client_id();
     let init_req = build_initialize_request(init_id.clone(), config.client_info());
     let init_val = proc.call_raw_rpc(&init_id, &init_req, "initialize").await?;
     let init_info: CodexInitializeResult = serde_json::from_value(init_val)
         .map_err(|err| DriverError::protocol_json("failed to decode initialize result", err))?;
-    let cli_version = extract_cli_version(init_info.user_agent.as_deref());
     proc.send_frame(&build_initialized_notification()).await?;
+    Ok(init_info)
+}
 
-    // 2. account/read
+async fn run_health_probe(
+    proc: &mut SpawnedCodex,
+    init_info: CodexInitializeResult,
+) -> Result<DriverHealth, DriverError> {
+    let cli_version = extract_cli_version(init_info.user_agent.as_deref());
+
     let acct_id = proc.allocate_client_id();
     let acct_req = build_account_read_request(acct_id.clone());
     let acct_val = proc
@@ -412,10 +442,8 @@ async fn run_health_probe(
         .map_err(|err| DriverError::protocol_json("failed to decode account/read result", err))?;
     let auth = acct_result.to_auth_status();
 
-    // 3. model/list (paginated)
     let models = fetch_all_models(proc).await?;
 
-    // 4. permissionProfile/list
     let prof_id = proc.allocate_client_id();
     let prof_req = build_permission_profile_list_request(prof_id.clone());
     let prof_val = proc
@@ -423,7 +451,6 @@ async fn run_health_probe(
         .await?;
     let profiles = parse_permission_profile_list(prof_val)?;
 
-    // 5. configRequirements/read
     let reqs_id = proc.allocate_client_id();
     let reqs_req = build_config_requirements_read_request(reqs_id.clone());
     let reqs_val = proc
@@ -431,8 +458,12 @@ async fn run_health_probe(
         .await?;
     let requirements = parse_config_requirements(reqs_val)?;
 
-    // 6. account/rateLimits/read (skip when unauthenticated; tolerate RPC errors such as -32600).
-    let quota = probe_quota_if_authenticated(proc, &auth).await?;
+    // Unauthenticated accounts reject rate-limit reads with RPC error -32600.
+    let quota = if matches!(auth, AuthStatus::Unauthenticated { .. }) {
+        None
+    } else {
+        read_quota(proc).await?
+    };
 
     let allowed_permission_modes =
         resolve_allowed_permission_modes(&profiles, requirements.as_ref());
@@ -479,14 +510,7 @@ async fn fetch_all_models(proc: &mut SpawnedCodex) -> Result<Vec<ModelInfo>, Dri
     Ok(models)
 }
 
-async fn probe_quota_if_authenticated(
-    proc: &mut SpawnedCodex,
-    auth: &AuthStatus,
-) -> Result<Option<QuotaSnapshot>, DriverError> {
-    if matches!(auth, AuthStatus::Unauthenticated { .. }) {
-        return Ok(None);
-    }
-
+async fn read_quota(proc: &mut SpawnedCodex) -> Result<Option<QuotaSnapshot>, DriverError> {
     let req_id = proc.allocate_client_id();
     let req = build_account_rate_limits_read_request(req_id.clone());
     match proc
@@ -494,11 +518,13 @@ async fn probe_quota_if_authenticated(
         .await
     {
         Ok(val) => Ok(Some(parse_quota_snapshot(val)?)),
+        // Accounts without plan quotas (unauthenticated or API-key) reject this RPC (e.g. -32600);
+        // treat provider RPC rejections as absent quota while propagating transport/protocol errors.
         Err(DriverError::ProviderRpc { code, message }) => {
             tracing::debug!(
                 code,
                 message = %message,
-                "account/rateLimits/read unavailable during health probe; continuing with quota=None"
+                "account/rateLimits/read unavailable during probe; continuing with quota=None"
             );
             Ok(None)
         }

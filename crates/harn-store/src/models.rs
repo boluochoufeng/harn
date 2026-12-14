@@ -1,4 +1,4 @@
-//! Domain storage enums, record structs, and thread state-machine rules.
+//! Domain storage enums, record structs, and thread status encoding.
 
 use std::fmt;
 use std::str::FromStr;
@@ -6,7 +6,7 @@ use std::str::FromStr;
 use harn_protocol::{
     AnnotationId, AnnotationStatus, ApprovalId, DiffScope, DiffSide, DriverKind, EnvironmentId,
     EventKind, EventPayload, EventSeq, ParseKindError, ProjectId, ProviderInstanceId, ThreadId,
-    ThreadStatus, TurnId, VcsKind, WorkspaceId,
+    ThreadQueue, ThreadStatus, TurnId, VcsKind, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -273,6 +273,21 @@ pub struct ThreadRecord {
     pub updated_at_ms: i64,
 }
 
+/// Commits a status change, its canonical event and an optional queue revision atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadTransitionCommit {
+    /// Identifies the thread whose status is checked.
+    pub thread_id: ThreadId,
+    /// Requires an exact match with the persisted state.
+    pub expected: ThreadStatus,
+    /// Replaces the persisted state after transition validation.
+    pub next: ThreadStatus,
+    /// Records the change in the same thread's event stream.
+    pub event: NewEvent,
+    /// Replaces the queue when present and leaves it untouched otherwise.
+    pub queue: Option<ThreadQueue>,
+}
+
 /// Input event to append to the canonical event stream (`events`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEvent {
@@ -440,49 +455,29 @@ pub(crate) struct ThreadStatusColumns<'a> {
 pub(crate) fn encode_thread_status(
     status: &ThreadStatus,
 ) -> Result<ThreadStatusColumns<'_>, StoreError> {
+    let mut columns = ThreadStatusColumns {
+        status: status.as_str(),
+        active_turn_id: status.active_turn_id().map(TurnId::as_str),
+        pending_approval_id: None,
+        error_code: None,
+        error_message: None,
+    };
     match status {
-        ThreadStatus::Idle => Ok(ThreadStatusColumns {
-            status: "idle",
-            active_turn_id: None,
-            pending_approval_id: None,
-            error_code: None,
-            error_message: None,
-        }),
-        ThreadStatus::Running { turn_id } => Ok(ThreadStatusColumns {
-            status: "running",
-            active_turn_id: Some(turn_id.as_str()),
-            pending_approval_id: None,
-            error_code: None,
-            error_message: None,
-        }),
-        ThreadStatus::NeedsDecision {
-            turn_id,
-            approval_id,
-        } => Ok(ThreadStatusColumns {
-            status: "needs_decision",
-            active_turn_id: Some(turn_id.as_str()),
-            pending_approval_id: Some(approval_id.as_str()),
-            error_code: None,
-            error_message: None,
-        }),
-        ThreadStatus::Ready => Ok(ThreadStatusColumns {
-            status: "ready",
-            active_turn_id: None,
-            pending_approval_id: None,
-            error_code: None,
-            error_message: None,
-        }),
-        ThreadStatus::Error { code, message } => Ok(ThreadStatusColumns {
-            status: "error",
-            active_turn_id: None,
-            pending_approval_id: None,
-            error_code: Some(code.as_str()),
-            error_message: Some(message.as_str()),
-        }),
-        _ => Err(StoreError::Database(format!(
-            "unsupported ThreadStatus variant: {status:?}"
-        ))),
+        ThreadStatus::Idle | ThreadStatus::Ready | ThreadStatus::Running { .. } => {}
+        ThreadStatus::NeedsDecision { approval_id, .. } => {
+            columns.pending_approval_id = Some(approval_id.as_str());
+        }
+        ThreadStatus::Error { code, message } => {
+            columns.error_code = Some(code);
+            columns.error_message = Some(message);
+        }
+        _ => {
+            return Err(StoreError::Database(format!(
+                "unsupported ThreadStatus variant: {status:?}"
+            )));
+        }
     }
+    Ok(columns)
 }
 
 /// Reconstructs a [`ThreadStatus`] from the five `threads` status columns.
@@ -607,74 +602,6 @@ fn ensure_no_extra_status_columns(
     Ok(())
 }
 
-/// Returns a concise label for a [`ThreadStatus`] variant for diagnostics.
-pub(crate) fn status_label(status: &ThreadStatus) -> &'static str {
-    match status {
-        ThreadStatus::Idle => "idle",
-        ThreadStatus::Running { .. } => "running",
-        ThreadStatus::NeedsDecision { .. } => "needs_decision",
-        ThreadStatus::Ready => "ready",
-        ThreadStatus::Error { .. } => "error",
-        _ => "unknown",
-    }
-}
-
-/// Validates a thread lifecycle transition against the §3.1/§3.2 transition matrix.
-pub(crate) fn validate_thread_status_transition(
-    thread_id: &ThreadId,
-    current: &ThreadStatus,
-    next: &ThreadStatus,
-) -> Result<(), StoreError> {
-    match (current, next) {
-        (
-            ThreadStatus::Idle | ThreadStatus::Ready | ThreadStatus::Error { .. },
-            ThreadStatus::Running { .. },
-        )
-        | (
-            ThreadStatus::Ready | ThreadStatus::Error { .. } | ThreadStatus::NeedsDecision { .. },
-            ThreadStatus::Idle,
-        )
-        | (ThreadStatus::NeedsDecision { .. }, ThreadStatus::Error { .. })
-        | (
-            ThreadStatus::Running { .. },
-            ThreadStatus::Ready | ThreadStatus::Idle | ThreadStatus::Error { .. },
-        ) => Ok(()),
-        (
-            ThreadStatus::Running { turn_id: cur_turn },
-            ThreadStatus::NeedsDecision {
-                turn_id: next_turn, ..
-            },
-        )
-        | (
-            ThreadStatus::NeedsDecision {
-                turn_id: cur_turn, ..
-            },
-            ThreadStatus::Running { turn_id: next_turn },
-        ) => {
-            if cur_turn == next_turn {
-                Ok(())
-            } else {
-                Err(StoreError::InvalidStateTransition {
-                    thread_id: thread_id.clone(),
-                    reason: format!(
-                        "transition {} -> {} must preserve active turn_id (current={cur_turn}, next={next_turn})",
-                        status_label(current),
-                        status_label(next)
-                    ),
-                })
-            }
-        }
-        _ => Err(StoreError::InvalidStateTransition {
-            thread_id: thread_id.clone(),
-            reason: format!(
-                "transition {} -> {} is not permitted",
-                status_label(current),
-                status_label(next)
-            ),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,34 +652,6 @@ mod tests {
             assert_eq!(kind.to_string(), kind.as_str());
         }
         assert!("unknown_event".parse::<EventKind>().is_err());
-    }
-
-    #[test]
-    fn transition_matrix_enforces_turn_id_continuity() {
-        let tid = ThreadId::try_new("thr_1").unwrap();
-        let turn1 = TurnId::try_new("trn_1").unwrap();
-        let turn2 = TurnId::try_new("trn_2").unwrap();
-        let approval = ApprovalId::try_new("apr_1").unwrap();
-
-        let running_t1 = ThreadStatus::Running {
-            turn_id: turn1.clone(),
-        };
-        let needs_t1 = ThreadStatus::NeedsDecision {
-            turn_id: turn1,
-            approval_id: approval.clone(),
-        };
-        let needs_t2 = ThreadStatus::NeedsDecision {
-            turn_id: turn2.clone(),
-            approval_id: approval,
-        };
-        let running_t2 = ThreadStatus::Running { turn_id: turn2 };
-
-        assert!(validate_thread_status_transition(&tid, &running_t1, &needs_t1).is_ok());
-        assert!(validate_thread_status_transition(&tid, &needs_t1, &running_t1).is_ok());
-        assert!(validate_thread_status_transition(&tid, &running_t1, &needs_t2).is_err());
-        assert!(validate_thread_status_transition(&tid, &needs_t1, &running_t2).is_err());
-        assert!(validate_thread_status_transition(&tid, &running_t1, &running_t1).is_err());
-        assert!(validate_thread_status_transition(&tid, &running_t1, &running_t2).is_err());
     }
 
     #[test]

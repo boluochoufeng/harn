@@ -16,7 +16,8 @@ use harn_protocol::{
 };
 use harn_store::{
     AnnotationPatch, EnvironmentKind, EventKind, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewThread, NewWorkspace, Store, StoreError, TursoStore, VcsKind,
+    NewProviderInstance, NewThread, NewWorkspace, Store, StoreError, ThreadTransitionCommit,
+    TursoStore, VcsKind,
 };
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1828,19 +1829,19 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
 
     // 3. Mismatched CAS status must not append the terminal event or advance seq.
     let cas_err = store
-        .transition_thread_status_with_event(
-            &seed.thread,
-            &ThreadStatus::Idle,
-            ThreadStatus::Ready,
-            mk_event(
+        .transition_thread_status_with_event(ThreadTransitionCommit {
+            thread_id: seed.thread.clone(),
+            expected: ThreadStatus::Idle,
+            next: ThreadStatus::Ready,
+            event: mk_event(
                 EventPayload::TurnCompleted(TurnCompletedEvent {
                     turn_id: turn.clone(),
                     duration_ms: None,
                 }),
                 1_200,
             ),
-            None,
-        )
+            queue: None,
+        })
         .await
         .unwrap_err();
     assert!(matches!(cas_err, StoreError::InvalidStateTransition { .. }));
@@ -1848,19 +1849,19 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
 
     // 4. Successful atomic terminal transition commits both Ready status and TurnCompleted event.
     let done_seq = store
-        .transition_thread_status_with_event(
-            &seed.thread,
-            &running,
-            ThreadStatus::Ready,
-            mk_event(
+        .transition_thread_status_with_event(ThreadTransitionCommit {
+            thread_id: seed.thread.clone(),
+            expected: running,
+            next: ThreadStatus::Ready,
+            event: mk_event(
                 EventPayload::TurnCompleted(TurnCompletedEvent {
                     turn_id: turn.clone(),
                     duration_ms: None,
                 }),
                 1_300,
             ),
-            None,
-        )
+            queue: None,
+        })
         .await
         .unwrap();
     assert_eq!(done_seq, EventSeq::new(2));

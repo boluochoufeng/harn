@@ -143,6 +143,31 @@ async fn wait_for_pid_file(path: &Path) -> u32 {
 }
 
 #[tokio::test]
+async fn refresh_quota_only_initializes_and_reads_rate_limits() {
+    let sandbox = TempDir::new("quota");
+    let record_path = sandbox.path().join("record.json");
+    let driver = mock_driver("basic", Some(&record_path), None);
+    let quota = driver
+        .refresh_quota(DriverProbeSpec::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(quota.earliest_reset_at_ms(), Some(1_796_888_118_000));
+
+    let recorded: Value = serde_json::from_str(&fs::read_to_string(record_path).unwrap()).unwrap();
+    let methods: Vec<_> = recorded["inbound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| frame["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        ["initialize", "initialized", "account/rateLimits/read"]
+    );
+}
+
+#[tokio::test]
 async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
     let sandbox = TempDir::new("probe");
     let record_path = sandbox.path().join("record.json");

@@ -24,10 +24,11 @@ use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
     NewProviderInstance, NewThread, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, WorkspaceRecord,
+    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
+    WorkspaceRecord,
 };
 use crate::store::{BoxFuture, Store};
-use crate::writer::{WriteCommand, run_writer_loop};
+use crate::writer::{AnnotationWrite, CatalogWrite, ThreadWrite, WriteCommand, run_writer_loop};
 
 /// Per-connection SQLite/Turso busy timeout in milliseconds (§2.1).
 const BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -330,8 +331,10 @@ impl Store for TursoStore {
         project: NewProject,
     ) -> BoxFuture<'_, Result<ProjectRecord, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::CreateProject { project, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::CreateProject { project, reply })
+            })
+            .await
         })
     }
 
@@ -411,8 +414,10 @@ impl Store for TursoStore {
     fn delete_project(&self, project_id: &ProjectId) -> BoxFuture<'_, Result<(), StoreError>> {
         let project_id = project_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::DeleteProject { project_id, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::DeleteProject { project_id, reply })
+            })
+            .await
         })
     }
 
@@ -421,8 +426,10 @@ impl Store for TursoStore {
         workspace: NewWorkspace,
     ) -> BoxFuture<'_, Result<WorkspaceRecord, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::CreateWorkspace { workspace, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::CreateWorkspace { workspace, reply })
+            })
+            .await
         })
     }
 
@@ -549,9 +556,11 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let workspace_id = workspace_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::DeleteWorkspace {
-                workspace_id,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::DeleteWorkspace {
+                    workspace_id,
+                    reply,
+                })
             })
             .await
         })
@@ -566,9 +575,11 @@ impl Store for TursoStore {
             if workspace_ids.is_empty() {
                 return Ok(());
             }
-            self.send_write(|reply| WriteCommand::DeleteWorkspaces {
-                workspace_ids,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::DeleteWorkspaces {
+                    workspace_ids,
+                    reply,
+                })
             })
             .await
         })
@@ -579,8 +590,10 @@ impl Store for TursoStore {
         instance: NewProviderInstance,
     ) -> BoxFuture<'_, Result<ProviderInstanceRecord, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::CreateProviderInstance { instance, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::CreateProviderInstance { instance, reply })
+            })
+            .await
         })
     }
 
@@ -622,11 +635,13 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let instance_id = instance_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::SetProviderSystemPrompt {
-                instance_id,
-                append,
-                updated_at_ms,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::SetProviderSystemPrompt {
+                    instance_id,
+                    append,
+                    updated_at_ms,
+                    reply,
+                })
             })
             .await
         })
@@ -640,11 +655,13 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let instance_id = instance_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::UpdateProviderQuota {
-                instance_id,
-                quota_json,
-                updated_at_ms,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::UpdateProviderQuota {
+                    instance_id,
+                    quota_json,
+                    updated_at_ms,
+                    reply,
+                })
             })
             .await
         })
@@ -683,15 +700,19 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let instance_id = instance_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::DeleteProviderInstance { instance_id, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::DeleteProviderInstance { instance_id, reply })
+            })
+            .await
         })
     }
 
     fn create_thread(&self, thread: NewThread) -> BoxFuture<'_, Result<ThreadRecord, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::CreateThread { thread, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::CreateThread { thread, reply })
+            })
+            .await
         })
     }
 
@@ -777,8 +798,10 @@ impl Store for TursoStore {
     fn delete_thread(&self, thread_id: &ThreadId) -> BoxFuture<'_, Result<(), StoreError>> {
         let thread_id = thread_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::DeleteThread { thread_id, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::DeleteThread { thread_id, reply })
+            })
+            .await
         })
     }
 
@@ -791,11 +814,13 @@ impl Store for TursoStore {
         let thread_id = thread_id.clone();
         let expected = expected.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::TransitionThreadStatus {
-                thread_id,
-                expected,
-                next,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::TransitionThreadStatus {
+                    thread_id,
+                    expected,
+                    next,
+                    reply,
+                })
             })
             .await
         })
@@ -846,10 +871,12 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let thread_id = thread_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::SaveThreadQueue {
-                thread_id,
-                queue,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::SaveThreadQueue {
+                    thread_id,
+                    queue,
+                    reply,
+                })
             })
             .await
         })
@@ -857,22 +884,14 @@ impl Store for TursoStore {
 
     fn transition_thread_status_with_event(
         &self,
-        thread_id: &ThreadId,
-        expected: &ThreadStatus,
-        next: ThreadStatus,
-        event: NewEvent,
-        queue: Option<ThreadQueue>,
+        commit: ThreadTransitionCommit,
     ) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
-        let thread_id = thread_id.clone();
-        let expected = expected.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::TransitionThreadStatusWithEvent {
-                thread_id,
-                expected,
-                next,
-                event,
-                queue,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::TransitionThreadStatusWithEvent {
+                    commit: Box::new(commit),
+                    reply,
+                })
             })
             .await
         })
@@ -886,10 +905,12 @@ impl Store for TursoStore {
         let thread_id = thread_id.clone();
         let provider_session_id = provider_session_id.to_owned();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::UpdateThreadProviderSession {
-                thread_id,
-                provider_session_id,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::UpdateThreadProviderSession {
+                    thread_id,
+                    provider_session_id,
+                    reply,
+                })
             })
             .await
         })
@@ -903,11 +924,13 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let thread_id = thread_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::AddThreadTokenUsage {
-                thread_id,
-                delta_input,
-                delta_output,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::AddThreadTokenUsage {
+                    thread_id,
+                    delta_input,
+                    delta_output,
+                    reply,
+                })
             })
             .await
         })
@@ -922,12 +945,14 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
         let thread_id = thread_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::RecordThreadUsageWithEvent {
-                thread_id,
-                delta_input,
-                delta_output,
-                event,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::RecordThreadUsageWithEvent {
+                    thread_id,
+                    delta_input,
+                    delta_output,
+                    event,
+                    reply,
+                })
             })
             .await
         })
@@ -941,10 +966,12 @@ impl Store for TursoStore {
         let error_code = error_code.to_owned();
         let error_message = error_message.to_owned();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::ReconcileInterruptedThreads {
-                error_code,
-                error_message,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::ReconcileInterruptedThreads {
+                    error_code,
+                    error_message,
+                    reply,
+                })
             })
             .await
         })
@@ -952,7 +979,7 @@ impl Store for TursoStore {
 
     fn append_event(&self, event: NewEvent) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::AppendEvent { event, reply })
+            self.send_write(|reply| WriteCommand::Thread(ThreadWrite::AppendEvent { event, reply }))
                 .await
         })
     }
@@ -1155,8 +1182,10 @@ impl Store for TursoStore {
         annotation: NewAnnotation,
     ) -> BoxFuture<'_, Result<AnnotationRecord, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::CreateAnnotation { annotation, reply })
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Annotation(AnnotationWrite::CreateAnnotation { annotation, reply })
+            })
+            .await
         })
     }
 
@@ -1234,10 +1263,12 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<AnnotationRecord, StoreError>> {
         let annotation_id = annotation_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::UpdateAnnotation {
-                annotation_id,
-                patch,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Annotation(AnnotationWrite::UpdateAnnotation {
+                    annotation_id,
+                    patch,
+                    reply,
+                })
             })
             .await
         })
@@ -1249,9 +1280,11 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let annotation_id = annotation_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::DeleteAnnotation {
-                annotation_id,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Annotation(AnnotationWrite::DeleteAnnotation {
+                    annotation_id,
+                    reply,
+                })
             })
             .await
         })
@@ -1270,13 +1303,15 @@ impl Store for TursoStore {
         let sent_thread_id = sent_thread_id.clone();
         let sent_turn_id = sent_turn_id.clone();
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::MarkAnnotationsSent {
-                workspace_id,
-                annotation_ids,
-                sent_thread_id,
-                sent_turn_id,
-                updated_at_ms,
-                reply,
+            self.send_write(|reply| {
+                WriteCommand::Annotation(AnnotationWrite::MarkAnnotationsSent {
+                    workspace_id,
+                    annotation_ids,
+                    sent_thread_id,
+                    sent_turn_id,
+                    updated_at_ms,
+                    reply,
+                })
             })
             .await
         })
