@@ -150,22 +150,24 @@ function highlightHit(node: HTMLElement, query: string, occurrence: number) {
   node.scrollIntoView?.({ block: "center" });
 }
 
+export interface ThreadSearchOrigin {
+  threadId: string;
+  top: number;
+  following: boolean;
+  focus: Element | null;
+}
+
 export function useThreadSearch(
   threadId: string | null,
   projection: ProjectedTimeline,
   scroll: RefObject<HTMLDivElement | null>,
   following: RefObject<boolean>,
+  origin: RefObject<ThreadSearchOrigin | null>,
   restoreScroll: (el: HTMLDivElement, top: number) => void,
 ) {
   const [query, setQuery] = useState<string | null>(null);
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  const origin = useRef<{
-    threadId: string;
-    top: number;
-    following: boolean;
-    focus: Element | null;
-  } | null>(null);
   const matches = useMemo(() => findMatches(projection, query ?? ""), [projection, query]);
   const current = Math.min(index, Math.max(matches.length - 1, 0));
   const match = matches[current];
@@ -207,7 +209,7 @@ export function useThreadSearch(
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [threadId, scroll, following]);
+  }, [threadId, scroll, origin, following]);
 
   const seq = match?.seq;
   const occurrence = match?.occurrence;
@@ -233,7 +235,7 @@ export function useThreadSearch(
       delete target.dataset.threadHit;
       if (typeof Highlight !== "undefined") CSS.highlights.delete("thread-hit");
     };
-  }, [threadId, scroll, following, restoreScroll, query, seq, occurrence, promptPart]);
+  }, [threadId, scroll, origin, following, restoreScroll, query, seq, occurrence, promptPart]);
 
   const bar = query !== null && (
     <div
@@ -279,5 +281,5 @@ export function useThreadSearch(
       </button>
     </div>
   );
-  return { bar, seq, promptPart, origin };
+  return { bar, seq, promptPart };
 }

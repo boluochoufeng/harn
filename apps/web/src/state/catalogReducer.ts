@@ -5,6 +5,7 @@ import type {
   FocusCountsChangedNotification,
   ModelInfo,
   Project,
+  ProjectId,
   ProviderInstance,
   QuotaUpdatedNotification,
   Thread,
@@ -14,6 +15,7 @@ import type {
   ThreadQueueChangedNotification,
   ThreadStatusChangedNotification,
   Workspace,
+  WorkspaceId,
 } from "@/generated/protocol";
 
 export interface CatalogState {
@@ -75,114 +77,131 @@ function computeFocusCounts(threads: readonly Thread[]): FocusCounts {
   return { needs_decision, ready, error };
 }
 
+export interface CatalogRemovals {
+  projectIds: ReadonlySet<ProjectId>;
+  workspaceIds: ReadonlySet<WorkspaceId>;
+  threadIds: ReadonlySet<ThreadId>;
+  preferredProjectId: ProjectId | null;
+}
+
+export interface CatalogTransition {
+  state: CatalogState;
+  removed: CatalogRemovals;
+}
+
+const EMPTY_CATALOG_REMOVALS: CatalogRemovals = {
+  projectIds: new Set(),
+  workspaceIds: new Set(),
+  threadIds: new Set(),
+  preferredProjectId: null,
+};
+
+function removedIds<Id extends string>(
+  previous: readonly { id: Id }[],
+  next: readonly { id: Id }[],
+): ReadonlySet<Id> {
+  const removed = new Set(previous.map((item) => item.id));
+  for (const item of next) removed.delete(item.id);
+  return removed;
+}
+
 export function applyCatalogSnapshot(
-  _state: CatalogState,
+  prevState: CatalogState,
   snapshot: CatalogSnapshotNotification,
-): CatalogState {
+): CatalogTransition {
   const threads = [...snapshot.threads];
   return {
-    projects: [...snapshot.projects],
-    workspaces: [...snapshot.workspaces],
-    threads,
-    providerInstances: [...snapshot.provider_instances],
-    focusCounts: computeFocusCounts(threads),
-    sessionModels: {},
-    queues: {},
+    state: {
+      projects: [...snapshot.projects],
+      workspaces: [...snapshot.workspaces],
+      threads,
+      providerInstances: [...snapshot.provider_instances],
+      focusCounts: computeFocusCounts(threads),
+      sessionModels: {},
+      queues: {},
+    },
+    removed: {
+      projectIds: removedIds(prevState.projects, snapshot.projects),
+      workspaceIds: removedIds(prevState.workspaces, snapshot.workspaces),
+      threadIds: removedIds(prevState.threads, threads),
+      preferredProjectId: null,
+    },
   };
 }
 
 export function applyCatalogChanged(
   state: CatalogState,
   change: CatalogChangedNotification,
-): CatalogState {
+): CatalogTransition {
+  let next: CatalogState;
   switch (change.kind) {
     case "project_upserted":
-      return {
-        ...state,
-        projects: upsertById(state.projects, change.project),
-      };
-
-    case "project_removed": {
-      const removedWsSet = new Set(change.removed_workspace_ids);
-      for (const ws of state.workspaces) {
-        if (ws.project_id === change.project_id) {
-          removedWsSet.add(ws.id);
-        }
-      }
-      const removedThreadIds = new Set<ThreadId>();
-      const threads = state.threads.filter((t) => {
-        if (removedWsSet.has(t.workspace_id)) {
-          removedThreadIds.add(t.id);
-          return false;
-        }
-        return true;
-      });
-      return {
-        ...state,
-        projects: state.projects.filter((p) => p.id !== change.project_id),
-        workspaces: state.workspaces.filter((w) => !removedWsSet.has(w.id)),
-        threads,
-        sessionModels: omitKeys(state.sessionModels, removedThreadIds),
-        queues: omitKeys(state.queues, removedThreadIds),
-      };
-    }
-
+      next = { ...state, projects: upsertById(state.projects, change.project) };
+      break;
     case "workspace_upserted":
-      return {
-        ...state,
-        workspaces: upsertById(state.workspaces, change.workspace),
-      };
-
-    case "workspaces_removed": {
-      const removedSet = new Set(change.removed_workspace_ids);
-      const detachedSet = new Set(change.detached_child_ids);
-      const removedThreadIds = new Set<ThreadId>();
-      const workspaces = state.workspaces
-        .filter((w) => !removedSet.has(w.id))
-        .map((w) => (detachedSet.has(w.id) ? { ...w, parent_workspace_id: null } : w));
-      const threads = state.threads.filter((t) => {
-        if (removedSet.has(t.workspace_id)) {
-          removedThreadIds.add(t.id);
-          return false;
-        }
-        return true;
-      });
-      return {
-        ...state,
-        workspaces,
-        threads,
-        sessionModels: omitKeys(state.sessionModels, removedThreadIds),
-        queues: omitKeys(state.queues, removedThreadIds),
-      };
-    }
-
+      next = { ...state, workspaces: upsertById(state.workspaces, change.workspace) };
+      break;
     case "thread_upserted":
-      return {
-        ...state,
-        threads: upsertById(state.threads, change.thread),
-      };
-
+      next = { ...state, threads: upsertById(state.threads, change.thread) };
+      break;
     case "provider_instance_upserted":
-      return {
-        ...state,
-        providerInstances: upsertById(state.providerInstances, change.instance),
-      };
-
+      next = { ...state, providerInstances: upsertById(state.providerInstances, change.instance) };
+      break;
     case "provider_system_prompt_updated": {
       const idx = state.providerInstances.findIndex((i) => i.id === change.instance_id);
-      if (idx < 0) return state;
+      if (idx < 0) return { state, removed: EMPTY_CATALOG_REMOVALS };
       const providerInstances = state.providerInstances.slice();
       providerInstances[idx] = {
         ...providerInstances[idx]!,
         system_prompt_append: change.system_prompt_append,
         updated_at_ms: change.updated_at_ms,
       };
+      next = { ...state, providerInstances };
+      break;
+    }
+    case "project_removed":
+    case "workspaces_removed": {
+      const workspaceIds = new Set(change.removed_workspace_ids);
+      const projectIds = new Set<ProjectId>();
+      let projects = state.projects;
+      let preferredProjectId: ProjectId | null = null;
+      if (change.kind === "project_removed") {
+        projectIds.add(change.project_id);
+        projects = projects.filter((p) => p.id !== change.project_id);
+        for (const ws of state.workspaces) {
+          if (ws.project_id === change.project_id) workspaceIds.add(ws.id);
+        }
+      } else {
+        preferredProjectId = state.workspaces.find((ws) => workspaceIds.has(ws.id))?.project_id ?? null;
+      }
+
+      let workspaces = state.workspaces.filter((ws) => !workspaceIds.has(ws.id));
+      if (change.kind === "workspaces_removed" && change.detached_child_ids.length > 0) {
+        const detached = new Set(change.detached_child_ids);
+        workspaces = workspaces.map((ws) =>
+          detached.has(ws.id) ? { ...ws, parent_workspace_id: null } : ws,
+        );
+      }
+      const threadIds = new Set<ThreadId>();
+      const threads = state.threads.filter((thread) => {
+        if (!workspaceIds.has(thread.workspace_id)) return true;
+        threadIds.add(thread.id);
+        return false;
+      });
       return {
-        ...state,
-        providerInstances,
+        state: {
+          ...state,
+          projects,
+          workspaces,
+          threads,
+          sessionModels: omitKeys(state.sessionModels, threadIds),
+          queues: omitKeys(state.queues, threadIds),
+        },
+        removed: { projectIds, workspaceIds, threadIds, preferredProjectId },
       };
     }
   }
+  return { state: next, removed: EMPTY_CATALOG_REMOVALS };
 }
 
 export function applyThreadStatusChanged(

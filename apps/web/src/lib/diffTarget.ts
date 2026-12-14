@@ -10,7 +10,7 @@ import type {
   WorkspaceId,
 } from "@/generated/protocol";
 
-/** Mirrors `TRIVIAL_SINGLE_LINE_MIN_BYTES` in `crates/harn-daemon/src/diff_annotations.rs`. */
+/** Mirrors `TRIVIAL_SINGLE_LINE_MIN_BYTES` in `crates/harn-daemon/src/annotations/anchor.rs`. */
 const TRIVIAL_SINGLE_LINE_MIN_BYTES = 8;
 
 export interface DiffAnchorEvidence {

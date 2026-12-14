@@ -24,8 +24,6 @@ import type {
   DiffReviewOrigin,
   DiffReviewState,
   OpenDiffReviewRequest,
-  PendingScrollRestore,
-  PendingTurnJump,
   SendAnnotationsBatchInput,
   UpdateDiffAnnotationInput,
 } from "./types";
@@ -50,8 +48,6 @@ export interface DiffAnnotationsSnapshot {
   annotationsError: string | null;
   diffReview: DiffReviewState | null;
   diffReviewOrigin: DiffReviewOrigin | null;
-  pendingTurnJump: PendingTurnJump | null;
-  pendingScrollRestore: PendingScrollRestore | null;
 }
 
 export interface DiffStoreHost {
@@ -84,14 +80,10 @@ export class DiffAnnotationsStore {
     annotationsError: null,
     diffReview: null,
     diffReviewOrigin: null,
-    pendingTurnJump: null,
-    pendingScrollRestore: null,
   };
 
   private isDiffPaneVisible = false;
   private diffReviewNonce = 0;
-  private turnJumpNonce = 0;
-  private scrollRestoreNonce = 0;
   private navScopeSwitchOnly: DiffScope | null = null;
   private navDiffOpenOnly = false;
   private readonly inFlightBatchSendByWs = new Set<WorkspaceId>();
@@ -137,31 +129,7 @@ export class DiffAnnotationsStore {
   onSelectionChanged(wsChanged: boolean): void {
     const patch: Partial<DiffAnnotationsSnapshot> = {};
     if (this.state.diffReview !== null) patch.diffReview = null;
-    if (wsChanged) {
-      if (this.state.diffReviewOrigin !== null) patch.diffReviewOrigin = null;
-      if (this.state.pendingTurnJump !== null) patch.pendingTurnJump = null;
-    }
-    if (Object.keys(patch).length > 0) {
-      this.patchState(patch);
-    }
-  }
-
-  onBeforeSelectThread(
-    opts: { preservePendingTurnJump?: boolean; preserveDiffReviewOrigin?: boolean } | undefined,
-    prevThreadId: ThreadId | null,
-    nextThreadId: ThreadId,
-  ): void {
-    const patch: Partial<DiffAnnotationsSnapshot> = {};
-    if (!opts?.preservePendingTurnJump && this.state.pendingTurnJump !== null) {
-      patch.pendingTurnJump = null;
-    }
-    if (
-      !opts?.preserveDiffReviewOrigin &&
-      prevThreadId !== nextThreadId &&
-      this.state.diffReviewOrigin !== null
-    ) {
-      patch.diffReviewOrigin = null;
-    }
+    if (wsChanged && this.state.diffReviewOrigin !== null) patch.diffReviewOrigin = null;
     if (Object.keys(patch).length > 0) {
       this.patchState(patch);
     }
@@ -169,29 +137,8 @@ export class DiffAnnotationsStore {
 
   clearForNewThreadDraft(): void {
     this.patchState({
-      pendingTurnJump: null,
       diffReview: null,
       diffReviewOrigin: null,
-    });
-  }
-
-  clearPendingTurnJump(nonce?: number): void {
-    const prev = this.state.pendingTurnJump;
-    if (!prev) return;
-    if (nonce !== undefined && prev.nonce !== nonce) return;
-    this.patchState({ pendingTurnJump: null });
-  }
-
-  clearPendingScrollRestore(nonce?: number): void {
-    const prev = this.state.pendingScrollRestore;
-    if (!prev) return;
-    if (nonce !== undefined && prev.nonce !== nonce) return;
-    this.patchState({ pendingScrollRestore: null });
-  }
-
-  scheduleScrollRestore(entry: Omit<PendingScrollRestore, "nonce">): void {
-    this.patchState({
-      pendingScrollRestore: { ...entry, nonce: ++this.scrollRestoreNonce },
     });
   }
 
@@ -200,20 +147,7 @@ export class DiffAnnotationsStore {
   }
 
   setDiffReviewOrigin(origin: DiffReviewOrigin | null): void {
-    this.patchState({ diffReviewOrigin: origin });
-  }
-
-  consumeDiffReviewOrigin(): DiffReviewOrigin | null {
-    const origin = this.state.diffReviewOrigin;
-    if (!origin) return null;
-    this.patchState({ diffReviewOrigin: null, pendingTurnJump: null });
-    return origin;
-  }
-
-  schedulePendingTurnJump(entry: Omit<PendingTurnJump, "nonce">): void {
-    this.patchState({
-      pendingTurnJump: { ...entry, nonce: ++this.turnJumpNonce },
-    });
+    if (this.state.diffReviewOrigin !== origin) this.patchState({ diffReviewOrigin: origin });
   }
 
   setDiffScope(nextScope: DiffScope): void {
@@ -664,13 +598,6 @@ export class DiffAnnotationsStore {
           removedThreadIds.has(this.state.diffReviewOrigin.threadId)))
     ) {
       patch.diffReviewOrigin = null;
-    }
-    if (
-      this.state.pendingTurnJump &&
-      (removedWorkspaceIds.has(this.state.pendingTurnJump.workspaceId) ||
-        removedThreadIds.has(this.state.pendingTurnJump.threadId))
-    ) {
-      patch.pendingTurnJump = null;
     }
     if (Object.keys(patch).length > 0) {
       this.patchState(patch);

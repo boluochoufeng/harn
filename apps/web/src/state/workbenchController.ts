@@ -3,7 +3,6 @@ import {
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
-  METHOD_PROVIDER_PROBE_HEALTH,
   METHOD_PROVIDER_REFRESH_QUOTA,
   METHOD_PROVIDER_SET_SYSTEM_PROMPT,
   METHOD_SYSTEM_HELLO,
@@ -12,11 +11,9 @@ import {
   METHOD_THREAD_ANSWER_QUESTION,
   METHOD_THREAD_CANCEL_TURN,
   METHOD_THREAD_CREATE,
-  METHOD_THREAD_EVENTS,
   METHOD_THREAD_MARK_READ,
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
-  METHOD_THREAD_SEND_MESSAGE,
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
@@ -44,7 +41,6 @@ import {
   type HomeIsolation,
   type ModelInfo,
   type PromptAttachment,
-  type ProbeFreshness,
   type Project,
   type ProjectId,
   type ProjectRemoveResult,
@@ -67,8 +63,6 @@ import {
   type WorkspaceRemoveResult,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
-import { truncateCodePoints } from "@/lib/format";
-import { promptContext, serializeComposerPrompt } from "@/lib/promptAttachments";
 import { nextAttentionThread } from "@/lib/threadAttention";
 import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
 import {
@@ -91,13 +85,14 @@ import {
   applyThreadQueueChanged,
   applyThreadStatusChanged,
   createInitialCatalogState,
+  type CatalogRemovals,
   type CatalogState,
 } from "./catalogReducer";
 import { DiffAnnotationsStore } from "./diffAnnotationsStore";
+import { ProviderHealthStore } from "./providerHealthStore";
 import {
   EMPTY_DRAFT,
   newThreadDraftKey,
-  prependDraftContent,
   threadDraftKey,
   ThreadStreamStore,
 } from "./threadStreamStore";
@@ -205,6 +200,7 @@ export interface WorkbenchSnapshot {
 export class WorkbenchController {
   readonly threadStream: ThreadStreamStore;
   readonly diffStore: DiffAnnotationsStore;
+  readonly healthStore: ProviderHealthStore;
 
   private readonly listeners = new Set<() => void>();
   private batchDepth = 0;
@@ -231,11 +227,6 @@ export class WorkbenchController {
   private environments: EnvironmentInfo[] = [];
   private sshCandidates: SshConfigCandidate[] = [];
 
-  private providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth> = {};
-  private healthProbeSeq = 0;
-  private lastHealthUpdateSeqById: Record<ProviderInstanceId, number> = {};
-  private readonly modelProbes = new WeakMap<ModelInfo, Promise<void>>();
-
   private theme: ThemeMode = "dark";
   private sidebarOpen = true;
   private activeWorkspaceId: WorkspaceId | null = null;
@@ -243,6 +234,10 @@ export class WorkbenchController {
   private composingNewThread = false;
   private prevJumpOrigin: JumpOrigin | null = null;
   private focusJumpNonce = 0;
+  private pendingTurnJump: PendingTurnJump | null = null;
+  private pendingScrollRestore: PendingScrollRestore | null = null;
+  private turnJumpNonce = 0;
+  private scrollRestoreNonce = 0;
   private activeModal: ActiveModal = null;
   private quotaPopoverOpen = false;
   private toastMessage: string | null = null;
@@ -265,15 +260,34 @@ export class WorkbenchController {
     this.isOwnedTransport = !injectedTransport;
     this.transport = injectedTransport ?? createRpcTransport();
 
-    this.threadStream = new ThreadStreamStore(() => this.scheduleEmit());
-    this.diffStore = new DiffAnnotationsStore({
+    const storeHost = {
       getTransport: () => this.transport,
-      isBooted: () => this.booted,
-      getConnectionState: () => this.connectionState,
+      notify: this.notify,
+      onStateChange: () => this.scheduleEmit(),
+    };
+    this.healthStore = new ProviderHealthStore(storeHost);
+    const threadHost = {
+      ...storeHost,
       getActiveWorkspaceId: () => this.activeWorkspaceId,
       getActiveThreadId: () => this.getActiveThreadId(),
       isComposingNewThread: () => this.composingNewThread,
-      findThread: (id) => this.catalog.threads.find((t) => t.id === id),
+      findThread: (id: ThreadId) => this.catalog.threads.find((t) => t.id === id),
+    };
+    this.threadStream = new ThreadStreamStore({
+      ...threadHost,
+      setComposingNewThread: (value) => {
+        this.composingNewThread = value;
+      },
+      hasThread: (id) => this.catalog.threads.some((t) => t.id === id),
+      selectThread: this.selectThread,
+      getQueueRevision: (id) => this.catalog.queues[id]?.revision ?? 0,
+      updateQueue: this.updateQueue,
+      batch: (fn) => this.batch(fn),
+    });
+    this.diffStore = new DiffAnnotationsStore({
+      ...threadHost,
+      isBooted: () => this.booted,
+      getConnectionState: () => this.connectionState,
       getThreadScrollTop: (id) => this.threadStream.getScrollTop(id),
       selectThreadAfterBatch: (wsId, thrId) => {
         this.selectThreadInternal(wsId, thrId, {
@@ -282,8 +296,6 @@ export class WorkbenchController {
         });
       },
       openDiffPane: () => this.paneBridge.openDiffPane(),
-      notify: this.notify,
-      onStateChange: () => this.scheduleEmit(),
     });
 
     this.snapshot = this.buildSnapshot();
@@ -327,8 +339,7 @@ export class WorkbenchController {
       this.booted = false;
       this.connectionState = "connecting";
       this.connectionError = null;
-      this.lastHealthUpdateSeqById = {};
-      this.providerHealthById = {};
+      this.healthStore.reset();
       this.diffStore.syncDiffContext();
     });
     if (this.pendingClose) {
@@ -396,7 +407,7 @@ export class WorkbenchController {
     opts?: { fromFocusJump?: boolean },
   ): void => {
     this.batch(() => {
-      this.diffStore.clearPendingTurnJump();
+      this.pendingTurnJump = null;
       this.composingNewThread = false;
       const preferredId = this.activeThreadByWs[workspaceId];
       const wsThreads = this.catalog.threads.filter((t) => t.workspace_id === workspaceId);
@@ -424,6 +435,7 @@ export class WorkbenchController {
 
   readonly startNewThreadDraft = (): void => {
     this.batch(() => {
+      this.pendingTurnJump = null;
       this.diffStore.clearForNewThreadDraft();
       this.composingNewThread = true;
       this.scheduleEmit();
@@ -435,6 +447,7 @@ export class WorkbenchController {
     chips?: PromptAttachmentDraft[];
   }): void => {
     this.batch(() => {
+      this.pendingTurnJump = null;
       this.diffStore.clearForNewThreadDraft();
       if (this.activeWorkspaceId) {
         this.threadStream.prefillDraft(newThreadDraftKey(this.activeWorkspaceId), prefill);
@@ -480,10 +493,11 @@ export class WorkbenchController {
         return;
       }
       if (origin.scrollTop !== undefined) {
-        this.diffStore.scheduleScrollRestore({
+        this.pendingScrollRestore = {
+          nonce: ++this.scrollRestoreNonce,
           threadId: origin.threadId,
           scrollTop: origin.scrollTop,
-        });
+        };
       }
       this.selectThread(origin.workspaceId, origin.threadId, { fromFocusJump: false });
     });
@@ -517,9 +531,11 @@ export class WorkbenchController {
   };
 
   readonly returnFromDiffReview = (): void => {
-    const origin = this.diffStore.consumeDiffReviewOrigin();
+    const origin = this.diffStore.getState().diffReviewOrigin;
     if (!origin) return;
     this.batch(() => {
+      this.pendingTurnJump = null;
+      this.diffStore.setDiffReviewOrigin(null);
       if (origin.composingNewThread) {
         this.activeWorkspaceId = origin.workspaceId;
         this.composingNewThread = true;
@@ -539,11 +555,12 @@ export class WorkbenchController {
         return;
       }
       if (origin.scrollTop !== undefined || origin.turnKey) {
-        this.diffStore.scheduleScrollRestore({
+        this.pendingScrollRestore = {
+          nonce: ++this.scrollRestoreNonce,
           threadId: origin.threadId,
           scrollTop: origin.scrollTop,
           turnKey: origin.turnKey,
-        });
+        };
       }
       this.selectThreadInternal(origin.workspaceId, origin.threadId, {
         fromFocusJump: false,
@@ -586,12 +603,13 @@ export class WorkbenchController {
           });
         }
       }
-      this.diffStore.schedulePendingTurnJump({
+      this.pendingTurnJump = {
+        nonce: ++this.turnJumpNonce,
         workspaceId: req.workspaceId,
         threadId: req.threadId,
         turnId: req.turnId ?? null,
         annotationId: req.annotationId,
-      });
+      };
       this.selectThreadInternal(req.workspaceId, req.threadId, {
         fromFocusJump: false,
         preservePendingTurnJump: true,
@@ -601,11 +619,17 @@ export class WorkbenchController {
   };
 
   readonly clearPendingTurnJump = (nonce?: number): void => {
-    this.diffStore.clearPendingTurnJump(nonce);
+    const pending = this.pendingTurnJump;
+    if (!pending || (nonce !== undefined && pending.nonce !== nonce)) return;
+    this.pendingTurnJump = null;
+    this.scheduleEmit();
   };
 
   readonly clearPendingScrollRestore = (nonce?: number): void => {
-    this.diffStore.clearPendingScrollRestore(nonce);
+    const pending = this.pendingScrollRestore;
+    if (!pending || (nonce !== undefined && pending.nonce !== nonce)) return;
+    this.pendingScrollRestore = null;
+    this.scheduleEmit();
   };
 
   readonly setDiffScope = (scope: DiffScope): void => {
@@ -696,196 +720,11 @@ export class WorkbenchController {
     }
   };
 
-  readonly sendMessage = async (
-    threadId: ThreadId,
-    textOverride?: string,
-    reasoningEffort?: string,
-    queueForTurn?: TurnId,
-  ): Promise<boolean> => {
-    const draftKey = threadDraftKey(threadId);
-    const queueKey = `queue:${draftKey}`;
-    if (this.threadStream.hasInFlightSend(queueKey)) return false;
-    if (!queueForTurn && this.threadStream.hasInFlightSend(draftKey)) return false;
+  readonly sendMessage: ThreadStreamStore["sendMessage"] = (...args) =>
+    this.threadStream.sendMessage(...args);
 
-    const currentDraft = this.threadStream.getDraft(draftKey);
-    const rawText = textOverride ?? currentDraft.text;
-    const chips = currentDraft.chips;
-    const fullText = serializeComposerPrompt(rawText, chips);
-    if (!fullText) return false;
-
-    if (queueForTurn) {
-      this.threadStream.addInFlightSend(queueKey);
-      try {
-        const ok = await this.updateQueue(threadId, this.catalog.queues[threadId]?.revision ?? 0, {
-          kind: "enqueue",
-          turn_id: queueForTurn,
-          message: {
-            text: fullText,
-            context: promptContext(rawText, chips),
-            reasoning_effort: reasoningEffort?.trim() || undefined,
-          },
-        });
-        if (ok) {
-          this.threadStream.updateDraft(draftKey, (draft) =>
-            draft === currentDraft ? EMPTY_DRAFT : draft,
-          );
-        }
-        return ok;
-      } finally {
-        this.threadStream.deleteInFlightSend(queueKey);
-      }
-    }
-
-    this.threadStream.addInFlightSend(draftKey);
-    const thread = this.catalog.threads.find((t) => t.id === threadId);
-    const existingEvents = this.threadStream.getEvents(threadId);
-    // Use the global DB high-water mark (`hello.latest_event_seq` + all observed seqs) so
-    // still-paginating historical pages with an identical prompt text can never false-match.
-    const baselineSeq = Math.max(
-      this.threadStream.getMaxKnownSeq(),
-      existingEvents[existingEvents.length - 1]?.seq ?? 0,
-    );
-    const pending: PendingTurnSend = {
-      localId: this.threadStream.nextLocalSendId(),
-      workspaceId: thread?.workspace_id ?? this.activeWorkspaceId ?? "",
-      threadId,
-      stage: "sending",
-      text: rawText,
-      fullText,
-      chips,
-      reasoningEffort: reasoningEffort?.trim() || undefined,
-      createdAtMs: Date.now(),
-      baselineSeq,
-    };
-
-    // Optimistic clear + pending prompt on next paint before awaiting daemon cold-start.
-    this.batch(() => {
-      this.threadStream.updateDraft(draftKey, () => EMPTY_DRAFT);
-      this.threadStream.setPendingThreadSend(threadId, pending);
-    });
-
-    return this.executePendingSendOnThread(pending);
-  };
-
-  readonly startThreadAndSend = async (params: {
-    workspaceId: WorkspaceId;
-    providerInstanceId: ProviderInstanceId;
-    modelId?: string;
-    permissionMode?: string;
-    reasoningEffort?: string;
-    text?: string;
-  }): Promise<boolean> => {
-    const draftKey = newThreadDraftKey(params.workspaceId);
-    if (this.threadStream.hasInFlightSend(draftKey)) return false;
-
-    const currentDraft = this.threadStream.getDraft(draftKey);
-    const rawText = params.text ?? currentDraft.text;
-    const chips = currentDraft.chips;
-    const fullText = serializeComposerPrompt(rawText, chips);
-    if (!fullText) return false;
-
-    this.threadStream.addInFlightSend(draftKey);
-    const trimmed = rawText.trim();
-    const derivedTitle =
-      trimmed.length > 0
-        ? truncateCodePoints(trimmed, 26, "...")
-        : chips[0]?.label || "New session";
-
-    const localId = this.threadStream.nextLocalSendId();
-    const pendingNew: PendingTurnSend = {
-      localId,
-      workspaceId: params.workspaceId,
-      threadId: null,
-      stage: "creating_thread",
-      text: rawText,
-      fullText,
-      chips,
-      reasoningEffort: params.reasoningEffort?.trim() || undefined,
-      createdAtMs: Date.now(),
-      baselineSeq: this.threadStream.getMaxKnownSeq(),
-    };
-
-    const callTransport = this.transport;
-    const pinnedEmptyComposing =
-      this.activeWorkspaceId === params.workspaceId &&
-      !this.composingNewThread &&
-      !this.getActiveThreadId();
-
-    // Clear new-thread draft and show local pending prompt immediately (zero white flash).
-    // Keep `composingNewThread = true` across `thread.create` when starting on an empty workspace
-    // so the pushed `thread_upserted` notification never briefly flashes away `pendingNewSend`.
-    this.batch(() => {
-      this.threadStream.updateDraft(draftKey, () => EMPTY_DRAFT);
-      this.threadStream.setPendingNewSend(params.workspaceId, pendingNew);
-      if (pinnedEmptyComposing) {
-        this.composingNewThread = true;
-      }
-      this.scheduleEmit();
-    });
-
-    let created: Thread;
-    try {
-      const res = await callTransport.call(METHOD_THREAD_CREATE, {
-        workspace_id: params.workspaceId,
-        provider_instance_id: params.providerInstanceId,
-        model_id: params.modelId ?? null,
-        permission_mode: params.permissionMode ?? null,
-        title: derivedTitle,
-      });
-      created = res.thread;
-    } catch (err) {
-      this.threadStream.deleteInFlightSend(draftKey);
-      this.batch(() => {
-        this.threadStream.clearPendingNewSend(params.workspaceId, localId);
-        this.threadStream.updateDraft(draftKey, (cur) =>
-          prependDraftContent(cur, { text: rawText, chips }),
-        );
-        if (
-          pinnedEmptyComposing &&
-          this.activeWorkspaceId === params.workspaceId &&
-          !this.getActiveThreadId()
-        ) {
-          this.composingNewThread = false;
-        }
-        this.notify(err instanceof Error ? err.message : "Failed to create thread");
-      });
-      return false;
-    }
-
-    const createdDraftKey = threadDraftKey(created.id);
-    const pendingOnThread: PendingTurnSend = {
-      ...pendingNew,
-      threadId: created.id,
-      stage: "sending",
-    };
-
-    this.threadStream.deleteInFlightSend(draftKey);
-    this.threadStream.addInFlightSend(createdDraftKey);
-
-    this.batch(() => {
-      // Transfer follow-up draft edits typed during `thread.create` into the newly created thread.
-      const followUpDraft = this.threadStream.getDraft(draftKey);
-      if (followUpDraft.text.length > 0 || followUpDraft.chips.length > 0) {
-        this.threadStream.updateDraft(createdDraftKey, () => followUpDraft);
-        this.threadStream.updateDraft(draftKey, () => EMPTY_DRAFT);
-      }
-
-      // Transfer pending send atomically with the SAME localId to the new thread before sending.
-      this.threadStream.clearPendingNewSend(params.workspaceId, localId);
-      this.threadStream.setPendingThreadSend(created.id, pendingOnThread);
-      this.threadStream.markThreadLoaded(created.id, callTransport);
-
-      if (
-        this.activeWorkspaceId === params.workspaceId &&
-        (this.composingNewThread || !this.getActiveThreadId()) &&
-        this.catalog.threads.some((t) => t.id === created.id)
-      ) {
-        this.selectThreadInternal(params.workspaceId, created.id);
-      }
-    });
-
-    return this.executePendingSendOnThread(pendingOnThread);
-  };
+  readonly startThreadAndSend: ThreadStreamStore["startThreadAndSend"] = (params) =>
+    this.threadStream.startThreadAndSend(params);
 
   readonly createThread = async (params: {
     workspaceId: WorkspaceId;
@@ -1157,66 +996,12 @@ export class WorkbenchController {
       label: params.label.trim(),
       isolation: params.isolation,
     });
-    try {
-      const probeSeq = ++this.healthProbeSeq;
-      const healthRes = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
-        instance_id: res.instance.id,
-        freshness: "force_refresh",
-      });
-      if (this.transport === callTransport) {
-        this.applyHealthInstances(healthRes.instances, probeSeq);
-      }
-    } catch (err) {
-      this.notify(
-        err instanceof Error
-          ? `Added ${res.instance.label}, but follow-up probe failed: ${err.message}`
-          : `Added ${res.instance.label}, but follow-up probe failed`,
-      );
-      return res.instance;
-    }
-    this.notify(`Added account ${res.instance.label}`);
+    await this.healthStore.probeAfterAddInstance(res.instance, callTransport);
     return res.instance;
   };
 
-  readonly probeModel = (
-    instanceId: ProviderInstanceId,
-    model: ModelInfo,
-    opts?: { freshness?: ProbeFreshness },
-  ): Promise<void> => {
-    const freshness: ProbeFreshness = opts?.freshness ?? "cached_or_probe";
-    const pending = this.modelProbes.get(model);
-    if (pending && freshness !== "force_refresh") return pending;
-    const callTransport = this.transport;
-    const probe = (async () => {
-      const { instances } = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
-        instance_id: instanceId,
-        model_id: model.id,
-        freshness,
-      });
-      const health = instances[0]?.health;
-      if (health?.state === "unavailable") throw new Error(health.error.message);
-      const selected = health?.models.find((entry) => entry.id === model.id);
-      if (!selected) throw new Error("Provider did not return the selected model");
-      if (this.transport !== callTransport) return;
-      // Keep other models and the original default. A full refresh supersedes in-flight probes.
-      const entry = this.providerHealthById[instanceId];
-      if (entry?.health.state !== "healthy" || !entry.health.models.includes(model)) return;
-      const models = entry.health.models.map((item) =>
-        item === model ? { ...selected, is_default: item.is_default } : item,
-      );
-      this.providerHealthById = {
-        ...this.providerHealthById,
-        [instanceId]: { ...entry, health: { ...entry.health, models } },
-      };
-      this.scheduleEmit();
-    })().finally(() => {
-      if (this.modelProbes.get(model) === probe) {
-        this.modelProbes.delete(model);
-      }
-    });
-    this.modelProbes.set(model, probe);
-    return probe;
-  };
+  readonly probeModel: ProviderHealthStore["probeModel"] = (...args) =>
+    this.healthStore.probeModel(...args);
 
   readonly setProviderSystemPrompt = async (
     instanceId: ProviderInstanceId,
@@ -1231,23 +1016,8 @@ export class WorkbenchController {
     );
   };
 
-  readonly probeProviderHealth = async (instanceId?: ProviderInstanceId): Promise<ProviderInstanceHealth[]> => {
-    const callTransport = this.transport;
-    try {
-      const probeSeq = ++this.healthProbeSeq;
-      const healthRes = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
-        instance_id: instanceId ?? null,
-        freshness: "force_refresh",
-      });
-      if (this.transport !== callTransport) return [];
-      this.applyHealthInstances(healthRes.instances, probeSeq);
-      this.notify("Provider health refreshed");
-      return healthRes.instances;
-    } catch (err) {
-      this.notify(err instanceof Error ? err.message : "Failed to probe provider health");
-      return [];
-    }
-  };
+  readonly probeProviderHealth: ProviderHealthStore["probeProviderHealth"] = (instanceId) =>
+    this.healthStore.probeProviderHealth(instanceId);
 
   readonly refreshQuotas = async (instanceId?: ProviderInstanceId): Promise<string | null> => {
     try {
@@ -1462,34 +1232,11 @@ export class WorkbenchController {
 
         this.restoreUnverifiedPendingSends(sessionTransport);
 
-        const bootProviders = this.catalog.providerInstances;
-        if (bootProviders.length === 0) {
-          if (Object.keys(this.providerHealthById).length > 0) {
-            this.lastHealthUpdateSeqById = {};
-            this.providerHealthById = {};
-            this.scheduleEmit();
-          }
-        } else {
-          const bootIds = new Set(bootProviders.map((inst) => inst.id));
-          const probeSeq = ++this.healthProbeSeq;
-          // Prune entries for removed providers immediately, then probe each account
-          // independently so a slow or offline provider never stalls fast healthy accounts.
-          this.applyHealthInstances([], probeSeq, { pruneToIds: bootIds });
-          for (const inst of bootProviders) {
-            void sessionTransport
-              .call(METHOD_PROVIDER_PROBE_HEALTH, {
-                instance_id: inst.id,
-                freshness: "cached_or_probe",
-              })
-              .then((healthRes) => {
-                if (this.sessionGen !== myGen || this.transport !== sessionTransport) return;
-                this.applyHealthInstances(healthRes.instances, probeSeq);
-              })
-              .catch(() => {
-                // Non-fatal background health probe failure; users can retry in Providers settings.
-              });
-          }
-        }
+        this.healthStore.probeOnBoot(
+          this.catalog.providerInstances,
+          sessionTransport,
+          () => this.sessionGen === myGen && this.transport === sessionTransport,
+        );
       } catch (err) {
         this.helloPromiseByTransport.delete(sessionTransport);
         if (this.sessionGen === myGen) {
@@ -1541,32 +1288,14 @@ export class WorkbenchController {
     try {
       switch (notif.method) {
         case NOTIF_CATALOG_SNAPSHOT: {
-          const prevCatalog = this.catalog;
           this.batch(() => {
-            this.catalog = applyCatalogSnapshot(prevCatalog, notif.params);
-
-            const survivingProjIds = new Set(this.catalog.projects.map((p) => p.id));
-            const survivingWsIds = new Set(this.catalog.workspaces.map((w) => w.id));
-            const survivingThrIds = new Set(this.catalog.threads.map((t) => t.id));
-            const removedWsIds = prevCatalog.workspaces
-              .filter((w) => !survivingWsIds.has(w.id))
-              .map((w) => w.id);
-            const removedProjIds = prevCatalog.projects
-              .filter((p) => !survivingProjIds.has(p.id))
-              .map((p) => p.id);
-            const removedThrIds = new Set(
-              prevCatalog.threads.filter((t) => !survivingThrIds.has(t.id)).map((t) => t.id),
-            );
-            for (const projId of removedProjIds) {
-              this.cleanupRemovedSelection([], new Set(), null, projId);
-            }
-            if (removedWsIds.length > 0 || removedThrIds.size > 0) {
-              this.cleanupRemovedSelection(removedWsIds, removedThrIds, null, null);
-            }
+            const transition = applyCatalogSnapshot(this.catalog, notif.params);
+            this.catalog = transition.state;
+            this.cleanupRemovedSelection(transition.removed);
 
             if (this.booted) {
               const survivingProvIds = new Set(this.catalog.providerInstances.map((i) => i.id));
-              this.pruneProviderHealth(survivingProvIds);
+              this.healthStore.pruneToIds(survivingProvIds);
               this.syncSelectionAndSideEffects();
               this.scheduleEmit();
             }
@@ -1578,39 +1307,10 @@ export class WorkbenchController {
         }
 
         case NOTIF_CATALOG_CHANGED: {
-          const prevCatalog = this.catalog;
           this.batch(() => {
-            this.catalog = applyCatalogChanged(prevCatalog, notif.params);
-
-            if (notif.params.kind === "workspaces_removed") {
-              const removedSet = new Set(notif.params.removed_workspace_ids);
-              const removedThreadIds = new Set(
-                prevCatalog.threads.filter((t) => removedSet.has(t.workspace_id)).map((t) => t.id),
-              );
-              const firstRemovedWs = prevCatalog.workspaces.find((w) => removedSet.has(w.id));
-              this.cleanupRemovedSelection(
-                notif.params.removed_workspace_ids,
-                removedThreadIds,
-                firstRemovedWs?.project_id ?? null,
-                null,
-              );
-            } else if (notif.params.kind === "project_removed") {
-              const removedSet = new Set(notif.params.removed_workspace_ids);
-              for (const ws of prevCatalog.workspaces) {
-                if (ws.project_id === notif.params.project_id) {
-                  removedSet.add(ws.id);
-                }
-              }
-              const removedThreadIds = new Set(
-                prevCatalog.threads.filter((t) => removedSet.has(t.workspace_id)).map((t) => t.id),
-              );
-              this.cleanupRemovedSelection(
-                [...removedSet],
-                removedThreadIds,
-                null,
-                notif.params.project_id,
-              );
-            }
+            const transition = applyCatalogChanged(this.catalog, notif.params);
+            this.catalog = transition.state;
+            this.cleanupRemovedSelection(transition.removed);
 
             if (this.booted) {
               this.syncSelectionAndSideEffects();
@@ -1697,116 +1397,6 @@ export class WorkbenchController {
     }
   }
 
-  private async executePendingSendOnThread(pending: PendingTurnSend): Promise<boolean> {
-    const threadId = pending.threadId;
-    if (!threadId) return false;
-    const draftKey = threadDraftKey(threadId);
-    const callTransport = this.transport;
-
-    try {
-      const res = await callTransport.call(METHOD_THREAD_SEND_MESSAGE, {
-        thread_id: threadId,
-        text: pending.fullText,
-        context: promptContext(pending.text, pending.chips),
-        ...(pending.reasoningEffort ? { reasoning_effort: pending.reasoningEffort } : {}),
-      });
-
-      this.threadStream.flushPendingDeltas(threadId);
-      this.batch(() => {
-        this.threadStream.recordVisualTurnIdentity(
-          `turn:${res.turn_id}`,
-          `seq:${res.event_seq}`,
-          pending.localId,
-        );
-
-        const currentEvents = this.threadStream.getEvents(threadId);
-        const alreadyInStream = currentEvents.some(
-          (ev) =>
-            ev.kind === "user_message" &&
-            (ev.seq === res.event_seq || ev.turn_id === res.turn_id),
-        );
-
-        if (alreadyInStream || this.threadStream.isLocalSendPersisted(pending.localId)) {
-          this.threadStream.markLocalSendPersisted(pending.localId);
-          this.threadStream.clearPendingThreadSend(threadId);
-        } else {
-          const curPending = this.threadStream.getPendingThreadSend(threadId);
-          if (curPending?.localId === pending.localId) {
-            this.threadStream.setPendingThreadSend(threadId, {
-              ...curPending,
-              reconciledTurnId: res.turn_id,
-              reconciledEventSeq: res.event_seq,
-            });
-          }
-        }
-      });
-      return true;
-    } catch (err) {
-      this.threadStream.flushPendingDeltas(threadId);
-      const hasPersistedLocally = () => {
-        if (this.threadStream.isLocalSendPersisted(pending.localId)) return true;
-        return this.threadStream
-          .getEvents(threadId)
-          .some(
-            (ev) =>
-              ev.kind === "user_message" &&
-              ev.seq > pending.baselineSeq &&
-              ev.payload.text === pending.fullText,
-          );
-      };
-
-      // `harnd` may write an error response after persisting `user_message` before the client sees
-      // the broadcast event. Query authoritative `thread.events` before deciding whether to restore.
-      let persistedBeforeFailure = hasPersistedLocally();
-      let verificationSucceeded = persistedBeforeFailure;
-      if (!persistedBeforeFailure && this.transport === callTransport) {
-        try {
-          const verifyRes = await callTransport.call(METHOD_THREAD_EVENTS, {
-            thread_id: threadId,
-            after_seq: pending.baselineSeq > 0 ? pending.baselineSeq : null,
-            limit: 50,
-          });
-          verificationSucceeded = true;
-          if (this.transport === callTransport && verifyRes.events.length > 0) {
-            this.threadStream.commitEventsMap(new Map([[threadId, verifyRes.events]]));
-          }
-          persistedBeforeFailure = hasPersistedLocally();
-        } catch {
-          verificationSucceeded = false;
-        }
-      }
-
-      const errMessage =
-        err instanceof HarnRpcError || err instanceof Error
-          ? err.message
-          : "Failed to send message";
-
-      if (!verificationSucceeded && !persistedBeforeFailure) {
-        this.batch(() => {
-          if (this.threadStream.getPendingThreadSend(threadId)?.localId === pending.localId) {
-            this.threadStream.setPendingThreadSend(threadId, {
-              ...pending,
-              unverifiedAfterDisconnect: true,
-            });
-          }
-          this.notify(errMessage);
-        });
-        return false;
-      }
-
-      this.batch(() => {
-        this.threadStream.clearPendingThreadSend(threadId, pending.localId);
-        if (!persistedBeforeFailure) {
-          this.threadStream.updateDraft(draftKey, (cur) => prependDraftContent(cur, pending));
-        }
-        this.notify(errMessage);
-      });
-      return false;
-    } finally {
-      this.threadStream.deleteInFlightSend(draftKey);
-    }
-  }
-
   private selectThreadInternal(
     workspaceId: WorkspaceId,
     threadId: ThreadId,
@@ -1819,7 +1409,10 @@ export class WorkbenchController {
     this.batch(() => {
       const prevWsId = this.activeWorkspaceId;
       const prevThreadId = this.getActiveThreadId();
-      this.diffStore.onBeforeSelectThread(opts, prevThreadId, threadId);
+      if (!opts?.preservePendingTurnJump) this.pendingTurnJump = null;
+      if (!opts?.preserveDiffReviewOrigin && prevThreadId !== threadId) {
+        this.diffStore.setDiffReviewOrigin(null);
+      }
 
       if (opts?.fromFocusJump && prevWsId) {
         const wasComposingNew = this.composingNewThread || !prevThreadId;
@@ -1849,58 +1442,61 @@ export class WorkbenchController {
     });
   }
 
-  private cleanupRemovedSelection(
-    removedWorkspaceIds: readonly WorkspaceId[],
-    removedThreadIds: ReadonlySet<ThreadId>,
-    preferredProjectId: ProjectId | null,
-    removedProjectId: ProjectId | null,
-  ): void {
-    const removedSet = new Set(removedWorkspaceIds);
-    if (removedSet.size === 0 && !removedProjectId && removedThreadIds.size === 0) return;
+  private cleanupRemovedSelection(removed: CatalogRemovals): void {
+    const { projectIds, workspaceIds, threadIds, preferredProjectId } = removed;
+    if (projectIds.size === 0 && workspaceIds.size === 0 && threadIds.size === 0) return;
 
     // Clear any open modal whose target was deleted so it cannot stay mounted as an
     // invisible `null` dialog blocking global shortcuts, while keeping unrelated modals intact.
     const modal = this.activeModal;
     if (modal) {
       const shouldClose =
-        (modal.kind === "remove_project" &&
-          removedProjectId !== null &&
-          modal.projectId === removedProjectId) ||
-        (modal.kind === "remove_workspace" && removedSet.has(modal.workspaceId)) ||
+        (modal.kind === "remove_project" && projectIds.has(modal.projectId)) ||
+        (modal.kind === "remove_workspace" && workspaceIds.has(modal.workspaceId)) ||
         (modal.kind === "new_workspace" &&
-          ((removedProjectId !== null && modal.projectId === removedProjectId) ||
-            (modal.parentWorkspaceId !== undefined && removedSet.has(modal.parentWorkspaceId)))) ||
-        (modal.kind === "hand_off" && removedThreadIds.has(modal.threadId));
+          (projectIds.has(modal.projectId) ||
+            (modal.parentWorkspaceId !== undefined && workspaceIds.has(modal.parentWorkspaceId)))) ||
+        (modal.kind === "hand_off" && threadIds.has(modal.threadId));
       if (shouldClose) {
         this.activeModal = null;
       }
     }
 
-    if (removedSet.size === 0 && removedThreadIds.size === 0) return;
+    if (workspaceIds.size === 0 && threadIds.size === 0) return;
 
-    if (removedSet.size > 0) {
+    if (this.pendingScrollRestore && threadIds.has(this.pendingScrollRestore.threadId)) {
+      this.pendingScrollRestore = null;
+    }
+    if (
+      this.pendingTurnJump &&
+      (workspaceIds.has(this.pendingTurnJump.workspaceId) ||
+        threadIds.has(this.pendingTurnJump.threadId))
+    ) {
+      this.pendingTurnJump = null;
+    }
+    if (
+      this.prevJumpOrigin &&
+      (workspaceIds.has(this.prevJumpOrigin.workspaceId) ||
+        (this.prevJumpOrigin.threadId !== null && threadIds.has(this.prevJumpOrigin.threadId)))
+    ) {
+      this.prevJumpOrigin = null;
+    }
+
+    if (this.activeWorkspaceId && workspaceIds.has(this.activeWorkspaceId)) {
       const remainingWorkspaces = this.catalog.workspaces;
-      const fallbackWorkspaceId =
+      this.activeWorkspaceId =
         (preferredProjectId
           ? remainingWorkspaces.find((w) => w.project_id === preferredProjectId)?.id
           : undefined) ??
         remainingWorkspaces[0]?.id ??
         null;
-
-      if (this.activeWorkspaceId && removedSet.has(this.activeWorkspaceId)) {
-        this.activeWorkspaceId = fallbackWorkspaceId;
-        this.composingNewThread = false;
-      }
-
-      if (this.prevJumpOrigin && removedSet.has(this.prevJumpOrigin.workspaceId)) {
-        this.prevJumpOrigin = null;
-      }
+      this.composingNewThread = false;
     }
 
     let activeThreadsChanged = false;
     const nextActiveByWs: Record<WorkspaceId, ThreadId> = {};
     for (const [wsId, threadId] of Object.entries(this.activeThreadByWs)) {
-      if (removedSet.has(wsId) || removedThreadIds.has(threadId)) {
+      if (workspaceIds.has(wsId) || threadIds.has(threadId)) {
         activeThreadsChanged = true;
       } else {
         nextActiveByWs[wsId] = threadId;
@@ -1910,58 +1506,8 @@ export class WorkbenchController {
       this.activeThreadByWs = nextActiveByWs;
     }
 
-    this.diffStore.pruneRemoved(removedSet, removedThreadIds);
-    this.threadStream.pruneRemoved(removedSet, removedThreadIds);
-  }
-
-  private applyHealthInstances(
-    instances: readonly ProviderInstanceHealth[],
-    probeSeq: number,
-    opts?: { pruneToIds?: ReadonlySet<ProviderInstanceId> },
-  ): void {
-    const seqById = this.lastHealthUpdateSeqById;
-    const accepted: ProviderInstanceHealth[] = [];
-    for (const h of instances) {
-      if ((seqById[h.instance_id] ?? 0) > probeSeq) continue;
-      seqById[h.instance_id] = probeSeq;
-      accepted.push(h);
-    }
-    const next: Record<ProviderInstanceId, ProviderInstanceHealth> = {
-      ...this.providerHealthById,
-    };
-    let changed = accepted.length > 0;
-    if (opts?.pruneToIds) {
-      for (const id of Object.keys(next)) {
-        if (!opts.pruneToIds.has(id) && (seqById[id] ?? 0) <= probeSeq) {
-          delete next[id];
-          delete seqById[id];
-          changed = true;
-        }
-      }
-    }
-    for (const h of accepted) {
-      next[h.instance_id] = h;
-    }
-    if (changed) {
-      this.providerHealthById = next;
-      this.scheduleEmit();
-    }
-  }
-
-  private pruneProviderHealth(survivingIds: ReadonlySet<ProviderInstanceId>): void {
-    let changed = false;
-    const next: Record<ProviderInstanceId, ProviderInstanceHealth> = {};
-    for (const [id, health] of Object.entries(this.providerHealthById)) {
-      if (survivingIds.has(id)) {
-        next[id] = health;
-      } else {
-        delete this.lastHealthUpdateSeqById[id];
-        changed = true;
-      }
-    }
-    if (changed) {
-      this.providerHealthById = next;
-    }
+    this.diffStore.pruneRemoved(workspaceIds, threadIds);
+    this.threadStream.pruneRemoved(workspaceIds, threadIds);
   }
 
   private async refreshExtensionEnvironments(targetTransport: RpcTransport): Promise<void> {
@@ -1994,6 +1540,7 @@ export class WorkbenchController {
     ) {
       const wsChanged = this.prevReviewSelection.workspaceId !== activeWorkspaceId;
       this.prevReviewSelection = { workspaceId: activeWorkspaceId, threadId: activeThreadId };
+      if (wsChanged) this.pendingTurnJump = null;
       this.diffStore.onSelectionChanged(wsChanged);
     }
 
@@ -2119,7 +1666,7 @@ export class WorkbenchController {
       workspaces: this.catalog.workspaces,
       providerInstances: this.catalog.providerInstances,
       sessionModels: this.catalog.sessionModels,
-      providerHealthById: this.providerHealthById,
+      providerHealthById: this.healthStore.getHealthById(),
       threads: this.catalog.threads,
       activeWorkspaceId: this.activeWorkspaceId,
       activeThreadId,
@@ -2129,7 +1676,7 @@ export class WorkbenchController {
       prevJumpOrigin: this.prevJumpOrigin,
       diffReview: diff.diffReview,
       diffReviewOrigin: diff.diffReviewOrigin,
-      pendingTurnJump: diff.pendingTurnJump,
+      pendingTurnJump: this.pendingTurnJump,
       diffScope: diff.diffScope,
       activeDiffResult: diff.activeDiffResult,
       diffLoading: diff.diffLoading,
@@ -2146,7 +1693,7 @@ export class WorkbenchController {
       visualTurnKeys: stream.visualTurnKeys,
       loadedThreadIds: stream.loadedThreadIds,
       focusJumpNonce: this.focusJumpNonce,
-      pendingScrollRestore: diff.pendingScrollRestore,
+      pendingScrollRestore: this.pendingScrollRestore,
       activeModal: this.activeModal,
       quotaPopoverOpen: this.quotaPopoverOpen,
       toastMessage: this.toastMessage,

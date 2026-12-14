@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）全部完成；Tier 2 推进中（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` 随本提交合入）
+> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` 随本提交合入）全部完成
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -10,7 +10,7 @@
 
 ### 1.1 轻量领域建模准则（Rust 风格）
 
-当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）、`harn-daemon/src/{workspace,annotations}/`、`harn-cli` 与 Web `catalogReducer.ts` 封装质量良好；剩余 Tier 2 技术债已收口至前端状态与视图大文件（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,551 行 / 13 字段，R2 前为 4,445 行 / 25 字段；前端待瘦身：[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427 行）。
+当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent`）、`harn-daemon/src/{runtime,workspace,annotations}/`、`harn-cli` 与 `apps/web` 核心状态/视图模块均已完成地基重构与瘦身（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 4,445→3,551 行 / 25→13 字段、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155→1,702 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138→1,104 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427→571 行）。
 
 本次重构遵循 Rust 社区共识的**轻量领域建模**（对齐 *Effective Rust*、*Rust API Guidelines*、*Microsoft Pragmatic Rust Guidelines* 与 [AGENTS.md](../../AGENTS.md)），**拒绝 Java 式的 OOP 抽象膨胀**：
 
@@ -105,8 +105,8 @@
 | --- | --- | --- | --- |
 | **T2.1** | 批注领域模块收口（`annotations/` 拆分、值类型、状态机 SSOT 与存储层校验） | ✅ 已完成 | `307a7b8` |
 | **T2.2** | 协议 DTO 强类型化 & 配额可用性 SSOT（集中一次全栈 Breaking Wire 批次） | ✅ 已完成 | `1c1a638` |
-| **T2.3** | Rust 底层硬化与卫生收口（账号隔离归位与 TOCTOU 修复、`AcpSession` 有界通道、`ThreadQueue`、`harn-cli`） | ✅ 已完成 | 随本提交合入 |
-| **T2.4** | Web 客户端大文件瘦身（`catalogReducer`、`workbenchController`、`DiffAnnotationsStore`、`DiffPane`、`WorkspaceStage`） | ⏳ 待实施 | — |
+| **T2.3** | Rust 底层硬化与卫生收口（账号隔离归位与 TOCTOU 修复、`AcpSession` 有界通道、`ThreadQueue`、`harn-cli`） | ✅ 已完成 | `5c39c69` |
+| **T2.4** | Web 客户端大文件瘦身（`catalogReducer`、`workbenchController`、`DiffAnnotationsStore`、`DiffPane`、`WorkspaceStage`） | ✅ 已完成 | 随本提交合入 |
 
 1. **T2.1 ✅ · 批注模块收口（已完成）**：
    - 删除 `diff_annotations.rs`，拆为 [annotations.rs](../../crates/harn-daemon/src/annotations.rs)（659 行）+ [annotations/anchor.rs](../../crates/harn-daemon/src/annotations/anchor.rs)（`ReconcileCache<'a>` 直接持 `&dyn WorkspaceVcs` 脱离 `DaemonRuntime`）+ [annotations/batch_prompt.rs](../../crates/harn-daemon/src/annotations/batch_prompt.rs)（158 行）；
@@ -122,10 +122,10 @@
    - 有界 `AcpSession` 背压：在 [crates/harn-agent/src/acp/session.rs](../../crates/harn-agent/src/acp/session.rs) 与 [turn.rs](../../crates/harn-agent/src/acp/turn.rs) 对齐 `CodexSession` 的有界通道（`256`）+ `VecDeque` 缓冲上限（`1024`）+ `biased;` `select!`，并统一 `DriverError::TurnAlreadyActive`；
    - 纯函数 `ThreadQueue` 与嵌套 `harn-cli`：在 [crates/harn-daemon/src/runtime/queue.rs](../../crates/harn-daemon/src/runtime/queue.rs) 抽出 `apply_queue_action` / `QueueMutationOutcome` 并修复 4 个校验/幂等/错误码 Bug；在 [crates/harn-cli/src/cli.rs](../../crates/harn-cli/src/cli.rs) 与 [main.rs](../../crates/harn-cli/src/main.rs) 将扁平 21-variant `Command` 嵌套为 `Command::Run(RunCommand { format, socket, action })`，静态清零 `main.rs` 4 处 `unreachable!()`。
    - *已评估跳过*：`ProjectSharedConfig`（无配置写入 RPC 前不值得跨 crate 升格）与 `KeyedAsyncLocks<K>`（仅 3 处且 prune 语义不同，收益不足以抵消抽象间接）。
-4. **T2.4 ⏳ · Web 客户端剩余大文件瘦身**：
-   - 由 `catalogReducer` 直接返回被删 ID 集合消除双份计算；从 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)（2,155 行）抽离 `ProviderHealthStore` 并将乐观发消息状态机归还 `ThreadStreamStore`；
-   - 将 `pendingScrollRestore` / `pendingTurnJump` 从 `DiffAnnotationsStore` 迁出并修复线程删除漏清理；
-   - 拆小 [DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx)（2,138 行）与 [WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)（1,427 行）。
+4. **T2.4 ✅ · Web 客户端大文件瘦身（已完成）**：
+   - [catalogReducer.ts](../../apps/web/src/state/catalogReducer.ts) 直接返回 `CatalogTransition { state, removed }` 消除 `workbenchController.ts` 双份删除集合计算；抽离 [providerHealthStore.ts](../../apps/web/src/state/providerHealthStore.ts)（含 4 项单测），并将乐观发消息状态机归还 [threadStreamStore.ts](../../apps/web/src/state/threadStreamStore.ts)（私有化 12 个内部微操作，[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155→1,702 行）；
+   - 将 `pendingScrollRestore` / `pendingTurnJump` 从 [diffAnnotationsStore.ts](../../apps/web/src/state/diffAnnotationsStore.ts)（799→726 行）迁回控制器，修复线程删除漏清理 `pendingScrollRestore` 并补齐回归测试；
+   - [DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx)（2,138→1,104 行）拆出 `diffAnchorUtils.ts` / `DiffPaneHeader.tsx` / `DiffTargetBanner.tsx` / `DiffFileCard.tsx` 并修正旧路径注释；[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)（1,427→571 行）拆出 `useStageComposerConfig.ts` / `useStageScroll.ts` / `StageEmptyStates.tsx`。
 
 ---
 
@@ -139,7 +139,7 @@
 - `crates/harn-daemon` 现有小结构体（`ThreadRuntime`、`ProjectionHub`、`Quotas`、`Workspaces` / `WorktreePaths` / `WorkspaceRemovalPlan` / `WorkspaceGuards` / `WorkspaceFs`、`HealthProbeCache` + `ProbeFlightToken`、`DriverRegistry`、`EventBus`、`ConnectionSubscription`、`ConnectionPhase`、`DaemonConfig`、`fs_browse.rs`）
 - `crates/harn-store`（SQL 派生 `FocusCounts`、5 态 `ThreadStatus` 与 5 列编解码、`New*`/`*Record` 与 DTO 分离）
 - `crates/harn-cli`（具体 `DaemonClient`、超时分层、clap newtype 参数、强类型 `format.rs`）
-- `apps/web`（`catalogReducer.ts`、`driver.ts`、`threadAttention.ts`、`approval.ts`、`useSidePanes.ts`、`wsTransport.ts`、`TimelineProjectionCache` CoW、`toolSummary.ts`、`workTrace.ts`、`capturedPatch.ts`、`diffTarget.ts`、`ToolReviewNote.tsx`、`LiveStatusBar.tsx`）
+- `apps/web`（`catalogReducer.ts`、`providerHealthStore.ts`、`driver.ts`、`threadAttention.ts`、`approval.ts`、`useSidePanes.ts`、`wsTransport.ts`、`TimelineProjectionCache` CoW、`toolSummary.ts`、`workTrace.ts`、`capturedPatch.ts`、`diffTarget.ts`、`ToolReviewNote.tsx`、`LiveStatusBar.tsx`）
 
 ### 4.2 设计反模式（原则上不引入）
 - 不单拆 `harn-workspace` crate，也不造 `WorkspaceManager` / `WorkspaceService` / `ProjectService` / `ReconcileStrategy` / `DaemonClient` 等单实现虚 Trait（除非未来真正出现第二个实现）；
@@ -157,7 +157,7 @@
 
 ## 5. 执行顺序与验收门禁
 
-**推荐实施顺序**：`R1` ✅ → `R2` ✅ → `R3` ✅ → `R3.5` ✅ → `R4` ✅ → [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) → `Worker Dispatch Slice 2`（Tier 1 全部完成，可直接进入 Worker Dispatch 实施）。
+**实施进度**：Tier 1（`R1`–`R4` ✅）与 Tier 2（`T2.1`–`T2.4` ✅）全部 9 个批次已完成，可直接进入 [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) → `Worker Dispatch Slice 2`。
 
 每完成一个批次，必须全量通过 [AGENTS.md](../../AGENTS.md) 校验门禁（若修改 `harn-protocol` 先运行 `HARN_UPDATE_TS=1 cargo test -p harn-protocol`）：
 

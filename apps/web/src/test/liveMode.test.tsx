@@ -1618,6 +1618,49 @@ describe("WebSocket transport selection & URL resolution", () => {
 });
 
 describe("Live Gate 1 mode without MockTransport extensions", () => {
+  it("prunes pending scroll, turn and focus navigation when a thread disappears", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [],
+    });
+    const controller = new WorkbenchController(transport);
+    controller.connect(transport);
+    try {
+      await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      const params = { workspaceId: workspace.id, providerInstanceId: instance.id };
+      const keep = await controller.createThread(params);
+      const remove = await controller.createThread(params);
+      controller.saveThreadScrollTop(remove.id, 120);
+      controller.selectThread(workspace.id, keep.id, { fromFocusJump: true });
+      controller.returnToPrevOrigin();
+      controller.selectThread(workspace.id, keep.id, { fromFocusJump: true });
+      controller.jumpToThreadTurn({ workspaceId: workspace.id, threadId: remove.id });
+      expect(controller.getSnapshot()).toMatchObject({
+        pendingScrollRestore: { threadId: remove.id, scrollTop: 120 },
+        pendingTurnJump: { threadId: remove.id },
+        prevJumpOrigin: { threadId: remove.id },
+      });
+
+      transport.pushCatalogSnapshot({
+        projects: [project],
+        workspaces: [workspace],
+        provider_instances: [instance],
+        threads: [keep],
+      });
+      expect(controller.getSnapshot()).toMatchObject({
+        activeThreadId: keep.id,
+        pendingScrollRestore: null,
+        pendingTurnJump: null,
+        prevJumpOrigin: null,
+      });
+    } finally {
+      controller.disconnect();
+    }
+  });
+
   it("reuses the primary concurrent WebSocket for model probes and releases pending state on failure", async () => {
     globalThis.WebSocket = ControllableWebSocket as unknown as typeof WebSocket;
     const { result } = renderHook(useWorkbench, { wrapper: WorkbenchProvider });

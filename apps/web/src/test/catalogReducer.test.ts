@@ -139,13 +139,25 @@ describe("catalogReducer", () => {
     });
     const prov1 = makeProvider("prv_1");
 
-    const next = applyCatalogSnapshot(state, {
+    state = {
+      ...state,
+      projects: [p1, makeProject("prj_stale")],
+      workspaces: [w1, makeWorkspace("ws_stale", "prj_stale")],
+      threads: [t1, makeThread("thr_stale", "ws_stale")],
+    };
+    const { state: next, removed } = applyCatalogSnapshot(state, {
       projects: [p1],
       workspaces: [w1],
       threads: [t1, t2, t3],
       provider_instances: [prov1],
     });
 
+    expect(removed).toEqual({
+      projectIds: new Set(["prj_stale"]),
+      workspaceIds: new Set(["ws_stale"]),
+      threadIds: new Set(["thr_stale"]),
+      preferredProjectId: null,
+    });
     expect(next.projects).toEqual([p1]);
     expect(next.workspaces).toEqual([w1]);
     expect(next.threads).toEqual([t1, t2, t3]);
@@ -153,6 +165,22 @@ describe("catalogReducer", () => {
     expect(next.focusCounts).toEqual({ needs_decision: 1, ready: 1, error: 1 });
     expect(next.sessionModels).toEqual({});
     expect(next.queues).toEqual({});
+  });
+
+  it("shares the empty removal sets across upserts", () => {
+    const initial = createInitialCatalogState();
+    const project = applyCatalogChanged(initial, { kind: "project_upserted", project: makeProject("p") });
+    const workspace = applyCatalogChanged(project.state, {
+      kind: "workspace_upserted",
+      workspace: makeWorkspace("w", "p"),
+    });
+    expect(workspace.removed).toBe(project.removed);
+    expect(workspace.removed).toEqual({
+      projectIds: new Set(),
+      workspaceIds: new Set(),
+      threadIds: new Set(),
+      preferredProjectId: null,
+    });
   });
 
   it("handles all 7 catalog.changed variants deterministically", () => {
@@ -171,7 +199,7 @@ describe("catalogReducer", () => {
       workspaces: [w1, w2],
       threads: [t1, t2],
       provider_instances: [prov1],
-    });
+    }).state;
 
     const model: ModelInfo = { id: "neon", display_name: "Neon", is_default: true, reasoning_efforts: { state: "unsupported" } };
     state = applyThreadModelChanged(state, {
@@ -190,40 +218,40 @@ describe("catalogReducer", () => {
     });
 
     // 1. project_upserted (insert + update in place)
-    state = applyCatalogChanged(state, { kind: "project_upserted", project: p2 });
+    state = applyCatalogChanged(state, { kind: "project_upserted", project: p2 }).state;
     expect(state.projects.map((p) => p.id)).toEqual(["prj_1", "prj_2"]);
     state = applyCatalogChanged(state, {
       kind: "project_upserted",
       project: { ...p2, name: "Beta Renamed" },
-    });
+    }).state;
     expect(state.projects.find((p) => p.id === "prj_2")?.name).toBe("Beta Renamed");
 
     // 2. workspace_upserted (insert + update in place)
-    state = applyCatalogChanged(state, { kind: "workspace_upserted", workspace: w3 });
+    state = applyCatalogChanged(state, { kind: "workspace_upserted", workspace: w3 }).state;
     expect(state.workspaces.map((w) => w.id)).toEqual(["ws_1", "ws_2", "ws_3"]);
     state = applyCatalogChanged(state, {
       kind: "workspace_upserted",
       workspace: { ...w3, memory_limit_mb: 8192 },
-    });
+    }).state;
     expect(state.workspaces.find((w) => w.id === "ws_3")?.memory_limit_mb).toBe(8192);
 
     // 3. thread_upserted (insert + update in place)
-    state = applyCatalogChanged(state, { kind: "thread_upserted", thread: t3 });
+    state = applyCatalogChanged(state, { kind: "thread_upserted", thread: t3 }).state;
     expect(state.threads.map((t) => t.id)).toEqual(["thr_1", "thr_2", "thr_3"]);
     state = applyCatalogChanged(state, {
       kind: "thread_upserted",
       thread: { ...t3, title: "Updated Title" },
-    });
+    }).state;
     expect(state.threads.find((t) => t.id === "thr_3")?.title).toBe("Updated Title");
 
     // 4. provider_instance_upserted (insert + update in place)
     const prov2 = makeProvider("prv_2", { label: "Codex" });
-    state = applyCatalogChanged(state, { kind: "provider_instance_upserted", instance: prov2 });
+    state = applyCatalogChanged(state, { kind: "provider_instance_upserted", instance: prov2 }).state;
     expect(state.providerInstances.map((i) => i.id)).toEqual(["prv_1", "prv_2"]);
     state = applyCatalogChanged(state, {
       kind: "provider_instance_upserted",
       instance: { ...prov2, label: "Codex Renamed" },
-    });
+    }).state;
     expect(state.providerInstances.find((i) => i.id === "prv_2")?.label).toBe("Codex Renamed");
 
     // 5. provider_system_prompt_updated
@@ -232,17 +260,24 @@ describe("catalogReducer", () => {
       instance_id: "prv_1",
       system_prompt_append: "Be concise.",
       updated_at_ms: NOW + 100,
-    });
+    }).state;
     expect(state.providerInstances.find((i) => i.id === "prv_1")).toMatchObject({
       system_prompt_append: "Be concise.",
       updated_at_ms: NOW + 100,
     });
 
     // 6. workspaces_removed (removes ws_1, detaches child ws_2, removes thr_1 + its model/queue)
-    state = applyCatalogChanged(state, {
+    const workspaceRemoval = applyCatalogChanged(state, {
       kind: "workspaces_removed",
       removed_workspace_ids: ["ws_1"],
       detached_child_ids: ["ws_2"],
+    });
+    state = workspaceRemoval.state;
+    expect(workspaceRemoval.removed).toEqual({
+      projectIds: new Set(),
+      workspaceIds: new Set(["ws_1"]),
+      threadIds: new Set(["thr_1"]),
+      preferredProjectId: "prj_1",
     });
     expect(state.workspaces.map((w) => w.id)).toEqual(["ws_2", "ws_3"]);
     expect(state.workspaces.find((w) => w.id === "ws_2")?.parent_workspace_id).toBeNull();
@@ -251,10 +286,17 @@ describe("catalogReducer", () => {
     expect(state.queues["thr_1"]).toBeUndefined();
 
     // 7. project_removed (removes prj_2, ws_3, thr_3 + its sessionModel)
-    state = applyCatalogChanged(state, {
+    const projectRemoval = applyCatalogChanged(state, {
       kind: "project_removed",
       project_id: "prj_2",
-      removed_workspace_ids: ["ws_3"],
+      removed_workspace_ids: ["ws_missing"],
+    });
+    state = projectRemoval.state;
+    expect(projectRemoval.removed).toEqual({
+      projectIds: new Set(["prj_2"]),
+      workspaceIds: new Set(["ws_3", "ws_missing"]),
+      threadIds: new Set(["thr_3"]),
+      preferredProjectId: null,
     });
     expect(state.projects.map((p) => p.id)).toEqual(["prj_1"]);
     expect(state.workspaces.map((w) => w.id)).toEqual(["ws_2"]);
@@ -269,7 +311,7 @@ describe("catalogReducer", () => {
       workspaces: [],
       threads: [],
       provider_instances: [prov],
-    });
+    }).state;
 
     // Order A: prompt update -> quota update -> prompt clear
     state = applyCatalogChanged(state, {
@@ -277,7 +319,7 @@ describe("catalogReducer", () => {
       instance_id: prov.id,
       system_prompt_append: "Always cite files.",
       updated_at_ms: NOW + 10,
-    });
+    }).state;
     state = applyQuotaUpdated(state, {
       provider_instance_id: prov.id,
       quota_availability: { state: "available" },
@@ -302,7 +344,7 @@ describe("catalogReducer", () => {
       instance_id: prov.id,
       system_prompt_append: null,
       updated_at_ms: NOW + 30,
-    });
+    }).state;
     expect(state.providerInstances[0]).toMatchObject({
       system_prompt_append: null,
       updated_at_ms: NOW + 30,
@@ -318,7 +360,7 @@ describe("catalogReducer", () => {
       workspaces: [makeWorkspace("ws_1", "prj_1")],
       threads: [t1],
       provider_instances: [],
-    });
+    }).state;
 
     state = applyThreadStatusChanged(state, {
       thread_id: "thr_1",

@@ -1,9 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, CornerLeftUp, FolderPlus, KeyRound, RefreshCw } from "lucide-react";
-import type { ModelInfo, PermissionModeOption, ProbeFreshness, ReasoningEffortOption } from "@/generated/protocol";
-import { driverDisplayName, isQuotaAvailabilityRateLimited, usesSessionScopedEffort } from "@/lib/driver";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { ArrowDown, CornerLeftUp } from "lucide-react";
 import { truncateCodePoints } from "@/lib/format";
-import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import {
   projectThreadTimelineIncremental,
   TimelineProjectionCache,
@@ -16,15 +13,9 @@ import type { StageDiffJumpInput } from "./ReportedEdits";
 import { StageHeader } from "./StageHeader";
 import { useThreadSearch } from "./ThreadSearch";
 import { TimelineStream } from "./TimelineStream";
-
-/** Bottom proximity threshold (px) that counts as following the live edge (spec §6). */
-const STICKY_BOTTOM_THRESHOLD_PX = 48;
-/** Tighter downward re-attach threshold so small upward wheel nudges never snap back. */
-const REATTACH_BOTTOM_THRESHOLD_PX = 24;
-
-const EMPTY_MODES: PermissionModeOption[] = [];
-const EMPTY_MODELS: ModelInfo[] = [];
-const EMPTY_EFFORTS: ReasoningEffortOption[] = [];
+import { StageConnectionBanners, StageOnboardingHero } from "./StageEmptyStates";
+import { useStageComposerConfig } from "./useStageComposerConfig";
+import { useStageScroll } from "./useStageScroll";
 
 const EMPTY_PROJECTION: ProjectedTimeline = {
   preambleItems: [],
@@ -33,12 +24,6 @@ const EMPTY_PROJECTION: ProjectedTimeline = {
   latestUsage: null,
   activeTurnLive: null,
 };
-
-interface PromptBreadcrumb {
-  turnKey: string;
-  turnIndex: number;
-  summary: string;
-}
 
 function summarizeSelectionLabel(text: string): string {
   const firstLine = text.split("\n").find((l) => l.trim().length > 0)?.trim() ?? "Selection";
@@ -49,8 +34,6 @@ export function WorkspaceStage() {
   const wb = useWorkbench();
   const {
     openDiffReview,
-    clearPendingTurnJump,
-    clearPendingScrollRestore,
     setComposerDraft,
     setActiveModal,
     notify,
@@ -59,68 +42,40 @@ export function WorkspaceStage() {
     startNewThreadDraftWith,
     startThreadAndSend,
     sendMessage,
-    probeModel,
-    updateThreadLocalConfig,
-    confirmThreadOutcomeVisible,
-    saveThreadScrollTop,
     getThreadScrollTop,
   } = wb;
-  const [effortChoice, setEffortChoice] = useState<{ value: string } | null>(null);
-  const [newDraftProviderId, setNewDraftProviderId] = useState("");
-  const [newDraftModelId, setNewDraftModelId] = useState("");
-  const [draftModeOverride, setDraftModeOverride] = useState<{
-    providerId: string;
-    modeId: string;
-  } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const neutralFocusRef = useRef<HTMLDivElement | null>(null);
 
-  // Viewport-owned scroll state (spec §6)
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const followByThreadRef = useRef(new Map<string, boolean>());
-  const isFollowingRef = useRef(true);
-  const programmaticScrollRef = useRef(false);
-  const lastScrollTopRef = useRef(0);
-  const scrollMetricsRafRef = useRef<number | null>(null);
-  const [isFollowing, setIsFollowing] = useState(true);
-  const [visibleTurnIndex, setVisibleTurnIndex] = useState(1);
-  const [promptBreadcrumb, setPromptBreadcrumb] = useState<PromptBreadcrumb | null>(null);
-
   // Per-thread incremental projection cache so settled turns preserve object identity.
   const projectionCacheByThreadRef = useRef(new Map<string, TimelineProjectionCache>());
-
-  useEffect(() => {
-    if (wb.providerInstances.length === 0) {
-      if (newDraftProviderId) setNewDraftProviderId("");
-      return;
-    }
-    const existing = wb.providerInstances.find((p) => p.id === newDraftProviderId);
-    const chosen = existing ?? wb.providerInstances[0];
-    if (!chosen) return;
-    if (chosen.id !== newDraftProviderId) {
-      setNewDraftProviderId(chosen.id);
-    }
-    const h = wb.providerHealthById[chosen.id]?.health;
-    if (h?.state === "healthy") {
-      const initialModel = h.models.find((m) => m.is_default) ?? h.models[0];
-      if (!newDraftModelId && initialModel?.id) {
-        setNewDraftModelId(initialModel.id);
-      }
-    }
-  }, [newDraftProviderId, newDraftModelId, wb.providerInstances, wb.providerHealthById]);
 
   const wsThreads = useMemo(
     () => wb.threads.filter((t) => t.workspace_id === wb.activeWorkspaceId),
     [wb.threads, wb.activeWorkspaceId],
   );
 
-  const isComposingNew =
-    wb.composingNewThread || (Boolean(wb.activeWorkspaceId) && !wb.activeThread);
-  const activeThread = isComposingNew ? null : wb.activeThread;
+  const {
+    activeThread,
+    isComposingNew,
+    driverDisplayLabel,
+    alternateSameDriver,
+    effectiveHealth,
+    isSelectedUnauth,
+    queueForTurn,
+    effortOverride,
+    clearSentEffort,
+    composerConfig,
+  } = useStageComposerConfig(wb);
+  const {
+    effectiveProviderId,
+    effectiveModelId,
+    effectiveModeId,
+    probingEfforts,
+    isRunning,
+    isBlocked,
+  } = composerConfig;
   const activeThreadId = activeThread?.id ?? null;
-  const activeThreadIdRef = useRef<string | null>(activeThreadId);
-  activeThreadIdRef.current = activeThreadId;
   const activeEvents = useThreadEvents(activeThreadId);
 
   // Show TimelineStream immediately when submitting from NewThreadCanvas (zero white flash).
@@ -139,92 +94,6 @@ export function WorkspaceStage() {
     }
   }, [wb.focusJumpNonce]);
 
-  const effectiveProviderId = isComposingNew
-    ? newDraftProviderId
-    : activeThread?.provider_instance_id ?? "";
-  const effectiveProvider = wb.providerInstances.find((p) => p.id === effectiveProviderId);
-  const effectiveHealth = effectiveProvider
-    ? wb.providerHealthById[effectiveProvider.id]?.health
-    : undefined;
-  const nativeModes =
-    effectiveHealth?.state === "healthy" ? effectiveHealth.allowed_permission_modes : EMPTY_MODES;
-  const nativeModels = effectiveHealth?.state === "healthy" ? effectiveHealth.models : EMPTY_MODELS;
-  const defaultModel = nativeModels.find((m) => m.is_default) ?? nativeModels[0];
-  const effectiveModelId = isComposingNew
-    ? newDraftModelId || defaultModel?.id || ""
-    : activeThread?.model_id ?? defaultModel?.id ?? "";
-  const catalogModel =
-    nativeModels.find((m) => m.id === effectiveModelId) ??
-    (isComposingNew || !activeThread?.model_id ? defaultModel : undefined);
-  const sessionModel = activeThreadId ? wb.sessionModels[activeThreadId] : null;
-  const effectiveModelInfo = sessionModel ?? catalogModel;
-  const needsProbe = !sessionModel && catalogModel?.reasoning_efforts.state === "requires_model_probe";
-  const [probeFailure, setProbeFailure] = useState<{ model: ModelInfo; message: string } | null>(null);
-  const [retryProbeModel, setRetryProbeModel] = useState<ModelInfo | null>(null);
-  const probeError = needsProbe && probeFailure?.model === catalogModel ? probeFailure.message : null;
-  const retryEfforts = useCallback(() => {
-    setProbeFailure(null);
-    setRetryProbeModel(catalogModel ?? null);
-  }, [catalogModel]);
-  useEffect(() => {
-    if (!needsProbe || !catalogModel || probeError) return;
-    let cancelled = false;
-    const freshness: ProbeFreshness =
-      retryProbeModel === catalogModel ? "force_refresh" : "cached_or_probe";
-    void probeModel(effectiveProviderId, catalogModel, { freshness })
-      .then(() => {
-        if (!cancelled) {
-          setRetryProbeModel((current) => (current === catalogModel ? null : current));
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setProbeFailure({
-            model: catalogModel,
-            message: err instanceof Error ? err.message : "Failed to load reasoning levels",
-          });
-        }
-      });
-    return () => { cancelled = true; };
-  }, [probeModel, needsProbe, effectiveProviderId, catalogModel, probeError, retryProbeModel]);
-
-  const catalog = effectiveModelInfo?.reasoning_efforts;
-  const reasoningEfforts = catalog?.state === "supported" ? catalog.options : EMPTY_EFFORTS;
-  const defaultEffort = catalog?.state === "supported" ? catalog.default : undefined;
-  const sessionScopedEffort = Boolean(
-    effectiveProvider && usesSessionScopedEffort(effectiveProvider.driver_kind),
-  );
-  useEffect(() => {
-    if (effortChoice && !reasoningEfforts.some((option) => option.id === effortChoice.value)) setEffortChoice(null);
-  }, [reasoningEfforts, effortChoice]);
-  useEffect(() => {
-    if (sessionScopedEffort) setEffortChoice(null);
-  }, [activeThreadId, effectiveProviderId, effectiveModelId, sessionScopedEffort]);
-  // A new thread can appear while its first message is still in flight.
-  const selectedEffort = effortChoice?.value ?? (sessionScopedEffort ? wb.pendingSend?.reasoningEffort : undefined) ?? "";
-  const effectiveEffort =
-    reasoningEfforts.find((option) => option.id === selectedEffort)?.id ??
-    reasoningEfforts.find((option) => option.id === defaultEffort)?.id ??
-    reasoningEfforts[0]?.id;
-  const queueForTurn = activeThread?.status.state === "running" ? activeThread.status.turn_id : undefined;
-  // Queued turns keep the displayed choice. Direct turns can inherit effort from the live session.
-  const effortOverride =
-    sessionScopedEffort && !effortChoice && !queueForTurn
-      ? undefined
-      : effectiveEffort;
-  const explicitDraftMode =
-    draftModeOverride && draftModeOverride.providerId === effectiveProviderId
-      ? draftModeOverride.modeId
-      : undefined;
-  const resolvedDefaultMode =
-    effectiveHealth?.state === "healthy" ? effectiveHealth.default_permission_mode ?? undefined : undefined;
-  const effectiveModeId = isComposingNew
-    ? explicitDraftMode ?? resolvedDefaultMode ?? ""
-    : activeThread?.permission_mode ?? resolvedDefaultMode ?? "";
-  const effectiveModeObj = nativeModes.find((m) => m.id === effectiveModeId);
-
-  const driverDisplayLabel = effectiveProvider ? driverDisplayName(effectiveProvider.driver_kind) : "agent";
-
   const projection = useMemo(() => {
     if (!activeThread) return EMPTY_PROJECTION;
     let cache = projectionCacheByThreadRef.current.get(activeThread.id);
@@ -237,11 +106,6 @@ export function WorkspaceStage() {
       statusUpdatedAtMs: activeThread.updated_at_ms,
     });
   }, [activeEvents, activeThread, driverDisplayLabel]);
-
-  const isSelectedUnauth =
-    effectiveHealth?.state === "healthy" && effectiveHealth.auth.state === "unauthenticated";
-  const isRunning = Boolean(queueForTurn || wb.pendingSend);
-  const isBlocked = activeThread?.status.state === "needs_decision";
 
   const activeEnv = wb.environments.find(
     (env) =>
@@ -319,497 +183,33 @@ export function WorkspaceStage() {
     return history;
   }, [projection.turns]);
 
-  const alternateSameDriver = wb.providerInstances.find(
-    (inst) =>
-      effectiveProvider &&
-      inst.driver_kind === effectiveProvider.driver_kind &&
-      inst.id !== effectiveProvider.id &&
-      !isQuotaAvailabilityRateLimited(inst.quota_availability),
-  );
-
   const ctxUsed = projection.latestUsage?.context_used_tokens ?? null;
   const ctxWin = projection.latestUsage?.context_window_tokens ?? null;
 
-  const updateFollowingState = useCallback((next: boolean) => {
-    isFollowingRef.current = next;
-    setIsFollowing(next);
-    const tid = activeThreadIdRef.current;
-    if (tid) {
-      followByThreadRef.current.set(tid, next);
-    }
-  }, []);
-
-  const isScrollNearBottom = useCallback((el: HTMLDivElement, threshold = STICKY_BOTTOM_THRESHOLD_PX): boolean => {
-    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
-  }, []);
-
-  const scrollProgrammatically = useCallback((el: HTMLDivElement, targetTop: number) => {
-    programmaticScrollRef.current = true;
-    el.scrollTop = targetTop;
-    lastScrollTopRef.current = targetTop;
-    queueMicrotask(() => {
-      programmaticScrollRef.current = false;
-    });
-  }, []);
-
+  const {
+    scrollRef,
+    contentRef,
+    searchOrigin,
+    isFollowing,
+    isFollowingRef,
+    visibleTurnIndex,
+    promptBreadcrumb,
+    turnsRef,
+    scrollProgrammatically,
+    updateFollowingState,
+    handleScroll,
+    handleWheel,
+    handleDisclosureClick,
+    handleJumpToLatest,
+    handleJumpToTurn,
+  } = useStageScroll(wb, activeThread, projection, showNewThreadBrief);
   const search = useThreadSearch(
     showNewThreadBrief || wb.activeModal ? null : activeThreadId,
-    projection, scrollRef, isFollowingRef, scrollProgrammatically,
-  );
-
-  const handleDisclosureClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!(event.target instanceof Element) || !event.target.closest("button[aria-expanded]")) return;
-    const el = event.currentTarget;
-    const threadId = activeThreadId;
-    // Measure the user's disclosure before ResizeObserver follows the new bottom.
-    requestAnimationFrame(() => {
-      if (threadId !== activeThreadIdRef.current || search.origin.current) return;
-      lastScrollTopRef.current = el.scrollTop;
-      updateFollowingState(isScrollNearBottom(el, REATTACH_BOTTOM_THRESHOLD_PX));
-    });
-  };
-
-  const alignScrollToBottom = useCallback(
-    (el: HTMLDivElement) => {
-      scrollProgrammatically(el, Math.max(0, el.scrollHeight - el.clientHeight));
-    },
-    [scrollProgrammatically],
-  );
-
-  const hasActiveTimelineSelection = useCallback((): boolean => {
-    if (typeof window === "undefined") return false;
-    const sel = window.getSelection();
-    const content = contentRef.current;
-    if (!sel || sel.isCollapsed || !content || !sel.anchorNode) return false;
-    return content.contains(sel.anchorNode);
-  }, []);
-
-  const checkOutcomeVisibilityAndMarkRead = useCallback(() => {
-    if (showNewThreadBrief || !activeThread) return;
-    if (activeThread.status.state !== "ready") return;
-    if (wb.connectionState !== "connected") return;
-    if (
-      typeof document !== "undefined" &&
-      (document.visibilityState !== "visible" ||
-        (typeof document.hasFocus === "function" && !document.hasFocus()))
-    ) {
-      return;
-    }
-    // Require authoritative paginated history to be fully loaded before clearing `ready`.
-    if (!wb.loadedThreadIds.has(activeThread.id)) return;
-    const el = scrollRef.current;
-    if (el && isScrollNearBottom(el)) {
-      confirmThreadOutcomeVisible(activeThread.id);
-    }
-  }, [
-    showNewThreadBrief,
-    activeThread,
-    wb.connectionState,
-    wb.loadedThreadIds,
-    isScrollNearBottom,
-    confirmThreadOutcomeVisible,
-  ]);
-
-  const turnsRef = useRef(projection.turns);
-  turnsRef.current = projection.turns;
-
-  const computeScrollOverlays = useCallback(() => {
-    const scrollEl = scrollRef.current;
-    const turns = turnsRef.current;
-    if (!scrollEl || showNewThreadBrief || turns.length === 0) {
-      setPromptBreadcrumb(null);
-      return;
-    }
-
-    const viewportRect = scrollEl.getBoundingClientRect();
-    const turnEls = scrollEl.querySelectorAll<HTMLElement>("[data-turn-key]");
-    if (turnEls.length === 0) {
-      setPromptBreadcrumb(null);
-      return;
-    }
-
-    let currentIdx = turns.length;
-    let nextBreadcrumb: PromptBreadcrumb | null = null;
-
-    for (const el of turnEls) {
-      const rect = el.getBoundingClientRect();
-      if (rect.bottom > viewportRect.top + 32) {
-        const idxAttr = Number(el.getAttribute("data-turn-index") ?? "1");
-        if (Number.isFinite(idxAttr) && idxAttr >= 1) {
-          currentIdx = idxAttr;
-        }
-        const promptEl = el.querySelector<HTMLElement>("[data-turn-prompt]");
-        const turnKey = el.getAttribute("data-turn-key") ?? "";
-        const tallEnough = rect.height > Math.max(240, viewportRect.height * 0.85);
-        if (promptEl && tallEnough) {
-          const promptRect = promptEl.getBoundingClientRect();
-          if (promptRect.bottom < viewportRect.top + 4) {
-            const turn = turns.find((t) => t.turnKey === turnKey);
-            nextBreadcrumb = {
-              turnKey,
-              turnIndex: idxAttr,
-              summary: summarizePromptFirstLine(turn?.userItem?.text ?? "", `Turn ${idxAttr}`, 84, turn?.userItem?.context),
-            };
-          }
-        }
-        break;
-      }
-    }
-
-    setVisibleTurnIndex(currentIdx);
-    setPromptBreadcrumb((prev) => {
-      if (
-        prev?.turnKey === nextBreadcrumb?.turnKey &&
-        prev?.summary === nextBreadcrumb?.summary
-      ) {
-        return prev;
-      }
-      return nextBreadcrumb;
-    });
-  }, [showNewThreadBrief]);
-
-  const scheduleScrollOverlays = useCallback(() => {
-    if (scrollMetricsRafRef.current !== null) return;
-    if (typeof requestAnimationFrame === "function") {
-      scrollMetricsRafRef.current = requestAnimationFrame(() => {
-        scrollMetricsRafRef.current = null;
-        computeScrollOverlays();
-      });
-    } else {
-      computeScrollOverlays();
-    }
-  }, [computeScrollOverlays]);
-
-  // Attach ResizeObserver once per thread (never recreated on stream ticks) for smooth sticky bottom.
-  useEffect(() => {
-    const scrollEl = scrollRef.current;
-    const contentEl = contentRef.current;
-    if (!scrollEl || !contentEl || typeof ResizeObserver === "undefined") return;
-
-    const ro = new ResizeObserver(() => {
-      if (isFollowingRef.current && !hasActiveTimelineSelection()) {
-        alignScrollToBottom(scrollEl);
-      }
-      scheduleScrollOverlays();
-    });
-
-    ro.observe(scrollEl);
-    ro.observe(contentEl);
-    return () => ro.disconnect();
-  }, [alignScrollToBottom, scheduleScrollOverlays, hasActiveTimelineSelection, activeThreadId, showNewThreadBrief]);
-
-  // Restore scroll mode ONLY on thread switch or explicit `Mod+[` / Diff-review return anchor.
-  const computeScrollOverlaysRef = useRef(computeScrollOverlays);
-  computeScrollOverlaysRef.current = computeScrollOverlays;
-  const lastRestoredNonceRef = useRef(0);
-  const lastThreadRestoredRef = useRef<string | null>(null);
-  const turnHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const turnHighlightElRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    const scrollEl = scrollRef.current;
-
-    if (!activeThreadId || !scrollEl) {
-      lastThreadRestoredRef.current = null;
-      setPromptBreadcrumb(null);
-      setIsFollowing(true);
-      isFollowingRef.current = true;
-      setVisibleTurnIndex(1);
-      return;
-    }
-
-    // While a cross-thread "View message" jump is pending for this thread, suppress auto-follow
-    // so history pagination never snaps the viewport to the bottom before the target turn mounts.
-    if (wb.pendingTurnJump && wb.pendingTurnJump.threadId === activeThreadId) {
-      lastThreadRestoredRef.current = activeThreadId;
-      setPromptBreadcrumb(null);
-      updateFollowingState(false);
-      return;
-    }
-
-    if (
-      wb.pendingScrollRestore &&
-      wb.pendingScrollRestore.threadId === activeThreadId &&
-      wb.pendingScrollRestore.nonce !== lastRestoredNonceRef.current
-    ) {
-      lastThreadRestoredRef.current = activeThreadId;
-      setPromptBreadcrumb(null);
-      if (!wb.loadedThreadIds.has(activeThreadId)) {
-        updateFollowingState(false);
-        return;
-      }
-      lastRestoredNonceRef.current = wb.pendingScrollRestore.nonce;
-      const { scrollTop, turnKey, nonce } = wb.pendingScrollRestore;
-      clearPendingScrollRestore(nonce);
-      if (scrollTop !== undefined) {
-        saveThreadScrollTop(activeThreadId, scrollTop);
-        scrollProgrammatically(scrollEl, scrollTop);
-        const near = scrollEl.scrollHeight > 0 ? isScrollNearBottom(scrollEl) : scrollTop === 0;
-        updateFollowingState(near);
-      } else if (turnKey) {
-        const target =
-          Array.from(scrollEl.querySelectorAll<HTMLElement>("[data-turn-key]")).find(
-            (el) => el.getAttribute("data-turn-key") === turnKey,
-          ) ?? null;
-        updateFollowingState(false);
-        if (target) {
-          programmaticScrollRef.current = true;
-          target.scrollIntoView?.({ behavior: "auto", block: "start" });
-          queueMicrotask(() => {
-            programmaticScrollRef.current = false;
-            computeScrollOverlaysRef.current();
-          });
-        }
-      }
-      computeScrollOverlaysRef.current();
-      return;
-    }
-
-    // Never re-run default thread-entry scroll restoration just because pending jump/restore
-    // cleared or `loadedThreadIds` updated for the already-active thread.
-    if (lastThreadRestoredRef.current === activeThreadId) {
-      return;
-    }
-    lastThreadRestoredRef.current = activeThreadId;
-    setPromptBreadcrumb(null);
-
-    const savedFollow = followByThreadRef.current.get(activeThreadId) ?? true;
-    updateFollowingState(savedFollow);
-
-    if (savedFollow) {
-      if (!hasActiveTimelineSelection()) {
-        alignScrollToBottom(scrollEl);
-      }
-    } else {
-      const savedTop = getThreadScrollTop(activeThreadId);
-      if (savedTop !== undefined) {
-        scrollProgrammatically(scrollEl, savedTop);
-      }
-    }
-    computeScrollOverlaysRef.current();
-  }, [
-    activeThreadId,
-    wb.pendingScrollRestore,
-    wb.pendingTurnJump,
-    wb.loadedThreadIds,
-    clearPendingScrollRestore,
-    saveThreadScrollTop,
-    getThreadScrollTop,
+    projection,
+    scrollRef,
+    isFollowingRef,
+    searchOrigin,
     scrollProgrammatically,
-    alignScrollToBottom,
-    hasActiveTimelineSelection,
-    isScrollNearBottom,
-    updateFollowingState,
-  ]);
-
-  // Execute cross-thread or same-thread "View message" jumps once history is loaded and the target turn mounts.
-  useEffect(() => {
-    const jump = wb.pendingTurnJump;
-    if (!jump || !activeThreadId || jump.threadId !== activeThreadId || showNewThreadBrief) return;
-    // Wait until full history pagination completes so a live `event_appended` on an unvisited
-    // thread cannot prematurely consume the jump before older turns are prepended above it.
-    if (!wb.loadedThreadIds.has(activeThreadId)) return;
-    const scrollEl = scrollRef.current;
-    if (!scrollEl) return;
-
-    const targetTurn = jump.turnId
-      ? projection.turns.find((t) => t.turnId === jump.turnId)
-      : jump.annotationId
-        ? projection.turns.find((t) =>
-            t.userItem?.context?.attachments.some(
-              (att) =>
-                att.kind === "diff_note" &&
-                att.diff_note?.origin === "batch" &&
-                att.diff_note.annotation_id === jump.annotationId,
-            ),
-          )
-        : undefined;
-
-    if (!targetTurn) {
-      clearPendingTurnJump(jump.nonce);
-      notify("Receiving message could not be found in thread history.");
-      return;
-    }
-
-    const turnNode =
-      Array.from(scrollEl.querySelectorAll<HTMLElement>("[data-turn-key]")).find(
-        (el) => el.getAttribute("data-turn-key") === targetTurn.turnKey,
-      ) ?? null;
-    if (!turnNode) return;
-
-    updateFollowingState(false);
-    programmaticScrollRef.current = true;
-    turnNode.scrollIntoView?.({ behavior: "auto", block: "start" });
-    lastScrollTopRef.current = scrollEl.scrollTop;
-
-    const highlightTarget =
-      turnNode.querySelector<HTMLElement>("[data-turn-prompt]") ?? turnNode;
-    if (turnHighlightTimerRef.current) clearTimeout(turnHighlightTimerRef.current);
-    if (turnHighlightElRef.current && turnHighlightElRef.current !== highlightTarget) {
-      delete turnHighlightElRef.current.dataset.turnJumpHighlight;
-    }
-    turnHighlightElRef.current = highlightTarget;
-    highlightTarget.dataset.turnJumpHighlight = "true";
-    if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      highlightTarget.animate?.(
-        [
-          { outlineColor: "var(--harn-running)", outlineWidth: "2px", outlineStyle: "solid" },
-          { outlineColor: "transparent", outlineWidth: "2px", outlineStyle: "solid" },
-        ],
-        600,
-      );
-    }
-    turnHighlightTimerRef.current = setTimeout(() => {
-      delete highlightTarget.dataset.turnJumpHighlight;
-      if (turnHighlightElRef.current === highlightTarget) {
-        turnHighlightElRef.current = null;
-      }
-      turnHighlightTimerRef.current = null;
-    }, 900);
-
-    clearPendingTurnJump(jump.nonce);
-    queueMicrotask(() => {
-      programmaticScrollRef.current = false;
-      computeScrollOverlaysRef.current();
-    });
-  }, [
-    activeThreadId,
-    wb.pendingTurnJump,
-    wb.loadedThreadIds,
-    projection.turns,
-    showNewThreadBrief,
-    updateFollowingState,
-    clearPendingTurnJump,
-    notify,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      if (turnHighlightTimerRef.current) clearTimeout(turnHighlightTimerRef.current);
-      if (turnHighlightElRef.current) {
-        delete turnHighlightElRef.current.dataset.turnJumpHighlight;
-        turnHighlightElRef.current = null;
-      }
-    };
-  }, []);
-
-  // Align bottom when new turns/decisions arrive while following (for environments without ResizeObserver ticks).
-  useEffect(() => {
-    const scrollEl = scrollRef.current;
-    if (!scrollEl || showNewThreadBrief) return;
-    if (isFollowingRef.current && !hasActiveTimelineSelection()) {
-      alignScrollToBottom(scrollEl);
-    }
-  }, [
-    projection.turns.length,
-    projection.activeDecision?.approvalId,
-    wb.pendingSend?.localId,
-    showNewThreadBrief,
-    alignScrollToBottom,
-    hasActiveTimelineSelection,
-  ]);
-
-  // Visibility-gated `thread.mark_read`: only mark ready threads read when loaded, focused, and at bottom.
-  useEffect(() => {
-    checkOutcomeVisibilityAndMarkRead();
-    const onFocusOrVisible = () => checkOutcomeVisibilityAndMarkRead();
-    window.addEventListener("focus", onFocusOrVisible);
-    document.addEventListener("visibilitychange", onFocusOrVisible);
-    return () => {
-      window.removeEventListener("focus", onFocusOrVisible);
-      document.removeEventListener("visibilitychange", onFocusOrVisible);
-    };
-  }, [checkOutcomeVisibilityAndMarkRead, isFollowing, activeThreadId, projection.turns.length]);
-
-  useEffect(() => {
-    return () => {
-      if (scrollMetricsRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(scrollMetricsRafRef.current);
-      }
-    };
-  }, []);
-
-  const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-
-    if (search.origin.current) return;
-    const tid = activeThreadIdRef.current;
-    if (tid) {
-      saveThreadScrollTop(tid, el.scrollTop);
-    }
-
-    if (!programmaticScrollRef.current) {
-      const delta = el.scrollTop - lastScrollTopRef.current;
-      const near = isScrollNearBottom(el);
-      if (delta < -2) {
-        // Any upward scroll detaches sticky follow — never snap back even inside the bottom band.
-        if (isFollowingRef.current) {
-          updateFollowingState(false);
-        }
-      } else if (
-        delta > 0 &&
-        !isFollowingRef.current &&
-        isScrollNearBottom(el, REATTACH_BOTTOM_THRESHOLD_PX)
-      ) {
-        updateFollowingState(true);
-      } else if (!near && isFollowingRef.current) {
-        updateFollowingState(false);
-      }
-    }
-    lastScrollTopRef.current = el.scrollTop;
-
-    if (isScrollNearBottom(el)) {
-      checkOutcomeVisibilityAndMarkRead();
-    }
-
-    scheduleScrollOverlays();
-  }, [
-    search.origin,
-    saveThreadScrollTop,
-    isScrollNearBottom,
-    updateFollowingState,
-    checkOutcomeVisibilityAndMarkRead,
-    scheduleScrollOverlays,
-  ]);
-
-  const handleWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      const el = scrollRef.current;
-      if (!el) return;
-      if (e.deltaY < 0 && el.scrollHeight > el.clientHeight + 4) {
-        if (isFollowingRef.current) {
-          updateFollowingState(false);
-        }
-      }
-    },
-    [updateFollowingState],
-  );
-
-  const handleJumpToLatest = useCallback(() => {
-    const el = scrollRef.current;
-    updateFollowingState(true);
-    if (el) {
-      alignScrollToBottom(el);
-    }
-    checkOutcomeVisibilityAndMarkRead();
-  }, [updateFollowingState, alignScrollToBottom, checkOutcomeVisibilityAndMarkRead]);
-
-  const handleJumpToTurn = useCallback(
-    (turnKey: string) => {
-      const el = scrollRef.current;
-      if (!el) return;
-      const target = el.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(turnKey)}"]`);
-      if (!target) return;
-      updateFollowingState(false);
-      programmaticScrollRef.current = true;
-      target.scrollIntoView({ behavior: "auto", block: "start" });
-      queueMicrotask(() => {
-        programmaticScrollRef.current = false;
-        computeScrollOverlays();
-      });
-    },
-    [updateFollowingState, computeScrollOverlays],
   );
 
   const handleJumpToDiff = useCallback(
@@ -975,10 +375,7 @@ export function WorkspaceStage() {
     } else {
       return;
     }
-    if (sent && sessionScopedEffort && effortChoice) {
-      // A later pick, even of the same level, belongs to the next message.
-      setEffortChoice((current) => current === effortChoice ? null : current);
-    }
+    if (sent) clearSentEffort();
   }, [
     isEnvReadOnly,
     isRunning,
@@ -994,8 +391,7 @@ export function WorkspaceStage() {
     effectiveModelId,
     effectiveModeId,
     effortOverride,
-    effortChoice,
-    sessionScopedEffort,
+    clearSentEffort,
     setComposerDraft,
     setActiveModal,
     updateFollowingState,
@@ -1004,83 +400,12 @@ export function WorkspaceStage() {
     sendMessage,
   ]);
 
-  const configLocked = !wb.hasExtensions && !isComposingNew && Boolean(activeThread);
-
-  const handlePickModel = useCallback(
-    (providerId: string, modelId: string) => {
-      const prov = wb.providerInstances.find((p) => p.id === providerId);
-
-      if (isComposingNew) {
-        setNewDraftProviderId(providerId);
-        setNewDraftModelId(modelId);
-        setDraftModeOverride((current) =>
-          current && current.providerId === providerId ? current : null,
-        );
-      } else if (activeThread) {
-        if (!wb.hasExtensions) {
-          notify(
-            "Existing thread model and account are fixed in Gate 1; start a new thread to switch",
-          );
-          return;
-        }
-        if (prov && effectiveProvider && prov.driver_kind !== effectiveProvider.driver_kind) {
-          setActiveModal({
-            kind: "hand_off",
-            threadId: activeThread.id,
-            prefillProviderId: providerId,
-          });
-          return;
-        }
-        updateThreadLocalConfig(activeThread.id, {
-          provider_instance_id: providerId,
-          model_id: modelId,
-        });
-      }
-    },
-    [
-      wb.providerInstances,
-      wb.hasExtensions,
-      isComposingNew,
-      activeThread,
-      effectiveProvider,
-      notify,
-      setActiveModal,
-      updateThreadLocalConfig,
-    ],
-  );
-
-  const handlePickMode = useCallback(
-    (modeId: string) => {
-      if (isComposingNew) {
-        if (effectiveProviderId) {
-          setDraftModeOverride({ providerId: effectiveProviderId, modeId });
-        }
-      } else if (activeThread) {
-        if (!wb.hasExtensions) {
-          notify(
-            "Existing thread permission mode is fixed in Gate 1; start a new thread to change it",
-          );
-          return;
-        }
-        updateThreadLocalConfig(activeThread.id, { permission_mode: modeId });
-      }
-    },
-    [
-      isComposingNew,
-      effectiveProviderId,
-      activeThread,
-      wb.hasExtensions,
-      notify,
-      updateThreadLocalConfig,
-    ],
-  );
-
   const hasSendTarget = Boolean(
     wb.activeWorkspaceId && (activeThread || (isComposingNew && effectiveProviderId)),
   );
   const canSend =
     hasSendTarget &&
-    !needsProbe &&
+    !probingEfforts &&
     !isEnvReadOnly &&
     (!isRunning || Boolean(queueForTurn)) &&
     !isBlocked &&
@@ -1118,67 +443,7 @@ export function WorkspaceStage() {
         className="sr-only"
       />
 
-      {wb.connectionState === "error" && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 text-[12.5px]"
-          style={{
-            background: "var(--harn-error-bg)",
-            borderBottom: "1px solid var(--harn-error-bd)",
-            color: "var(--harn-error-fg)",
-          }}
-        >
-          <span className="inline-flex items-center gap-2">
-            <AlertTriangle size={14} className="shrink-0" />
-            <span>
-              {wb.connectionError ?? "Cannot reach local harnd."} Start{" "}
-              <code className="harn-mono">harnd --ws-listen 127.0.0.1:4869</code> and retry.
-            </span>
-          </span>
-          <div className="flex items-center gap-2">
-            <a
-              href="?transport=mock"
-              className="inline-flex h-6 items-center rounded-[6px] px-2 text-[12px] hover:underline"
-              style={{ color: "var(--harn-fg)" }}
-            >
-              Mock preview
-            </a>
-            <button
-              type="button"
-              onClick={wb.retryConnection}
-              className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 text-[12px] font-medium"
-              style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
-            >
-              <RefreshCw size={11} />
-              <span>Retry</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {activeEnv?.status === "reconnecting" && (
-        <div
-          className="flex items-center justify-between gap-3 px-4 py-2 text-[12.5px]"
-          style={{
-            background: "var(--harn-decision-bg)",
-            borderBottom: "1px solid var(--harn-decision-bd)",
-            color: "var(--harn-decision-fg)",
-          }}
-        >
-          <span>
-            {activeEnv.label} tunnel disconnected. Remote harnd and running agents remain alive;
-            view is read-only until reconnected.
-          </span>
-          <button
-            type="button"
-            onClick={() => void wb.setEnvironmentStatus(activeEnv.id, "online")}
-            className="h-6 shrink-0 cursor-pointer rounded-[6px] px-2.5 text-[12px] font-medium"
-            style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
-          >
-            Reconnect now
-          </button>
-        </div>
-      )}
+      <StageConnectionBanners activeEnv={activeEnv} />
 
       {/* Reading viewport container (owns scroll + temporary 24px prompt breadcrumb + jump pill) */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1218,112 +483,8 @@ export function WorkspaceStage() {
           className="harn-scroll harn-stage-gutter min-h-0 flex-1 overflow-y-auto py-6"
         >
           <div ref={contentRef}>
-            {!wb.booted ? (
-              <div className="mx-auto flex max-w-[520px] flex-col items-center pt-20 text-center">
-                <h1
-                  className="text-[17px] font-semibold tracking-[-0.02em]"
-                  style={{ color: "var(--harn-fg)" }}
-                >
-                  {wb.connectionState === "error"
-                    ? "Local harnd daemon is unreachable"
-                    : "Connecting to harnd..."}
-                </h1>
-                <p className="mt-2 text-[13px] leading-relaxed" style={{ color: "var(--harn-fg-2)" }}>
-                  {wb.connectionState === "error" ? (
-                    <>
-                      {wb.connectionError ?? "WebSocket handshake failed."} Run{" "}
-                      <code className="harn-mono">
-                        HARN_HOME=/tmp/harn-dev-home harnd --ws-listen 127.0.0.1:4869
-                      </code>{" "}
-                      and click Retry.
-                    </>
-                  ) : (
-                    <>
-                      Handshaking over{" "}
-                      <code className="harn-mono">{wb.transportEndpoint ?? "/ws"}</code>.
-                    </>
-                  )}
-                </p>
-                {wb.connectionState === "error" && (
-                  <div className="mt-5 flex items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={wb.retryConnection}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-[13px] font-medium"
-                      style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
-                    >
-                      <RefreshCw size={13} />
-                      <span>Retry connection</span>
-                    </button>
-                    <a
-                      href="?transport=mock"
-                      className="inline-flex h-8 items-center rounded-[7px] px-3 text-[13px] hover:bg-[var(--harn-hover)]"
-                      style={{
-                        border: "1px solid var(--harn-border-strong)",
-                        color: "var(--harn-fg)",
-                      }}
-                    >
-                      Open mock preview
-                    </a>
-                  </div>
-                )}
-              </div>
-            ) : !wb.activeWorkspace ? (
-              <div className="mx-auto flex max-w-[540px] flex-col items-center pt-16 text-center">
-                <h1
-                  className="text-[18px] font-semibold tracking-[-0.02em]"
-                  style={{ color: "var(--harn-fg)" }}
-                >
-                  Connected to local harnd {wb.hello?.harnd_version ?? ""}
-                </h1>
-                <p className="mt-1.5 text-[13.5px]" style={{ color: "var(--harn-fg-2)" }}>
-                  This daemon database is empty. Add a local project workspace and a provider
-                  account to start your first live agent thread.
-                </p>
-                <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-                  {wb.projects.length === 0 ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        wb.setActiveModal({ kind: "add_project", environmentId: "local" })
-                      }
-                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-[13px] font-medium"
-                      style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
-                    >
-                      <FolderPlus size={14} />
-                      <span>Add local project</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        wb.setActiveModal({ kind: "new_workspace", projectId: wb.projects[0]!.id })
-                      }
-                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-[13px] font-medium"
-                      style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
-                    >
-                      <FolderPlus size={14} />
-                      <span>New workspace</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      wb.setActiveModal({ kind: "settings", tab: "providers", addingProvider: true })
-                    }
-                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-[13px] font-medium hover:bg-[var(--harn-hover)]"
-                    style={{ border: "1px solid var(--harn-border-strong)", color: "var(--harn-fg)" }}
-                  >
-                    <KeyRound size={14} />
-                    <span>
-                      {wb.providerInstances.length > 0
-                        ? `Accounts (${wb.providerInstances.length}) · Add another`
-                        : "Add provider account"}
-                    </span>
-                  </button>
-                </div>
-              </div>
+            {!wb.booted || !wb.activeWorkspace ? (
+              <StageOnboardingHero />
             ) : showNewThreadBrief ? (
               <NewThreadCanvas
                 effectiveHealth={effectiveHealth}
@@ -1394,31 +555,14 @@ export function WorkspaceStage() {
         draft={wb.composerDraft}
         setDraft={wb.setComposerDraft}
         activeThread={activeThread}
-        effectiveProvider={effectiveProvider}
-        effectiveProviderId={effectiveProviderId}
-        effectiveModelId={effectiveModelId}
-        effectiveModelInfo={effectiveModelInfo}
-        effectiveModeId={effectiveModeId}
-        effectiveModeObj={effectiveModeObj}
-        nativeModes={nativeModes}
-        probingEfforts={needsProbe}
-        effortError={probeError}
-        retryEfforts={retryEfforts}
-        reasoningEfforts={reasoningEfforts}
-        selectedEffort={effectiveEffort ?? ""}
-        setSelectedEffort={(value) => setEffortChoice({ value })}
-        configLocked={configLocked}
+        {...composerConfig}
         isEnvReadOnly={isEnvReadOnly}
-        isRunning={isRunning}
-        isBlocked={isBlocked}
         canSend={canSend}
         ctxUsed={ctxUsed}
         ctxWin={ctxWin}
         mentionableFiles={mentionableFiles}
         userPromptHistory={userPromptHistory}
         onSend={handleSend}
-        onPickModel={handlePickModel}
-        onPickMode={handlePickMode}
         onJumpToDiff={handleJumpToDiff}
         onNewDraftFromSelection={handleNewDraftFromContextRing}
       />
