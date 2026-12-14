@@ -199,7 +199,7 @@ export function createInitialMockState(): InitialMockState {
           },
         ],
         allowed_permission_modes: CODEX_PERMISSION_MODES,
-        quota: workQuota,
+        default_permission_mode: "own",
       },
     ],
     [
@@ -218,7 +218,7 @@ export function createInitialMockState(): InitialMockState {
           },
         ],
         allowed_permission_modes: CODEX_PERMISSION_MODES,
-        quota: backupQuota,
+        default_permission_mode: "own",
       },
     ],
     [
@@ -229,7 +229,7 @@ export function createInitialMockState(): InitialMockState {
         auth: { state: "authenticated", auth_mode: "oauth-personal", plan_type: null },
         models: [{ id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro", is_default: true }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
-        quota: null,
+        default_permission_mode: "default",
       },
     ],
     [
@@ -243,7 +243,7 @@ export function createInitialMockState(): InitialMockState {
         },
         models: [{ id: "opencode-default", display_name: "OpenCode Default", is_default: true }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
-        quota: null,
+        default_permission_mode: "default",
       },
     ],
   ]);

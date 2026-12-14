@@ -333,7 +333,8 @@ impl DaemonClient {
         &mut self,
         params: &ThreadCreateParams,
     ) -> Result<ThreadCreateResult> {
-        self.call(METHOD_THREAD_CREATE, Some(params), RPC_TIMEOUT)
+        // Creating an ACP thread with an omitted permission_mode may join a live driver probe.
+        self.call(METHOD_THREAD_CREATE, Some(params), DRIVER_RPC_TIMEOUT)
             .await
     }
 

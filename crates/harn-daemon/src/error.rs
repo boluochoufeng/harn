@@ -49,6 +49,13 @@ pub enum DaemonError {
     #[error("daemon background task failed: {0}")]
     TaskJoin(String),
 
+    /// Runtime-owned operations did not finish within the shutdown drain window and were aborted.
+    #[error("shutdown timed out while draining {remaining} runtime-owned operation(s)")]
+    OwnedOperationsDrainTimeout {
+        /// Number of runtime-owned operations aborted after the drain budget elapsed.
+        remaining: usize,
+    },
+
     /// Store handle could not be uniquely reclaimed during shutdown.
     #[error("cannot close store during shutdown: {active_refs} active references remain")]
     StoreShutdownPending {

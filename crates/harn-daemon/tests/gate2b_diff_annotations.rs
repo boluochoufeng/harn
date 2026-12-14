@@ -22,9 +22,9 @@ use harn_agent::{
 use harn_daemon::{BoundedLineReader, DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
     AnnotationCreateParams, AnnotationCreateResult, AnnotationDeleteParams, AnnotationDeleteResult,
-    AnnotationListParams, AnnotationListResult, AnnotationSendBatchParams,
+    AnnotationListParams, AnnotationListResult, AnnotationReconcileMode, AnnotationSendBatchParams,
     AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult,
-    ApprovalDecision, ApprovalId, ClientKind, DiffLineKind, DiffNoteAttachmentOrigin,
+    ApprovalDecision, ApprovalId, ClientKind, DiffDetail, DiffLineKind, DiffNoteAttachmentOrigin,
     DiffNoteAttachmentRef, DiffScope, DiffSide, DriverKind, EventKind, HomeIsolation,
     MAX_FRAME_BYTES, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
     METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD,
@@ -302,6 +302,7 @@ impl AgentDriver for CapturingFakeDriver {
                 },
                 models: Vec::new(),
                 allowed_permission_modes: Vec::new(),
+                default_permission_mode: Some("own".to_owned()),
                 quota: None,
             })
         })
@@ -496,10 +497,11 @@ impl WorkspaceVcs for FaultInjectableGitVcs {
         &'a self,
         workspace_path: &'a Path,
         scope: VcsDiffScope,
+        detail: DiffDetail,
     ) -> VcsBoxFuture<'a, Result<WorkspaceDiff, VcsError>> {
         let mode = *self.fault_mode.lock().expect("fault_mode mutex poisoned");
         match mode {
-            DiffFaultMode::Normal => self.inner.diff(workspace_path, scope),
+            DiffFaultMode::Normal => self.inner.diff(workspace_path, scope, detail),
             DiffFaultMode::Timeout => Box::pin(async {
                 Err(VcsError::CommandTimedOut {
                     program: "git".to_owned(),
@@ -610,6 +612,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
             Some(WorkspaceDiffParams {
                 workspace_id: created.workspace.id.clone(),
                 scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -626,6 +629,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
             Some(WorkspaceDiffParams {
                 workspace_id: created.workspace.id.clone(),
                 scope: DiffScope::AgainstBase,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -640,6 +644,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
             Some(WorkspaceDiffParams {
                 workspace_id: harn_protocol::WorkspaceId::try_new("ws_missing").unwrap(),
                 scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -666,6 +671,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
             Some(WorkspaceDiffParams {
                 workspace_id: local_ws.workspace.id,
                 scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -699,6 +705,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
             Some(WorkspaceDiffParams {
                 workspace_id: nested_ws.workspace.id.clone(),
                 scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -806,6 +813,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
             Some(WorkspaceDiffParams {
                 workspace_id: ws_id.clone(),
                 scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -930,6 +938,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Resolved),
                 file_path: Some("src.rs".to_owned()),
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1080,6 +1089,7 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1113,6 +1123,7 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                     workspace_id: ws_id.clone(),
                     status: None,
                     file_path: None,
+                    reconcile: AnnotationReconcileMode::Live,
                 }),
             )
             .await;
@@ -1127,6 +1138,7 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1151,6 +1163,7 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Detached),
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1462,6 +1475,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1618,6 +1632,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
             Some(WorkspaceDiffParams {
                 workspace_id: ws_id.clone(),
                 scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -1629,6 +1644,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
             Some(WorkspaceDiffParams {
                 workspace_id: ws_id.clone(),
                 scope: DiffScope::AgainstBase,
+                detail: DiffDetail::Full,
             }),
         )
         .await;
@@ -1684,6 +1700,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: Some("src.rs".to_owned()),
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1709,6 +1726,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: Some("src.rs".to_owned()),
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -1945,6 +1963,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
                 workspace_id: ws_id,
                 status: None,
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -2044,6 +2063,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: Some("grow.txt".to_owned()),
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -2097,6 +2117,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
                 workspace_id: ws_id.clone(),
                 status: Some(AnnotationStatus::Open),
                 file_path: Some("src.rs".to_owned()),
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -2287,6 +2308,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 workspace_id: ws_id.clone(),
                 status: None,
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -2368,6 +2390,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 workspace_id: ws_id.clone(),
                 status: None,
                 file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -2585,6 +2608,7 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
                 workspace_id: ws_id,
                 status: None,
                 file_path: Some("dup.rs".to_owned()),
+                reconcile: AnnotationReconcileMode::Live,
             }),
         )
         .await;
@@ -2762,6 +2786,173 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
         driver_state.prompts().is_empty(),
         "tied old-side deletions without matching fingerprint and full context must not dispatch"
     );
+
+    server.shutdown().await.expect("daemon should shut down");
+}
+
+#[tokio::test]
+async fn workspace_diff_summary_and_annotation_list_skip_reconcile_avoid_unnecessary_work() {
+    let temp = ShortTempDir::new("sumskip");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    let fault_mode = Arc::new(Mutex::new(DiffFaultMode::Normal));
+    let vcs: Arc<dyn WorkspaceVcs> = Arc::new(FaultInjectableGitVcs::new(Arc::clone(&fault_mode)));
+
+    let server = DaemonServer::start_with_drivers_and_vcs(
+        &DaemonConfig::from_data_dir(temp.data_dir()),
+        DriverRegistry::empty(),
+        vcs,
+    )
+    .await
+    .expect("daemon should start");
+    let mut client = RpcClient::connect(server.socket_path()).await;
+
+    let proj: ProjectAddResult = client
+        .call(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: repo.to_string_lossy().into_owned(),
+                name: Some("SumSkip".to_owned()),
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    let ws: WorkspaceRegisterLocalResult = client
+        .call(
+            METHOD_WORKSPACE_REGISTER_LOCAL,
+            Some(WorkspaceRegisterLocalParams {
+                project_id: proj.project.id,
+                path: repo.to_string_lossy().into_owned(),
+                name: Some("Main".to_owned()),
+                branch_or_change: None,
+                base_ref: None,
+            }),
+        )
+        .await;
+    let ws_id = ws.workspace.id;
+
+    fs::write(repo.join("src.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+    git_in(&repo, &["add", "src.rs"]);
+    git_in(&repo, &["commit", "-m", "add src.rs"]);
+
+    // Modify tracked file and create an untracked file.
+    fs::write(
+        repo.join("src.rs"),
+        "fn alpha() {}\nfn beta_v2() {}\nfn gamma() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+
+    // 1. DiffDetail::Summary returns exact totals and file list with empty hunks.
+    let summary: WorkspaceDiffResult = client
+        .call(
+            METHOD_WORKSPACE_DIFF,
+            Some(WorkspaceDiffParams {
+                workspace_id: ws_id.clone(),
+                scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Summary,
+            }),
+        )
+        .await;
+    let full: WorkspaceDiffResult = client
+        .call(
+            METHOD_WORKSPACE_DIFF,
+            Some(WorkspaceDiffParams {
+                workspace_id: ws_id.clone(),
+                scope: DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
+            }),
+        )
+        .await;
+    assert_eq!(summary.detail, DiffDetail::Summary);
+    assert_eq!(full.detail, DiffDetail::Full);
+    assert_eq!(summary.total_additions, full.total_additions);
+    assert_eq!(summary.total_deletions, full.total_deletions);
+    assert_eq!(summary.files.len(), full.files.len());
+    assert!(summary.files.iter().all(|f| f.hunks.is_empty()));
+    assert!(full.files.iter().any(|f| !f.hunks.is_empty()));
+
+    // 2. Create both a `New`-side and an `Old`-side open annotation.
+    let new_ann: AnnotationCreateResult = client
+        .call(
+            METHOD_ANNOTATION_CREATE,
+            Some(AnnotationCreateParams {
+                workspace_id: ws_id.clone(),
+                file_path: "src.rs".to_owned(),
+                side: DiffSide::New,
+                scope: DiffScope::WorkingTree,
+                start_line: 2,
+                end_line: 2,
+                hunk_fingerprint: None,
+                body_md: "Check beta_v2".to_owned(),
+            }),
+        )
+        .await;
+    let old_ann: AnnotationCreateResult = client
+        .call(
+            METHOD_ANNOTATION_CREATE,
+            Some(AnnotationCreateParams {
+                workspace_id: ws_id.clone(),
+                file_path: "src.rs".to_owned(),
+                side: DiffSide::Old,
+                scope: DiffScope::WorkingTree,
+                start_line: 2,
+                end_line: 2,
+                hunk_fingerprint: None,
+                body_md: "Why remove beta?".to_owned(),
+            }),
+        )
+        .await;
+
+    // Delete `src.rs` on disk and fault VCS diff so any live reconciliation attempt would detach
+    // or fail; `AnnotationReconcileMode::Skip` must read directly from SQLite without touching FS/VCS.
+    fs::remove_file(repo.join("src.rs")).unwrap();
+    *fault_mode.lock().unwrap() = DiffFaultMode::Timeout;
+
+    let skipped: AnnotationListResult = client
+        .call(
+            METHOD_ANNOTATION_LIST,
+            Some(AnnotationListParams {
+                workspace_id: ws_id.clone(),
+                status: None,
+                file_path: None,
+                reconcile: AnnotationReconcileMode::Skip,
+            }),
+        )
+        .await;
+    assert_eq!(skipped.annotations.len(), 2);
+    assert!(
+        skipped
+            .annotations
+            .iter()
+            .all(|a| a.status == AnnotationStatus::Open),
+        "skip reconcile must return persisted open status without running FS/VCS checks"
+    );
+
+    // Restoring VCS and running `AnnotationReconcileMode::Live` reconciles the missing file to Detached.
+    *fault_mode.lock().unwrap() = DiffFaultMode::Normal;
+    let live: AnnotationListResult = client
+        .call(
+            METHOD_ANNOTATION_LIST,
+            Some(AnnotationListParams {
+                workspace_id: ws_id,
+                status: None,
+                file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
+            }),
+        )
+        .await;
+    let new_after = live
+        .annotations
+        .iter()
+        .find(|a| a.id == new_ann.annotation.id)
+        .unwrap();
+    let old_after = live
+        .annotations
+        .iter()
+        .find(|a| a.id == old_ann.annotation.id)
+        .unwrap();
+    assert_eq!(new_after.status, AnnotationStatus::Detached);
+    assert_eq!(old_after.status, AnnotationStatus::Open);
 
     server.shutdown().await.expect("daemon should shut down");
 }

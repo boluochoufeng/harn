@@ -425,6 +425,7 @@ impl AgentDriver for CliFakeDriver {
                     default_reasoning_effort: None,
                 }],
                 allowed_permission_modes: self.capabilities().native_permission_modes,
+                default_permission_mode: Some("own".to_owned()),
                 quota: Some(QuotaSnapshot {
                     model_groups: Vec::new(),
                     plan_type: Some("pro".to_owned()),

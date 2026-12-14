@@ -10,12 +10,12 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 use harn_protocol::{
     EventAppendedNotification, EventKind, EventSeq, HomeIsolation, NOTIF_EVENT_APPENDED,
-    ProjectAddParams, ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams,
-    ProviderProbeHealthParams, ProviderRefreshQuotaParams, ThreadAnswerQuestionParams,
-    ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadId, ThreadListParams,
-    ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams, TurnId,
-    WorkspaceCreateParams, WorkspaceListParams, WorkspaceRegisterLocalParams,
-    WorkspaceRemoveParams,
+    ProbeFreshness, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
+    ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
+    ThreadAnswerQuestionParams, ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams,
+    ThreadId, ThreadListParams, ThreadMarkReadParams, ThreadResolveApprovalParams,
+    ThreadSendMessageParams, TurnId, WorkspaceCreateParams, WorkspaceListParams,
+    WorkspaceRegisterLocalParams, WorkspaceRemoveParams,
 };
 
 use crate::cli::{Command, FollowMode, OutputFormat, parse_args, resolve_socket_path};
@@ -245,6 +245,7 @@ async fn run_provider(command: Command) -> Result<()> {
                 .provider_probe_health(&ProviderProbeHealthParams {
                     instance_id,
                     model_id: None,
+                    freshness: ProbeFreshness::ForceRefresh,
                 })
                 .await?;
             println!("{}", render_provider_probe(format, &res)?);

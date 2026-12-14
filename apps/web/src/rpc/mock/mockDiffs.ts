@@ -2,6 +2,7 @@ import type {
   ApprovalAction,
   ApprovalId,
   ApprovalOption,
+  DiffDetail,
   DiffScope,
   FileDiff,
   PermissionModeOption,
@@ -88,6 +89,7 @@ function summarizeDiff(
   return {
     workspace_id: workspace.id,
     scope,
+    detail: "full",
     base_ref: workspace.base_ref,
     files,
     total_additions: totalAdditions,
@@ -97,6 +99,22 @@ function summarizeDiff(
 }
 
 export function buildMockWorkspaceDiff(
+  workspace: Workspace,
+  scope: DiffScope,
+  detail: DiffDetail = "full",
+): WorkspaceDiffResult {
+  const full = buildFullMockWorkspaceDiff(workspace, scope);
+  if (detail === "summary") {
+    return {
+      ...full,
+      detail: "summary",
+      files: full.files.map((file) => ({ ...file, hunks: [] })),
+    };
+  }
+  return full;
+}
+
+function buildFullMockWorkspaceDiff(
   workspace: Workspace,
   scope: DiffScope,
 ): WorkspaceDiffResult {

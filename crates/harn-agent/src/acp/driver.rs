@@ -105,6 +105,7 @@ impl AcpDriver {
                 auth,
                 models: state.models(),
                 allowed_permission_modes: state.permission_modes(),
+                default_permission_mode: state.default_permission_mode(),
                 quota: None,
             })
         })

@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs::DirBuilder;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use harn_protocol::{
     EnvironmentId, ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams,
@@ -84,6 +85,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn project_remove(
+        self: &Arc<Self>,
+        params: ProjectRemoveParams,
+    ) -> Result<ProjectRemoveResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.project_remove_inner(params).await })
+            .await
+    }
+
+    async fn project_remove_inner(
         &self,
         params: ProjectRemoveParams,
     ) -> Result<ProjectRemoveResult, RpcErrorObject> {
@@ -194,6 +203,16 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn workspace_register_local(
+        self: &Arc<Self>,
+        params: WorkspaceRegisterLocalParams,
+    ) -> Result<WorkspaceRegisterLocalResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            runtime.workspace_register_local_inner(params).await
+        })
+        .await
+    }
+
+    async fn workspace_register_local_inner(
         &self,
         params: WorkspaceRegisterLocalParams,
     ) -> Result<WorkspaceRegisterLocalResult, RpcErrorObject> {
@@ -252,6 +271,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn workspace_create(
+        self: &Arc<Self>,
+        params: WorkspaceCreateParams,
+    ) -> Result<WorkspaceCreateResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.workspace_create_inner(params).await })
+            .await
+    }
+
+    async fn workspace_create_inner(
         &self,
         params: WorkspaceCreateParams,
     ) -> Result<WorkspaceCreateResult, RpcErrorObject> {
@@ -423,6 +450,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn workspace_remove(
+        self: &Arc<Self>,
+        params: WorkspaceRemoveParams,
+    ) -> Result<WorkspaceRemoveResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.workspace_remove_inner(params).await })
+            .await
+    }
+
+    async fn workspace_remove_inner(
         &self,
         params: WorkspaceRemoveParams,
     ) -> Result<WorkspaceRemoveResult, RpcErrorObject> {

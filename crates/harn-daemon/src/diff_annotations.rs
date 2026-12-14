@@ -10,12 +10,12 @@ use std::sync::Arc;
 use harn_protocol::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
     AnnotationDeleteParams, AnnotationDeleteResult, AnnotationId, AnnotationListParams,
-    AnnotationListResult, AnnotationSendBatchParams, AnnotationSendBatchResult, AnnotationStatus,
-    AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation, DiffHunk, DiffLine,
-    DiffLineKind, DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, DiffScope, DiffSide, FileDiff,
-    PromptAttachment, PromptAttachmentKind, PromptContext, RPC_CODE_INVALID_PARAMS, RpcErrorKind,
-    RpcErrorObject, ThreadSendMessageParams, ThreadStatus, WorkspaceDiffParams,
-    WorkspaceDiffResult,
+    AnnotationListResult, AnnotationReconcileMode, AnnotationSendBatchParams,
+    AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult,
+    DiffAnnotation, DiffDetail, DiffHunk, DiffLine, DiffLineKind, DiffNoteAttachmentOrigin,
+    DiffNoteAttachmentRef, DiffScope, DiffSide, FileDiff, PromptAttachment, PromptAttachmentKind,
+    PromptContext, RPC_CODE_INVALID_PARAMS, RpcErrorKind, RpcErrorObject, ThreadSendMessageParams,
+    ThreadStatus, WorkspaceDiffParams, WorkspaceDiffResult,
 };
 use harn_store::{AnnotationPatch, AnnotationRecord, NewAnnotation, Store, WorkspaceRecord};
 use harn_vcs::{BINARY_SNIFF_BYTES, VcsDiffScope, WorkspaceDiff, compute_hunk_fingerprint};
@@ -185,7 +185,7 @@ impl<'a> ReconcileCache<'a> {
             let diff = self
                 .runtime
                 .vcs
-                .diff(ws_path, vcs_scope)
+                .diff(ws_path, vcs_scope, DiffDetail::Full)
                 .await
                 .map_err(|err| map_vcs_error(&err))?;
             self.diffs.insert(scope, diff);
@@ -212,13 +212,14 @@ impl DaemonRuntime {
         let vcs_scope = vcs_diff_scope(&workspace, params.scope);
         let diff = self
             .vcs
-            .diff(ws_path, vcs_scope)
+            .diff(ws_path, vcs_scope, params.detail)
             .await
             .map_err(|err| map_vcs_error(&err))?;
 
         Ok(WorkspaceDiffResult {
             workspace_id: workspace.id,
             scope: params.scope,
+            detail: params.detail,
             base_ref: workspace.base_ref,
             files: diff.files,
             total_additions: diff.total_additions,
@@ -232,7 +233,7 @@ impl DaemonRuntime {
     // -------------------------------------------------------------------------
 
     pub(crate) async fn annotation_list(
-        &self,
+        self: &Arc<Self>,
         params: AnnotationListParams,
     ) -> Result<AnnotationListResult, RpcErrorObject> {
         let file_filter = match params.file_path.as_deref() {
@@ -240,6 +241,31 @@ impl DaemonRuntime {
             None => None,
         };
 
+        if matches!(params.reconcile, AnnotationReconcileMode::Skip) {
+            let workspace = self.load_workspace(&params.workspace_id).await?;
+            let records = self
+                .store
+                .list_annotations(&workspace.id, params.status, file_filter.as_deref())
+                .await
+                .map_err(|err| map_store_error(&err))?;
+            return Ok(AnnotationListResult {
+                annotations: records.into_iter().map(annotation_to_dto).collect(),
+            });
+        }
+
+        self.run_owned(move |runtime| async move {
+            runtime
+                .annotation_list_live_inner(params, file_filter)
+                .await
+        })
+        .await
+    }
+
+    async fn annotation_list_live_inner(
+        &self,
+        params: AnnotationListParams,
+        file_filter: Option<String>,
+    ) -> Result<AnnotationListResult, RpcErrorObject> {
         let _ann_guard = self.lock_workspace_annotations(&params.workspace_id).await;
         let workspace = self.load_workspace(&params.workspace_id).await?;
 
@@ -276,6 +302,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn annotation_create(
+        self: &Arc<Self>,
+        params: AnnotationCreateParams,
+    ) -> Result<AnnotationCreateResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.annotation_create_inner(params).await })
+            .await
+    }
+
+    async fn annotation_create_inner(
         &self,
         params: AnnotationCreateParams,
     ) -> Result<AnnotationCreateResult, RpcErrorObject> {
@@ -329,6 +363,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn annotation_update(
+        self: &Arc<Self>,
+        params: AnnotationUpdateParams,
+    ) -> Result<AnnotationUpdateResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.annotation_update_inner(params).await })
+            .await
+    }
+
+    async fn annotation_update_inner(
         &self,
         params: AnnotationUpdateParams,
     ) -> Result<AnnotationUpdateResult, RpcErrorObject> {
@@ -414,6 +456,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn annotation_delete(
+        self: &Arc<Self>,
+        params: AnnotationDeleteParams,
+    ) -> Result<AnnotationDeleteResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.annotation_delete_inner(params).await })
+            .await
+    }
+
+    async fn annotation_delete_inner(
         &self,
         params: AnnotationDeleteParams,
     ) -> Result<AnnotationDeleteResult, RpcErrorObject> {
@@ -432,6 +482,16 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: AnnotationSendBatchParams,
     ) -> Result<AnnotationSendBatchResult, RpcErrorObject> {
+        self.run_owned(
+            move |runtime| async move { runtime.annotation_send_batch_inner(params).await },
+        )
+        .await
+    }
+
+    async fn annotation_send_batch_inner(
+        self: &Arc<Self>,
+        params: AnnotationSendBatchParams,
+    ) -> Result<AnnotationSendBatchResult, RpcErrorObject> {
         validate_batch_id_list(&params.annotation_ids)?;
 
         let _ann_guard = self.lock_workspace_annotations(&params.workspace_id).await;
@@ -447,9 +507,10 @@ impl DaemonRuntime {
         let (prompt, context) = assemble_batch_submission(&records, params.extra_note.as_deref())?;
 
         // Dispatch through the canonical thread turn path FIRST so annotations are never marked
-        // `sent` if the target thread rejects or fails to launch the turn.
+        // `sent` if the target thread rejects or fails to launch the turn. Calls
+        // `send_message_inner` directly so we do not nest `run_owned` admission.
         let send_res = self
-            .thread_send_message(ThreadSendMessageParams {
+            .send_message_inner(ThreadSendMessageParams {
                 thread_id: params.target_thread_id.clone(),
                 text: prompt,
                 context: Some(context),
@@ -661,7 +722,7 @@ impl DaemonRuntime {
         ensure_workspace_is_git_root(ws_path).await?;
         let diff = self
             .vcs
-            .diff(ws_path, vcs_diff_scope(workspace, scope))
+            .diff(ws_path, vcs_diff_scope(workspace, scope), DiffDetail::Full)
             .await
             .map_err(|err| map_vcs_error(&err))?;
         let matching: Vec<&FileDiff> = matching_file_diffs(&diff.files, file_path, match_mode);

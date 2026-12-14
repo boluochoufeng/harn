@@ -763,7 +763,7 @@ export const Composer = memo(function Composer({
                   color: "var(--harn-fg-2)",
                 }}
               >
-                <span>{effectiveModeObj?.label ?? effectiveModeId}</span>
+                <span>{effectiveModeObj?.label ?? (effectiveModeId || "Default")}</span>
                 {!configLocked && <ChevronDown size={12} style={{ opacity: 0.7 }} />}
               </button>
 

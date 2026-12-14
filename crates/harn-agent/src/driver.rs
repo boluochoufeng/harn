@@ -80,6 +80,8 @@ pub struct DriverHealth {
     pub models: Vec<ModelInfo>,
     /// Effective native permission modes allowed for this provider instance.
     pub allowed_permission_modes: Vec<PermissionModeOption>,
+    /// Driver-recommended default permission mode when a new thread omits `permission_mode`.
+    pub default_permission_mode: Option<String>,
     /// Latest account quota snapshot if available during health probing.
     pub quota: Option<QuotaSnapshot>,
 }

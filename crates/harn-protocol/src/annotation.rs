@@ -128,6 +128,18 @@ pub struct DiffAnnotation {
     pub updated_at_ms: i64,
 }
 
+/// Reconciliation policy applied by `annotation.list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AnnotationReconcileMode {
+    /// Reconcile `open` annotations against live workspace files and diffs before returning.
+    #[default]
+    Live,
+    /// Return persisted annotations directly from storage without filesystem or VCS inspection.
+    Skip,
+}
+
 /// Parameters for `annotation.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AnnotationListParams {
@@ -139,6 +151,9 @@ pub struct AnnotationListParams {
     /// Optional repository-relative file path filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// Live reconciliation policy (defaults to [`AnnotationReconcileMode::Live`]).
+    #[serde(default)]
+    pub reconcile: AnnotationReconcileMode,
 }
 
 /// Result returned by `annotation.list`.

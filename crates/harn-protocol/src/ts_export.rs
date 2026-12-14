@@ -16,13 +16,14 @@ use crate::agent::{
 use crate::annotation::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
     AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams, AnnotationListResult,
-    AnnotationSendBatchParams, AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams,
-    AnnotationUpdateResult, DiffAnnotation, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE,
-    METHOD_ANNOTATION_LIST, METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
+    AnnotationReconcileMode, AnnotationSendBatchParams, AnnotationSendBatchResult,
+    AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation,
+    METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
+    METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
 };
 use crate::diff::{
-    DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff, VcsHeadRef,
-    VcsSnapshotFacts,
+    DiffDetail, DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff,
+    VcsHeadRef, VcsSnapshotFacts,
 };
 use crate::domain::{
     ApprovalDecision, DriverKind, EventKind, FocusCounts, RemoveMode, ThreadStatus, VcsKind,
@@ -54,10 +55,11 @@ use crate::project::{
 use crate::provider::{
     HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_SET_SYSTEM_PROMPT,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
-    ProviderInstanceHealth, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, SubscriptionTier,
+    ProbeFreshness, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderInstance, ProviderInstanceHealth, ProviderListInstancesResult,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
+    SubscriptionTier,
 };
 use crate::rpc::{
     JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,
@@ -257,6 +259,7 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
 
     // Diff & VCS snapshot domain types
     collector.collect::<DiffScope>();
+    collector.collect::<DiffDetail>();
     collector.collect::<DiffSide>();
     collector.collect::<DiffFileStatus>();
     collector.collect::<DiffLineKind>();
@@ -354,6 +357,7 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     // annotation.* RPC DTOs
     collector.collect::<AnnotationAnchorSnapshot>();
     collector.collect::<AnnotationStatus>();
+    collector.collect::<AnnotationReconcileMode>();
     collector.collect::<DiffAnnotation>();
     collector.collect::<AnnotationListParams>();
     collector.collect::<AnnotationListResult>();
@@ -373,6 +377,7 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ProviderSetSystemPromptParams>();
     collector.collect::<ProviderAddInstanceParams>();
     collector.collect::<ProviderAddInstanceResult>();
+    collector.collect::<ProbeFreshness>();
     collector.collect::<ProviderProbeHealthParams>();
     collector.collect::<ProviderHealthStatus>();
     collector.collect::<ProviderInstanceHealth>();

@@ -10,6 +10,7 @@ function makeDiffResult(
   return {
     workspace_id: "ws_1",
     scope: "working_tree",
+    detail: "full",
     base_ref: "main",
     files,
     total_additions: files.reduce((sum, f) => sum + f.additions, 0),

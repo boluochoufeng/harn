@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, CornerLeftUp, FolderPlus, KeyRound, RefreshCw } from "lucide-react";
-import type { ModelInfo, PermissionModeOption } from "@/generated/protocol";
+import type { ModelInfo, PermissionModeOption, ProbeFreshness } from "@/generated/protocol";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import {
@@ -67,7 +67,10 @@ export function WorkspaceStage() {
   const [effortChoice, setEffortChoice] = useState<{ value: string } | null>(null);
   const [newDraftProviderId, setNewDraftProviderId] = useState("");
   const [newDraftModelId, setNewDraftModelId] = useState("");
-  const [newDraftMode, setNewDraftMode] = useState("ask");
+  const [draftModeOverride, setDraftModeOverride] = useState<{
+    providerId: string;
+    modeId: string;
+  } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const neutralFocusRef = useRef<HTMLDivElement | null>(null);
 
@@ -102,11 +105,6 @@ export function WorkspaceStage() {
       const initialModel = h.models.find((m) => m.is_default) ?? h.models[0];
       if (!newDraftModelId && initialModel?.id) {
         setNewDraftModelId(initialModel.id);
-      }
-      if (!existing) {
-        setNewDraftMode(
-          chosen.driver_kind === "codex" ? "ask" : h.allowed_permission_modes[0]?.id ?? "default",
-        );
       }
     }
   }, [newDraftProviderId, newDraftModelId, wb.providerInstances, wb.providerHealthById]);
@@ -169,21 +167,33 @@ export function WorkspaceStage() {
     (effectiveProvider.acp_registry_id === "agy" ||
       nativeModels.some((m) => m.supported_reasoning_efforts?.length));
   const [probeFailure, setProbeFailure] = useState<{ model: ModelInfo; message: string } | null>(null);
+  const [retryProbeModel, setRetryProbeModel] = useState<ModelInfo | null>(null);
   const probeError = needsProbe && probeFailure?.model === catalogModel ? probeFailure.message : null;
-  const retryEfforts = useCallback(() => setProbeFailure(null), []);
+  const retryEfforts = useCallback(() => {
+    setProbeFailure(null);
+    setRetryProbeModel(catalogModel ?? null);
+  }, [catalogModel]);
   useEffect(() => {
     if (!needsProbe || !catalogModel || probeError) return;
     let cancelled = false;
-    void probeModel(effectiveProviderId, catalogModel).catch((err: unknown) => {
-      if (!cancelled) {
-        setProbeFailure({
-          model: catalogModel,
-          message: err instanceof Error ? err.message : "Failed to load reasoning levels",
-        });
-      }
-    });
+    const freshness: ProbeFreshness =
+      retryProbeModel === catalogModel ? "force_refresh" : "cached_or_probe";
+    void probeModel(effectiveProviderId, catalogModel, { freshness })
+      .then(() => {
+        if (!cancelled) {
+          setRetryProbeModel((current) => (current === catalogModel ? null : current));
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setProbeFailure({
+            model: catalogModel,
+            message: err instanceof Error ? err.message : "Failed to load reasoning levels",
+          });
+        }
+      });
     return () => { cancelled = true; };
-  }, [probeModel, needsProbe, effectiveProviderId, catalogModel, probeError]);
+  }, [probeModel, needsProbe, effectiveProviderId, catalogModel, probeError, retryProbeModel]);
 
   const reasoningEfforts = effectiveModelInfo?.supported_reasoning_efforts ?? EMPTY_EFFORTS;
   const isAcp = effectiveProvider?.driver_kind === "acp";
@@ -210,9 +220,25 @@ export function WorkspaceStage() {
     isAcp && !effortChoice && !queueForTurn
       ? undefined
       : effectiveEffort;
+  const explicitDraftMode =
+    draftModeOverride && draftModeOverride.providerId === effectiveProviderId
+      ? draftModeOverride.modeId
+      : undefined;
+  const resolvedDefaultMode =
+    effectiveProvider?.driver_kind === "codex"
+      ? effectiveHealth?.state === "healthy"
+        ? effectiveHealth.allowed_permission_modes.some((m) => m.id === "ask")
+          ? "ask"
+          : effectiveHealth.default_permission_mode ??
+            effectiveHealth.allowed_permission_modes[0]?.id ??
+            "ask"
+        : "ask"
+      : effectiveHealth?.state === "healthy"
+        ? effectiveHealth.default_permission_mode ?? undefined
+        : undefined;
   const effectiveModeId = isComposingNew
-    ? newDraftMode
-    : activeThread?.permission_mode ?? nativeModes[0]?.id ?? "ask";
+    ? explicitDraftMode ?? resolvedDefaultMode ?? ""
+    : activeThread?.permission_mode ?? resolvedDefaultMode ?? "";
   const effectiveModeObj = nativeModes.find((m) => m.id === effectiveModeId);
 
   const driverDisplayLabel = useMemo(() => {
@@ -1005,18 +1031,13 @@ export function WorkspaceStage() {
   const handlePickModel = useCallback(
     (providerId: string, modelId: string) => {
       const prov = wb.providerInstances.find((p) => p.id === providerId);
-      const h = wb.providerHealthById[providerId]?.health;
-      const defaultMode =
-        prov?.driver_kind === "codex"
-          ? "ask"
-          : h?.state === "healthy"
-            ? h.allowed_permission_modes[0]?.id ?? "default"
-            : "default";
 
       if (isComposingNew) {
         setNewDraftProviderId(providerId);
         setNewDraftModelId(modelId);
-        setNewDraftMode(defaultMode);
+        setDraftModeOverride((current) =>
+          current && current.providerId === providerId ? current : null,
+        );
       } else if (activeThread) {
         if (!wb.hasExtensions) {
           notify(
@@ -1040,7 +1061,6 @@ export function WorkspaceStage() {
     },
     [
       wb.providerInstances,
-      wb.providerHealthById,
       wb.hasExtensions,
       isComposingNew,
       activeThread,
@@ -1054,7 +1074,9 @@ export function WorkspaceStage() {
   const handlePickMode = useCallback(
     (modeId: string) => {
       if (isComposingNew) {
-        setNewDraftMode(modeId);
+        if (effectiveProviderId) {
+          setDraftModeOverride({ providerId: effectiveProviderId, modeId });
+        }
       } else if (activeThread) {
         if (!wb.hasExtensions) {
           notify(
@@ -1065,7 +1087,14 @@ export function WorkspaceStage() {
         updateThreadLocalConfig(activeThread.id, { permission_mode: modeId });
       }
     },
-    [isComposingNew, activeThread, wb.hasExtensions, notify, updateThreadLocalConfig],
+    [
+      isComposingNew,
+      effectiveProviderId,
+      activeThread,
+      wb.hasExtensions,
+      notify,
+      updateThreadLocalConfig,
+    ],
   );
 
   const hasSendTarget = Boolean(

@@ -11,7 +11,9 @@ export interface AnnotationCardProps {
   canJumpToSentTurn?: boolean;
   highlighted?: boolean;
   busy?: boolean;
-  onEditingChange?: (noteId: AnnotationId, editing: boolean) => void;
+  /** Controlled unsaved edit draft owned by the mounted DiffPane (`undefined` = not editing). */
+  editingDraft?: string;
+  onEditDraftChange?: (noteId: AnnotationId, nextDraft: string | null) => void;
   onJumpToSentTurn?: (note: DiffAnnotation) => void;
   onLocateInDiff?: (note: DiffAnnotation) => void;
   onUpdateBody: (note: DiffAnnotation, nextBody: string) => Promise<void>;
@@ -34,19 +36,19 @@ export function AnnotationCard({
   canJumpToSentTurn = false,
   highlighted = false,
   busy = false,
-  onEditingChange,
+  editingDraft,
+  onEditDraftChange,
   onJumpToSentTurn,
   onLocateInDiff,
   onUpdateBody,
   onUpdateStatus,
   onDelete,
 }: AnnotationCardProps) {
-  const [editing, setEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState(note.body_md);
   const [editError, setEditError] = useState<string | null>(null);
 
   const isOpen = note.status === "open";
-  const isEditing = editing && isOpen;
+  const isEditing = editingDraft !== undefined && isOpen;
+  const editDraft = editingDraft ?? note.body_md;
   const isSent = note.status === "sent";
   const isDetached = note.status === "detached";
   const isResolved = note.status === "resolved";
@@ -61,32 +63,20 @@ export function AnnotationCard({
   const noteTargetLabel = `${note.file_path} ${locationLabel}`;
 
   useEffect(() => {
-    if (!isOpen && editing) {
-      setEditing(false);
+    if (!isOpen && editingDraft !== undefined) {
+      onEditDraftChange?.(note.id, null);
       setEditError(null);
     }
-  }, [isOpen, editing]);
-
-  useEffect(() => {
-    onEditingChange?.(note.id, isEditing);
-  }, [note.id, isEditing, onEditingChange]);
-
-  useEffect(() => {
-    return () => {
-      onEditingChange?.(note.id, false);
-    };
-  }, [note.id, onEditingChange]);
+  }, [isOpen, editingDraft, note.id, onEditDraftChange]);
 
   const startEdit = () => {
-    setEditDraft(note.body_md);
     setEditError(null);
-    setEditing(true);
+    onEditDraftChange?.(note.id, note.body_md);
   };
 
   const cancelEdit = () => {
-    setEditing(false);
     setEditError(null);
-    setEditDraft(note.body_md);
+    onEditDraftChange?.(note.id, null);
   };
 
   const saveEdit = async () => {
@@ -98,7 +88,7 @@ export function AnnotationCard({
     setEditError(null);
     try {
       await onUpdateBody(note, trimmed);
-      setEditing(false);
+      onEditDraftChange?.(note.id, null);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : "Failed to update review note");
     }
@@ -252,7 +242,7 @@ export function AnnotationCard({
             value={editDraft}
             disabled={busy}
             aria-label={`Edit note body ${noteTargetLabel}`}
-            onChange={(e) => setEditDraft(e.target.value)}
+            onChange={(e) => onEditDraftChange?.(note.id, e.target.value)}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();

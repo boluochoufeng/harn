@@ -26,13 +26,14 @@ pub use agent::{
 pub use annotation::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
     AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams, AnnotationListResult,
-    AnnotationSendBatchParams, AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams,
-    AnnotationUpdateResult, DiffAnnotation, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE,
-    METHOD_ANNOTATION_LIST, METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
+    AnnotationReconcileMode, AnnotationSendBatchParams, AnnotationSendBatchResult,
+    AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation,
+    METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
+    METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
 };
 pub use diff::{
-    DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff, VcsHeadRef,
-    VcsSnapshotFacts,
+    DiffDetail, DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff,
+    VcsHeadRef, VcsSnapshotFacts,
 };
 pub use domain::{
     ApprovalDecision, DriverKind, EventKind, FocusCounts, RemoveMode, ThreadStatus, VcsKind,
@@ -65,10 +66,11 @@ pub use project::{
 pub use provider::{
     HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_SET_SYSTEM_PROMPT,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
-    ProviderInstanceHealth, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, SubscriptionTier,
+    ProbeFreshness, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderInstance, ProviderInstanceHealth, ProviderListInstancesResult,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
+    SubscriptionTier,
 };
 pub use rpc::{
     JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,

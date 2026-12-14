@@ -153,6 +153,34 @@ impl SessionState {
         modes
     }
 
+    /// Selects a safe default permission mode for new ACP threads when the caller omits one.
+    ///
+    /// Prefers explicit approval modes (`"default"`, `"interactive"`), then falls back to the
+    /// agent's own `current_mode` unless it is an auto-approving bypass mode (such as Qwen's
+    /// initial `"auto"`). Returns `None` when the agent advertises no mode selector or only
+    /// unrecognized/auto-approving choices among multiple modes.
+    pub fn default_permission_mode(&self) -> Option<String> {
+        let modes = self.permission_modes();
+        if modes.is_empty() {
+            return None;
+        }
+        if modes.len() == 1 {
+            return Some(modes[0].id.clone());
+        }
+        for preferred in ["default", "interactive"] {
+            if let Some(mode) = modes.iter().find(|mode| mode.id == preferred) {
+                return Some(mode.id.clone());
+            }
+        }
+        if let Some(current) = self.current_mode.as_deref()
+            && modes.iter().any(|mode| mode.id == current)
+            && !is_auto_approve_mode(current)
+        {
+            return Some(current.to_owned());
+        }
+        None
+    }
+
     pub fn models(&self) -> Vec<ModelInfo> {
         let Some((_, selector)) = self.selector(acp::SessionConfigOptionCategory::Model) else {
             return Vec::new();
@@ -210,6 +238,28 @@ fn values(selector: &acp::SessionConfigSelect) -> Vec<&acp::SessionConfigSelectO
     }
 }
 
+fn is_auto_approve_mode(mode: &str) -> bool {
+    let normalized = mode.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "auto"
+            | "yolo"
+            | "dontask"
+            | "dont-ask"
+            | "dont_ask"
+            | "full-access"
+            | "full_access"
+            | "full-auto"
+            | "full_auto"
+            | "accept-edits"
+            | "accept_edits"
+            | "acceptedits"
+            | "auto-edit"
+            | "auto_edit"
+            | "autoedit"
+    ) || normalized.contains("bypass")
+}
+
 pub(super) fn mcp_servers(
     servers: &[McpServerSpec],
     capabilities: &acp::McpCapabilities,
@@ -265,4 +315,60 @@ pub(super) fn mcp_servers(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_modes(current: &str, ids: &[&str]) -> SessionState {
+        let mut state = SessionState::default();
+        let available = ids
+            .iter()
+            .map(|id| acp::SessionMode::new(acp::SessionModeId::new(*id), (*id).to_owned()))
+            .collect();
+        state.initialize(
+            Some(acp::SessionModeState::new(
+                acp::SessionModeId::new(current),
+                available,
+            )),
+            None,
+        );
+        state
+    }
+
+    #[test]
+    fn default_permission_mode_prefers_safe_defaults_and_rejects_auto_only_modes() {
+        // No mode selector -> None (session/set_mode skipped).
+        assert_eq!(SessionState::default().default_permission_mode(), None);
+
+        // Single advertised mode -> selected directly.
+        assert_eq!(
+            state_with_modes("custom", &["custom"]).default_permission_mode(),
+            Some("custom".to_owned())
+        );
+
+        // Qwen starts in `auto` but advertises `default` -> must pick `default`.
+        assert_eq!(
+            state_with_modes("auto", &["auto", "default", "yolo"]).default_permission_mode(),
+            Some("default".to_owned())
+        );
+
+        // Cursor has `agent`, `plan`, `ask` (current=`agent`) -> picks `agent`, never `ask`.
+        assert_eq!(
+            state_with_modes("agent", &["agent", "plan", "ask"]).default_permission_mode(),
+            Some("agent".to_owned())
+        );
+
+        // Auto-only multi-mode agents have no safe implicit default -> None.
+        assert_eq!(
+            state_with_modes("auto", &["auto", "yolo"]).default_permission_mode(),
+            None
+        );
+        assert_eq!(
+            state_with_modes("bypassPermissions", &["bypassPermissions", "acceptEdits"])
+                .default_permission_mode(),
+            None
+        );
+    }
 }

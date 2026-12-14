@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::diff::{DiffScope, FileDiff};
+use crate::diff::{DiffDetail, DiffScope, FileDiff};
 use crate::domain::{RemoveMode, VcsKind};
 use crate::ids::{ProjectId, WorkspaceId};
 
@@ -187,6 +187,9 @@ pub struct WorkspaceDiffParams {
     /// Comparison scope (defaults to [`DiffScope::WorkingTree`]).
     #[serde(default)]
     pub scope: DiffScope,
+    /// Requested diff payload detail (defaults to [`DiffDetail::Full`]).
+    #[serde(default)]
+    pub detail: DiffDetail,
 }
 
 /// Result returned by `workspace.diff`.
@@ -196,6 +199,8 @@ pub struct WorkspaceDiffResult {
     pub workspace_id: WorkspaceId,
     /// Comparison scope used to compute this diff.
     pub scope: DiffScope,
+    /// Detail level carried by this diff payload (`full` includes hunks; `summary` omits hunks).
+    pub detail: DiffDetail,
     /// Baseline reference recorded on the workspace (used when `scope` is [`DiffScope::AgainstBase`]).
     pub base_ref: String,
     /// Structured per-file diffs ordered deterministically by display path.

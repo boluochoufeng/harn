@@ -1,25 +1,28 @@
 //! Daemon runtime coordinating drivers, deterministic thread state machine, ledger, and events.
 
+mod health_cache;
 mod queue;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder};
+use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use harn_agent::{
     AgentSession, DriverError, DriverEvent, DriverProbeSpec, EventStream, SandboxLaunchPolicy,
     SessionStartSpec, TurnFailure, TurnFailureKind, TurnRequest,
 };
 use harn_ledger::{AccountHomes, QuotaAvailability, QuotaTracker, UsageLedger, UsageTotals};
 use harn_protocol::{
-    ApprovalId, DriverKind, EventAppendedNotification, EventKind, EventSeq,
-    FocusCountsChangedNotification, HomeIsolation, McpServerSpec, Project, ProjectId,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
-    ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
+    ApprovalId, AuthStatus, DriverKind, EventAppendedNotification, EventKind, EventSeq,
+    FocusCountsChangedNotification, HomeIsolation, McpServerSpec, ProbeFreshness, Project,
+    ProjectId, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderInstance, ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
     ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
     ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
     QueuedMessage, QuotaSnapshot, QuotaUpdatedNotification, RpcErrorKind, RpcErrorObject, Thread,
@@ -38,7 +41,9 @@ use harn_store::{
 use harn_vcs::WorkspaceVcs;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, broadcast, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch,
+};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 
@@ -46,6 +51,7 @@ use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
 use crate::events::{BroadcastEnvelope, BroadcastMessage, EventBus};
 use crate::ids::{next_provider_instance_id, next_thread_id, next_turn_id, now_unix_ms};
+use crate::runtime::health_cache::{HealthProbeCache, ProbeCacheKey, ProbeFlightToken};
 
 /// Default maximum event count returned by `thread.events` when `limit` is omitted.
 const DEFAULT_THREAD_EVENTS_LIMIT: usize = 100;
@@ -69,6 +75,11 @@ const SESSION_CANCEL_BEFORE_CLOSE_TIMEOUT: Duration = Duration::from_millis(250)
 /// Maximum time waited for background turn stream tasks to finish after sessions close.
 const TURN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Maximum time waited for accepted runtime-owned operations (`workspace.create` / `remove`,
+/// lock-guarded mutations) to finish during daemon shutdown before aborting. Matches the CLI's
+/// 60s VCS RPC budget; returns immediately when no operations are active.
+const OWNED_OPS_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Batch size used when scanning persisted thread events to restore a resumed session's cumulative
 /// token usage baseline.
 const USAGE_BASELINE_SCAN_BATCH: usize = 256;
@@ -84,6 +95,29 @@ const BOOT_RECONCILE_ERROR_MESSAGE: &str = "daemon restarted while turn was acti
 enum QuotaUpdateMode {
     Replace,
     SparseMerge,
+}
+
+/// Ordering guard preventing slow in-flight quota fetches from rolling back newer snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotaCommitOrder {
+    /// Request-initiated fetch (`probe_health` or `refresh_quota`) ordered by its start ticket.
+    RequestTicket(u64),
+    /// Live turn-stream update that monotonically advances the per-account accepted ticket.
+    LiveStreamPush,
+}
+
+struct OwnedOpsState {
+    shutting_down: bool,
+    tasks: JoinSet<()>,
+}
+
+impl OwnedOpsState {
+    fn new() -> Self {
+        Self {
+            shutting_down: false,
+            tasks: JoinSet::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -159,9 +193,16 @@ pub(crate) struct DaemonRuntime {
     account_homes: AccountHomes,
     pub(crate) worktrees_dir: PathBuf,
     quota_tracker: Mutex<QuotaTracker>,
-    /// Serializes `quota_tracker` merge + DB write + `quota.updated` broadcast so concurrent
-    /// updates cannot overwrite newer snapshots or publish out-of-order.
-    quota_update_lock: AsyncMutex<()>,
+    /// Monotonic counter allocating start tickets for quota fetches and live stream pushes.
+    next_quota_ticket: AtomicU64,
+    /// Serializes `quota_tracker` merge + DB write + `quota.updated` broadcast and stores the
+    /// highest accepted quota ticket per account so stale probes cannot overwrite newer snapshots.
+    quota_update_lock: AsyncMutex<HashMap<ProviderInstanceId, u64>>,
+    /// In-memory TTL cache and singleflight coordinator for `provider.probe_health`.
+    health_cache: HealthProbeCache,
+    /// Runtime-owned side-effecting operations that survive client disconnects and are drained on
+    /// daemon shutdown before closing sessions and reclaiming the store.
+    owned_ops: Mutex<OwnedOpsState>,
     usage_ledger: Mutex<UsageLedger>,
     /// Per-project async mutexes serializing project/workspace VCS mutations and DB writes so
     /// concurrent `workspace.create`, `workspace.remove`, and `project.remove` calls cannot
@@ -248,7 +289,10 @@ impl DaemonRuntime {
             account_homes,
             worktrees_dir,
             quota_tracker: Mutex::new(tracker),
-            quota_update_lock: AsyncMutex::new(()),
+            next_quota_ticket: AtomicU64::new(1),
+            quota_update_lock: AsyncMutex::new(HashMap::new()),
+            health_cache: HealthProbeCache::new(),
+            owned_ops: Mutex::new(OwnedOpsState::new()),
             usage_ledger: Mutex::new(UsageLedger::new()),
             project_locks: AsyncMutex::new(HashMap::new()),
             removing_workspaces: Mutex::new(HashSet::new()),
@@ -627,9 +671,98 @@ impl DaemonRuntime {
         }
     }
 
-    /// Gracefully closes every active [`AgentSession`] concurrently and drains all background turn
-    /// consumer tasks so the store can be uniquely reclaimed and flushed.
-    pub(crate) async fn shutdown(&self) {
+    /// Spawns a side-effecting operation on the daemon runtime so it survives client disconnects
+    /// and is drained before sessions close and the store shuts down.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the returned future cancels only the caller's wait on the oneshot
+    /// reply while the runtime-owned task finishes to completion.
+    pub(crate) async fn run_owned<T, F, Fut>(self: &Arc<Self>, op: F) -> Result<T, RpcErrorObject>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, RpcErrorObject>> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = self
+                .owned_ops
+                .lock()
+                .expect("owned operations mutex poisoned");
+            if state.shutting_down || *self.shutdown_rx.borrow() {
+                return Err(RpcErrorObject::internal_error("daemon is shutting down"));
+            }
+            while state.tasks.try_join_next().is_some() {}
+            let runtime = Arc::clone(self);
+            state.tasks.spawn(async move {
+                let outcome = op(runtime).await;
+                let _ = tx.send(outcome);
+            });
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(RpcErrorObject::internal_error(
+                "runtime-owned operation aborted unexpectedly",
+            )),
+        }
+    }
+
+    fn allocate_quota_ticket(&self) -> u64 {
+        self.next_quota_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Aborts expendable health probes, drains accepted runtime-owned operations, closes every
+    /// active [`AgentSession`] concurrently, and drains background turn consumer tasks so the
+    /// store can be uniquely reclaimed and flushed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::OwnedOperationsDrainTimeout`] if runtime-owned operations did not
+    /// finish within [`OWNED_OPS_SHUTDOWN_DRAIN_TIMEOUT`] and had to be aborted.
+    pub(crate) async fn shutdown(&self) -> Result<(), DaemonError> {
+        self.health_cache.shutdown().await;
+
+        let mut owned_tasks = {
+            let mut state = self
+                .owned_ops
+                .lock()
+                .expect("owned operations mutex poisoned");
+            state.shutting_down = true;
+            std::mem::take(&mut state.tasks)
+        };
+
+        let drain_outcome = if owned_tasks.is_empty() {
+            Ok(())
+        } else {
+            let drained = time::timeout(OWNED_OPS_SHUTDOWN_DRAIN_TIMEOUT, async {
+                while let Some(res) = owned_tasks.join_next().await {
+                    if let Err(err) = res
+                        && !err.is_cancelled()
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "runtime-owned operation panicked during shutdown drain"
+                        );
+                    }
+                }
+            })
+            .await;
+
+            if drained.is_err() {
+                let remaining = owned_tasks.len();
+                tracing::warn!(
+                    remaining,
+                    "aborting lingering runtime-owned operations after shutdown drain timeout"
+                );
+                owned_tasks.abort_all();
+                while owned_tasks.join_next().await.is_some() {}
+                Err(DaemonError::OwnedOperationsDrainTimeout { remaining })
+            } else {
+                Ok(())
+            }
+        };
+
         let slots: Vec<(ThreadId, SessionSlot)> = {
             let mut guard = self.sessions.lock().await;
             guard.drain().collect()
@@ -672,6 +805,8 @@ impl DaemonRuntime {
         for (_, state) in active.drain() {
             state.launch_done.notify_waiters();
         }
+
+        drain_outcome
     }
 
     // -------------------------------------------------------------------------
@@ -692,63 +827,69 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn provider_add_instance(
-        &self,
+        self: &Arc<Self>,
         params: ProviderAddInstanceParams,
     ) -> Result<ProviderAddInstanceResult, RpcErrorObject> {
         let label = resolve_optional_label(Some(&params.label)).ok_or_else(|| {
             RpcErrorObject::invalid_params("provider instance label must not be empty")
         })?;
         let acp_registry_id = resolve_optional_label(params.acp_registry_id.as_deref());
-        let instance_id = next_provider_instance_id();
+        let driver_kind = params.driver_kind;
+        let isolation = params.isolation;
 
-        let isolated_home_dir = match params.isolation {
-            HomeIsolation::Managed => {
-                let dir = self
-                    .account_homes
-                    .ensure_home_dir(&instance_id)
-                    .map_err(|err| {
-                        RpcErrorObject::internal_error(format!(
-                            "failed to allocate isolated account home: {err}"
-                        ))
-                    })?;
-                Some(path_to_utf8(&dir, "isolated_home_dir")?)
-            }
-            HomeIsolation::Custom { path } => {
-                let dir = prepare_custom_account_home(&path)?;
-                Some(path_to_utf8(&dir, "isolated_home_dir")?)
-            }
-            HomeIsolation::HostDefault => None,
-            _ => {
-                return Err(RpcErrorObject::invalid_params(
-                    "unsupported provider home isolation mode",
-                ));
-            }
-        };
+        self.run_owned(move |runtime| async move {
+            let instance_id = next_provider_instance_id();
 
-        let record = self
-            .store
-            .create_provider_instance(NewProviderInstance {
-                id: instance_id.clone(),
-                driver_kind: params.driver_kind,
-                acp_registry_id,
-                label,
-                isolated_home_dir,
-                created_at_ms: now_unix_ms(),
+            let isolated_home_dir = match isolation {
+                HomeIsolation::Managed => {
+                    let dir = runtime
+                        .account_homes
+                        .ensure_home_dir(&instance_id)
+                        .map_err(|err| {
+                            RpcErrorObject::internal_error(format!(
+                                "failed to allocate isolated account home: {err}"
+                            ))
+                        })?;
+                    Some(path_to_utf8(&dir, "isolated_home_dir")?)
+                }
+                HomeIsolation::Custom { path } => {
+                    let dir = prepare_custom_account_home(&path)?;
+                    Some(path_to_utf8(&dir, "isolated_home_dir")?)
+                }
+                HomeIsolation::HostDefault => None,
+                _ => {
+                    return Err(RpcErrorObject::invalid_params(
+                        "unsupported provider home isolation mode",
+                    ));
+                }
+            };
+
+            let record = runtime
+                .store
+                .create_provider_instance(NewProviderInstance {
+                    id: instance_id.clone(),
+                    driver_kind,
+                    acp_registry_id,
+                    label,
+                    isolated_home_dir,
+                    created_at_ms: now_unix_ms(),
+                })
+                .await
+                .map_err(|err| map_create_error(&err, "provider_instance"))?;
+
+            {
+                let mut tracker = runtime
+                    .quota_tracker
+                    .lock()
+                    .expect("quota tracker mutex poisoned");
+                tracker.register_account(instance_id, driver_kind);
+            }
+
+            Ok(ProviderAddInstanceResult {
+                instance: provider_to_dto(record),
             })
-            .await
-            .map_err(|err| map_create_error(&err, "provider_instance"))?;
-
-        {
-            let mut tracker = self
-                .quota_tracker
-                .lock()
-                .expect("quota tracker mutex poisoned");
-            tracker.register_account(instance_id, params.driver_kind);
-        }
-
-        Ok(ProviderAddInstanceResult {
-            instance: provider_to_dto(record),
         })
+        .await
     }
 
     pub(crate) async fn provider_set_system_prompt(
@@ -778,7 +919,7 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn provider_probe_health(
-        &self,
+        self: &Arc<Self>,
         params: ProviderProbeHealthParams,
     ) -> Result<ProviderProbeHealthResult, RpcErrorObject> {
         let targets = self
@@ -794,11 +935,69 @@ impl DaemonRuntime {
                 "model_id requires a single ACP instance",
             ));
         }
-        let mut results = Vec::with_capacity(targets.len());
 
-        for inst in targets {
-            let health = match self.drivers.get(inst.driver_kind) {
-                None => ProviderHealthStatus::Unavailable {
+        let freshness = params.freshness;
+        let model_id = params.model_id;
+        let instances = join_all(targets.into_iter().map(|inst| {
+            let model_id = model_id.clone();
+            async move {
+                let health = self.probe_single_instance(&inst, model_id, freshness).await;
+                ProviderInstanceHealth {
+                    instance_id: inst.id,
+                    driver_kind: inst.driver_kind,
+                    label: inst.label,
+                    health,
+                }
+            }
+        }))
+        .await;
+
+        Ok(ProviderProbeHealthResult { instances })
+    }
+
+    async fn probe_single_instance(
+        self: &Arc<Self>,
+        inst: &ProviderInstanceRecord,
+        model_id: Option<String>,
+        freshness: ProbeFreshness,
+    ) -> ProviderHealthStatus {
+        let key = ProbeCacheKey {
+            instance_id: inst.id.clone(),
+            model_id: model_id.clone(),
+        };
+        let runtime = Arc::clone(self);
+        let inst_owned = inst.clone();
+        self.health_cache
+            .probe_or_get(key, freshness, move |flight| async move {
+                let quota_ticket = runtime.allocate_quota_ticket();
+                let (status, quota) = runtime
+                    .execute_live_health_probe(&inst_owned, model_id)
+                    .await;
+                if let Some(snapshot) = quota {
+                    let _ = runtime
+                        .record_quota_snapshot(
+                            &inst_owned.id,
+                            inst_owned.driver_kind,
+                            snapshot,
+                            QuotaUpdateMode::Replace,
+                            QuotaCommitOrder::RequestTicket(quota_ticket),
+                            Some(&flight),
+                        )
+                        .await;
+                }
+                status
+            })
+            .await
+    }
+
+    async fn execute_live_health_probe(
+        &self,
+        inst: &ProviderInstanceRecord,
+        model_id: Option<String>,
+    ) -> (ProviderHealthStatus, Option<QuotaSnapshot>) {
+        let Some(driver) = self.drivers.get(inst.driver_kind) else {
+            return (
+                ProviderHealthStatus::Unavailable {
                     error: RpcErrorObject::from_kind(
                         RpcErrorKind::DriverUnavailable { install_hint: None },
                         format!(
@@ -807,57 +1006,39 @@ impl DaemonRuntime {
                         ),
                     ),
                 },
-                Some(driver) => {
-                    let spec = DriverProbeSpec {
-                        isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
-                        acp_registry_id: inst.acp_registry_id.clone(),
-                        model_id: params.model_id.clone(),
-                    };
-                    match driver.probe_health(spec).await {
-                        Ok(probe) => {
-                            let effective_quota = if let Some(quota) = probe.quota {
-                                let (effective, _) = self
-                                    .record_quota_snapshot(
-                                        &inst.id,
-                                        inst.driver_kind,
-                                        quota,
-                                        QuotaUpdateMode::Replace,
-                                    )
-                                    .await;
-                                Some(effective)
-                            } else {
-                                None
-                            };
-                            ProviderHealthStatus::Healthy {
-                                cli_version: probe.cli_version,
-                                supports_system_prompt_append: probe.supports_system_prompt_append,
-                                tier: probe.tier,
-                                auth: probe.auth,
-                                models: probe.models,
-                                allowed_permission_modes: probe.allowed_permission_modes,
-                                quota: effective_quota,
-                            }
-                        }
-                        Err(err) => ProviderHealthStatus::Unavailable {
-                            error: map_driver_error(&err),
-                        },
-                    }
-                }
-            };
+                None,
+            );
+        };
 
-            results.push(ProviderInstanceHealth {
-                instance_id: inst.id,
-                driver_kind: inst.driver_kind,
-                label: inst.label,
-                health,
-            });
+        let spec = DriverProbeSpec {
+            isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
+            acp_registry_id: inst.acp_registry_id.clone(),
+            model_id,
+        };
+        match driver.probe_health(spec).await {
+            Ok(probe) => (
+                ProviderHealthStatus::Healthy {
+                    cli_version: probe.cli_version,
+                    supports_system_prompt_append: probe.supports_system_prompt_append,
+                    tier: probe.tier,
+                    auth: probe.auth,
+                    models: probe.models,
+                    allowed_permission_modes: probe.allowed_permission_modes,
+                    default_permission_mode: probe.default_permission_mode,
+                },
+                probe.quota,
+            ),
+            Err(err) => (
+                ProviderHealthStatus::Unavailable {
+                    error: map_driver_error(&err),
+                },
+                None,
+            ),
         }
-
-        Ok(ProviderProbeHealthResult { instances: results })
     }
 
     pub(crate) async fn provider_refresh_quota(
-        &self,
+        self: &Arc<Self>,
         params: ProviderRefreshQuotaParams,
     ) -> Result<ProviderRefreshQuotaResult, RpcErrorObject> {
         let explicit_target = params.instance_id.is_some();
@@ -887,6 +1068,7 @@ impl DaemonRuntime {
                 continue;
             };
 
+            let quota_ticket = self.allocate_quota_ticket();
             let spec = DriverProbeSpec {
                 isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
                 acp_registry_id: inst.acp_registry_id.clone(),
@@ -914,15 +1096,31 @@ impl DaemonRuntime {
             };
 
             let (quota_snapshot, updated_at_ms) = if let Some(snapshot) = quota {
-                let (effective_snapshot, recorded_at) = self
-                    .record_quota_snapshot(
-                        &inst.id,
-                        inst.driver_kind,
-                        snapshot,
-                        QuotaUpdateMode::Replace,
-                    )
-                    .await;
-                (Some(effective_snapshot), Some(recorded_at))
+                let inst_id = inst.id.clone();
+                let driver_kind = inst.driver_kind;
+                match self
+                    .run_owned(move |runtime| async move {
+                        Ok(runtime
+                            .record_quota_snapshot(
+                                &inst_id,
+                                driver_kind,
+                                snapshot,
+                                QuotaUpdateMode::Replace,
+                                QuotaCommitOrder::RequestTicket(quota_ticket),
+                                None,
+                            )
+                            .await)
+                    })
+                    .await?
+                {
+                    Some((effective_snapshot, recorded_at)) => {
+                        (Some(effective_snapshot), Some(recorded_at))
+                    }
+                    None => (
+                        parse_optional_quota(inst.quota_snapshot_json.as_deref()),
+                        inst.quota_updated_at_ms,
+                    ),
+                }
             } else {
                 (
                     parse_optional_quota(inst.quota_snapshot_json.as_deref()),
@@ -992,7 +1190,7 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn thread_create(
-        &self,
+        self: &Arc<Self>,
         params: ThreadCreateParams,
     ) -> Result<ThreadCreateResult, RpcErrorObject> {
         if self.is_workspace_removing(&params.workspace_id) {
@@ -1034,8 +1232,10 @@ impl DaemonRuntime {
             .as_deref()
             .map_or_default(str::trim)
             .to_owned();
-        let permission_mode = resolve_optional_label(params.permission_mode.as_deref())
-            .unwrap_or_else(|| default_permission_mode(provider.driver_kind).to_owned());
+        let permission_mode = match resolve_optional_label(params.permission_mode.as_deref()) {
+            Some(explicit) => explicit,
+            None => self.resolve_default_permission_mode(&provider).await?,
+        };
         let title = resolve_optional_label(params.title.as_deref())
             .unwrap_or_else(|| "New thread".to_owned());
 
@@ -1060,7 +1260,70 @@ impl DaemonRuntime {
         })
     }
 
+    async fn resolve_default_permission_mode(
+        self: &Arc<Self>,
+        provider: &ProviderInstanceRecord,
+    ) -> Result<String, RpcErrorObject> {
+        match provider.driver_kind {
+            DriverKind::Codex => Ok("own".to_owned()),
+            DriverKind::Acp => {
+                let health = self
+                    .probe_single_instance(provider, None, ProbeFreshness::CachedOrProbe)
+                    .await;
+                match health {
+                    ProviderHealthStatus::Healthy {
+                        auth: AuthStatus::Unauthenticated { login_hint },
+                        ..
+                    } => Err(RpcErrorObject::from_kind(
+                        RpcErrorKind::DriverUnavailable {
+                            install_hint: login_hint,
+                        },
+                        format!(
+                            "provider `{}` requires authentication before creating a thread without an explicit permission_mode",
+                            provider.label
+                        ),
+                    )),
+                    ProviderHealthStatus::Healthy {
+                        allowed_permission_modes,
+                        default_permission_mode,
+                        ..
+                    } => {
+                        if let Some(default_mode) = default_permission_mode {
+                            Ok(default_mode)
+                        } else if allowed_permission_modes.is_empty() {
+                            // Agent exposes no mode selector; empty mode skips `session/set_mode`.
+                            Ok(String::new())
+                        } else {
+                            let choices: Vec<&str> = allowed_permission_modes
+                                .iter()
+                                .map(|mode| mode.id.as_str())
+                                .collect();
+                            Err(RpcErrorObject::invalid_params(format!(
+                                "provider `{}` has no safe default permission mode; specify permission_mode explicitly (available: {})",
+                                provider.label,
+                                choices.join(", ")
+                            )))
+                        }
+                    }
+                    ProviderHealthStatus::Unavailable { error } => Err(error),
+                    _ => Err(RpcErrorObject::internal_error(
+                        "unexpected provider health status variant",
+                    )),
+                }
+            }
+            _ => Ok("default".to_owned()),
+        }
+    }
+
     pub(crate) async fn thread_send_message(
+        self: &Arc<Self>,
+        params: ThreadSendMessageParams,
+    ) -> Result<ThreadSendMessageResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move { runtime.send_message_inner(params).await })
+            .await
+    }
+
+    pub(crate) async fn send_message_inner(
         self: &Arc<Self>,
         params: ThreadSendMessageParams,
     ) -> Result<ThreadSendMessageResult, RpcErrorObject> {
@@ -1597,96 +1860,104 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn thread_resolve_approval(
-        &self,
+        self: &Arc<Self>,
         params: ThreadResolveApprovalParams,
     ) -> Result<ThreadResolveApprovalResult, RpcErrorObject> {
-        let _thread_guard = self.lock_thread(&params.thread_id).await;
-        let (thread, turn_id, slot, _) = self
-            .validate_pending_decision_locked(
-                &params.thread_id,
-                &params.approval_id,
-                EventKind::ApprovalRequested,
-            )
-            .await?;
-
-        {
-            let guard = slot.read().await;
-            let record = guard.as_ref().ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::InvalidStateTransition,
-                    format!("agent session is closed for thread {}", thread.id),
+        self.run_owned(move |runtime| async move {
+            let _thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let (thread, turn_id, slot, _) = runtime
+                .validate_pending_decision_locked(
+                    &params.thread_id,
+                    &params.approval_id,
+                    EventKind::ApprovalRequested,
                 )
-            })?;
-            record
-                .session
-                .resolve_approval(&params.approval_id, params.decision.clone())
-                .await
-                .map_err(|err| map_driver_error(&err))?;
-        }
+                .await?;
 
-        self.complete_decision_resolution_locked(
-            &thread,
-            &turn_id,
-            &params.approval_id,
-            EventKind::ApprovalResolved,
-            json!({
-                "approval_id": params.approval_id.as_str(),
-                "decision": params.decision,
-            }),
-        )
-        .await?;
+            {
+                let guard = slot.read().await;
+                let record = guard.as_ref().ok_or_else(|| {
+                    RpcErrorObject::from_kind(
+                        RpcErrorKind::InvalidStateTransition,
+                        format!("agent session is closed for thread {}", thread.id),
+                    )
+                })?;
+                record
+                    .session
+                    .resolve_approval(&params.approval_id, params.decision.clone())
+                    .await
+                    .map_err(|err| map_driver_error(&err))?;
+            }
 
-        Ok(ThreadResolveApprovalResult { ok: true })
+            runtime
+                .complete_decision_resolution_locked(
+                    &thread,
+                    &turn_id,
+                    &params.approval_id,
+                    EventKind::ApprovalResolved,
+                    json!({
+                        "approval_id": params.approval_id.as_str(),
+                        "decision": params.decision,
+                    }),
+                )
+                .await?;
+
+            Ok(ThreadResolveApprovalResult { ok: true })
+        })
+        .await
     }
 
     pub(crate) async fn thread_answer_question(
-        &self,
+        self: &Arc<Self>,
         params: ThreadAnswerQuestionParams,
     ) -> Result<ThreadAnswerQuestionResult, RpcErrorObject> {
-        let _thread_guard = self.lock_thread(&params.thread_id).await;
-        let (thread, turn_id, slot, secret_ids) = self
-            .validate_pending_decision_locked(
-                &params.thread_id,
-                &params.approval_id,
-                EventKind::QuestionAsked,
-            )
-            .await?;
-
-        {
-            let guard = slot.read().await;
-            let record = guard.as_ref().ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::InvalidStateTransition,
-                    format!("agent session is closed for thread {}", thread.id),
+        self.run_owned(move |runtime| async move {
+            let _thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let (thread, turn_id, slot, secret_ids) = runtime
+                .validate_pending_decision_locked(
+                    &params.thread_id,
+                    &params.approval_id,
+                    EventKind::QuestionAsked,
                 )
-            })?;
-            record
-                .session
-                .answer_question(&params.approval_id, params.answers.clone())
-                .await
-                .map_err(|err| map_driver_error(&err))?;
-        }
+                .await?;
 
-        // Only the provider receives secret values. Storage and subscribers share this payload.
-        let mut answers = params.answers;
-        for id in secret_ids {
-            if let Some(values) = answers.get_mut(&id) {
-                *values = vec!["[REDACTED]".to_owned()];
+            {
+                let guard = slot.read().await;
+                let record = guard.as_ref().ok_or_else(|| {
+                    RpcErrorObject::from_kind(
+                        RpcErrorKind::InvalidStateTransition,
+                        format!("agent session is closed for thread {}", thread.id),
+                    )
+                })?;
+                record
+                    .session
+                    .answer_question(&params.approval_id, params.answers.clone())
+                    .await
+                    .map_err(|err| map_driver_error(&err))?;
             }
-        }
-        self.complete_decision_resolution_locked(
-            &thread,
-            &turn_id,
-            &params.approval_id,
-            EventKind::QuestionAnswered,
-            json!({
-                "approval_id": params.approval_id.as_str(),
-                "answers": answers,
-            }),
-        )
-        .await?;
 
-        Ok(ThreadAnswerQuestionResult { ok: true })
+            // Only the provider receives secret values. Storage and subscribers share this payload.
+            let mut answers = params.answers;
+            for id in secret_ids {
+                if let Some(values) = answers.get_mut(&id) {
+                    *values = vec!["[REDACTED]".to_owned()];
+                }
+            }
+            runtime
+                .complete_decision_resolution_locked(
+                    &thread,
+                    &turn_id,
+                    &params.approval_id,
+                    EventKind::QuestionAnswered,
+                    json!({
+                        "approval_id": params.approval_id.as_str(),
+                        "answers": answers,
+                    }),
+                )
+                .await?;
+
+            Ok(ThreadAnswerQuestionResult { ok: true })
+        })
+        .await
     }
 
     async fn validate_pending_decision_locked(
@@ -1830,131 +2101,146 @@ impl DaemonRuntime {
     }
 
     pub(crate) async fn thread_cancel_turn(
-        &self,
+        self: &Arc<Self>,
         params: ThreadCancelTurnParams,
     ) -> Result<ThreadCancelTurnResult, RpcErrorObject> {
-        let thread_guard = self.lock_thread(&params.thread_id).await;
-        let thread = self.load_thread(&params.thread_id).await?;
-        let turn_id = match &thread.status {
-            ThreadStatus::Running { turn_id } | ThreadStatus::NeedsDecision { turn_id, .. } => {
-                turn_id.clone()
-            }
-            _ => {
-                return Err(RpcErrorObject::from_kind(
-                    RpcErrorKind::InvalidStateTransition,
-                    format!(
-                        "cannot cancel turn when thread {} is in state {:?}",
-                        thread.id, thread.status
-                    ),
-                ));
-            }
-        };
-
-        self.pause_queue_locked(&thread.id, &thread.workspace_id)
-            .await
-            .map_err(|err| map_store_error(&err))?;
-        let phase = {
-            let mut active = self.active_turns.lock().await;
-            if let Some(state) = active.get_mut(&thread.id)
-                && state.turn_id == turn_id
-            {
-                state.cancel_requested = true;
-                Some(state.phase)
-            } else {
-                None
-            }
-        };
-
-        // While launching, the `thread_send_message` owner checks `cancel_requested` and owns
-        // convergence cleanly without detaching the slot or prematurely exposing `Idle`.
-        if phase == Some(TurnPhase::Launching) {
-            return Ok(ThreadCancelTurnResult { ok: true });
-        }
-
-        let maybe_slot = self.get_existing_session_slot(&thread.id).await;
-        let cancel_outcome = if let Some(slot) = maybe_slot {
-            let guard = slot.read().await;
-            if let Some(record) = guard.as_ref() {
-                Some((
-                    record.generation,
-                    record.session.cancel_turn(&turn_id).await,
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        match cancel_outcome {
-            Some((_, Ok(()))) => Ok(ThreadCancelTurnResult { ok: true }),
-            Some((_, Err(DriverError::UnknownTurn { .. }))) => {
-                // `UnknownTurn` means the provider already finished or queued a terminal event;
-                // preserve the healthy session and let the active consumer stream converge.
-                Ok(ThreadCancelTurnResult { ok: true })
-            }
-            None | Some((_, Err(DriverError::SessionClosed))) => {
-                // When a Streaming consumer owns this turn, it exclusively owns session close and
-                // terminal convergence so `Idle` is never exposed while the broken process is
-                // still closing or still draining buffered events.
-                if phase == Some(TurnPhase::Streaming) {
-                    return Ok(ThreadCancelTurnResult { ok: true });
+        self.run_owned(move |runtime| async move {
+            let thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let thread = runtime.load_thread(&params.thread_id).await?;
+            let turn_id = match &thread.status {
+                ThreadStatus::Running { turn_id } | ThreadStatus::NeedsDecision { turn_id, .. } => {
+                    turn_id.clone()
                 }
-                let evicted = if let Some((generation, _)) = cancel_outcome {
-                    self.take_session_if_generation(&thread.id, generation)
-                        .await
+                _ => {
+                    return Err(RpcErrorObject::from_kind(
+                        RpcErrorKind::InvalidStateTransition,
+                        format!(
+                            "cannot cancel turn when thread {} is in state {:?}",
+                            thread.id, thread.status
+                        ),
+                    ));
+                }
+            };
+
+            runtime
+                .pause_queue_locked(&thread.id, &thread.workspace_id)
+                .await
+                .map_err(|err| map_store_error(&err))?;
+            let phase = {
+                let mut active = runtime.active_turns.lock().await;
+                if let Some(state) = active.get_mut(&thread.id)
+                    && state.turn_id == turn_id
+                {
+                    state.cancel_requested = true;
+                    Some(state.phase)
                 } else {
                     None
-                };
-                self.converge_turn_cancelled_locked(
-                    &thread.id,
-                    &thread.workspace_id,
-                    &turn_id,
-                    None,
-                )
-                .await?;
-                drop(thread_guard);
-                if let Some(old_session) = evicted {
-                    close_session_bounded(&thread.id, old_session).await;
                 }
-                Ok(ThreadCancelTurnResult { ok: true })
+            };
+
+            // While launching, the `thread_send_message` owner checks `cancel_requested` and owns
+            // convergence cleanly without detaching the slot or prematurely exposing `Idle`.
+            if phase == Some(TurnPhase::Launching) {
+                return Ok(ThreadCancelTurnResult { ok: true });
             }
-            Some((_, Err(err))) => Err(map_driver_error(&err)),
-        }
+
+            let maybe_slot = runtime.get_existing_session_slot(&thread.id).await;
+            let cancel_outcome = if let Some(slot) = maybe_slot {
+                let guard = slot.read().await;
+                if let Some(record) = guard.as_ref() {
+                    Some((
+                        record.generation,
+                        record.session.cancel_turn(&turn_id).await,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            match cancel_outcome {
+                Some((_, Ok(()))) => Ok(ThreadCancelTurnResult { ok: true }),
+                Some((_, Err(DriverError::UnknownTurn { .. }))) => {
+                    // `UnknownTurn` means the provider already finished or queued a terminal event;
+                    // preserve the healthy session and let the active consumer stream converge.
+                    Ok(ThreadCancelTurnResult { ok: true })
+                }
+                None | Some((_, Err(DriverError::SessionClosed))) => {
+                    // When a Streaming consumer owns this turn, it exclusively owns session close and
+                    // terminal convergence so `Idle` is never exposed while the broken process is
+                    // still closing or still draining buffered events.
+                    if phase == Some(TurnPhase::Streaming) {
+                        return Ok(ThreadCancelTurnResult { ok: true });
+                    }
+                    let evicted = if let Some((generation, _)) = cancel_outcome {
+                        runtime
+                            .take_session_if_generation(&thread.id, generation)
+                            .await
+                    } else {
+                        None
+                    };
+                    runtime
+                        .converge_turn_cancelled_locked(
+                            &thread.id,
+                            &thread.workspace_id,
+                            &turn_id,
+                            None,
+                        )
+                        .await?;
+                    drop(thread_guard);
+                    if let Some(old_session) = evicted {
+                        close_session_bounded(&thread.id, old_session).await;
+                    }
+                    Ok(ThreadCancelTurnResult { ok: true })
+                }
+                Some((_, Err(err))) => Err(map_driver_error(&err)),
+            }
+        })
+        .await
     }
 
     pub(crate) async fn thread_mark_read(
-        &self,
+        self: &Arc<Self>,
         params: ThreadMarkReadParams,
     ) -> Result<ThreadMarkReadResult, RpcErrorObject> {
-        let _thread_guard = self.lock_thread(&params.thread_id).await;
-        let thread = self.load_thread(&params.thread_id).await?;
-        match thread.status {
-            ThreadStatus::Idle => Ok(ThreadMarkReadResult { ok: true }),
-            ThreadStatus::Ready | ThreadStatus::Error { .. } => {
-                let _barrier = self.projection_barrier.read().await;
-                self.store
-                    .transition_thread_status(&thread.id, &thread.status, ThreadStatus::Idle)
-                    .await
-                    .map_err(|err| map_store_error(&err))?;
-                self.publish_status_and_focus(&thread.id, &thread.workspace_id, ThreadStatus::Idle)
-                    .await;
-                Ok(ThreadMarkReadResult { ok: true })
-            }
-            ThreadStatus::Running { .. } | ThreadStatus::NeedsDecision { .. } => {
-                Err(RpcErrorObject::from_kind(
+        self.run_owned(move |runtime| async move {
+            let _thread_guard = runtime.lock_thread(&params.thread_id).await;
+            let thread = runtime.load_thread(&params.thread_id).await?;
+            match thread.status {
+                ThreadStatus::Idle => Ok(ThreadMarkReadResult { ok: true }),
+                ThreadStatus::Ready | ThreadStatus::Error { .. } => {
+                    let _barrier = runtime.projection_barrier.read().await;
+                    runtime
+                        .store
+                        .transition_thread_status(&thread.id, &thread.status, ThreadStatus::Idle)
+                        .await
+                        .map_err(|err| map_store_error(&err))?;
+                    runtime
+                        .publish_status_and_focus(
+                            &thread.id,
+                            &thread.workspace_id,
+                            ThreadStatus::Idle,
+                        )
+                        .await;
+                    Ok(ThreadMarkReadResult { ok: true })
+                }
+                ThreadStatus::Running { .. } | ThreadStatus::NeedsDecision { .. } => {
+                    Err(RpcErrorObject::from_kind(
+                        RpcErrorKind::InvalidStateTransition,
+                        format!(
+                            "cannot mark thread {} read while active (status={:?})",
+                            thread.id, thread.status
+                        ),
+                    ))
+                }
+                _ => Err(RpcErrorObject::from_kind(
                     RpcErrorKind::InvalidStateTransition,
-                    format!(
-                        "cannot mark thread {} read while active (status={:?})",
-                        thread.id, thread.status
-                    ),
-                ))
+                    format!("unsupported status on thread {}", thread.id),
+                )),
             }
-            _ => Err(RpcErrorObject::from_kind(
-                RpcErrorKind::InvalidStateTransition,
-                format!("unsupported status on thread {}", thread.id),
-            )),
-        }
+        })
+        .await
     }
 
     pub(crate) async fn thread_events(
@@ -2147,7 +2433,7 @@ impl DaemonRuntime {
             thread.provider_session_id.clone(),
             shared_mcp_servers,
         );
-        let session = driver.start_session(spec).await?;
+        let session = self.start_session_unless_shutdown(driver, spec).await?;
         let new_sid = session.provider_session_id().map(str::to_owned);
         self.persist_provider_session_id(
             &thread.id,
@@ -2156,12 +2442,64 @@ impl DaemonRuntime {
         )
         .await;
 
+        if *self.shutdown_rx.borrow() {
+            close_session_bounded(&thread.id, session).await;
+            return Err(DriverError::SessionClosed);
+        }
+
         let generation = self.install_session(slot, thread, session).await;
         Ok(LaunchedSession {
             reused_existing: false,
             generation,
             provider_session_id: new_sid.or_else(|| thread.provider_session_id.clone()),
         })
+    }
+
+    /// Starts an agent session while aborting promptly on daemon shutdown, so neither initial
+    /// launch nor stale-session replacement can stall teardown or submit prompts after shutdown.
+    async fn start_session_unless_shutdown(
+        &self,
+        driver: &dyn harn_agent::AgentDriver,
+        spec: SessionStartSpec,
+    ) -> Result<Box<dyn AgentSession>, DriverError> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return Err(DriverError::SessionClosed);
+        }
+        tokio::select! {
+            res = driver.start_session(spec) => res,
+            _ = shutdown_rx.changed() => Err(DriverError::SessionClosed),
+        }
+    }
+
+    /// Sends a turn on `slot` while watching `shutdown_rx` so a stalled driver RPC releases the
+    /// session slot write lock immediately when daemon shutdown begins.
+    async fn send_turn_in_slot_unless_shutdown(
+        &self,
+        slot: &SessionSlot,
+        expected_generation: u64,
+        request: TurnRequest,
+    ) -> Result<EventStream, DriverError> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return Err(DriverError::SessionClosed);
+        }
+        let mut guard = tokio::select! {
+            guard = slot.write() => guard,
+            _ = shutdown_rx.changed() => return Err(DriverError::SessionClosed),
+        };
+        if *shutdown_rx.borrow() {
+            return Err(DriverError::SessionClosed);
+        }
+        match guard.as_mut() {
+            Some(record) if record.generation == expected_generation => {
+                tokio::select! {
+                    res = record.session.send_turn(request) => res,
+                    _ = shutdown_rx.changed() => Err(DriverError::SessionClosed),
+                }
+            }
+            _ => Err(DriverError::SessionClosed),
+        }
     }
 
     #[expect(
@@ -2179,15 +2517,9 @@ impl DaemonRuntime {
         shared_mcp_servers: &[McpServerSpec],
         request: TurnRequest,
     ) -> Result<SendTurnOutcome, DriverError> {
-        let first_attempt = {
-            let mut guard = slot.write().await;
-            match guard.as_mut() {
-                Some(record) if record.generation == launched.generation => {
-                    record.session.send_turn(request.clone()).await
-                }
-                _ => Err(DriverError::SessionClosed),
-            }
-        };
+        let first_attempt = self
+            .send_turn_in_slot_unless_shutdown(slot, launched.generation, request.clone())
+            .await;
 
         match first_attempt {
             Ok(stream) => Ok(SendTurnOutcome::Started {
@@ -2195,7 +2527,9 @@ impl DaemonRuntime {
                 session_generation: launched.generation,
                 provider_session_id: launched.provider_session_id,
             }),
-            Err(DriverError::SessionClosed) if launched.reused_existing => {
+            Err(DriverError::SessionClosed)
+                if launched.reused_existing && !*self.shutdown_rx.borrow() =>
+            {
                 // Idle cached session exited between turns; start a fresh session resuming the
                 // persisted provider session ID and retry once.
                 if let Some(old_session) = take_slot_if_generation(slot, launched.generation).await
@@ -2209,7 +2543,7 @@ impl DaemonRuntime {
                     launched.provider_session_id.clone(),
                     shared_mcp_servers,
                 );
-                let fresh_session = driver.start_session(spec).await?;
+                let fresh_session = self.start_session_unless_shutdown(driver, spec).await?;
                 let fresh_sid = fresh_session.provider_session_id().map(str::to_owned);
                 self.persist_provider_session_id(
                     &thread.id,
@@ -2217,10 +2551,20 @@ impl DaemonRuntime {
                     fresh_sid.as_deref(),
                 )
                 .await;
+                if *self.shutdown_rx.borrow() {
+                    close_session_bounded(&thread.id, fresh_session).await;
+                    return Err(DriverError::SessionClosed);
+                }
                 let fresh_generation = self.install_session(slot, thread, fresh_session).await;
 
-                // If cancel or workspace removal arrived while replacing the stale session, park
-                // or close the session in `finish_launch_cancel_if_requested` and skip sending.
+                // If shutdown, cancel, or workspace removal arrived while replacing the stale
+                // session, avoid submitting the prompt to the new session.
+                if *self.shutdown_rx.borrow() {
+                    if let Some(old) = take_slot_if_generation(slot, fresh_generation).await {
+                        close_session_bounded(&thread.id, old).await;
+                    }
+                    return Err(DriverError::SessionClosed);
+                }
                 let cancel_requested = self.is_workspace_removing(&thread.workspace_id) || {
                     let active = self.active_turns.lock().await;
                     active
@@ -2231,15 +2575,9 @@ impl DaemonRuntime {
                     return Ok(SendTurnOutcome::CancelledDuringLaunch);
                 }
 
-                let second_attempt = {
-                    let mut guard = slot.write().await;
-                    match guard.as_mut() {
-                        Some(record) if record.generation == fresh_generation => {
-                            record.session.send_turn(request).await
-                        }
-                        _ => Err(DriverError::SessionClosed),
-                    }
-                };
+                let second_attempt = self
+                    .send_turn_in_slot_unless_shutdown(slot, fresh_generation, request)
+                    .await;
                 match second_attempt {
                     Ok(stream) => Ok(SendTurnOutcome::Started {
                         stream,
@@ -2309,7 +2647,14 @@ impl DaemonRuntime {
         let _thread_guard = self.lock_thread(&thread.id).await;
         let (error_code, reset_at_ms) = classify_driver_error_code(driver_err);
         if matches!(driver_err, DriverError::RateLimited { .. }) {
-            self.mark_provider_rate_limited(&provider.id, provider.driver_kind, reset_at_ms);
+            self.mark_provider_rate_limited(&provider.id, provider.driver_kind, reset_at_ms)
+                .await;
+        }
+        if matches!(
+            driver_err,
+            DriverError::CliNotInstalled { .. } | DriverError::Unauthenticated { .. }
+        ) {
+            self.health_cache.invalidate_instance(&provider.id);
         }
         let message = driver_err.to_string();
         self.cleanup_active_turn(&thread.id, turn_id).await;
@@ -2449,7 +2794,10 @@ impl DaemonRuntime {
         drop(stream);
         drop(turn_guard);
         if let Some(claim) = next_launch {
-            if let Err(err) = self.launch_turn(claim).await {
+            if *shutdown_rx.borrow() {
+                let _thread_guard = self.lock_thread(&thread_id).await;
+                self.cleanup_active_turn(&thread_id, &claim.turn_id).await;
+            } else if let Err(err) = self.launch_turn(claim).await {
                 tracing::warn!(%thread_id, error = ?err, "queued turn failed to launch");
             }
         } else {
@@ -2553,6 +2901,8 @@ impl DaemonRuntime {
                     ctx.driver_kind,
                     snapshot,
                     QuotaUpdateMode::SparseMerge,
+                    QuotaCommitOrder::LiveStreamPush,
+                    None,
                 )
                 .await;
                 false
@@ -2650,7 +3000,11 @@ impl DaemonRuntime {
     ) {
         let (code, reset_at_ms) = classify_turn_failure(&failure);
         if matches!(failure.kind, TurnFailureKind::RateLimited { .. }) {
-            self.mark_provider_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms);
+            self.mark_provider_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
+                .await;
+        }
+        if matches!(failure.kind, TurnFailureKind::Unauthorized { .. }) {
+            self.health_cache.invalidate_instance(ctx.instance_id);
         }
         self.converge_turn_error_locked(
             ctx.thread_id,
@@ -2940,7 +3294,14 @@ impl DaemonRuntime {
         let _thread_guard = self.lock_thread(ctx.thread_id).await;
         let (code, reset_at_ms) = classify_driver_error_code(&driver_err);
         if matches!(driver_err, DriverError::RateLimited { .. }) {
-            self.mark_provider_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms);
+            self.mark_provider_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
+                .await;
+        }
+        if matches!(
+            driver_err,
+            DriverError::CliNotInstalled { .. } | DriverError::Unauthenticated { .. }
+        ) {
+            self.health_cache.invalidate_instance(ctx.instance_id);
         }
         let cancel_requested = {
             let active = self.active_turns.lock().await;
@@ -3202,15 +3563,48 @@ impl DaemonRuntime {
         }
     }
 
+    fn current_quota_snapshot(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> Option<(QuotaSnapshot, i64)> {
+        let tracker = self
+            .quota_tracker
+            .lock()
+            .expect("quota tracker mutex poisoned");
+        tracker
+            .get(instance_id)
+            .and_then(|entry| Some((entry.snapshot()?.clone(), entry.updated_at_ms()?)))
+    }
+
     async fn record_quota_snapshot(
         &self,
         instance_id: &ProviderInstanceId,
         driver_kind: DriverKind,
         snapshot: QuotaSnapshot,
         mode: QuotaUpdateMode,
-    ) -> (QuotaSnapshot, i64) {
-        let _quota_guard = self.quota_update_lock.lock().await;
+        order: QuotaCommitOrder,
+        flight: Option<&ProbeFlightToken>,
+    ) -> Option<(QuotaSnapshot, i64)> {
+        let mut accepted_tickets = self.quota_update_lock.lock().await;
+        // Acquire the projection read barrier BEFORE deciding singleflight/ticket ownership so
+        // an invalidation or newer force-refresh arriving while waiting on a resync snapshot
+        // still vetoes this commit immediately before mutating the tracker.
         let _barrier = self.projection_barrier.read().await;
+        if let Some(flight) = flight
+            && !flight.is_current()
+        {
+            return self.current_quota_snapshot(instance_id);
+        }
+
+        let ticket = match order {
+            QuotaCommitOrder::RequestTicket(ticket) => ticket,
+            QuotaCommitOrder::LiveStreamPush => self.allocate_quota_ticket(),
+        };
+        let last_accepted = accepted_tickets.get(instance_id).copied().unwrap_or(0);
+        if ticket < last_accepted {
+            return self.current_quota_snapshot(instance_id);
+        }
+
         let now_ms = now_unix_ms();
         let (effective_snapshot, effective_ts, should_persist) = {
             let mut tracker = self
@@ -3246,6 +3640,7 @@ impl DaemonRuntime {
         };
 
         if should_persist {
+            accepted_tickets.insert(instance_id.clone(), ticket);
             if let Ok(json_str) = serde_json::to_string(&effective_snapshot)
                 && let Err(err) = self
                     .store
@@ -3266,15 +3661,18 @@ impl DaemonRuntime {
                 });
         }
 
-        (effective_snapshot, effective_ts)
+        Some((effective_snapshot, effective_ts))
     }
 
-    fn mark_provider_rate_limited(
+    async fn mark_provider_rate_limited(
         &self,
         instance_id: &ProviderInstanceId,
         driver_kind: DriverKind,
         reset_at_ms: Option<i64>,
     ) {
+        let mut accepted_tickets = self.quota_update_lock.lock().await;
+        let ticket = self.allocate_quota_ticket();
+        accepted_tickets.insert(instance_id.clone(), ticket);
         let mut tracker = self
             .quota_tracker
             .lock()
@@ -3366,13 +3764,6 @@ fn classify_turn_failure(failure: &TurnFailure) -> (String, Option<i64>) {
             None,
         ),
         _ => ("driver_error".to_owned(), None),
-    }
-}
-
-fn default_permission_mode(driver: DriverKind) -> &'static str {
-    match driver {
-        DriverKind::Codex => "own",
-        _ => "default",
     }
 }
 
@@ -3920,5 +4311,139 @@ mod tests {
         let err = cap_thread_events_by_budget(rows, 200).unwrap_err();
         assert_eq!(err.code, RPC_CODE_INTERNAL_ERROR);
         assert!(err.message.contains("seq 7"));
+    }
+
+    #[tokio::test]
+    async fn invalidated_probe_blocked_on_projection_barrier_cannot_persist_quota() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "harn-rt-barrier-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let _cleanup = TempDirGuard(root.clone());
+        let db_path = root.join("barrier.sqlite");
+        let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+        store.migrate().await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runtime = DaemonRuntime::initialize(
+            Arc::clone(&store),
+            DriverRegistry::empty(),
+            Arc::new(harn_vcs::GitVcs::new()),
+            AccountHomes::new(root.join("accounts")),
+            root.join("worktrees"),
+            shutdown_rx,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let inst = runtime
+            .provider_add_instance(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "Barrier Test".to_owned(),
+                acp_registry_id: None,
+                isolation: HomeIsolation::HostDefault,
+            })
+            .await
+            .unwrap()
+            .instance;
+
+        let key = ProbeCacheKey {
+            instance_id: inst.id.clone(),
+            model_id: None,
+        };
+        let barrier_write = runtime.projection_barrier.write().await;
+        let commit_entered = Arc::new(Notify::new());
+        let rt_clone = Arc::clone(&runtime);
+        let inst_id = inst.id.clone();
+        let entered_clone = Arc::clone(&commit_entered);
+
+        let probe_handle = tokio::spawn(async move {
+            let rt_inner = Arc::clone(&rt_clone);
+            rt_clone
+                .health_cache
+                .probe_or_get(key, ProbeFreshness::CachedOrProbe, move |flight| {
+                    let rt = Arc::clone(&rt_inner);
+                    let id = inst_id.clone();
+                    let entered = Arc::clone(&entered_clone);
+                    async move {
+                        let ticket = rt.allocate_quota_ticket();
+                        entered.notify_waiters();
+                        let snapshot = QuotaSnapshot {
+                            model_groups: Vec::new(),
+                            plan_type: Some("pro".to_owned()),
+                            ordinary_usage_allowed: Some(true),
+                            buckets: vec![harn_protocol::QuotaBucket {
+                                limit_id: "primary".to_owned(),
+                                limit_name: Some("Primary".to_owned()),
+                                primary: Some(harn_protocol::QuotaWindow {
+                                    used_percent: 42,
+                                    window_duration_mins: Some(300),
+                                    resets_at_ms: None,
+                                }),
+                                secondary: None,
+                                credits: None,
+                                spend_control_reached: Some(false),
+                                plan_type: Some("pro".to_owned()),
+                                rate_limit_reached_type: None,
+                            }],
+                        };
+                        let _ = rt
+                            .record_quota_snapshot(
+                                &id,
+                                DriverKind::Codex,
+                                snapshot,
+                                QuotaUpdateMode::Replace,
+                                QuotaCommitOrder::RequestTicket(ticket),
+                                Some(&flight),
+                            )
+                            .await;
+                        ProviderHealthStatus::Healthy {
+                            cli_version: Some("1.0".to_owned()),
+                            supports_system_prompt_append: None,
+                            tier: None,
+                            auth: AuthStatus::Unknown,
+                            models: Vec::new(),
+                            allowed_permission_modes: Vec::new(),
+                            default_permission_mode: Some("own".to_owned()),
+                        }
+                    }
+                })
+                .await
+        });
+
+        commit_entered.notified().await;
+        // Let the probe acquire `quota_update_lock` and block on `projection_barrier.read()`.
+        time::sleep(Duration::from_millis(30)).await;
+        // Invalidate the flight while it is waiting on `projection_barrier`, then release barrier.
+        runtime.health_cache.invalidate_instance(&inst.id);
+        drop(barrier_write);
+
+        let _ = probe_handle.await.unwrap();
+
+        let persisted = store
+            .get_provider_instance(&inst.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            persisted.quota_snapshot_json.is_none(),
+            "invalidated probe blocked on projection_barrier must not persist quota"
+        );
+        assert!(
+            runtime.current_quota_snapshot(&inst.id).is_none(),
+            "invalidated probe must not populate QuotaTracker"
+        );
+
+        runtime.shutdown().await.unwrap();
+        drop(runtime);
+        Arc::try_unwrap(store).unwrap().close().await.unwrap();
     }
 }

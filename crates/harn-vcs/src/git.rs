@@ -7,14 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use harn_protocol::{DiffFileStatus, RemoveMode, VcsHeadRef, VcsKind, VcsSnapshotFacts};
+use harn_protocol::{
+    DiffDetail, DiffFileStatus, RemoveMode, VcsHeadRef, VcsKind, VcsSnapshotFacts,
+};
 use tokio::fs;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 use tokio::time;
 
 use crate::diff::{
-    DiffBudget, count_untracked_file_lines, format_diff_stat, parse_numstat_z, parse_unified_diff,
-    synthesize_untracked_file_diff,
+    DiffBudget, RawNumstatOutcome, UntrackedFilePayload, count_untracked_file_lines,
+    format_diff_stat, load_untracked_file, parse_numstat_z, parse_raw_numstat_z,
+    parse_unified_diff, summarize_untracked_payload, synthesize_untracked_payload,
 };
 use crate::error::VcsError;
 use crate::porcelain::{
@@ -70,6 +74,10 @@ const FALLBACK_DEFAULT_BRANCHES: &[&str] = &["main", "master"];
 
 /// Git exit status emitted when a repository probe fails because the directory is not a Git repo.
 const GIT_EXIT_FATAL: i32 = 128;
+
+/// Maximum number of untracked files inspected concurrently during [`GitVcs::diff_impl`]
+/// (bounds open file descriptors and peak buffered bytes while hiding filesystem latency).
+const MAX_CONCURRENT_UNTRACKED_SCANS: usize = 16;
 
 /// Resolved starting commit reference and recorded baseline name for a new or attached workspace.
 struct ResolvedBaseRef {
@@ -233,23 +241,52 @@ impl GitVcs {
         Ok((abs_dir, normalize_path(&resolved).await))
     }
 
-    async fn is_bare_repository(&self, dir: &Path) -> Result<bool, VcsError> {
-        let output = self
-            .run_git_checked(dir, ["rev-parse", "--is-bare-repository"])
-            .await?;
-        Ok(trim_stdout_utf8(&output.stdout, "rev-parse --is-bare-repository")? == "true")
+    async fn resolve_toplevel_for_abs_dir(
+        &self,
+        original_dir: &Path,
+        abs_dir: &Path,
+    ) -> Result<PathBuf, VcsError> {
+        let toplevel_args = [
+            OsString::from("rev-parse"),
+            OsString::from("--show-toplevel"),
+        ];
+        let output = self.run_git(abs_dir, &toplevel_args).await?;
+        if output.status.success() {
+            let raw = trim_stdout_path(&output.stdout);
+            return Ok(normalize_path(&raw).await);
+        }
+
+        if output.status.code() == Some(GIT_EXIT_FATAL) {
+            // Only probe `--is-bare-repository` on failure so the happy path stays at 1 subprocess.
+            let bare_args = [
+                OsString::from("rev-parse"),
+                OsString::from("--is-bare-repository"),
+            ];
+            let bare_output = self.run_git(abs_dir, &bare_args).await?;
+            if bare_output.status.success() {
+                if trim_stdout_utf8(&bare_output.stdout, "rev-parse --is-bare-repository")?
+                    == "true"
+                {
+                    return Err(VcsError::BareRepository {
+                        path: abs_dir.to_path_buf(),
+                    });
+                }
+                return Err(self.command_failed(&toplevel_args, &output));
+            }
+            if bare_output.status.code() == Some(GIT_EXIT_FATAL) {
+                return Err(VcsError::NotARepository {
+                    path: original_dir.to_path_buf(),
+                });
+            }
+            return Err(self.command_failed(&bare_args, &bare_output));
+        }
+
+        Err(self.command_failed(&toplevel_args, &output))
     }
 
     async fn resolve_toplevel(&self, dir: &Path) -> Result<PathBuf, VcsError> {
-        let (abs_dir, _) = self.resolve_repo_and_common_dir(dir).await?;
-        if self.is_bare_repository(&abs_dir).await? {
-            return Err(VcsError::BareRepository { path: abs_dir });
-        }
-        let output = self
-            .run_git_checked(&abs_dir, ["rev-parse", "--show-toplevel"])
-            .await?;
-        let raw = trim_stdout_path(&output.stdout);
-        Ok(normalize_path(&raw).await)
+        let abs_dir = canonicalize_existing_dir(dir).await?;
+        self.resolve_toplevel_for_abs_dir(dir, &abs_dir).await
     }
 
     async fn validate_branch_name(&self, repo_root: &Path, branch: &str) -> Result<(), VcsError> {
@@ -936,6 +973,38 @@ impl GitVcs {
         trim_stdout_utf8(&output.stdout, "hash-object -t tree --stdin")
     }
 
+    async fn run_full_unified_diff(
+        &self,
+        abs_ws: &Path,
+        diff_base: &str,
+    ) -> Result<std::process::Output, VcsError> {
+        self.run_git_checked(
+            abs_ws,
+            [
+                OsStr::new("--no-optional-locks"),
+                OsStr::new("-c"),
+                OsStr::new("core.quotePath=false"),
+                OsStr::new("-c"),
+                OsStr::new("diff.renames=true"),
+                OsStr::new("-c"),
+                OsStr::new("diff.autoRefreshIndex=false"),
+                OsStr::new("diff"),
+                OsStr::new("--no-ext-diff"),
+                OsStr::new("--no-textconv"),
+                OsStr::new("--no-color"),
+                OsStr::new("--src-prefix=a/"),
+                OsStr::new("--dst-prefix=b/"),
+                OsStr::new("--ignore-submodules=none"),
+                OsStr::new("--submodule=short"),
+                OsStr::new("-M"),
+                OsStr::new("-U3"),
+                OsStr::new(diff_base),
+                OsStr::new("--"),
+            ],
+        )
+        .await
+    }
+
     async fn resolve_diff_base_oid(
         &self,
         abs_ws: &Path,
@@ -1002,7 +1071,16 @@ impl GitVcs {
 
     async fn list_untracked_raw_paths(&self, abs_ws: &Path) -> Result<Vec<Vec<u8>>, VcsError> {
         let output = self
-            .run_git_checked(abs_ws, ["ls-files", "--others", "--exclude-standard", "-z"])
+            .run_git_checked(
+                abs_ws,
+                [
+                    "--no-optional-locks",
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )
             .await?;
         Ok(output
             .stdout
@@ -1016,61 +1094,146 @@ impl GitVcs {
         &self,
         workspace_path: &Path,
         scope: VcsDiffScope,
+        detail: DiffDetail,
     ) -> Result<WorkspaceDiff, VcsError> {
-        let abs_ws = self.resolve_toplevel(workspace_path).await?;
-        let diff_base = self.resolve_diff_base_oid(&abs_ws, &scope).await?;
-        let budget = DiffBudget::default();
-
-        let output = self
-            .run_git_checked(
-                &abs_ws,
-                [
-                    OsStr::new("--no-optional-locks"),
-                    OsStr::new("-c"),
-                    OsStr::new("core.quotePath=false"),
-                    OsStr::new("-c"),
-                    OsStr::new("diff.renames=true"),
-                    OsStr::new("-c"),
-                    OsStr::new("diff.autoRefreshIndex=false"),
-                    OsStr::new("diff"),
-                    OsStr::new("--no-ext-diff"),
-                    OsStr::new("--no-textconv"),
-                    OsStr::new("--no-color"),
-                    OsStr::new("--src-prefix=a/"),
-                    OsStr::new("--dst-prefix=b/"),
-                    OsStr::new("--ignore-submodules=none"),
-                    OsStr::new("--submodule=short"),
-                    OsStr::new("-M"),
-                    OsStr::new("-U3"),
-                    OsStr::new(&diff_base),
-                    OsStr::new("--"),
-                ],
-            )
-            .await?;
-
-        let mut parsed = parse_unified_diff(&output.stdout, budget)?;
-        let untracked = self.list_untracked_raw_paths(&abs_ws).await?;
-
-        for raw_path in untracked {
-            if parsed.seen_new_raw_paths.contains(&raw_path) {
-                continue;
+        let (abs_ws, diff_base) = match &scope {
+            VcsDiffScope::WorkingTree => {
+                let abs_dir = canonicalize_existing_dir(workspace_path).await?;
+                // Run toplevel and `HEAD` resolution together; check `toplevel_res` first so
+                // non-repo / bare-repo errors stay deterministic instead of racing with `HEAD`.
+                let (toplevel_res, head_res) = tokio::join!(
+                    self.resolve_toplevel_for_abs_dir(workspace_path, &abs_dir),
+                    self.resolve_commit_oid(&abs_dir, "HEAD"),
+                );
+                let abs_ws = toplevel_res?;
+                let diff_base = match head_res? {
+                    Some(head_oid) => head_oid,
+                    None => self.empty_tree_oid(&abs_ws).await?,
+                };
+                (abs_ws, diff_base)
             }
-            if parsed.files.len() >= budget.files {
+            VcsDiffScope::AgainstBase { .. } => {
+                let abs_ws = self.resolve_toplevel(workspace_path).await?;
+                let diff_base = self.resolve_diff_base_oid(&abs_ws, &scope).await?;
+                (abs_ws, diff_base)
+            }
+        };
+
+        let budget = DiffBudget::default();
+        let is_summary = matches!(detail, DiffDetail::Summary);
+
+        let diff_fut = async {
+            if is_summary {
+                self.run_git_checked(
+                    &abs_ws,
+                    [
+                        OsStr::new("--no-optional-locks"),
+                        OsStr::new("-c"),
+                        OsStr::new("core.quotePath=false"),
+                        OsStr::new("-c"),
+                        OsStr::new("diff.renames=true"),
+                        OsStr::new("-c"),
+                        OsStr::new("diff.autoRefreshIndex=false"),
+                        OsStr::new("diff"),
+                        OsStr::new("--no-ext-diff"),
+                        OsStr::new("--no-textconv"),
+                        OsStr::new("--ignore-submodules=none"),
+                        OsStr::new("--submodule=short"),
+                        OsStr::new("--raw"),
+                        OsStr::new("--numstat"),
+                        OsStr::new("-z"),
+                        OsStr::new("-M"),
+                        OsStr::new(&diff_base),
+                        OsStr::new("--"),
+                    ],
+                )
+                .await
+            } else {
+                self.run_full_unified_diff(&abs_ws, &diff_base).await
+            }
+        };
+
+        let (diff_output, untracked) =
+            tokio::try_join!(diff_fut, self.list_untracked_raw_paths(&abs_ws))?;
+
+        let mut parsed = if is_summary {
+            match parse_raw_numstat_z(&diff_output.stdout, budget)? {
+                RawNumstatOutcome::Summary(parsed) => parsed,
+                RawNumstatOutcome::NeedsFullFallback => {
+                    let full_output = self.run_full_unified_diff(&abs_ws, &diff_base).await?;
+                    let mut parsed = parse_unified_diff(&full_output.stdout, budget)?;
+                    for file in &mut parsed.files {
+                        file.hunks.clear();
+                        file.is_truncated = false;
+                    }
+                    parsed.total_hunk_bytes = 0;
+                    parsed
+                }
+            }
+        } else {
+            parse_unified_diff(&diff_output.stdout, budget)?
+        };
+
+        let candidates: Vec<Vec<u8>> = untracked
+            .into_iter()
+            .filter(|raw_path| !parsed.seen_new_raw_paths.contains(raw_path))
+            .collect();
+
+        let mut cursor = 0usize;
+        while cursor < candidates.len() {
+            let remaining_slots = budget.files.saturating_sub(parsed.files.len());
+            if remaining_slots == 0 {
                 parsed.is_truncated = true;
                 break;
             }
-            let remaining_bytes = budget.total_bytes.saturating_sub(parsed.total_hunk_bytes);
-            let Some(synth) =
-                synthesize_untracked_file_diff(&abs_ws, &raw_path, remaining_bytes, budget).await?
-            else {
-                continue;
-            };
-            parsed.total_additions = parsed.total_additions.saturating_add(synth.file.additions);
-            parsed.total_hunk_bytes = parsed.total_hunk_bytes.saturating_add(synth.hunk_bytes);
-            if synth.file.is_truncated {
-                parsed.is_truncated = true;
+
+            let batch_len = remaining_slots.min(MAX_CONCURRENT_UNTRACKED_SCANS);
+            let end = (cursor + batch_len).min(candidates.len());
+            let batch = &candidates[cursor..end];
+            cursor = end;
+
+            let mut tasks = JoinSet::new();
+            for (idx, raw_path) in batch.iter().enumerate() {
+                let ws = abs_ws.clone();
+                let path = raw_path.clone();
+                tasks.spawn(async move {
+                    let res = load_untracked_file(&ws, &path, budget.file_bytes).await;
+                    (idx, res)
+                });
             }
-            parsed.files.push(synth.file);
+
+            let mut ordered: Vec<Option<UntrackedFilePayload>> =
+                std::iter::repeat_with(|| None).take(batch.len()).collect();
+            while let Some(joined) = tasks.join_next().await {
+                let (idx, res) = joined.map_err(|err| VcsError::ProcessIo {
+                    program: "untracked_scan_task".to_owned(),
+                    source: std::io::Error::other(err),
+                })?;
+                ordered[idx] = res?;
+            }
+
+            for payload in ordered.into_iter().flatten() {
+                if is_summary {
+                    let file = summarize_untracked_payload(payload);
+                    parsed.total_additions = parsed.total_additions.saturating_add(file.additions);
+                    if file.is_truncated {
+                        parsed.is_truncated = true;
+                    }
+                    parsed.files.push(file);
+                } else {
+                    let remaining_bytes =
+                        budget.total_bytes.saturating_sub(parsed.total_hunk_bytes);
+                    let synth = synthesize_untracked_payload(payload, remaining_bytes, budget);
+                    parsed.total_additions =
+                        parsed.total_additions.saturating_add(synth.file.additions);
+                    parsed.total_hunk_bytes =
+                        parsed.total_hunk_bytes.saturating_add(synth.hunk_bytes);
+                    if synth.file.is_truncated {
+                        parsed.is_truncated = true;
+                    }
+                    parsed.files.push(synth.file);
+                }
+            }
         }
 
         parsed.files.sort_by(|a, b| {
@@ -1325,8 +1488,9 @@ impl WorkspaceVcs for GitVcs {
         &'a self,
         workspace_path: &'a Path,
         scope: VcsDiffScope,
+        detail: DiffDetail,
     ) -> BoxFuture<'a, Result<WorkspaceDiff, VcsError>> {
-        Box::pin(self.diff_impl(workspace_path, scope))
+        Box::pin(self.diff_impl(workspace_path, scope, detail))
     }
 
     fn snapshot_facts<'a>(

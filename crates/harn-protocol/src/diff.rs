@@ -49,6 +49,48 @@ impl FromStr for DiffScope {
     }
 }
 
+/// Level of detail requested from and returned by `workspace.diff`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DiffDetail {
+    /// Complete structured diff including per-file unified hunks, lines, and content fingerprints.
+    #[default]
+    Full,
+    /// Lightweight file list and aggregate line counts (`files[*].hunks` omitted/empty), avoiding
+    /// unified patch generation, SHA-256 hunk fingerprinting, and full untracked file payloads.
+    Summary,
+}
+
+impl DiffDetail {
+    /// Returns the canonical `snake_case` identifier serialized in wire frames.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Summary => "summary",
+        }
+    }
+}
+
+impl fmt::Display for DiffDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DiffDetail {
+    type Err = ParseKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "full" => Ok(Self::Full),
+            "summary" => Ok(Self::Summary),
+            other => Err(ParseKindError::new("DiffDetail", other)),
+        }
+    }
+}
+
 /// Side of a unified diff targeted by a review annotation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

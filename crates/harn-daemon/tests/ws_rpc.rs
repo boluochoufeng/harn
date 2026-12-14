@@ -4,24 +4,30 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use harn_daemon::{DaemonConfig, DaemonError, DaemonServer};
+use harn_agent::{
+    AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverCapabilities, DriverError,
+    DriverHealth, DriverProbeSpec, SessionStartSpec,
+};
+use harn_daemon::{DaemonConfig, DaemonError, DaemonServer, DriverRegistry};
 use harn_protocol::{
     ClientKind, DriverKind, EnvironmentId, EventAppendedNotification, EventSeq, METHOD_PROJECT_ADD,
-    METHOD_PROVIDER_ADD_INSTANCE, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
-    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_THREAD_LIST,
-    METHOD_THREAD_MARK_READ, METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProjectAddParams,
-    ProjectAddResult, ProjectId, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    ProviderInstanceId, RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification, RpcRequest,
-    RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadId, ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId,
-    WorkspaceId, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult, decode_frame,
-    encode_frame,
+    METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_PROBE_HEALTH,
+    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_CREATE, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED,
+    NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProbeFreshness, ProjectAddParams,
+    ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderInstanceId, ProviderProbeHealthParams,
+    RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
+    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadCreateParams, ThreadCreateResult, ThreadId,
+    ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId, WorkspaceId,
+    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult, decode_frame, encode_frame,
 };
 use harn_store::{
     EventKind, NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store,
@@ -29,6 +35,7 @@ use harn_store::{
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
@@ -564,4 +571,166 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
         Ok(Some(Ok(Message::Close(_)))) => {}
         other => panic!("expected graceful Close frame after daemon shutdown, got {other:?}"),
     }
+}
+
+struct BlockingProbeDriver {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl AgentDriver for BlockingProbeDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Codex
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            native_permission_modes: Vec::new(),
+            supports_plan_mode: false,
+            supports_reasoning_stream: false,
+            supports_usage_reporting: false,
+        }
+    }
+
+    fn probe_health(
+        &self,
+        _spec: DriverProbeSpec,
+    ) -> BoxFuture<'_, Result<DriverHealth, DriverError>> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.notify_waiters();
+            release.notified().await;
+            Ok(DriverHealth {
+                supports_system_prompt_append: None,
+                tier: None,
+                kind: DriverKind::Codex,
+                agent_name: Some("Codex".to_owned()),
+                cli_version: Some("1.0".to_owned()),
+                auth: AuthStatus::Unknown,
+                models: Vec::new(),
+                allowed_permission_modes: Vec::new(),
+                default_permission_mode: Some("own".to_owned()),
+                quota: None,
+            })
+        })
+    }
+
+    fn start_session(
+        &self,
+        _spec: SessionStartSpec,
+    ) -> BoxFuture<'_, Result<Box<dyn AgentSession>, DriverError>> {
+        Box::pin(async {
+            Err(DriverError::CliNotInstalled {
+                driver: DriverKind::Codex,
+                detail: "unused".to_owned(),
+                install_hint: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn ws_concurrent_rpc_dispatch_unblocks_fast_queries_and_shuts_down_cleanly() {
+    let temp = ShortTempDir::new("wsconc");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut drivers = DriverRegistry::empty();
+    drivers.register(Arc::new(BlockingProbeDriver {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+
+    let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .with_ws_listen("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let server = DaemonServer::start_with_drivers(&config, drivers)
+        .await
+        .expect("daemon with ws and blocking probe driver should start");
+    let ws_addr = server.ws_local_addr().expect("ws addr should be bound");
+
+    let mut client = WsTestClient::connect(ws_addr, None).await.unwrap();
+    let _ = client.hello(1).await;
+
+    let prov: ProviderAddInstanceResult = client
+        .call_ok(
+            2,
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "Slow Codex".to_owned(),
+                acp_registry_id: None,
+                isolation: harn_protocol::HomeIsolation::Managed,
+            }),
+        )
+        .await;
+
+    // 1. Send slow `provider.probe_health` (id 10) WITHOUT waiting for its response, then
+    //    immediately send fast `system.status` (id 11) and `project.list` (id 12) on the SAME WS.
+    client
+        .send_frame(&RpcFrame::Request(RpcRequest::new(
+            RequestId::Int(10),
+            METHOD_PROVIDER_PROBE_HEALTH,
+            Some(
+                serde_json::to_value(ProviderProbeHealthParams {
+                    instance_id: Some(prov.instance.id),
+                    model_id: None,
+                    freshness: ProbeFreshness::ForceRefresh,
+                })
+                .unwrap(),
+            ),
+        )))
+        .await;
+
+    // Wait until the slow probe is genuinely blocked inside the driver.
+    time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("blocking driver probe should start");
+
+    client
+        .send_frame(&RpcFrame::Request(RpcRequest::new(
+            RequestId::Int(11),
+            METHOD_SYSTEM_STATUS,
+            None,
+        )))
+        .await;
+    client
+        .send_frame(&RpcFrame::Request(RpcRequest::new(
+            RequestId::Int(12),
+            METHOD_PROJECT_LIST,
+            Some(serde_json::to_value(ProjectListParams::default()).unwrap()),
+        )))
+        .await;
+
+    // Both fast responses MUST arrive promptly out-of-order while id 10 is still blocked.
+    let mut received_ids = Vec::new();
+    for _ in 0..2 {
+        let frame = time::timeout(Duration::from_secs(2), client.recv_frame())
+            .await
+            .expect("fast RPC must not be head-of-line blocked by slow provider.probe_health");
+        match frame {
+            Some(RpcFrame::Response(RpcResponse::Ok { id, result })) => {
+                if id == RequestId::Int(11) {
+                    let _: SystemStatusResult = serde_json::from_value(result).unwrap();
+                } else if id == RequestId::Int(12) {
+                    let projects: ProjectListResult = serde_json::from_value(result).unwrap();
+                    assert!(projects.projects.is_empty());
+                } else {
+                    panic!("unexpected response id while probe still blocked: {id:?}");
+                }
+                received_ids.push(id);
+            }
+            other => panic!("expected fast ok response, got {other:?}"),
+        }
+    }
+    assert!(received_ids.contains(&RequestId::Int(11)));
+    assert!(received_ids.contains(&RequestId::Int(12)));
+
+    // 2. Shut down the daemon WHILE id 10 is STILL blocked inside the driver!
+    //    Must abort both connection cancelable task and health_cache singleflight task cleanly
+    //    with zero `StoreShutdownPending` ref leaks.
+    time::timeout(Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("shutdown while slow probe is in flight must complete < 2s")
+        .expect("shutdown must reclaim unique Arc<TursoStore> without leaking refs");
 }

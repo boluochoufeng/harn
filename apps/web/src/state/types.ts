@@ -15,6 +15,7 @@ import type {
   FsListDirResult,
   HomeIsolation,
   ModelInfo,
+  ProbeFreshness,
   Project,
   ProjectId,
   ProjectRemoveResult,
@@ -234,7 +235,11 @@ export interface WorkbenchContextValue {
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
   sessionModels: Record<ThreadId, ModelInfo | null>;
-  probeModel: (instanceId: ProviderInstanceId, model: ModelInfo) => Promise<void>;
+  probeModel: (
+    instanceId: ProviderInstanceId,
+    model: ModelInfo,
+    opts?: { freshness?: ProbeFreshness },
+  ) => Promise<void>;
   providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth>;
   threads: Thread[];
 

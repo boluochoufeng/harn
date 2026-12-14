@@ -159,13 +159,15 @@ impl Transcript {
                 Some("1.5.23"),
                 8,
                 vec!["default", "accept-edits", "auto", "plan"],
+                Some("default"),
             ),
             "qwen" => (
                 Some("1.0.0-preview.2"),
                 1,
                 vec!["default", "acceptEdits", "auto", "dontAsk", "yolo"],
+                Some("default"),
             ),
-            "cursor-agent" => (None, 56, vec!["agent", "plan", "ask"]),
+            "cursor-agent" => (None, 56, vec!["agent", "plan", "ask"], Some("agent")),
             _ => panic!("unknown fixture registry"),
         };
         assert_eq!(health.cli_version.as_deref(), expected.0);
@@ -179,6 +181,7 @@ impl Transcript {
                 .collect::<Vec<_>>(),
             expected.2
         );
+        assert_eq!(health.default_permission_mode.as_deref(), expected.3);
         if registry == "agy" {
             let selected = health
                 .models

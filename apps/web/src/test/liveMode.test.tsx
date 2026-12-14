@@ -33,6 +33,7 @@ import {
   METHOD_WORKSPACE_REMOVE,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
   RPC_CODE_ANNOTATION_DETACHED,
@@ -45,6 +46,7 @@ import {
   type AnnotationCreateParams,
   type AnnotationDeleteParams,
   type AnnotationId,
+  type AnnotationListParams,
   type AnnotationSendBatchParams,
   type AnnotationUpdateParams,
   type DiffAnnotation,
@@ -56,7 +58,11 @@ import {
   type ProviderAddInstanceParams,
   type ProviderHealthStatus,
   type ProviderInstance,
+  type ProviderProbeHealthParams,
+  type ProviderRefreshQuotaResult,
+  type QuotaSnapshot,
   type Thread,
+  type ThreadCreateParams,
   type ThreadEvent,
   type ThreadStatus,
   type Workspace,
@@ -102,11 +108,14 @@ class FakeGate1LiveTransport implements RpcTransport {
   readonly workspaceDiffParams: WorkspaceDiffParams[] = [];
   readonly annotationCreateParams: AnnotationCreateParams[] = [];
   readonly sentReasoningEfforts: (string | null | undefined)[] = [];
+  readonly annotationListParams: AnnotationListParams[] = [];
   readonly annotationUpdateParams: AnnotationUpdateParams[] = [];
   readonly annotationDeleteParams: AnnotationDeleteParams[] = [];
   readonly annotationSendBatchParams: AnnotationSendBatchParams[] = [];
   readonly providerAddParams: ProviderAddInstanceParams[] = [];
+  readonly probeHealthParams: ProviderProbeHealthParams[] = [];
   readonly probeInstanceIds: (string | null)[] = [];
+  readonly threadCreateParams: ThreadCreateParams[] = [];
 
   private failHelloCount: number;
   private failNextSendMessage = false;
@@ -115,10 +124,13 @@ class FakeGate1LiveTransport implements RpcTransport {
   private nextWorkspaceListError: HarnRpcError | null = null;
   private nextAnnotationUpdateError: HarnRpcError | null = null;
   private deferredSendGate: Promise<void> | null = null;
+  private deferredWorkspaceListGate: Promise<void> | null = null;
   private deferredCreateWorkspaceGate: Promise<void> | null = null;
   private deferredRemoveWorkspaceGate: Promise<void> | null = null;
   private deferredRemoveProjectGate: Promise<void> | null = null;
   private deferredProbeGate: Promise<void> | null = null;
+  private deferredProbeByKey = new Map<string, Promise<void>>();
+  private probeErrorOnceByKey = new Map<string, ProviderHealthStatus>();
   private maxEventsPerPage: number;
   private detectedDefaultBaseRef: string;
   private externalBranchConflicts: Record<string, string>;
@@ -131,6 +143,10 @@ class FakeGate1LiveTransport implements RpcTransport {
   private deferredAnnListGates = new Map<string, Promise<void>>();
   private deferredAnnCreateGate: Promise<void> | null = null;
   private deferredAnnSendBatchGate: Promise<void> | null = null;
+  private deferredProviderListGate: Promise<void> | null = null;
+  private deferredRefreshQuotaGate: Promise<void> | null = null;
+  private deferredThreadCreateGate: Promise<void> | null = null;
+  private nextRefreshQuotaResult: ProviderRefreshQuotaResult | null = null;
   private diffByWsScope: Record<string, Partial<Record<DiffScope, WorkspaceDiffResult>>>;
   private diffErrorByWs: Record<string, HarnRpcError>;
   private annotations: DiffAnnotation[];
@@ -190,8 +206,8 @@ class FakeGate1LiveTransport implements RpcTransport {
         ];
     this.projects = [...(opts.projects ?? [])];
     this.workspaces = [...(opts.workspaces ?? [])];
-    this.instances = [...(opts.instances ?? [])];
-    this.threads = [...(opts.threads ?? [])];
+    this.instances = (opts.instances ?? []).map((i) => ({ ...i }));
+    this.threads = (opts.threads ?? []).map((t) => ({ ...t }));
     this.events = [...(opts.events ?? [])];
     this.seq = this.events.reduce((max, e) => Math.max(max, e.seq), 0);
   }
@@ -202,6 +218,10 @@ class FakeGate1LiveTransport implements RpcTransport {
 
   deferNextSend(gate: Promise<void>): void {
     this.deferredSendGate = gate;
+  }
+
+  deferNextWorkspaceList(gate: Promise<void>): void {
+    this.deferredWorkspaceListGate = gate;
   }
 
   deferNextWorkspaceCreate(gate: Promise<void>): void {
@@ -236,6 +256,14 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.deferredProbeGate = gate;
   }
 
+  deferProbeFor(key: string, gate: Promise<void>): void {
+    this.deferredProbeByKey.set(key, gate);
+  }
+
+  failNextProbeFor(key: string, status: ProviderHealthStatus): void {
+    this.probeErrorOnceByKey.set(key, status);
+  }
+
   deferThreadEvents(threadId: string, gate: Promise<void>): void {
     this.deferredEventGates.set(threadId, gate);
   }
@@ -254,6 +282,30 @@ class FakeGate1LiveTransport implements RpcTransport {
 
   deferNextAnnotationSendBatch(gate: Promise<void>): void {
     this.deferredAnnSendBatchGate = gate;
+  }
+
+  deferNextProviderList(gate: Promise<void>): void {
+    this.deferredProviderListGate = gate;
+  }
+
+  deferNextRefreshQuota(gate: Promise<void>, result?: ProviderRefreshQuotaResult): void {
+    this.deferredRefreshQuotaGate = gate;
+    this.nextRefreshQuotaResult = result ?? null;
+  }
+
+  deferNextThreadCreate(gate: Promise<void>): void {
+    this.deferredThreadCreateGate = gate;
+  }
+
+  setInstanceQuota(
+    instanceId: string,
+    quota_snapshot: QuotaSnapshot | null,
+    quota_updated_at_ms: number | null,
+  ): void {
+    const inst = this.instances.find((i) => i.id === instanceId);
+    if (!inst) return;
+    inst.quota_snapshot = quota_snapshot;
+    inst.quota_updated_at_ms = quota_updated_at_ms;
   }
 
   setWorkspaceDiff(workspaceId: string, scope: DiffScope, result: WorkspaceDiffResult): void {
@@ -277,6 +329,25 @@ class FakeGate1LiveTransport implements RpcTransport {
 
   queueDetachOnNextSend(ids: readonly AnnotationId[]): void {
     for (const id of ids) this.detachOnNextSendIds.add(id);
+  }
+
+  pushQuotaUpdated(
+    instanceId: string,
+    quota_snapshot: QuotaSnapshot,
+    updated_at_ms: number,
+  ): void {
+    const inst = this.instances.find((i) => i.id === instanceId);
+    if (!inst) return;
+    inst.quota_snapshot = quota_snapshot;
+    inst.quota_updated_at_ms = updated_at_ms;
+    this.emit({
+      method: NOTIF_QUOTA_UPDATED,
+      params: {
+        provider_instance_id: inst.id,
+        quota_snapshot,
+        updated_at_ms,
+      },
+    });
   }
 
   pushThreadStatus(threadId: string, status: ThreadStatus): void {
@@ -480,13 +551,20 @@ class FakeGate1LiveTransport implements RpcTransport {
           removed_workspace_ids: removedIds,
         } as RpcMethodMap[M]["result"];
       }
-      case METHOD_WORKSPACE_LIST:
+      case METHOD_WORKSPACE_LIST: {
+        const snapshot = this.workspaces.map((w) => ({ ...w }));
+        if (this.deferredWorkspaceListGate) {
+          const gate = this.deferredWorkspaceListGate;
+          this.deferredWorkspaceListGate = null;
+          await gate;
+        }
         if (this.nextWorkspaceListError) {
           const err = this.nextWorkspaceListError;
           this.nextWorkspaceListError = null;
           throw err;
         }
-        return { workspaces: [...this.workspaces] } as RpcMethodMap[M]["result"];
+        return { workspaces: snapshot } as RpcMethodMap[M]["result"];
+      }
       case METHOD_WORKSPACE_CREATE: {
         if (this.deferredCreateWorkspaceGate) {
           const gate = this.deferredCreateWorkspaceGate;
@@ -698,11 +776,20 @@ class FakeGate1LiveTransport implements RpcTransport {
         }
         const configured = this.diffByWsScope[p.workspace_id]?.[p.scope];
         if (configured) {
-          return configured as RpcMethodMap[M]["result"];
+          const result: WorkspaceDiffResult =
+            p.detail === "summary"
+              ? {
+                  ...configured,
+                  detail: "summary",
+                  files: configured.files.map((f) => ({ ...f, hunks: [] })),
+                }
+              : { ...configured, detail: "full" };
+          return result as RpcMethodMap[M]["result"];
         }
         return {
           workspace_id: ws.id,
           scope: p.scope,
+          detail: p.detail,
           base_ref: ws.base_ref,
           files: [],
           total_additions: 0,
@@ -712,6 +799,7 @@ class FakeGate1LiveTransport implements RpcTransport {
       }
       case METHOD_ANNOTATION_LIST: {
         const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_LIST]["params"];
+        this.annotationListParams.push(p);
         const listGate = this.deferredAnnListGates.get(p.workspace_id);
         if (listGate) {
           this.deferredAnnListGates.delete(p.workspace_id);
@@ -925,8 +1013,15 @@ class FakeGate1LiveTransport implements RpcTransport {
           annotations: batch.map((r) => ({ ...r })),
         } as RpcMethodMap[M]["result"];
       }
-      case METHOD_PROVIDER_LIST_INSTANCES:
-        return { instances: [...this.instances] } as RpcMethodMap[M]["result"];
+      case METHOD_PROVIDER_LIST_INSTANCES: {
+        const snapshot = this.instances.map((i) => ({ ...i }));
+        if (this.deferredProviderListGate) {
+          const gate = this.deferredProviderListGate;
+          this.deferredProviderListGate = null;
+          await gate;
+        }
+        return { instances: snapshot } as RpcMethodMap[M]["result"];
+      }
       case METHOD_PROVIDER_ADD_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
         this.providerAddParams.push(p);
@@ -949,7 +1044,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.instances.push(instance);
-        return { instance } as RpcMethodMap[M]["result"];
+        return { instance: { ...instance } } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
@@ -970,54 +1065,97 @@ class FakeGate1LiveTransport implements RpcTransport {
         return updated as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_PROBE_HEALTH: {
-        if (this.deferredProbeGate) {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
+        this.probeHealthParams.push(p);
+        this.probeInstanceIds.push(p.instance_id ?? null);
+        const key = p.instance_id ? (p.model_id ? `${p.instance_id}/${p.model_id}` : p.instance_id) : "";
+        const keyedGate = key ? this.deferredProbeByKey.get(key) : undefined;
+        if (keyedGate) {
+          this.deferredProbeByKey.delete(key);
+          await keyedGate;
+        } else if (this.deferredProbeGate) {
           const gate = this.deferredProbeGate;
           this.deferredProbeGate = null;
           await gate;
         }
-        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
-        this.probeInstanceIds.push(p.instance_id ?? null);
         const targets = p.instance_id
           ? this.instances.filter((i) => i.id === p.instance_id)
           : this.instances;
         return {
-          instances: targets.map((inst) => ({
-            instance_id: inst.id,
-            driver_kind: inst.driver_kind,
-            label: inst.label,
-            health: this.healthOverrides[`${inst.id}/${p.model_id}`] ?? this.healthOverrides[inst.id] ?? {
-              state: "healthy" as const,
-              cli_version: "0.118.0",
-              auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
-              models: [
-                {
-                  id: "gpt-5.4",
-                  display_name: "gpt-5.4",
-                  is_default: true,
-                  context_window: 272_000,
-                  supported_reasoning_efforts: ["low", "high"],
-                },
-              ],
-              allowed_permission_modes: [{ id: "ask", label: "Ask", description: "Ask before shell" }],
-              quota: null,
-            },
-          })),
+          instances: targets.map((inst) => {
+            const lookupKey = p.model_id ? `${inst.id}/${p.model_id}` : inst.id;
+            const onceError = this.probeErrorOnceByKey.get(lookupKey);
+            if (onceError) {
+              this.probeErrorOnceByKey.delete(lookupKey);
+              return {
+                instance_id: inst.id,
+                driver_kind: inst.driver_kind,
+                label: inst.label,
+                health: onceError,
+              };
+            }
+            return {
+              instance_id: inst.id,
+              driver_kind: inst.driver_kind,
+              label: inst.label,
+              health: this.healthOverrides[`${inst.id}/${p.model_id}`] ?? this.healthOverrides[inst.id] ?? {
+                state: "healthy" as const,
+                cli_version: "0.118.0",
+                auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
+                models: [
+                  {
+                    id: "gpt-5.4",
+                    display_name: "gpt-5.4",
+                    is_default: true,
+                    context_window: 272_000,
+                    supported_reasoning_efforts: ["low", "high"],
+                  },
+                ],
+                allowed_permission_modes: [{ id: "ask", label: "Ask", description: "Ask before shell" }],
+                default_permission_mode: inst.driver_kind === "codex" ? "own" : "default",
+              },
+            };
+          }),
         } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_REFRESH_QUOTA:
+        if (this.deferredRefreshQuotaGate) {
+          const gate = this.deferredRefreshQuotaGate;
+          this.deferredRefreshQuotaGate = null;
+          await gate;
+        }
         if (this.quotaError) throw new Error(this.quotaError);
+        if (this.nextRefreshQuotaResult) {
+          const result = this.nextRefreshQuotaResult;
+          this.nextRefreshQuotaResult = null;
+          return result as RpcMethodMap[M]["result"];
+        }
         return { quotas: [] } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_LIST:
-        return { threads: [...this.threads] } as RpcMethodMap[M]["result"];
+        return { threads: this.threads.map((t) => ({ ...t })) } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_CREATE: {
+        if (this.deferredThreadCreateGate) {
+          const gate = this.deferredThreadCreateGate;
+          this.deferredThreadCreateGate = null;
+          await gate;
+        }
         const p = params as RpcMethodMap[typeof METHOD_THREAD_CREATE]["params"];
+        this.threadCreateParams.push(p);
+        const inst = this.instances.find((i) => i.id === p.provider_instance_id);
+        const h = inst ? this.healthOverrides[inst.id] : undefined;
+        const resolvedDefault =
+          inst?.driver_kind === "acp"
+            ? h?.state === "healthy"
+              ? h.default_permission_mode ?? "default"
+              : "default"
+            : "own";
         const thread: Thread = {
           id: `thr_${this.threads.length + 1}`,
           workspace_id: p.workspace_id,
           parent_thread_id: null,
           provider_instance_id: p.provider_instance_id,
           model_id: p.model_id ?? "gpt-5.4",
-          permission_mode: p.permission_mode ?? "ask",
+          permission_mode: p.permission_mode ?? resolvedDefault,
           provider_session_id: null,
           title: p.title ?? "New thread",
           status: { state: "idle" },
@@ -1027,7 +1165,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.threads.push(thread);
-        return { thread } as RpcMethodMap[M]["result"];
+        return { thread: { ...thread } } as RpcMethodMap[M]["result"];
       }
       case METHOD_THREAD_SEND_MESSAGE: {
         if (this.deferredSendGate) {
@@ -1293,7 +1431,7 @@ describe("WebSocket transport selection & URL resolution", () => {
 });
 
 describe("Live Gate 1 mode without MockTransport extensions", () => {
-  it("isolates model probes from chat and releases the socket and pending request on failure", async () => {
+  it("reuses the primary concurrent WebSocket for model probes and releases pending state on failure", async () => {
     globalThis.WebSocket = ControllableWebSocket as unknown as typeof WebSocket;
     const { result } = renderHook(useWorkbench, { wrapper: WorkbenchProvider });
     await waitFor(() => expect(result.current.connectionState).toBe("connected"));
@@ -1302,10 +1440,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     for (let attempt = 1; attempt <= 2; attempt++) {
       // The test socket advertises an empty catalog, so the same model can be retried.
       await expect(result.current.probeModel("prv_1", model)).rejects.toThrow("selected model");
-      const probe = ControllableWebSocket.instances[attempt]!;
-      expect(probe.sentFrames.map((f) => f.method)).toEqual([METHOD_SYSTEM_HELLO, METHOD_PROVIDER_PROBE_HEALTH]);
-      expect(probe.closeCalls).toBe(1);
     }
+    expect(ControllableWebSocket.instances).toHaveLength(1);
+    const probeFrames = chat!.sentFrames.filter((f) => f.method === METHOD_PROVIDER_PROBE_HEALTH);
+    expect(probeFrames).toHaveLength(2);
+    expect(probeFrames.every((f) => (f.params as { freshness?: string })?.freshness === "cached_or_probe")).toBe(true);
     expect(chat!.closeCalls).toBe(0);
   });
 
@@ -2173,7 +2312,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           },
           models: [],
           allowed_permission_modes: [],
-          quota: null,
+          default_permission_mode: null,
         },
         prv_2: {
           state: "healthy",
@@ -2184,7 +2323,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           },
           models: [],
           allowed_permission_modes: [],
-          quota: null,
+          default_permission_mode: null,
         },
       },
     });
@@ -3049,6 +3188,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const ws1WorkingTreeDiff: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 5,
       total_deletions: 3,
@@ -3146,6 +3286,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const ws1AgainstBaseDiff: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "against_base",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 1,
@@ -3177,6 +3318,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const ws2Diff: WorkspaceDiffResult = {
       workspace_id: wsSecond.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 0,
@@ -3546,6 +3688,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const ws1DiffV1: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 2,
       total_deletions: 2,
@@ -3622,6 +3765,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const ws2Diff: WorkspaceDiffResult = {
       workspace_id: wsSecond.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 0,
@@ -3928,6 +4072,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const wtDiffV1: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 3,
       total_deletions: 2,
@@ -3991,6 +4136,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const againstBaseDiff: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "against_base",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 0,
@@ -4406,6 +4552,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const wtDiff: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 0,
@@ -4582,6 +4729,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const wtDiffInitial: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 1,
@@ -4892,6 +5040,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const wtDiff: WorkspaceDiffResult = {
       workspace_id: workspace.id,
       scope: "working_tree",
+      detail: "full",
       base_ref: "main",
       total_additions: 1,
       total_deletions: 1,
@@ -5162,5 +5311,1232 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     } finally {
       Element.prototype.scrollIntoView = origScrollIntoView;
     }
+  });
+
+  it("boots immediately without awaiting provider.probe_health and applies ACP default mode once health arrives", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const acpInstance: ProviderInstance = {
+      ...instance,
+      driver_kind: "acp",
+      acp_registry_id: "agy",
+      label: "Agy · Slow Probe",
+    };
+    let releaseProbe!: () => void;
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [acpInstance],
+      healthOverrides: {
+        [acpInstance.id]: {
+          state: "healthy",
+          cli_version: "1.2.3",
+          auth: { state: "unknown" },
+          models: [{ id: "claude-sonnet", display_name: "Claude Sonnet", is_default: true }],
+          allowed_permission_modes: [
+            { id: "autoEdit", label: "Auto Edit" },
+            { id: "default", label: "Default" },
+          ],
+          default_permission_mode: "default",
+        },
+      },
+    });
+    transport.deferNextProbe(
+      new Promise<void>((resolve) => {
+        releaseProbe = resolve;
+      }),
+    );
+
+    render(<App transport={transport} />);
+
+    // App finishes booting and shows the workspace composer BEFORE provider.probe_health resolves.
+    await screen.findByRole("textbox");
+    expect(transport.probeHealthParams).toHaveLength(1);
+    expect(transport.probeHealthParams[0]).toEqual({
+      instance_id: acpInstance.id,
+      freshness: "cached_or_probe",
+    });
+
+    // Once background probe resolves, ACP default model and driver-recommended default mode apply.
+    await act(async () => {
+      releaseProbe();
+    });
+    await screen.findByText("Claude Sonnet");
+    await screen.findByText("Default");
+  });
+
+  it("loads lightweight diff summary while Diff panel is closed, upgrades on open, and keeps precision jumps read-only", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const thr: Thread = {
+      id: "thr_lazy_diff",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      provider_session_id: null,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      title: "Lazy Diff Thread",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const fullDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      detail: "full",
+      base_ref: "main",
+      total_additions: 2,
+      total_deletions: 1,
+      is_truncated: false,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/fast.rs",
+          new_path: "src/fast.rs",
+          additions: 2,
+          deletions: 1,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -1,2 +1,3 @@",
+              old_start: 1,
+              old_count: 2,
+              new_start: 1,
+              new_count: 3,
+              hunk_fingerprint: "v1:fast-1",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, content: "fn fast() {" },
+                { kind: "deleted", old_line: 2, new_line: null, content: "    slow_path();" },
+                { kind: "added", old_line: null, new_line: 2, content: "    fast_path();" },
+                { kind: "added", old_line: null, new_line: 3, content: "}" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const sentNote: DiffAnnotation = {
+      id: "ann_lazy_1",
+      workspace_id: workspace.id,
+      file_path: "src/fast.rs",
+      side: "new",
+      scope: "working_tree",
+      start_line: 2,
+      end_line: 2,
+      hunk_fingerprint: "v1:fast-1",
+      body_md: "Verify fast_path",
+      status: "sent",
+      sent_thread_id: thr.id,
+      sent_turn_id: "trn_lazy_1",
+      anchor: {
+        target_lines: ["    fast_path();"],
+        before_context: ["fn fast() {"],
+        after_context: ["}"],
+      },
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thr],
+      events: [
+        {
+          seq: 1,
+          thread_id: thr.id,
+          turn_id: "trn_lazy_1",
+          kind: "user_message",
+          payload: {
+            text: "Review note",
+            context: {
+              body_text: "Review note",
+              attachments: [
+                {
+                  id: "att_lazy_1",
+                  kind: "diff_note",
+                  label: formatDiffNoteLabel(
+                    sentNote.file_path,
+                    sentNote.side,
+                    sentNote.start_line,
+                    sentNote.end_line,
+                  ),
+                  payload: sentNote.body_md,
+                  file_path: sentNote.file_path,
+                  diff_note: {
+                    annotation_id: sentNote.id,
+                    scope: sentNote.scope,
+                    side: sentNote.side,
+                    start_line: sentNote.start_line,
+                    end_line: sentNote.end_line,
+                    hunk_fingerprint: sentNote.hunk_fingerprint,
+                    origin: "batch",
+                    anchor: sentNote.anchor ?? null,
+                  },
+                },
+              ],
+            },
+          },
+          created_at_ms: now + 1,
+        },
+      ],
+      diffByWsScope: { [workspace.id]: { working_tree: fullDiff } },
+      annotations: [sentNote],
+    });
+
+    const { container } = render(<App transport={transport} />);
+    await screen.findByText("+2");
+
+    // 1. Initial boot with Diff panel closed fetches summary diff + skip-reconcile annotations.
+    expect(transport.workspaceDiffParams).toHaveLength(1);
+    expect(transport.workspaceDiffParams[0]).toMatchObject({
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      detail: "summary",
+    });
+    expect(transport.annotationListParams).toHaveLength(1);
+    expect(transport.annotationListParams[0]).toMatchObject({
+      workspace_id: workspace.id,
+      reconcile: "skip",
+    });
+
+    // 2. Precision jump ("Open Diff") from closed Diff panel upgrades to full diff with 0 annotation.list calls.
+    fireEvent.click(screen.getByRole("button", { name: /fast\.rs:L2/i }));
+    await screen.findByRole("button", { name: "Open Diff" });
+    fireEvent.click(screen.getByRole("button", { name: "Open Diff" }));
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-diff-target-line="true"]')).toBeInTheDocument();
+    });
+    expect(transport.workspaceDiffParams).toHaveLength(2);
+    expect(transport.workspaceDiffParams[1]).toMatchObject({
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      detail: "full",
+    });
+    expect(transport.annotationListParams).toHaveLength(1);
+
+    // 3. Closing and reopening Diff panel runs live annotation reconcile once without re-fetching diff.
+    const diffToggle = screen.getByRole("button", { name: "Toggle Changes" });
+    fireEvent.click(diffToggle);
+    fireEvent.click(diffToggle);
+    await waitFor(() => {
+      expect(transport.annotationListParams).toHaveLength(2);
+    });
+    expect(transport.annotationListParams[1]).toMatchObject({
+      workspace_id: workspace.id,
+      reconcile: "live",
+    });
+    expect(transport.workspaceDiffParams).toHaveLength(2);
+  });
+
+  it("upgrades summary diff and skip-reconcile annotations to full + live when opening Diff panel directly", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const fullDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      detail: "full",
+      base_ref: "main",
+      total_additions: 1,
+      total_deletions: 0,
+      is_truncated: false,
+      files: [
+        {
+          status: "added",
+          old_path: null,
+          new_path: "src/direct_open.rs",
+          additions: 1,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -0,0 +1 @@",
+              old_start: 0,
+              old_count: 0,
+              new_start: 1,
+              new_count: 1,
+              hunk_fingerprint: "v1:direct-1",
+              lines: [{ kind: "added", old_line: null, new_line: 1, content: "pub fn direct() {}" }],
+            },
+          ],
+        },
+      ],
+    };
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      diffByWsScope: { [workspace.id]: { working_tree: fullDiff } },
+    });
+
+    render(<App transport={transport} />);
+    const diffToggle = await screen.findByRole("button", { name: "Toggle Changes" });
+    await waitFor(() => expect(diffToggle).toHaveTextContent("+1"));
+
+    expect(transport.workspaceDiffParams).toHaveLength(1);
+    expect(transport.workspaceDiffParams[0]?.detail).toBe("summary");
+    expect(transport.annotationListParams).toHaveLength(1);
+    expect(transport.annotationListParams[0]?.reconcile).toBe("skip");
+
+    // Click header Diff button to open Diff panel -> upgrades both diff (full) and annotations (live).
+    fireEvent.click(diffToggle);
+
+    await screen.findByText("@@ -0,0 +1 @@");
+    expect(transport.workspaceDiffParams).toHaveLength(2);
+    expect(transport.workspaceDiffParams[1]?.detail).toBe("full");
+    expect(transport.annotationListParams).toHaveLength(2);
+    expect(transport.annotationListParams[1]?.reconcile).toBe("live");
+
+    // Closing and reopening Diff panel with no intervening workspace change makes 0 extra RPCs.
+    fireEvent.click(diffToggle);
+    fireEvent.click(diffToggle);
+    await screen.findByText("@@ -0,0 +1 @@");
+    expect(transport.workspaceDiffParams).toHaveLength(2);
+    expect(transport.annotationListParams).toHaveLength(2);
+  });
+
+  it("omits unresolved ACP permission_mode on early submit, probes accounts independently, and force-refreshes on effort Retry", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const acpInstance: ProviderInstance = {
+      ...instance,
+      id: "prv_acp_early",
+      driver_kind: "acp",
+      acp_registry_id: "agy",
+      label: "Agy · Early",
+    };
+    const codexInstance: ProviderInstance = {
+      id: "prv_codex_fast",
+      driver_kind: "codex",
+      acp_registry_id: null,
+      label: "Codex · Fast",
+      isolated_home_dir: null,
+      quota_snapshot: null,
+      quota_updated_at_ms: null,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const neon = {
+      id: "neon",
+      display_name: "Neon",
+      is_default: true,
+      supported_reasoning_efforts: ["low", "high"],
+      default_reasoning_effort: "high",
+    };
+    const carbon = {
+      id: "carbon",
+      display_name: "Carbon",
+      is_default: false,
+    };
+    const acpHealth: ProviderHealthStatus = {
+      state: "healthy",
+      cli_version: "1.5.30",
+      auth: { state: "unknown" },
+      models: [neon, carbon],
+      allowed_permission_modes: [
+        { id: "autoEdit", label: "Auto Edit" },
+        { id: "default", label: "Default" },
+      ],
+      default_permission_mode: "default",
+    };
+    const codexHealth: ProviderHealthStatus = {
+      state: "healthy",
+      cli_version: "0.177.3",
+      auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
+      models: [{ id: "gpt-5.4-fast", display_name: "GPT-5.4 Fast", is_default: true }],
+      allowed_permission_modes: [{ id: "ask", label: "Ask" }],
+      default_permission_mode: "own",
+    };
+
+    let releaseAcpProbe!: () => void;
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [acpInstance, codexInstance],
+      healthOverrides: {
+        [acpInstance.id]: acpHealth,
+        [codexInstance.id]: codexHealth,
+        [`${acpInstance.id}/carbon`]: {
+          ...acpHealth,
+          models: [{ ...carbon, supported_reasoning_efforts: ["low", "high"], default_reasoning_effort: "high" }],
+        },
+      },
+    });
+    transport.deferProbeFor(
+      acpInstance.id,
+      new Promise<void>((resolve) => {
+        releaseAcpProbe = resolve;
+      }),
+    );
+
+    render(<App transport={transport} />);
+
+    // Both accounts are probed independently on boot; fast Codex resolves while slow ACP is pending.
+    const textbox = await screen.findByRole("textbox");
+    await waitFor(() => expect(transport.probeHealthParams).toHaveLength(2));
+    expect(transport.probeHealthParams).toEqual([
+      { instance_id: acpInstance.id, freshness: "cached_or_probe" },
+      { instance_id: codexInstance.id, freshness: "cached_or_probe" },
+    ]);
+
+    // Fast Codex model is already visible in the model picker while slow ACP probe is still pending.
+    fireEvent.click(screen.getByTitle("Select provider and model"));
+    await screen.findByText("GPT-5.4 Fast");
+    fireEvent.click(screen.getByTitle("Select provider and model"));
+
+    // Submitting early on the still-probing ACP provider omits permission_mode (never sends "ask").
+    fireEvent.change(textbox, { target: { value: "Hello before probe resolves" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(transport.threadCreateParams).toHaveLength(1));
+    expect(transport.threadCreateParams[0]?.provider_instance_id).toBe(acpInstance.id);
+    expect(transport.threadCreateParams[0]?.permission_mode ?? null).toBeNull();
+
+    // Start a fresh draft, release the ACP probe, and verify effort Retry uses `force_refresh`.
+    await act(async () => {
+      releaseAcpProbe();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "New thread" }));
+    await screen.findByText("Neon");
+
+    transport.failNextProbeFor(`${acpInstance.id}/carbon`, {
+      state: "unavailable",
+      error: { code: -32020, message: "transient ACP timeout" },
+    });
+    fireEvent.click(screen.getByTitle("Select provider and model"));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("button", { name: "Carbon" }));
+
+    const retryButton = await screen.findByRole("button", { name: /Effort unavailable/ });
+    const firstModelProbe = transport.probeHealthParams.find((p) => p.model_id === "carbon");
+    expect(firstModelProbe?.freshness).toBe("cached_or_probe");
+
+    fireEvent.click(retryButton);
+    await screen.findByLabelText("Reasoning effort: High");
+    const carbonProbes = transport.probeHealthParams.filter((p) => p.model_id === "carbon");
+    expect(carbonProbes).toHaveLength(2);
+    expect(carbonProbes[1]?.freshness).toBe("force_refresh");
+  });
+
+  it("preserves unsaved note edits across hidden Diff summary refresh, protects approvals/quota during concurrent list refreshes, and keeps committed annotations over skipped reads", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const thr: Thread = {
+      id: "thr_round2_ui",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      provider_session_id: null,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      title: "Round 2 UI Thread",
+      status: { state: "running", turn_id: "trn_1" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const fullDiff: WorkspaceDiffResult = {
+      workspace_id: workspace.id,
+      scope: "working_tree",
+      detail: "full",
+      base_ref: "main",
+      total_additions: 2,
+      total_deletions: 0,
+      is_truncated: false,
+      files: [
+        {
+          status: "modified",
+          old_path: "src/lib.rs",
+          new_path: "src/lib.rs",
+          additions: 2,
+          deletions: 0,
+          is_binary: false,
+          is_truncated: false,
+          hunks: [
+            {
+              header: "@@ -40,1 +40,3 @@",
+              old_start: 40,
+              old_count: 1,
+              new_start: 40,
+              new_count: 3,
+              hunk_fingerprint: "v1:round2-hunk",
+              lines: [
+                { kind: "context", old_line: 40, new_line: 40, content: "fn main() {" },
+                { kind: "added", old_line: null, new_line: 41, content: "    let x = 1;" },
+                { kind: "added", old_line: null, new_line: 42, content: "    let y = 2;" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const existingNote: DiffAnnotation = {
+      id: "ann_existing_1",
+      workspace_id: workspace.id,
+      file_path: "src/lib.rs",
+      side: "new",
+      scope: "working_tree",
+      start_line: 41,
+      end_line: 41,
+      hunk_fingerprint: "v1:round2-hunk",
+      body_md: "Saved original text",
+      status: "open",
+      sent_thread_id: null,
+      sent_turn_id: null,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thr],
+      diffByWsScope: { [workspace.id]: { working_tree: fullDiff } },
+      annotations: [existingNote],
+    });
+
+    render(<App transport={transport} />);
+
+    // 1. P1 #3: Edit an open note, hide Diff panel, trigger hidden summary refresh via
+    //    `running -> ready`, then restore Diff panel: unsaved edit text must survive intact.
+    const diffToggle = await screen.findByRole("button", { name: "Toggle Changes" });
+    fireEvent.click(diffToggle);
+    const editBtn = await screen.findByRole("button", { name: /Edit note src\/lib\.rs/ });
+    fireEvent.click(editBtn);
+    const editBox = await screen.findByLabelText(/Edit note body src\/lib\.rs/);
+    fireEvent.change(editBox, { target: { value: "Unsaved critical draft edit" } });
+
+    // Hide Diff panel and trigger silent summary refresh via turn completion.
+    fireEvent.click(diffToggle);
+    await act(async () => {
+      transport.emit({
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr.id,
+          workspace_id: workspace.id,
+          status: { state: "ready" },
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(transport.workspaceDiffParams.some((p) => p.detail === "summary")).toBe(true),
+    );
+
+    // Reopen Diff panel -> edit box is still open with the unsaved draft preserved!
+    fireEvent.click(diffToggle);
+    const restoredBox = await screen.findByLabelText(/Edit note body src\/lib\.rs/);
+    expect(restoredBox).toHaveValue("Unsaved critical draft edit");
+
+    // Cancel edit to proceed to skipped-read mutation race test.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 2. P2 #5: Start saving a new note, hide Diff, trigger hidden `ready` refresh (where
+    //    `annotation.list(skip)` returns pre-commit rows while `workspace.diff(summary)` waits),
+    //    finish create, then release summary diff -> newly committed note must NOT be erased!
+    let releaseCreate!: () => void;
+    let releaseSummaryDiff!: () => void;
+    const skipListsBefore = transport.annotationListParams.filter(
+      (p) => p.reconcile === "skip",
+    ).length;
+    transport.deferNextAnnotationCreate(
+      new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      }),
+    );
+
+    // Click line 42 gutter to open note composer and submit.
+    fireEvent.click(screen.getByRole("button", { name: "Annotate src/lib.rs new line 42" }));
+    const draftTextarea = await screen.findByPlaceholderText("Write Markdown review note...");
+    fireEvent.change(draftTextarea, { target: { value: "Committed during skip read" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    // Hide Diff panel while create is in-flight, then emit running -> ready with slow summary diff.
+    fireEvent.click(diffToggle);
+    await act(async () => {
+      transport.emit({
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr.id,
+          workspace_id: workspace.id,
+          status: { state: "running", turn_id: "trn_2" },
+        },
+      });
+    });
+    transport.deferNextDiff(
+      workspace.id,
+      "working_tree",
+      new Promise<void>((resolve) => {
+        releaseSummaryDiff = resolve;
+      }),
+    );
+    await act(async () => {
+      transport.emit({
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr.id,
+          workspace_id: workspace.id,
+          status: { state: "ready" },
+        },
+      });
+    });
+    // Ensure the lock-free `annotation.list(skip)` has already returned the pre-commit 1-note list
+    // before `annotation.create` resolves.
+    await waitFor(() =>
+      expect(
+        transport.annotationListParams.filter((p) => p.reconcile === "skip").length,
+      ).toBeGreaterThan(skipListsBefore),
+    );
+
+    // Finish create BEFORE summary diff resolves, then release the stale skipped read.
+    await act(async () => {
+      releaseCreate();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(transport.annotationCreateParams.length).toBe(1));
+    await act(async () => {
+      releaseSummaryDiff();
+      await Promise.resolve();
+    });
+
+    // Defer the reopen `annotation.list(live)` so reopening Diff immediately reveals the in-memory
+    // annotation state right after the stale skipped read settled (no fresh server read masking it).
+    let releaseReopenAnnList!: () => void;
+    transport.deferNextAnnotationList(
+      workspace.id,
+      new Promise<void>((resolve) => {
+        releaseReopenAnnList = resolve;
+      }),
+    );
+    fireEvent.click(diffToggle);
+    expect(await screen.findByText("Send 2 notes to ▾")).toBeInTheDocument();
+    expect(screen.getByText("Committed during skip read")).toBeInTheDocument();
+    await act(async () => {
+      releaseReopenAnnList();
+    });
+
+    // 3. P1 #4: Concurrent `refreshCoreLists` (triggered by adding a provider account while
+    //    `workspace.list` is delayed) must NOT roll back a `needs_decision` status or newer
+    //    `quota.updated`!
+    await act(async () => {
+      transport.emit({
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr.id,
+          workspace_id: workspace.id,
+          status: { state: "running", turn_id: "trn_3" },
+        },
+      });
+    });
+
+    // Trigger Providers Settings Refresh and verify it does NOT invoke unrelated `thread.list`.
+    const threadListCallsBeforeHealthRefresh = transport.calls.filter(
+      (m) => m === METHOD_THREAD_LIST,
+    ).length;
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const refreshProvidersBtn = await screen.findByRole("button", { name: /^Refresh$/ });
+    fireEvent.click(refreshProvidersBtn);
+    await waitFor(() =>
+      expect(
+        transport.probeHealthParams.some((p) => p.freshness === "force_refresh"),
+      ).toBe(true),
+    );
+    expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBe(
+      threadListCallsBeforeHealthRefresh,
+    );
+
+    // Adding a provider account also refreshes only `provider.list_instances` (never `thread.list`)
+    // and preserves a newer live `quota.updated` arriving while the provider list is in flight.
+    let releaseProviderList!: () => void;
+    transport.deferNextProviderList(
+      new Promise<void>((resolve) => {
+        releaseProviderList = resolve;
+      }),
+    );
+    const providerListBeforeAdd = transport.calls.filter(
+      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
+    ).length;
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Extra Account" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    await waitFor(() =>
+      expect(
+        transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length,
+      ).toBeGreaterThan(providerListBeforeAdd),
+    );
+    await act(async () => {
+      transport.pushQuotaUpdated(
+        instance.id,
+        {
+          model_groups: [],
+          plan_type: "pro",
+          ordinary_usage_allowed: true,
+          buckets: [
+            {
+              limit_id: "codex",
+              limit_name: "Codex",
+              primary: { used_percent: 88, window_duration_mins: 300, resets_at_ms: null },
+            },
+          ],
+        },
+        now + 50_000,
+      );
+    });
+    await act(async () => {
+      releaseProviderList();
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("region", { name: "Provider Extra Account" })).toBeInTheDocument(),
+    );
+    expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBe(
+      threadListCallsBeforeHealthRefresh,
+    );
+    expect(
+      within(screen.getByRole("region", { name: `Provider ${instance.label}` })).getByText(/88%/),
+    ).toBeInTheDocument();
+
+    // Close Settings and trigger an actual `refreshCoreLists` (via Add Project) paused on
+    // `workspace.list` AFTER `thread.list` returned a cloned stale `running` snapshot.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument(),
+    );
+
+    let releaseWsList!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releaseWsList = resolve;
+      }),
+    );
+    const wsListBefore = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    const threadListBefore = transport.calls.filter((m) => m === METHOD_THREAD_LIST).length;
+    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    fireEvent.change(screen.getByPlaceholderText("/absolute/path/to/repository"), {
+      target: { value: "/home/demo/Code/Rust/picked-repo" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    await waitFor(() => {
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBefore,
+      );
+      expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBeGreaterThan(
+        threadListBefore,
+      );
+    });
+
+    // Live `needs_decision` arrives AFTER `thread.list` captured the cloned `running` row.
+    await act(async () => {
+      transport.pushThreadStatus(thr.id, {
+        state: "needs_decision",
+        turn_id: "trn_3",
+        approval_id: "apr_live_1",
+      });
+    });
+
+    await act(async () => {
+      releaseWsList();
+    });
+    await waitFor(() =>
+      expect(screen.getByText(/Added project picked-repo/i)).toBeInTheDocument(),
+    );
+    // Switch back to the original workspace and verify `needs_decision` survived the stale snapshot.
+    fireEvent.click(
+      within(screen.getByLabelText("Spatial Sidebar")).getByRole("button", {
+        name: /Round 2 UI Thread/i,
+      }),
+    );
+    expect(
+      await screen.findByPlaceholderText("Resolve the pending decision above to continue..."),
+    ).toBeDisabled();
+  });
+
+  it("preserves newly created approval threads across stale refreshCoreLists and breaks equal-millisecond quota ties cleanly", async () => {
+    const now = Date.now();
+    const sharedTs = now + 50_000;
+    const makeQuota = (usedPercent: number, ordinaryUsageAllowed: boolean): QuotaSnapshot => ({
+      model_groups: [],
+      plan_type: "pro",
+      ordinary_usage_allowed: ordinaryUsageAllowed,
+      buckets: [
+        {
+          limit_id: "codex",
+          limit_name: "Codex",
+          primary: { used_percent: usedPercent, window_duration_mins: 300, resets_at_ms: null },
+        },
+      ],
+    });
+    const project: Project = {
+      id: "prj_r3",
+      environment_id: "local",
+      name: "r3-repo",
+      root_path: "/home/demo/Code/Rust/r3",
+      default_base_ref: "main",
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const workspace: Workspace = {
+      id: "ws_r3",
+      project_id: project.id,
+      parent_workspace_id: null,
+      name: "main",
+      vcs_kind: "git_branch",
+      path: project.root_path,
+      branch_or_change: "main",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const instance: ProviderInstance = {
+      id: "prv_r3",
+      driver_kind: "codex",
+      acp_registry_id: null,
+      label: "Codex R3",
+      isolated_home_dir: null,
+      quota_snapshot: makeQuota(25, true),
+      quota_updated_at_ms: sharedTs,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [],
+    });
+
+    const { result } = renderHook(() => useWorkbench(), {
+      wrapper: ({ children }) => (
+        <WorkbenchProvider transport={transport}>{children}</WorkbenchProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.booted).toBe(true));
+
+    // 1. P1: `refreshCoreLists` starts before `thread.create` and observes `threads: []`,
+    //    then pauses on `workspace.list`. Meanwhile `startThreadAndSend` creates a new thread
+    //    and receives live `needs_decision`. When `workspace.list` resolves, the new thread
+    //    and its pending approval MUST remain in state.
+    let releaseWsList!: () => void;
+    let releaseThreadCreate!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releaseWsList = resolve;
+      }),
+    );
+    transport.deferNextThreadCreate(
+      new Promise<void>((resolve) => {
+        releaseThreadCreate = resolve;
+      }),
+    );
+
+    const threadListBefore = transport.calls.filter((m) => m === METHOD_THREAD_LIST).length;
+    const wsListBefore = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    let addProjPromise!: Promise<void>;
+    act(() => {
+      addProjPromise = result.current.addProject(
+        "local",
+        "/home/demo/Code/Rust/picked-repo",
+        "Picked",
+      );
+    });
+    await waitFor(() => {
+      expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBeGreaterThan(
+        threadListBefore,
+      );
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBefore,
+      );
+    });
+
+    let sendPromise!: Promise<boolean>;
+    act(() => {
+      sendPromise = result.current.startThreadAndSend({
+        workspaceId: workspace.id,
+        providerInstanceId: instance.id,
+        text: "Trigger approval during concurrent refresh",
+      });
+    });
+    await act(async () => {
+      releaseThreadCreate();
+      await sendPromise;
+    });
+    const createdThread = result.current.threads.find((t) => t.workspace_id === workspace.id);
+    expect(createdThread).toBeDefined();
+
+    await act(async () => {
+      transport.pushThreadStatus(createdThread!.id, {
+        state: "needs_decision",
+        turn_id: "trn_new_1",
+        approval_id: "apr_new_1",
+      });
+    });
+    await act(async () => {
+      releaseWsList();
+      await addProjPromise;
+    });
+
+    const survived = result.current.threads.find((t) => t.id === createdThread!.id);
+    expect(survived).toBeDefined();
+    expect(survived?.status).toEqual({
+      state: "needs_decision",
+      turn_id: "trn_new_1",
+      approval_id: "apr_new_1",
+    });
+
+    // 2a. P2 (equal-ms tie across `provider.list_instances`): delayed post-probe list returning
+    //     `sharedTs` (`ordinary_usage_allowed: true`, 25%) MUST NOT overwrite a live push at the
+    //     EXACT SAME millisecond `sharedTs` (`ordinary_usage_allowed: false`, 88%).
+    let releaseProvList!: () => void;
+    transport.deferNextProviderList(
+      new Promise<void>((resolve) => {
+        releaseProvList = resolve;
+      }),
+    );
+    const provListBefore = transport.calls.filter(
+      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
+    ).length;
+    let probePromise!: Promise<void>;
+    act(() => {
+      probePromise = result.current.probeProviderHealth(instance.id);
+    });
+    await waitFor(() =>
+      expect(
+        transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length,
+      ).toBeGreaterThan(provListBefore),
+    );
+    await act(async () => {
+      transport.pushQuotaUpdated(instance.id, makeQuota(88, false), sharedTs);
+    });
+    await act(async () => {
+      releaseProvList();
+      await probePromise;
+    });
+    const afterListTie = result.current.providerInstances.find((p) => p.id === instance.id);
+    expect(afterListTie?.quota_snapshot?.ordinary_usage_allowed).toBe(false);
+    expect(afterListTie?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(88);
+
+    // 2b. P2 (equal-ms tie across `provider.refresh_quota`): delayed manual refresh returning the
+    //     same `sharedTs` (`ordinary_usage_allowed: true`, 30%) MUST NOT overwrite a newer live
+    //     push at `sharedTs` (`ordinary_usage_allowed: false`, 95%).
+    let releaseRefreshQuota!: () => void;
+    transport.deferNextRefreshQuota(
+      new Promise<void>((resolve) => {
+        releaseRefreshQuota = resolve;
+      }),
+      {
+        quotas: [
+          {
+            instance_id: instance.id,
+            driver_kind: "codex",
+            quota_snapshot: makeQuota(30, true),
+            updated_at_ms: sharedTs,
+            refresh_error: null,
+          },
+        ],
+      },
+    );
+    const refreshCallsBefore = transport.calls.filter(
+      (m) => m === METHOD_PROVIDER_REFRESH_QUOTA,
+    ).length;
+    let refreshPromise!: Promise<string | null>;
+    act(() => {
+      refreshPromise = result.current.refreshQuotas(instance.id);
+    });
+    await waitFor(() =>
+      expect(
+        transport.calls.filter((m) => m === METHOD_PROVIDER_REFRESH_QUOTA).length,
+      ).toBeGreaterThan(refreshCallsBefore),
+    );
+    await act(async () => {
+      transport.pushQuotaUpdated(instance.id, makeQuota(95, false), sharedTs);
+    });
+    await act(async () => {
+      releaseRefreshQuota();
+      await refreshPromise;
+    });
+    const afterRefreshTie = result.current.providerInstances.find((p) => p.id === instance.id);
+    expect(afterRefreshTie?.quota_snapshot?.ordinary_usage_allowed).toBe(false);
+    expect(afterRefreshTie?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(95);
+
+    // 2c. Authoritative read started AFTER the live push still wins on an equal timestamp.
+    transport.setInstanceQuota(instance.id, makeQuota(42, true), sharedTs);
+    await act(async () => {
+      await result.current.probeProviderHealth(instance.id);
+    });
+    const afterAuthoritative = result.current.providerInstances.find((p) => p.id === instance.id);
+    expect(afterAuthoritative?.quota_snapshot?.ordinary_usage_allowed).toBe(true);
+    expect(afterAuthoritative?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(42);
+
+    // 3. Round 4 P1 (overlapping `refreshCoreLists` A vs newer B after local thread creation):
+    //    A captures threads BEFORE `thr_overlap` exists and pauses on `workspace.list`.
+    //    `startThreadAndSend` creates `thr_overlap` + emits `needs_decision`.
+    //    B finishes FIRST, sees `thr_overlap`, and retires the local creation entry.
+    //    When stale A finally resolves, it MUST be rejected before clobbering `thr_overlap`.
+    let releaseOverlapA!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releaseOverlapA = resolve;
+      }),
+    );
+    const wsListBeforeOverlap = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    const thrListBeforeOverlap = transport.calls.filter((m) => m === METHOD_THREAD_LIST).length;
+    let overlapAPromise!: Promise<void>;
+    act(() => {
+      overlapAPromise = result.current.addProject(
+        "local",
+        "/home/demo/Code/Rust/overlap-a",
+        "Overlap A",
+      );
+    });
+    await waitFor(() => {
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBeforeOverlap,
+      );
+      expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBeGreaterThan(
+        thrListBeforeOverlap,
+      );
+    });
+
+    await act(async () => {
+      await result.current.startThreadAndSend({
+        workspaceId: workspace.id,
+        providerInstanceId: instance.id,
+        text: "Second thread during overlap A",
+      });
+    });
+    const overlapThread = result.current.threads.find(
+      (t) => t.workspace_id === workspace.id && t.id !== createdThread!.id,
+    );
+    expect(overlapThread).toBeDefined();
+    await act(async () => {
+      transport.pushThreadStatus(overlapThread!.id, {
+        state: "needs_decision",
+        turn_id: "trn_overlap_1",
+        approval_id: "apr_overlap_1",
+      });
+    });
+
+    // B runs and completes while A is still paused.
+    await act(async () => {
+      await result.current.addProject("local", "/home/demo/Code/Rust/overlap-b", "Overlap B");
+    });
+    expect(result.current.threads.some((t) => t.id === overlapThread!.id)).toBe(true);
+
+    // Releasing stale A MUST NOT drop `overlapThread` or its `needs_decision` approval.
+    await act(async () => {
+      releaseOverlapA();
+      await overlapAPromise;
+    });
+    const survivedOverlap = result.current.threads.find((t) => t.id === overlapThread!.id);
+    expect(survivedOverlap).toBeDefined();
+    expect(survivedOverlap?.status).toEqual({
+      state: "needs_decision",
+      turn_id: "trn_overlap_1",
+      approval_id: "apr_overlap_1",
+    });
+
+    // 4. Domain isolation (`addProject` only refreshes core lists, never `provider.list_instances`):
+    //    Adding a provider account concurrently with a slow `addProject` keeps both providers and
+    //    both updates intact without cross-domain interference.
+    let releaseProviderRace!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releaseProviderRace = resolve;
+      }),
+    );
+    const wsListBeforeProvRace = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    const provListBeforeProvRace = transport.calls.filter(
+      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
+    ).length;
+    let provRacePromise!: Promise<void>;
+    act(() => {
+      provRacePromise = result.current.addProject(
+        "local",
+        "/home/demo/Code/Rust/prov-race",
+        "Prov Race",
+      );
+    });
+    await waitFor(() =>
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBeforeProvRace,
+      ),
+    );
+    expect(transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length).toBe(
+      provListBeforeProvRace,
+    );
+
+    await act(async () => {
+      await result.current.addProviderAccount({
+        driverKind: "acp",
+        acpRegistryId: "agy",
+        label: "Agy Account",
+        isolation: { mode: "host_default" },
+      });
+    });
+    expect(result.current.providerInstances).toHaveLength(2);
+
+    await act(async () => {
+      releaseProviderRace();
+      await provRacePromise;
+    });
+    expect(result.current.providerInstances).toHaveLength(2);
+    expect(result.current.providerInstances.some((p) => p.label === "Agy Account")).toBe(true);
+    expect(result.current.projects.some((p) => p.name === "Prov Race")).toBe(true);
+
+    // 5. Captured deletion vs late core refresh (normal removal, failed-refresh fallback, and
+    //    deleted-workspace selection guard):
+    //    5a. Normal removal supersedes an earlier core refresh paused on `workspace.list`.
+    let releasePreDeleteList!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releasePreDeleteList = resolve;
+      }),
+    );
+    const wsListBeforeDelete = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    let preDeletePromise!: Promise<void>;
+    act(() => {
+      preDeletePromise = result.current.addProject(
+        "local",
+        "/home/demo/Code/Rust/pre-del",
+        "Pre Delete",
+      );
+    });
+    await waitFor(() =>
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBeforeDelete,
+      ),
+    );
+
+    await act(async () => {
+      await result.current.removeWorkspace(workspace.id, "force", "keep_children");
+    });
+    expect(result.current.workspaces.some((w) => w.id === workspace.id)).toBe(false);
+    expect(result.current.threads.some((t) => t.workspace_id === workspace.id)).toBe(false);
+
+    await act(async () => {
+      releasePreDeleteList();
+      await preDeletePromise;
+    });
+    expect(result.current.workspaces.some((w) => w.id === workspace.id)).toBe(false);
+    expect(result.current.threads.some((t) => t.workspace_id === workspace.id)).toBe(false);
+
+    //    5b. Failed removal refresh fallback keeps the deleted workspace removed AND converges
+    //        the unrelated committed `Pre Fallback` project/workspace when its read settles.
+    const fallbackTargetWs = result.current.workspaces.find((w) => w.name === "Picked");
+    expect(fallbackTargetWs).toBeDefined();
+    let releasePreFallbackDelete!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releasePreFallbackDelete = resolve;
+      }),
+    );
+    const wsListBeforeFallback = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    let preFallbackPromise!: Promise<void>;
+    act(() => {
+      preFallbackPromise = result.current.addProject(
+        "local",
+        "/home/demo/Code/Rust/pre-fallback",
+        "Pre Fallback",
+      );
+    });
+    await waitFor(() =>
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBeforeFallback,
+      ),
+    );
+
+    transport.failNextWorkspaceList(
+      new HarnRpcError({ code: RPC_CODE_INTERNAL_ERROR, message: "simulated list failure" }),
+    );
+    await act(async () => {
+      await result.current.removeWorkspace(fallbackTargetWs!.id, "force", "keep_children");
+    });
+    expect(result.current.workspaces.some((w) => w.id === fallbackTargetWs!.id)).toBe(false);
+
+    await act(async () => {
+      releasePreFallbackDelete();
+      await preFallbackPromise;
+    });
+    expect(result.current.workspaces.some((w) => w.id === fallbackTargetWs!.id)).toBe(false);
+    expect(result.current.projects.some((p) => p.name === "Pre Fallback")).toBe(true);
+    expect(result.current.workspaces.some((w) => w.name === "Pre Fallback")).toBe(true);
+
+    //    5c. Superseded `addProject` whose registered workspace was already removed MUST NOT
+    //        select the deleted workspace ID.
+    let releaseDeletedAdd!: () => void;
+    transport.deferNextWorkspaceList(
+      new Promise<void>((resolve) => {
+        releaseDeletedAdd = resolve;
+      }),
+    );
+    const wsListBeforeDeletedAdd = transport.calls.filter(
+      (m) => m === METHOD_WORKSPACE_LIST,
+    ).length;
+    let deletedAddPromise!: Promise<void>;
+    act(() => {
+      deletedAddPromise = result.current.addProject(
+        "local",
+        "/home/demo/Code/Rust/ephemeral",
+        "Ephemeral",
+      );
+    });
+    await waitFor(() =>
+      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
+        wsListBeforeDeletedAdd,
+      ),
+    );
+    // Another add brings Ephemeral into view, then Ephemeral is removed before its own refresh ends.
+    await act(async () => {
+      await result.current.addProject("local", "/home/demo/Code/Rust/survivor", "Survivor");
+    });
+    const ephemeralWs = result.current.workspaces.find((w) => w.name === "Ephemeral");
+    expect(ephemeralWs).toBeDefined();
+    await act(async () => {
+      await result.current.removeWorkspace(ephemeralWs!.id, "force", "keep_children");
+    });
+    await act(async () => {
+      releaseDeletedAdd();
+      await deletedAddPromise;
+    });
+    expect(result.current.activeWorkspaceId).not.toBe(ephemeralWs!.id);
+    expect(
+      result.current.workspaces.some((w) => w.id === result.current.activeWorkspaceId),
+    ).toBe(true);
+
+    // 6. Saving Agy `system_prompt_append` while an older `provider.list_instances` is in flight
+    //    preserves the saved instructions instead of rolling them back to null.
+    const agyInst = result.current.providerInstances.find((p) => p.label === "Agy Account");
+    expect(agyInst).toBeDefined();
+    let releasePromptRaceList!: () => void;
+    transport.deferNextProviderList(
+      new Promise<void>((resolve) => {
+        releasePromptRaceList = resolve;
+      }),
+    );
+    const provListBeforePrompt = transport.calls.filter(
+      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
+    ).length;
+    let promptRaceProbe!: Promise<void>;
+    act(() => {
+      promptRaceProbe = result.current.probeProviderHealth(agyInst!.id);
+    });
+    await waitFor(() =>
+      expect(
+        transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length,
+      ).toBeGreaterThan(provListBeforePrompt),
+    );
+    await act(async () => {
+      await result.current.setProviderSystemPrompt(agyInst!.id, "Use short sentences.");
+    });
+    await act(async () => {
+      releasePromptRaceList();
+      await promptRaceProbe;
+    });
+    expect(
+      result.current.providerInstances.find((p) => p.id === agyInst!.id)?.system_prompt_append,
+    ).toBe("Use short sentences.");
   });
 });

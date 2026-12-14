@@ -436,6 +436,11 @@ async fn run_health_probe(
 
     let allowed_permission_modes =
         resolve_allowed_permission_modes(&profiles, requirements.as_ref());
+    let default_permission_mode = allowed_permission_modes
+        .iter()
+        .find(|mode| mode.id == "own")
+        .or_else(|| allowed_permission_modes.first())
+        .map(|mode| mode.id.clone());
 
     Ok(DriverHealth {
         supports_system_prompt_append: None,
@@ -446,6 +451,7 @@ async fn run_health_probe(
         auth,
         models,
         allowed_permission_modes,
+        default_permission_mode,
         quota,
     })
 }

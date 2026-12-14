@@ -40,9 +40,9 @@ use harn_protocol::{
     WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame, encode_ndjson_line,
 };
 use harn_vcs::{
-    BoxFuture as VcsBoxFuture, ChildWorktreeSpec, CreatedWorkspace, GitVcs, VcsDiffScope, VcsError,
-    VcsSnapshotFacts, WorkspaceCreateSpec, WorkspaceDiff, WorkspaceDirtyStatus, WorkspaceVcs,
-    WorktreeInfo,
+    BoxFuture as VcsBoxFuture, ChildWorktreeSpec, CreatedWorkspace, DiffDetail, GitVcs,
+    VcsDiffScope, VcsError, VcsSnapshotFacts, WorkspaceCreateSpec, WorkspaceDiff,
+    WorkspaceDirtyStatus, WorkspaceVcs, WorktreeInfo,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -178,6 +178,17 @@ impl RpcClient {
                 panic!("expected rpc error calling {method}, got ok: {result}")
             }
         }
+    }
+
+    async fn send_request<P: Serialize>(&mut self, id: RequestId, method: &str, params: Option<P>) {
+        let params_val = params.map(|p| serde_json::to_value(p).expect("params should serialize"));
+        let line = encode_ndjson_line(&RpcFrame::Request(RpcRequest::new(id, method, params_val)))
+            .expect("request frame should encode");
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .expect("write should succeed");
+        self.writer.flush().await.expect("flush should succeed");
     }
 
     async fn call_raw<P: Serialize>(&mut self, method: &str, params: Option<P>) -> RpcResponse {
@@ -323,6 +334,7 @@ impl AgentDriver for HoldingFakeDriver {
                 },
                 models: Vec::new(),
                 allowed_permission_modes: Vec::new(),
+                default_permission_mode: Some("own".to_owned()),
                 quota: None,
             })
         })
@@ -523,8 +535,9 @@ impl WorkspaceVcs for InstrumentedGitVcs {
         &'a self,
         workspace_path: &'a Path,
         scope: VcsDiffScope,
+        detail: DiffDetail,
     ) -> VcsBoxFuture<'a, Result<WorkspaceDiff, VcsError>> {
-        self.inner.diff(workspace_path, scope)
+        self.inner.diff(workspace_path, scope, detail)
     }
 
     fn snapshot_facts<'a>(
@@ -1756,6 +1769,140 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
 
     drop(client);
     server.shutdown().await.expect("daemon should shut down");
+}
+
+#[tokio::test]
+async fn workspace_create_survives_client_disconnect_and_shutdown_drain_beyond_500ms() {
+    let temp = ShortTempDir::new("owned");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+
+    // Hold `create_workspace` for 700ms (strictly above the old 500ms connection grace window)
+    // to prove runtime-owned operations finish both across abrupt client disconnect and across
+    // daemon shutdown without orphaning Git worktrees.
+    let telemetry = Arc::new(TeardownTelemetry::default());
+    let vcs = Arc::new(InstrumentedGitVcs::new(
+        Arc::clone(&telemetry),
+        Duration::from_millis(700),
+    ));
+    let create_entered = Arc::clone(&vcs.create_entered);
+
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers_and_vcs(&config, DriverRegistry::empty(), vcs)
+        .await
+        .expect("daemon should start");
+
+    let mut observer = RpcClient::connect(server.socket_path()).await;
+    let project = observer
+        .call::<_, ProjectAddResult>(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: repo.display().to_string(),
+                name: Some("OwnedOps".to_owned()),
+                default_base_ref: None,
+            }),
+        )
+        .await
+        .project;
+
+    // 1. Abrupt client disconnect mid-`workspace.create`: runtime-owned task finishes and persists.
+    let mut c_disconnect = RpcClient::connect(server.socket_path()).await;
+    c_disconnect
+        .send_request(
+            RequestId::Int(101),
+            METHOD_WORKSPACE_CREATE,
+            Some(WorkspaceCreateParams {
+                project_id: project.id.clone(),
+                name: Some("Survives Disconnect".to_owned()),
+                mode: WorkspaceCreateMode::NewWorktree {
+                    branch_name: "feat/survives-disconnect".to_owned(),
+                    base_ref: None,
+                    parent_workspace_id: None,
+                },
+            }),
+        )
+        .await;
+    create_entered.notified().await;
+    drop(c_disconnect);
+
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let workspaces = observer
+            .call::<_, WorkspaceListResult>(
+                METHOD_WORKSPACE_LIST,
+                Some(WorkspaceListParams {
+                    project_id: Some(project.id.clone()),
+                }),
+            )
+            .await
+            .workspaces;
+        if workspaces
+            .iter()
+            .any(|ws| ws.branch_or_change == "feat/survives-disconnect")
+        {
+            break;
+        }
+        assert!(
+            time::Instant::now() < deadline,
+            "workspace.create must complete and persist after client disconnect"
+        );
+        time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Daemon shutdown mid-`workspace.create` (>500ms): shutdown drains the owned op cleanly
+    //    before closing the store so the newly created worktree is persisted with zero orphans.
+    let mut c_shutdown = RpcClient::connect(server.socket_path()).await;
+    c_shutdown
+        .send_request(
+            RequestId::Int(102),
+            METHOD_WORKSPACE_CREATE,
+            Some(WorkspaceCreateParams {
+                project_id: project.id.clone(),
+                name: Some("Survives Shutdown".to_owned()),
+                mode: WorkspaceCreateMode::NewWorktree {
+                    branch_name: "feat/survives-shutdown".to_owned(),
+                    base_ref: None,
+                    parent_workspace_id: None,
+                },
+            }),
+        )
+        .await;
+    create_entered.notified().await;
+    drop(observer);
+    drop(c_shutdown);
+
+    server
+        .shutdown()
+        .await
+        .expect("daemon shutdown must drain >500ms runtime-owned workspace.create cleanly");
+
+    // Restart daemon against the same data_dir and verify both workspaces are registered cleanly.
+    let restarted = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .expect("restarted daemon should open cleanly");
+    let mut verify = RpcClient::connect(restarted.socket_path()).await;
+    let listed = verify
+        .call::<_, WorkspaceListResult>(
+            METHOD_WORKSPACE_LIST,
+            Some(WorkspaceListParams {
+                project_id: Some(project.id),
+            }),
+        )
+        .await
+        .workspaces;
+    let branches: Vec<&str> = listed
+        .iter()
+        .map(|ws| ws.branch_or_change.as_str())
+        .collect();
+    assert!(
+        branches.contains(&"feat/survives-disconnect"),
+        "expected disconnected workspace in DB, got {branches:?}"
+    );
+    assert!(
+        branches.contains(&"feat/survives-shutdown"),
+        "expected shutdown-drained workspace in DB, got {branches:?}"
+    );
+    drop(verify);
+    restarted.shutdown().await.unwrap();
 }
 
 async fn wait_for_focus_counts(client: &mut RpcClient, expected: FocusCounts) {

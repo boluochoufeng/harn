@@ -465,15 +465,28 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const wtDiff = await transport.call(METHOD_WORKSPACE_DIFF, {
       workspace_id: "ws_feat_auth",
       scope: "working_tree",
+      detail: "full",
     });
     expect(wtDiff.scope).toBe("working_tree");
+    expect(wtDiff.detail).toBe("full");
     expect(wtDiff.base_ref).toBe("main");
     expect(wtDiff.files).toHaveLength(2);
     expect(wtDiff.files[0]?.hunks).toHaveLength(2);
 
+    const wtSummary = await transport.call(METHOD_WORKSPACE_DIFF, {
+      workspace_id: "ws_feat_auth",
+      scope: "working_tree",
+      detail: "summary",
+    });
+    expect(wtSummary.detail).toBe("summary");
+    expect(wtSummary.total_additions).toBe(wtDiff.total_additions);
+    expect(wtSummary.total_deletions).toBe(wtDiff.total_deletions);
+    expect(wtSummary.files.every((f) => f.hunks.length === 0)).toBe(true);
+
     const baseDiff = await transport.call(METHOD_WORKSPACE_DIFF, {
       workspace_id: "ws_feat_auth",
       scope: "against_base",
+      detail: "full",
     });
     expect(baseDiff.files.some((f) => f.status === "renamed")).toBe(true);
 
@@ -609,6 +622,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
 
     const docsAnnsAfterDetach = await transport.call(METHOD_ANNOTATION_LIST, {
       workspace_id: "ws_chore_docs",
+      reconcile: "live",
     });
     expect(
       docsAnnsAfterDetach.annotations.find((a) => a.id === secondDocsNote.annotation.id)?.status,

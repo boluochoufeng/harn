@@ -188,7 +188,11 @@ status?: AnnotationStatus | null,
 /**
  * Optional repository-relative file path filter.
  */
-file_path?: string | null, };
+file_path?: string | null,
+/**
+ * Live reconciliation policy (defaults to [`AnnotationReconcileMode::Live`]).
+ */
+reconcile: AnnotationReconcileMode, };
 
 /**
  * Result returned by `annotation.list`.
@@ -198,6 +202,11 @@ export type AnnotationListResult = {
  * Matching annotations ordered deterministically by file path, line, and creation time.
  */
 annotations: Array<DiffAnnotation>, };
+
+/**
+ * Reconciliation policy applied by `annotation.list`.
+ */
+export type AnnotationReconcileMode = "live" | "skip";
 
 /**
  * Parameters for `annotation.send_batch`.
@@ -486,6 +495,11 @@ created_at_ms: number,
  * Last modification timestamp in Unix epoch milliseconds.
  */
 updated_at_ms: number, };
+
+/**
+ * Level of detail requested from and returned by `workspace.diff`.
+ */
+export type DiffDetail = "full" | "summary";
 
 /**
  * Per-file change classification reported in [`FileDiff`].
@@ -1005,6 +1019,11 @@ status: PlanStepStatus, };
 export type PlanStepStatus = "pending" | "in_progress" | "completed";
 
 /**
+ * Freshness policy controlling whether `provider.probe_health` may serve cached results.
+ */
+export type ProbeFreshness = "cached_or_probe" | "force_refresh";
+
+/**
  * Registered repository project metadata returned over RPC.
  */
 export type Project = {
@@ -1226,9 +1245,9 @@ models: Array<ModelInfo>,
  */
 allowed_permission_modes: Array<PermissionModeOption>,
 /**
- * Latest account quota snapshot, if returned during probing.
+ * Driver-recommended default permission mode when thread creation omits one, if any.
  */
-quota?: QuotaSnapshot | null, } | { "state": "unavailable",
+default_permission_mode?: string | null, } | { "state": "unavailable",
 /**
  * Structured JSON-RPC error explaining why the instance is unavailable.
  */
@@ -1325,7 +1344,11 @@ instance_id?: ProviderInstanceId | null,
 /**
  * Selects a model in a temporary ACP session to discover its reasoning options.
  */
-model_id?: string | null, };
+model_id?: string | null,
+/**
+ * Cache freshness policy (defaults to [`ProbeFreshness::CachedOrProbe`]).
+ */
+freshness: ProbeFreshness, };
 
 /**
  * Result returned by `provider.probe_health`.
@@ -1914,7 +1937,7 @@ provider_instance_id: ProviderInstanceId,
  */
 model_id?: string | null,
 /**
- * Optional driver-native permission mode (defaults to `"own"` for Codex, `"default"` for ACP).
+ * Optional driver-native permission mode (defaults to `"own"` for Codex or the probed default for ACP).
  */
 permission_mode?: string | null,
 /**
@@ -2458,7 +2481,11 @@ workspace_id: WorkspaceId,
 /**
  * Comparison scope (defaults to [`DiffScope::WorkingTree`]).
  */
-scope: DiffScope, };
+scope: DiffScope,
+/**
+ * Requested diff payload detail (defaults to [`DiffDetail::Full`]).
+ */
+detail: DiffDetail, };
 
 /**
  * Result returned by `workspace.diff`.
@@ -2472,6 +2499,10 @@ workspace_id: WorkspaceId,
  * Comparison scope used to compute this diff.
  */
 scope: DiffScope,
+/**
+ * Detail level carried by this diff payload (`full` includes hunks; `summary` omits hunks).
+ */
+detail: DiffDetail,
 /**
  * Baseline reference recorded on the workspace (used when `scope` is [`DiffScope::AgainstBase`]).
  */

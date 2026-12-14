@@ -634,8 +634,9 @@ async fn finish_shutdown(
         Err(join_err) => (None, Err(DaemonError::TaskJoin(join_err.to_string()))),
     };
 
-    // Close all active agent sessions concurrently and drain turn tasks before releasing the store.
-    runtime.shutdown().await;
+    // Drain runtime-owned operations, close active agent sessions concurrently, and drain turn
+    // tasks before releasing the store.
+    let runtime_res = runtime.shutdown().await;
     drop(runtime);
 
     let store_res = match Arc::try_unwrap(store) {
@@ -649,6 +650,7 @@ async fn finish_shutdown(
     drop(listener);
 
     accept_outcome?;
+    runtime_res?;
     store_res?;
     socket_res
 }

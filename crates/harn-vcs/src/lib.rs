@@ -13,8 +13,8 @@ pub use diff::{
 pub use error::VcsError;
 pub use git::{DEFAULT_GIT_COMMAND_TIMEOUT, GitVcs};
 pub use harn_protocol::{
-    DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff, RemoveMode,
-    VcsHeadRef, VcsKind, VcsSnapshotFacts,
+    DiffDetail, DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff,
+    RemoveMode, VcsHeadRef, VcsKind, VcsSnapshotFacts,
 };
 pub use vcs::{
     BoxFuture, ChildWorktreeSpec, CreatedWorkspace, VcsDiffScope, WorkspaceCreateSpec,

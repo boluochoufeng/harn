@@ -57,15 +57,31 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: ThreadQueueParams,
     ) -> Result<ThreadQueue, RpcErrorObject> {
+        if matches!(params.action, QueueAction::Get) {
+            let _guard = self.lock_thread(&params.thread_id).await;
+            let thread = self.load_thread(&params.thread_id).await?;
+            return self
+                .load_queue(&thread.id)
+                .await
+                .map_err(|err| map_store_error(&err));
+        }
+
+        self.run_owned(
+            move |runtime| async move { runtime.thread_queue_mutate_inner(params).await },
+        )
+        .await
+    }
+
+    async fn thread_queue_mutate_inner(
+        self: &Arc<Self>,
+        params: ThreadQueueParams,
+    ) -> Result<ThreadQueue, RpcErrorObject> {
         let guard = self.lock_thread(&params.thread_id).await;
         let thread = self.load_thread(&params.thread_id).await?;
         let mut queue = self
             .load_queue(&thread.id)
             .await
             .map_err(|err| map_store_error(&err))?;
-        if matches!(params.action, QueueAction::Get) {
-            return Ok(queue);
-        }
         if queue.revision != params.revision {
             return Err(conflict(
                 "Queue changed. Review the latest messages and try again.",

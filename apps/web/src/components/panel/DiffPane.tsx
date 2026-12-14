@@ -268,7 +268,9 @@ export function DiffPane({
   const [sendingBatch, setSendingBatch] = useState(false);
   const [sendingNoteIds, setSendingNoteIds] = useState<Record<AnnotationId, boolean>>({});
   const [busyNoteIds, setBusyNoteIds] = useState<Record<AnnotationId, boolean>>({});
-  const [editingNoteIds, setEditingNoteIds] = useState<Record<AnnotationId, boolean>>({});
+  const [editDraftByWs, setEditDraftByWs] = useState<
+    Record<WorkspaceId, Record<AnnotationId, string>>
+  >({});
   const [actionError, setActionError] = useState<ActionErrorState | null>(null);
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
@@ -307,7 +309,9 @@ export function DiffPane({
     [activeActionError],
   );
 
-  const diffFiles = useMemo(() => wb.activeDiffResult?.files ?? [], [wb.activeDiffResult]);
+  const fullDiffResult =
+    wb.activeDiffResult && wb.activeDiffResult.detail !== "summary" ? wb.activeDiffResult : null;
+  const diffFiles = useMemo(() => fullDiffResult?.files ?? [], [fullDiffResult]);
   // Keep annotation matching, draft validation and totals scoped to the workspace.
   const activeReview =
     wb.diffReview && activeWsId && wb.diffReview.workspaceId === activeWsId ? wb.diffReview : null;
@@ -324,10 +328,10 @@ export function DiffPane({
     activeReview?.lineTarget &&
       !isDisconnectedForTarget &&
       (!wb.diffError || wb.diffRefreshing) &&
-      (!wb.activeDiffResult ||
+      (!fullDiffResult ||
         wb.diffRefreshing ||
         (activeReview.awaitingScope != null &&
-          wb.activeDiffResult.scope !== activeReview.awaitingScope)),
+          fullDiffResult.scope !== activeReview.awaitingScope)),
   );
 
   const lineResolution: DiffTargetResolution | null = useMemo(() => {
@@ -336,17 +340,17 @@ export function DiffPane({
       isDisconnectedForTarget ||
       isAwaitingTargetDiff ||
       wb.diffError ||
-      !wb.activeDiffResult
+      !fullDiffResult
     ) {
       return null;
     }
-    return resolveDiffTarget(wb.activeDiffResult, activeReview.lineTarget);
+    return resolveDiffTarget(fullDiffResult, activeReview.lineTarget);
   }, [
     activeReview,
     isDisconnectedForTarget,
     isAwaitingTargetDiff,
     wb.diffError,
-    wb.activeDiffResult,
+    fullDiffResult,
   ]);
 
   const visibleFiles = useMemo(() => {
@@ -486,9 +490,9 @@ export function DiffPane({
   const totalAdd = wb.activeDiffResult?.total_additions ?? 0;
   const totalDel = wb.activeDiffResult?.total_deletions ?? 0;
   const isActiveDraftStale = useMemo(() => {
-    if (!activeDraft || !wb.activeDiffResult) return false;
+    if (!activeDraft || !fullDiffResult) return false;
     return !isDraftAnchorValidInDiff(diffFiles, activeDraft.anchor);
-  }, [activeDraft, wb.activeDiffResult, diffFiles]);
+  }, [activeDraft, fullDiffResult, diffFiles]);
   const activeDraftFileExists = useMemo(
     () =>
       Boolean(
@@ -497,13 +501,17 @@ export function DiffPane({
     [activeDraft, diffFiles],
   );
 
+  const activeEditDrafts = useMemo(
+    () => (activeWsId ? (editDraftByWs[activeWsId] ?? {}) : {}),
+    [activeWsId, editDraftByWs],
+  );
   const openNotes = useMemo(
     () => wb.activeAnnotations.filter((a) => a.status === "open"),
     [wb.activeAnnotations],
   );
   const hasEditingOpenNotes = useMemo(
-    () => openNotes.some((n) => Boolean(editingNoteIds[n.id])),
-    [openNotes, editingNoteIds],
+    () => openNotes.some((n) => activeEditDrafts[n.id] !== undefined),
+    [openNotes, activeEditDrafts],
   );
   const detachedNotes = useMemo(
     () => wb.activeAnnotations.filter((a) => a.status === "detached"),
@@ -549,16 +557,57 @@ export function DiffPane({
     }
   }, [openNotes.length]);
 
-  const handleNoteEditingChange = useCallback((id: AnnotationId, isEditing: boolean) => {
-    setEditingNoteIds((prev) => {
-      const had = Boolean(prev[id]);
-      if (had === isEditing) return prev;
-      if (isEditing) return { ...prev, [id]: true };
-      const next = { ...prev };
-      delete next[id];
-      return next;
+  const handleEditDraftChange = useCallback(
+    (id: AnnotationId, nextDraft: string | null) => {
+      if (!activeWsId) return;
+      setEditDraftByWs((prev) => {
+        const currentWs = prev[activeWsId] ?? {};
+        if (nextDraft === null) {
+          if (!(id in currentWs)) return prev;
+          const nextWs = { ...currentWs };
+          delete nextWs[id];
+          if (Object.keys(nextWs).length === 0) {
+            const next = { ...prev };
+            delete next[activeWsId];
+            return next;
+          }
+          return { ...prev, [activeWsId]: nextWs };
+        }
+        if (currentWs[id] === nextDraft) return prev;
+        return { ...prev, [activeWsId]: { ...currentWs, [id]: nextDraft } };
+      });
+    },
+    [activeWsId],
+  );
+
+  // Clear pending edit drafts only for annotations explicitly observed as no longer `open`.
+  useEffect(() => {
+    if (!activeWsId) return;
+    const nonOpenIds = new Set(
+      wb.activeAnnotations.filter((a) => a.status !== "open").map((a) => a.id),
+    );
+    if (nonOpenIds.size === 0) return;
+    setEditDraftByWs((prev) => {
+      const currentWs = prev[activeWsId];
+      if (!currentWs) return prev;
+      let changed = false;
+      const nextWs: Record<AnnotationId, string> = {};
+      for (const [id, text] of Object.entries(currentWs)) {
+        if (nonOpenIds.has(id)) {
+          changed = true;
+        } else {
+          nextWs[id] = text;
+        }
+      }
+      if (!changed) return prev;
+      if (Object.keys(nextWs).length === 0) {
+        const next = { ...prev };
+        delete next[activeWsId];
+        return next;
+      }
+      return { ...prev, [activeWsId]: nextWs };
     });
-  }, []);
+  }, [activeWsId, wb.activeAnnotations]);
 
   const setNoteBusy = (id: AnnotationId, busy: boolean) => {
     setBusyNoteIds((prev) => {
@@ -586,10 +635,10 @@ export function DiffPane({
     side: DiffSide,
     lineNumber: number,
   ) => {
-    if (!activeWsId || !wb.activeDiffResult) return;
+    if (!activeWsId || !fullDiffResult) return;
     const fileKey = getDiffFileKey(file);
     const filePath = getFileAnchorPath(file, side);
-    const scope = wb.activeDiffResult.scope;
+    const scope = fullDiffResult.scope;
     const prevAnchor = activeDraft?.anchor ?? null;
 
     if (
@@ -760,6 +809,7 @@ export function DiffPane({
     setNoteBusy(note.id, true);
     try {
       await wb.deleteDiffAnnotation(note.id);
+      handleEditDraftChange(note.id, null);
       dismissResolvedDetachedError(targetWsId, note.id);
     } catch (err) {
       setActionError({
@@ -1626,7 +1676,7 @@ export function DiffPane({
           </div>
         )}
 
-        {!wb.diffError && activeWsId && wb.diffLoading && !wb.activeDiffResult && (
+        {!wb.diffError && activeWsId && (wb.diffLoading || wb.diffRefreshing) && !fullDiffResult && (
           <div className="py-12 text-center text-[13px]" style={{ color: "var(--harn-fg-muted)" }}>
             Loading diff...
           </div>
@@ -1634,7 +1684,7 @@ export function DiffPane({
 
         {!wb.diffError &&
           activeWsId &&
-          wb.activeDiffResult &&
+          fullDiffResult &&
           visibleFiles.length === 0 && (
             <div className="py-12 text-center text-[13px]" style={{ color: "var(--harn-fg-muted)" }}>
               {activeReview?.paths ? "No files from this turn in the current diff." :
@@ -1879,7 +1929,8 @@ export function DiffPane({
                           }
                           canJumpToSentTurn={canJumpToSentTurn(note)}
                           busy={Boolean(busyNoteIds[note.id] || sendingNoteIds[note.id])}
-                          onEditingChange={handleNoteEditingChange}
+                          editingDraft={activeEditDrafts[note.id]}
+                          onEditDraftChange={handleEditDraftChange}
                           onJumpToSentTurn={handleJumpToSentTurn}
                           onLocateInDiff={handleLocateAnnotationInDiff}
                           onUpdateBody={handleUpdateBody}
@@ -2005,7 +2056,7 @@ export function DiffPane({
           );
         })}
 
-        {wb.activeDiffResult && activeDraft && !activeDraftFileExists && (
+        {fullDiffResult && activeDraft && !activeDraftFileExists && (
           <div
             role="alert"
             className="flex flex-col gap-2 rounded-[8px] p-2.5 text-[12px]"
@@ -2070,7 +2121,8 @@ export function DiffPane({
                 }
                 canJumpToSentTurn={canJumpToSentTurn(note)}
                 busy={Boolean(busyNoteIds[note.id] || sendingNoteIds[note.id])}
-                onEditingChange={handleNoteEditingChange}
+                editingDraft={activeEditDrafts[note.id]}
+                onEditDraftChange={handleEditDraftChange}
                 onJumpToSentTurn={handleJumpToSentTurn}
                 onLocateInDiff={handleLocateAnnotationInDiff}
                 onUpdateBody={handleUpdateBody}

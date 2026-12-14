@@ -95,7 +95,7 @@ pub struct ThreadCreateParams {
     /// Optional target model identifier (`None` inherits the provider's configured default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
-    /// Optional driver-native permission mode (defaults to `"own"` for Codex, `"default"` for ACP).
+    /// Optional driver-native permission mode (defaults to `"own"` for Codex or the probed default for ACP).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     /// Optional thread display title.

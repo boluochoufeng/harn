@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harn_vcs::{
-    ChildWorktreeSpec, DiffFileStatus, DiffLineKind, GitVcs, MAX_FILE_DIFF_BYTES, RemoveMode,
-    VcsDiffScope, VcsError, VcsHeadRef, VcsKind, WorkspaceCreateSpec, WorkspaceVcs, WorktreeBranch,
-    compute_hunk_fingerprint,
+    ChildWorktreeSpec, DiffDetail, DiffFileStatus, DiffLineKind, GitVcs, MAX_FILE_DIFF_BYTES,
+    RemoveMode, VcsDiffScope, VcsError, VcsHeadRef, VcsKind, WorkspaceCreateSpec, WorkspaceVcs,
+    WorktreeBranch, compute_hunk_fingerprint,
 };
 use tempfile::TempDir;
 
@@ -1241,7 +1241,10 @@ async fn diff_working_tree_and_against_base_use_merge_base_and_stay_read_only() 
     let wt_index_before = fs::read(&wt_index_path).unwrap();
 
     // 1. WorkingTree: only staged (.gitignore), unstaged edit on feature.rs, and untracked notes.md.
-    let wt_diff = vcs.diff(&wt.path, VcsDiffScope::WorkingTree).await.unwrap();
+    let wt_diff = vcs
+        .diff(&wt.path, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     assert!(!wt_diff.is_truncated);
     let wt_paths: Vec<&str> = wt_diff.files.iter().map(|f| f.display_path()).collect();
     assert_eq!(wt_paths, vec![".gitignore", "feature.rs", "notes.md"]);
@@ -1282,6 +1285,7 @@ async fn diff_working_tree_and_against_base_use_merge_base_and_stay_read_only() 
             VcsDiffScope::AgainstBase {
                 base_ref: "main".to_owned(),
             },
+            DiffDetail::Full,
         )
         .await
         .unwrap();
@@ -1327,7 +1331,10 @@ async fn diff_hunk_fingerprint_stays_stable_when_external_edits_shift_line_numbe
     )
     .unwrap();
 
-    let diff1 = vcs.diff(&repo, VcsDiffScope::WorkingTree).await.unwrap();
+    let diff1 = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     assert_eq!(diff1.files.len(), 1);
     assert_eq!(diff1.files[0].hunks.len(), 1);
     let fp_before = diff1.files[0].hunks[0].hunk_fingerprint.clone();
@@ -1340,7 +1347,10 @@ async fn diff_hunk_fingerprint_stays_stable_when_external_edits_shift_line_numbe
     shifted.extend(original_lines);
     fs::write(repo.join("shift.txt"), format!("{}\n", shifted.join("\n"))).unwrap();
 
-    let diff2 = vcs.diff(&repo, VcsDiffScope::WorkingTree).await.unwrap();
+    let diff2 = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     assert_eq!(diff2.files.len(), 1);
     assert_eq!(diff2.files[0].hunks.len(), 2);
     let shifted_hunk = &diff2.files[0].hunks[1];
@@ -1391,7 +1401,10 @@ async fn diff_handles_renames_deletes_binaries_oversized_untracked_spaces_and_no
     #[cfg(unix)]
     std::os::unix::fs::symlink("nonexistent/target.rs", repo.join("link.rs")).unwrap();
 
-    let diff = vcs.diff(&repo, VcsDiffScope::WorkingTree).await.unwrap();
+    let diff = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     assert!(diff.is_truncated);
 
     let renamed = diff
@@ -1481,7 +1494,10 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
     git_cmd(&unborn, &["add", "staged.rs"]);
     fs::write(unborn.join("untracked.rs"), "pub fn fresh() {}\n").unwrap();
 
-    let unborn_wt = vcs.diff(&unborn, VcsDiffScope::WorkingTree).await.unwrap();
+    let unborn_wt = vcs
+        .diff(&unborn, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     let unborn_paths: Vec<&str> = unborn_wt.files.iter().map(|f| f.display_path()).collect();
     assert_eq!(unborn_paths, vec!["staged.rs", "untracked.rs"]);
 
@@ -1491,6 +1507,7 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
             VcsDiffScope::AgainstBase {
                 base_ref: "main".to_owned(),
             },
+            DiffDetail::Full,
         )
         .await
         .unwrap();
@@ -1502,6 +1519,7 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
             VcsDiffScope::AgainstBase {
                 base_ref: "refs/heads/main".to_owned(),
             },
+            DiffDetail::Full,
         )
         .await
         .unwrap();
@@ -1528,6 +1546,7 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
             VcsDiffScope::AgainstBase {
                 base_ref: "nonexistent".to_owned(),
             },
+            DiffDetail::Full,
         )
         .await
         .unwrap_err();
@@ -1546,6 +1565,7 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
             VcsDiffScope::AgainstBase {
                 base_ref: "main".to_owned(),
             },
+            DiffDetail::Full,
         )
         .await
         .unwrap();
@@ -1581,6 +1601,7 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
             VcsDiffScope::AgainstBase {
                 base_ref: "--evil".to_owned(),
             },
+            DiffDetail::Full,
         )
         .await
         .unwrap_err();
@@ -1589,7 +1610,8 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
     let plain_dir = temp.path().join("not-a-repo");
     fs::create_dir_all(&plain_dir).unwrap();
     assert!(matches!(
-        vcs.diff(&plain_dir, VcsDiffScope::WorkingTree).await,
+        vcs.diff(&plain_dir, VcsDiffScope::WorkingTree, DiffDetail::Full)
+            .await,
         Err(VcsError::NotARepository { .. })
     ));
     assert!(matches!(
@@ -1634,7 +1656,7 @@ async fn read_queries_never_mutate_index_on_stat_change_and_ignore_textconv() {
 
     assert!(!vcs.inspect_dirty(&repo).await.unwrap().is_dirty());
     assert!(
-        vcs.diff(&repo, VcsDiffScope::WorkingTree)
+        vcs.diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
             .await
             .unwrap()
             .files
@@ -1654,7 +1676,10 @@ async fn read_queries_never_mutate_index_on_stat_change_and_ignore_textconv() {
 
     // 2. Edit `sample.conv` and confirm raw lines are diffed (never `CONVERTED`) with zero new objects.
     fs::write(repo.join("sample.conv"), "raw_v2\n").unwrap();
-    let conv_diff = vcs.diff(&repo, VcsDiffScope::WorkingTree).await.unwrap();
+    let conv_diff = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     assert_eq!(conv_diff.files.len(), 1);
     assert_eq!(conv_diff.files[0].hunks[0].lines[0].content, "raw_v1");
     assert_eq!(conv_diff.files[0].hunks[0].lines[1].content, "raw_v2");
@@ -1683,7 +1708,10 @@ async fn diff_and_snapshot_facts_handle_staged_delete_recreate_and_special_paths
         std::os::unix::fs::symlink("line1\nline2", repo.join("multi_link")).unwrap();
     }
 
-    let diff = vcs.diff(&repo, VcsDiffScope::WorkingTree).await.unwrap();
+    let diff = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
     let readme_entries: Vec<DiffFileStatus> = diff
         .files
         .iter()
@@ -1726,5 +1754,280 @@ async fn diff_and_snapshot_facts_handle_staged_delete_recreate_and_special_paths
         assert_eq!(link.hunks[0].lines.len(), 2);
         assert_eq!(link.hunks[0].lines[0].content, "line1");
         assert_eq!(link.hunks[0].lines[1].content, "line2");
+    }
+}
+
+#[tokio::test]
+async fn diff_summary_matches_full_metadata_with_empty_hunks_and_preserves_readonly_and_errors() {
+    let (temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+
+    // Seed tracked files covering modify, rename, delete, staged-delete+recreate, and binary.
+    let multi = "a\nb\nc\nd\ne\n";
+    fs::write(repo.join("mod.rs"), "old1\nold2\n").unwrap();
+    fs::write(repo.join("old name.rs"), multi).unwrap();
+    fs::write(repo.join("gone.txt"), "x\ny\n").unwrap();
+    fs::write(repo.join("reborn.txt"), "prior\n").unwrap();
+    fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    git_cmd(&repo, &["add", "-A"]);
+    git_cmd(&repo, &["commit", "-m", "seed"]);
+
+    fs::write(repo.join("mod.rs"), "new1\nold2\nnew3\n").unwrap();
+    git_cmd(&repo, &["mv", "old name.rs", "new name.rs"]);
+    fs::write(repo.join("new name.rs"), format!("{multi}f\n")).unwrap();
+    fs::remove_file(repo.join("gone.txt")).unwrap();
+    git_cmd(&repo, &["rm", "-q", "reborn.txt"]);
+    fs::write(repo.join("reborn.txt"), "reborn1\nreborn2\n").unwrap();
+    fs::write(repo.join("blob.bin"), [0u8, 9, 8, 7, 6]).unwrap();
+
+    // Add >16 untracked files (plus binary and oversized) to exercise chunked concurrent scans.
+    let untracked_dir = repo.join("extra");
+    fs::create_dir_all(&untracked_dir).unwrap();
+    for i in 0..20 {
+        fs::write(
+            untracked_dir.join(format!("u_{i:02}.txt")),
+            format!("line1\nline2\nfile {i}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        untracked_dir.join("untracked.bin"),
+        [0x89, b'P', 0x00, 0x01],
+    )
+    .unwrap();
+    fs::write(
+        untracked_dir.join("oversized.txt"),
+        vec![b'z'; MAX_FILE_DIFF_BYTES + 256],
+    )
+    .unwrap();
+
+    let index_path = repo.join(".git").join("index");
+    let objects_dir = repo.join(".git").join("objects");
+    let index_before = fs::read(&index_path).unwrap();
+    let objects_before = collect_dir_entries(&objects_dir);
+
+    let full = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
+    let summary = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Summary)
+        .await
+        .unwrap();
+
+    assert_eq!(summary.total_additions, full.total_additions);
+    assert_eq!(summary.total_deletions, full.total_deletions);
+    assert_eq!(summary.is_truncated, full.is_truncated);
+    assert_eq!(summary.files.len(), full.files.len());
+
+    for (sum_f, full_f) in summary.files.iter().zip(full.files.iter()) {
+        assert_eq!(sum_f.status, full_f.status);
+        assert_eq!(sum_f.old_path, full_f.old_path);
+        assert_eq!(sum_f.new_path, full_f.new_path);
+        assert_eq!(sum_f.additions, full_f.additions);
+        assert_eq!(sum_f.deletions, full_f.deletions);
+        assert_eq!(sum_f.is_binary, full_f.is_binary);
+        assert_eq!(sum_f.is_truncated, full_f.is_truncated);
+        assert!(
+            sum_f.hunks.is_empty(),
+            "DiffDetail::Summary must never populate hunks for {}",
+            sum_f.display_path()
+        );
+    }
+
+    // Calling diff from a subdirectory resolves to the exact same toplevel summary.
+    let subdir_summary = vcs
+        .diff(
+            &untracked_dir,
+            VcsDiffScope::WorkingTree,
+            DiffDetail::Summary,
+        )
+        .await
+        .unwrap();
+    assert_eq!(subdir_summary, summary);
+
+    // Strictly read-only: index and objects untouched.
+    assert_eq!(fs::read(&index_path).unwrap(), index_before);
+    assert_eq!(collect_dir_entries(&objects_dir), objects_before);
+
+    // Bare repository and plain directory errors remain cleanly distinguished under optimized toplevel lookup.
+    let bare_repo = temp.path().join("bare.git");
+    fs::create_dir_all(&bare_repo).unwrap();
+    git_cmd(&bare_repo, &["init", "--bare"]);
+    assert!(matches!(
+        vcs.diff(&bare_repo, VcsDiffScope::WorkingTree, DiffDetail::Summary)
+            .await,
+        Err(VcsError::BareRepository { .. })
+    ));
+
+    let plain_dir = temp.path().join("plain-summary-dir");
+    fs::create_dir_all(&plain_dir).unwrap();
+    assert!(matches!(
+        vcs.diff(&plain_dir, VcsDiffScope::WorkingTree, DiffDetail::Summary)
+            .await,
+        Err(VcsError::NotARepository { .. })
+    ));
+}
+
+#[tokio::test]
+async fn diff_summary_skips_mtime_only_preserves_chmod_and_matches_full_on_binary_to_symlink() {
+    let (_temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+
+    fs::write(repo.join("untouched.txt"), "same content\n").unwrap();
+    fs::write(
+        repo.join("untouched.bin"),
+        [0x89, b'P', b'N', b'G', 0x00, 0x02],
+    )
+    .unwrap();
+    fs::write(repo.join("moved_old.bin"), [0x00, 0x01, 0x02, 0x03, 0x04]).unwrap();
+    fs::write(repo.join("script.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    fs::write(repo.join("edited.txt"), "line1\n").unwrap();
+    fs::write(repo.join("icon.png"), [0x89, b'P', b'N', b'G', 0x00, 0x01]).unwrap();
+    git_cmd(&repo, &["add", "-A"]);
+    git_cmd(&repo, &["commit", "-m", "seed"]);
+
+    // 1. Touch mtime of both text and binary tracked files without changing content, rename a
+    //    binary file with 100% similarity, chmod `script.sh`, and edit `edited.txt`.
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    for unchanged in ["untouched.txt", "untouched.bin"] {
+        fs::File::options()
+            .write(true)
+            .open(repo.join(unchanged))
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    }
+    git_cmd(&repo, &["mv", "moved_old.bin", "moved_new.bin"]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(repo.join("script.sh")).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(repo.join("script.sh"), perms).unwrap();
+    }
+    fs::write(repo.join("edited.txt"), "line1\nline2\n").unwrap();
+
+    let full = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .unwrap();
+    let summary = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Summary)
+        .await
+        .unwrap();
+
+    assert_eq!(summary.files.len(), full.files.len());
+    assert_eq!(summary.total_additions, full.total_additions);
+    assert_eq!(summary.total_deletions, full.total_deletions);
+    for (sum_f, full_f) in summary.files.iter().zip(full.files.iter()) {
+        assert_eq!(sum_f.status, full_f.status);
+        assert_eq!(sum_f.old_path, full_f.old_path);
+        assert_eq!(sum_f.new_path, full_f.new_path);
+        assert_eq!(sum_f.additions, full_f.additions);
+        assert_eq!(sum_f.deletions, full_f.deletions);
+        assert_eq!(sum_f.is_binary, full_f.is_binary);
+        assert!(sum_f.hunks.is_empty());
+    }
+    assert!(
+        !summary
+            .files
+            .iter()
+            .any(|f| f.display_path() == "untouched.txt" || f.display_path() == "untouched.bin"),
+        "mtime-only touched text and binary files must not appear as phantom changes in summary diff"
+    );
+    #[cfg(unix)]
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.display_path() == "script.sh" && f.additions == 0 && f.deletions == 0),
+        "chmod-only file must be preserved in summary diff"
+    );
+
+    // 2. Replace tracked binary `icon.png` with a symlink (`T` typechange): summary must fall back
+    //    to full unified parsing (with empty hunks) so totals and entries match `DiffDetail::Full`.
+    #[cfg(unix)]
+    {
+        fs::remove_file(repo.join("icon.png")).unwrap();
+        std::os::unix::fs::symlink("icons/active.png", repo.join("icon.png")).unwrap();
+
+        let full_tc = vcs
+            .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+            .await
+            .unwrap();
+        let summary_tc = vcs
+            .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Summary)
+            .await
+            .unwrap();
+
+        assert_eq!(summary_tc.files.len(), full_tc.files.len());
+        assert_eq!(summary_tc.total_additions, full_tc.total_additions);
+        assert_eq!(summary_tc.total_deletions, full_tc.total_deletions);
+        assert_eq!(summary_tc.is_truncated, full_tc.is_truncated);
+        for (sum_f, full_f) in summary_tc.files.iter().zip(full_tc.files.iter()) {
+            assert_eq!(sum_f.status, full_f.status);
+            assert_eq!(sum_f.old_path, full_f.old_path);
+            assert_eq!(sum_f.new_path, full_f.new_path);
+            assert_eq!(sum_f.additions, full_f.additions);
+            assert_eq!(sum_f.deletions, full_f.deletions);
+            assert_eq!(sum_f.is_binary, full_f.is_binary);
+            assert!(sum_f.hunks.is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn diff_caps_untracked_scan_batches_to_remaining_file_budget() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+
+    // Seed 999 normal untracked files + 1 normal file (#1000) + 1 unreadable file (#1001).
+    let dir = repo.join("many");
+    fs::create_dir_all(&dir).unwrap();
+    for idx in 0..1_000usize {
+        fs::write(dir.join(format!("a_{idx:04}.txt")), "x\n").unwrap();
+    }
+    let beyond_budget = dir.join("z_1000_unreadable.txt");
+    fs::write(&beyond_budget, "secret\n").unwrap();
+    fs::set_permissions(&beyond_budget, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Restore permissions unconditionally on cleanup (even if assertions fail).
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+    let _restore = RestorePerms(beyond_budget.clone());
+
+    // Only assert unreadable-file avoidance when the OS enforces mode 000 (non-root).
+    let enforces_000 = fs::read(&beyond_budget).is_err();
+
+    let summary = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Summary)
+        .await
+        .expect("summary diff must cap untracked scan batches to remaining file budget");
+    assert_eq!(summary.files.len(), 1_000);
+    assert!(summary.is_truncated);
+
+    let full = vcs
+        .diff(&repo, VcsDiffScope::WorkingTree, DiffDetail::Full)
+        .await
+        .expect("full diff must cap untracked scan batches to remaining file budget");
+    assert_eq!(full.files.len(), 1_000);
+    assert!(full.is_truncated);
+
+    if enforces_000 {
+        assert!(
+            !summary
+                .files
+                .iter()
+                .any(|f| f.display_path().ends_with("z_1000_unreadable.txt"))
+        );
     }
 }

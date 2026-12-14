@@ -153,6 +153,7 @@ impl AgentDriver for FakeDriver {
                     default_reasoning_effort: Some("medium".to_owned()),
                 }],
                 allowed_permission_modes: codex_baseline_capabilities().native_permission_modes,
+                default_permission_mode: Some("own".to_owned()),
                 quota: None,
             })
         })

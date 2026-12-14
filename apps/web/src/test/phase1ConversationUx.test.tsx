@@ -238,7 +238,7 @@ class Phase1TestTransport implements RpcTransport {
                 { id: "ask", label: "Ask", description: "Ask before shell" },
                 { id: "auto", label: "Auto", description: "Auto-approve workspace edits" },
               ],
-              quota: null,
+              default_permission_mode: "own",
             },
           })),
         } as RpcMethodMap[M]["result"];
@@ -275,10 +275,21 @@ class Phase1TestTransport implements RpcTransport {
           throw this.diffErrorsByWs[p.workspace_id];
         }
         const configured = this.diffsByWs[p.workspace_id];
-        if (configured) return configured as RpcMethodMap[M]["result"];
+        if (configured) {
+          const result: WorkspaceDiffResult =
+            p.detail === "summary"
+              ? {
+                  ...configured,
+                  detail: "summary",
+                  files: configured.files.map((f) => ({ ...f, hunks: [] })),
+                }
+              : { ...configured, detail: "full" };
+          return result as RpcMethodMap[M]["result"];
+        }
         return {
           workspace_id: p.workspace_id,
           scope: p.scope,
+          detail: p.detail,
           base_ref: "main",
           files: [],
           total_additions: 0,
@@ -668,6 +679,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         [workspace.id]: {
           workspace_id: workspace.id,
           scope: "working_tree",
+          detail: "full",
           base_ref: "main",
           files: [
             {
@@ -831,6 +843,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         [workspace.id]: {
           workspace_id: workspace.id,
           scope: "working_tree",
+          detail: "full",
           base_ref: "main",
           files: [
             {
@@ -1120,6 +1133,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         [workspace.id]: {
           workspace_id: workspace.id,
           scope: "working_tree",
+          detail: "full",
           base_ref: "main",
           files: [
             {
@@ -2168,7 +2182,7 @@ describe("Phase 2 conversation traces", () => {
         { ...base, seq: 4, kind: "turn_completed", payload: {} },
       ],
       diffsByWs: { [workspace.id]: {
-        workspace_id: workspace.id, scope: "working_tree", base_ref: "main",
+        workspace_id: workspace.id, scope: "working_tree", detail: "full", base_ref: "main",
         files: ["a.rs", "b.rs"].map(path => ({
           old_path: path, new_path: path, status: "modified", additions: 5, deletions: 2,
           is_binary: false, is_truncated: false, hunks: [],
@@ -2262,6 +2276,7 @@ describe("Phase 2 conversation traces", () => {
         [workspace.id]: {
           workspace_id: workspace.id,
           scope: "working_tree",
+          detail: "full",
           base_ref: "main",
           files: [
             {

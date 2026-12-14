@@ -108,6 +108,18 @@ pub struct ProviderSetSystemPromptParams {
     pub system_prompt_append: String,
 }
 
+/// Freshness policy controlling whether `provider.probe_health` may serve cached results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProbeFreshness {
+    /// Return a fresh in-memory cached probe result when available, or run a live probe on miss.
+    #[default]
+    CachedOrProbe,
+    /// Bypass any cached health snapshot and execute a fresh live CLI probe.
+    ForceRefresh,
+}
+
 /// Parameters for `provider.probe_health`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderProbeHealthParams {
@@ -117,6 +129,9 @@ pub struct ProviderProbeHealthParams {
     /// Selects a model in a temporary ACP session to discover its reasoning options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Cache freshness policy (defaults to [`ProbeFreshness::CachedOrProbe`]).
+    #[serde(default)]
+    pub freshness: ProbeFreshness,
 }
 
 /// Subscription metadata reported independently of login and quota checks.
@@ -152,9 +167,9 @@ pub enum ProviderHealthStatus {
         /// Effective native permission modes allowed for this provider instance.
         #[serde(default)]
         allowed_permission_modes: Vec<PermissionModeOption>,
-        /// Latest account quota snapshot, if returned during probing.
+        /// Driver-recommended default permission mode when thread creation omits one, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        quota: Option<QuotaSnapshot>,
+        default_permission_mode: Option<String>,
     },
     /// Driver CLI is missing, unregistered, or failed health probing.
     Unavailable {

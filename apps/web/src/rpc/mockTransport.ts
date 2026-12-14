@@ -735,7 +735,7 @@ export class MockTransport implements RpcTransport {
       case METHOD_WORKSPACE_DIFF: {
         const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_DIFF]["params"];
         const ws = this.requireWorkspace(p.workspace_id);
-        return buildMockWorkspaceDiff(ws, p.scope) as RpcMethodMap[M]["result"];
+        return buildMockWorkspaceDiff(ws, p.scope, p.detail) as RpcMethodMap[M]["result"];
       }
 
       case METHOD_ANNOTATION_LIST: {
@@ -1148,7 +1148,7 @@ export class MockTransport implements RpcTransport {
                 ],
           allowed_permission_modes:
             p.driver_kind === "codex" ? CODEX_PERMISSION_MODES : ACP_PERMISSION_MODES,
-          quota: inst.quota_snapshot ?? null,
+          default_permission_mode: p.driver_kind === "codex" ? "own" : "default",
         });
         return { instance: inst } as RpcMethodMap[M]["result"];
       }
@@ -1236,7 +1236,13 @@ export class MockTransport implements RpcTransport {
           });
         }
         const now = Date.now();
-        const defaultMode = inst.driver_kind === "codex" ? "own" : "default";
+        const health = this.providerHealth.get(inst.id);
+        const defaultMode =
+          inst.driver_kind === "codex"
+            ? "own"
+            : health?.state === "healthy"
+              ? health.default_permission_mode ?? ""
+              : "default";
         const thread: Thread = {
           id: this.genId("thr"),
           workspace_id: ws.id,

@@ -33,6 +33,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{broadcast, watch};
+use tokio::task::{JoinError, JoinSet};
 
 use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::framing::{BoundedLineReader, FramingError, map_protocol_error, write_rpc_frame};
@@ -44,6 +45,10 @@ const MAX_ECHOED_METHOD_BYTES: usize = 128;
 
 /// Page size used when replaying historical events after `after_seq` or broadcast lag.
 const REPLAY_BATCH_SIZE: usize = 256;
+
+/// Maximum concurrent in-flight JSON-RPC requests accepted on a single client connection before
+/// pausing frame reads for backpressure.
+const MAX_IN_FLIGHT_REQUESTS_PER_CONN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectionPhase {
@@ -90,6 +95,7 @@ enum FrameAction {
     Continue,
     Respond(RpcResponse),
     RespondAndClose(RpcResponse),
+    Spawn(RpcRequest),
     Subscribe {
         response: RpcResponse,
         rx: broadcast::Receiver<BroadcastEnvelope>,
@@ -101,6 +107,7 @@ enum FrameAction {
 enum ConnLoopEvent {
     Frame(Result<IncomingFrame, FrameReadError>),
     Broadcast(Result<BroadcastEnvelope, broadcast::error::RecvError>),
+    TaskDone(Result<RpcResponse, JoinError>),
     Shutdown,
 }
 
@@ -208,7 +215,8 @@ pub(crate) async fn serve_connection<R, W>(
 }
 
 /// Serves one client connection over any cancel-safe [`RpcFrameTransport`] until EOF, close, or
-/// daemon shutdown.
+/// daemon shutdown, dispatching post-handshake JSON-RPC requests concurrently without head-of-line
+/// blocking while serializing all outbound frames on the connection loop.
 pub(crate) async fn serve_transport<T>(
     mut transport: T,
     runtime: Arc<DaemonRuntime>,
@@ -218,6 +226,7 @@ pub(crate) async fn serve_transport<T>(
 {
     let mut phase = ConnectionPhase::AwaitingHello;
     let mut subscription: Option<ConnectionSubscription> = None;
+    let mut tasks: JoinSet<RpcResponse> = JoinSet::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -225,23 +234,34 @@ pub(crate) async fn serve_transport<T>(
             break;
         }
 
-        let loop_event = if let Some(sub) = &mut subscription {
-            tokio::select! {
-                res = transport.next_frame() => ConnLoopEvent::Frame(res),
-                msg = sub.rx.recv() => ConnLoopEvent::Broadcast(msg),
-                _ = shutdown_rx.changed() => ConnLoopEvent::Shutdown,
+        let loop_event = tokio::select! {
+            res = transport.next_frame(), if tasks.len() < MAX_IN_FLIGHT_REQUESTS_PER_CONN => {
+                ConnLoopEvent::Frame(res)
             }
-        } else {
-            tokio::select! {
-                res = transport.next_frame() => ConnLoopEvent::Frame(res),
-                _ = shutdown_rx.changed() => ConnLoopEvent::Shutdown,
-            }
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => ConnLoopEvent::TaskDone(res),
+            msg = recv_optional_broadcast(subscription.as_mut()) => ConnLoopEvent::Broadcast(msg),
+            _ = shutdown_rx.changed() => ConnLoopEvent::Shutdown,
         };
 
         match loop_event {
             ConnLoopEvent::Shutdown => {
                 transport.close().await;
                 break;
+            }
+            ConnLoopEvent::TaskDone(Ok(resp)) => {
+                if let Err(io_err) = transport.send_frame(&RpcFrame::Response(resp)).await {
+                    log_connection_io_error("write", &io_err);
+                    break;
+                }
+            }
+            ConnLoopEvent::TaskDone(Err(err)) => {
+                if !err.is_cancelled() {
+                    tracing::error!(error = %err, "per-connection rpc handler task panicked");
+                    // Close the connection so any pending client requests fail promptly instead
+                    // of waiting forever for a lost response frame.
+                    transport.close().await;
+                    break;
+                }
             }
             ConnLoopEvent::Broadcast(res) => {
                 if !handle_broadcast_event(res, &mut subscription, &mut transport, &runtime).await {
@@ -255,6 +275,7 @@ pub(crate) async fn serve_transport<T>(
                     &mut subscription,
                     &mut transport,
                     &runtime,
+                    &mut tasks,
                 )
                 .await
                 {
@@ -262,6 +283,20 @@ pub(crate) async fn serve_transport<T>(
                 }
             }
         }
+    }
+
+    // Abort and join all connection-local waiters; runtime-owned side effects (`run_owned`) and
+    // singleflight probes live on `DaemonRuntime` and continue safely across disconnects.
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn recv_optional_broadcast(
+    subscription: Option<&mut ConnectionSubscription>,
+) -> Result<BroadcastEnvelope, broadcast::error::RecvError> {
+    match subscription {
+        Some(sub) => sub.rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -405,6 +440,7 @@ async fn handle_incoming_frame<T>(
     subscription: &mut Option<ConnectionSubscription>,
     transport: &mut T,
     runtime: &Arc<DaemonRuntime>,
+    tasks: &mut JoinSet<RpcResponse>,
 ) -> bool
 where
     T: RpcFrameTransport,
@@ -494,6 +530,11 @@ where
             }
             transport.close().await;
             false
+        }
+        FrameAction::Spawn(request) => {
+            let task_runtime = Arc::clone(runtime);
+            tasks.spawn(async move { execute_request(request, &task_runtime).await });
+            true
         }
         FrameAction::Subscribe {
             response,
@@ -698,11 +739,18 @@ async fn handle_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> FrameA
         return handle_system_subscribe_events(req, runtime).await;
     }
 
-    let response = match req.method.as_str() {
-        METHOD_SYSTEM_HELLO => RpcResponse::err(
+    if req.method == METHOD_SYSTEM_HELLO {
+        return FrameAction::Respond(RpcResponse::err(
             Some(req.id),
             RpcErrorObject::invalid_request("system.hello handshake already completed"),
-        ),
+        ));
+    }
+
+    FrameAction::Spawn(req)
+}
+
+async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {
+    match req.method.as_str() {
         METHOD_SYSTEM_STATUS => handle_system_status(req, runtime).await,
         METHOD_FS_LIST_DIR => {
             dispatch_optional_params(req, |params: FsListDirParams| runtime.fs_list_dir(params))
@@ -797,9 +845,7 @@ async fn handle_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> FrameA
             let method = truncate_for_error(&req.method, MAX_ECHOED_METHOD_BYTES);
             RpcResponse::err(Some(req.id), RpcErrorObject::method_not_found(&method))
         }
-    };
-
-    FrameAction::Respond(response)
+    }
 }
 
 async fn handle_annotation_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {

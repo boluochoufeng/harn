@@ -4,25 +4,26 @@ use std::str::FromStr;
 use harn_protocol::{
     AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
     AnnotationDeleteParams, AnnotationDeleteResult, AnnotationId, AnnotationListParams,
-    AnnotationListResult, AnnotationSendBatchParams, AnnotationSendBatchResult, AnnotationStatus,
-    AnnotationUpdateParams, AnnotationUpdateResult, ApprovalAction, ApprovalDecision, ApprovalId,
-    ApprovalOption, ApprovalOptionKind, ArtifactId, AssistantMessagePhase, AuthStatus,
-    CheckpointId, ClientKind, DiffAnnotation, DiffFileStatus, DiffHunk, DiffLine, DiffLineKind,
-    DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, DiffScope, DiffSide, DriverKind, EnvVar,
-    EnvironmentId, EventAppendedNotification, EventKind, EventSeq, FileChangeEntry, FileChangeKind,
-    FileDiff, FocusCounts, FocusCountsChangedNotification, HomeIsolation, HttpHeader,
-    InvalidIdReason, JSONRPC_VERSION, MAX_FRAME_BYTES, METHOD_ANNOTATION_CREATE,
-    METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST, METHOD_ANNOTATION_SEND_BATCH,
-    METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE,
-    METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
-    METHOD_PROVIDER_REFRESH_QUOTA, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
-    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN,
-    METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    AnnotationListResult, AnnotationReconcileMode, AnnotationSendBatchParams,
+    AnnotationSendBatchResult, AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult,
+    ApprovalAction, ApprovalDecision, ApprovalId, ApprovalOption, ApprovalOptionKind, ArtifactId,
+    AssistantMessagePhase, AuthStatus, CheckpointId, ClientKind, DiffAnnotation, DiffDetail,
+    DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffNoteAttachmentOrigin,
+    DiffNoteAttachmentRef, DiffScope, DiffSide, DriverKind, EnvVar, EnvironmentId,
+    EventAppendedNotification, EventKind, EventSeq, FileChangeEntry, FileChangeKind, FileDiff,
+    FocusCounts, FocusCountsChangedNotification, HomeIsolation, HttpHeader, InvalidIdReason,
+    JSONRPC_VERSION, MAX_FRAME_BYTES, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE,
+    METHOD_ANNOTATION_LIST, METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
+    METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
+    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
+    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
+    METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
     METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REGISTER_LOCAL,
     METHOD_WORKSPACE_REMOVE, McpServerSpec, ModelInfo, NOTIF_EVENT_APPENDED,
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION,
-    PermissionModeOption, Project, ProjectAddParams, ProjectAddResult, ProjectId,
+    PermissionModeOption, ProbeFreshness, Project, ProjectAddParams, ProjectAddResult, ProjectId,
     ProjectListParams, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult,
     PromptAttachment, PromptAttachmentKind, PromptContext, ProtocolError,
     ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
@@ -1276,7 +1277,10 @@ fn gate1_provider_dtos_round_trip() {
     assert_json_round_trip(&ProviderProbeHealthParams {
         instance_id: Some(instance_id.clone()),
         model_id: Some("model-a".into()),
+        freshness: ProbeFreshness::ForceRefresh,
     });
+    let default_probe: ProviderProbeHealthParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(default_probe.freshness, ProbeFreshness::CachedOrProbe);
     assert_json_round_trip(&ProviderProbeHealthResult {
         instances: vec![
             ProviderInstanceHealth {
@@ -1305,7 +1309,7 @@ fn gate1_provider_dtos_round_trip() {
                         description: None,
                         is_read_only_hint: Some(false),
                     }],
-                    quota: Some(quota.clone()),
+                    default_permission_mode: Some("own".to_owned()),
                 },
             },
             ProviderInstanceHealth {
@@ -1776,17 +1780,26 @@ fn gate2b_workspace_diff_and_annotation_rpc_dtos_round_trip() {
     let thread_id = ThreadId::try_new("thr_01").unwrap();
     let turn_id = TurnId::try_new("trn_01").unwrap();
 
-    // `workspace.diff` defaults `scope` to `working_tree`.
+    // `workspace.diff` defaults `scope` to `working_tree` and `detail` to `full`.
     let diff_params: WorkspaceDiffParams =
         serde_json::from_value(json!({"workspace_id": "ws_diff"})).unwrap();
     assert_eq!(diff_params.scope, DiffScope::WorkingTree);
+    assert_eq!(diff_params.detail, DiffDetail::Full);
+    for detail in [DiffDetail::Full, DiffDetail::Summary] {
+        assert_eq!(DiffDetail::from_str(detail.as_str()).unwrap(), detail);
+        assert_eq!(detail.to_string(), detail.as_str());
+        assert_json_round_trip(&detail);
+    }
+    assert!(DiffDetail::from_str("compact").is_err());
     assert_json_round_trip(&WorkspaceDiffParams {
         workspace_id: ws_id.clone(),
         scope: DiffScope::AgainstBase,
+        detail: DiffDetail::Summary,
     });
     assert_json_round_trip(&WorkspaceDiffResult {
         workspace_id: ws_id.clone(),
         scope: DiffScope::AgainstBase,
+        detail: DiffDetail::Summary,
         base_ref: "main".to_owned(),
         files: Vec::new(),
         total_additions: 0,
@@ -1853,10 +1866,14 @@ fn gate2b_workspace_diff_and_annotation_rpc_dtos_round_trip() {
     assert_json_round_trip(&AnnotationCreateResult {
         annotation: annotation.clone(),
     });
+    let default_ann_list: AnnotationListParams =
+        serde_json::from_value(json!({"workspace_id": "ws_diff"})).unwrap();
+    assert_eq!(default_ann_list.reconcile, AnnotationReconcileMode::Live);
     assert_json_round_trip(&AnnotationListParams {
         workspace_id: ws_id.clone(),
         status: Some(AnnotationStatus::Open),
         file_path: Some("src/lib.rs".to_owned()),
+        reconcile: AnnotationReconcileMode::Skip,
     });
     assert_json_round_trip(&AnnotationListResult {
         annotations: vec![annotation.clone()],

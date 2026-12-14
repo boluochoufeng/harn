@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use harn_protocol::{FileDiff, RemoveMode, VcsKind, VcsSnapshotFacts};
+use harn_protocol::{DiffDetail, FileDiff, RemoveMode, VcsKind, VcsSnapshotFacts};
 
 use crate::error::VcsError;
 
@@ -310,6 +310,10 @@ pub trait WorkspaceVcs: Send + Sync {
 
     /// Computes structured file diffs for a workspace without mutating Git objects or index state.
     ///
+    /// Pass [`DiffDetail::Summary`] to omit hunk payloads and avoid unified-patch generation when
+    /// only file lists and line totals are needed, or [`DiffDetail::Full`] for complete hunk lines
+    /// and fingerprints.
+    ///
     /// # Cancel safety
     ///
     /// Cancel-safe: performs strictly read-only repository and working-tree queries; dropping the
@@ -325,6 +329,7 @@ pub trait WorkspaceVcs: Send + Sync {
         &'a self,
         workspace_path: &'a Path,
         scope: VcsDiffScope,
+        detail: DiffDetail,
     ) -> BoxFuture<'a, Result<WorkspaceDiff, VcsError>>;
 
     /// Captures objective VCS state facts for a workspace against `base_ref` (including live

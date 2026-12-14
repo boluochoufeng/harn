@@ -50,9 +50,11 @@ import {
   PROTOCOL_VERSION,
   RPC_CODE_ANNOTATION_DETACHED,
   type AnnotationId,
+  type AnnotationReconcileMode,
   type ApprovalDecision,
   type ApprovalId,
   type DiffAnnotation,
+  type DiffDetail,
   type DiffScope,
   type DriverKind,
   type EnvironmentId,
@@ -61,6 +63,7 @@ import {
   type FsListDirParams,
   type HomeIsolation,
   type ModelInfo,
+  type ProbeFreshness,
   type Project,
   type ProjectId,
   type ProviderInstance,
@@ -86,7 +89,6 @@ import { truncateCodePoints } from "@/lib/format";
 import { promptContext, serializeComposerPrompt } from "@/lib/promptAttachments";
 import {
   createRpcTransport,
-  WebSocketRpcTransport,
   HarnRpcError,
   type EnvironmentConnectionState,
   type EnvironmentInfo,
@@ -294,21 +296,6 @@ function synthesizeLocalEnvironment(
   };
 }
 
-// harnd serves each connection serially. Slow CLI queries must not delay chat or approvals.
-async function runProviderQuery<T>(transport: RpcTransport, query: (client: RpcTransport) => Promise<T>) {
-  if (!(transport instanceof WebSocketRpcTransport)) return query(transport);
-  const client = new WebSocketRpcTransport(transport.endpoint);
-  try {
-    await client.call(METHOD_SYSTEM_HELLO, {
-      protocol_version: PROTOCOL_VERSION,
-      client_kind: "desktop",
-    });
-    return await query(client);
-  } finally {
-    client.close();
-  }
-}
-
 export interface WorkbenchProviderProps {
   transport?: RpcTransport;
   children: ReactNode;
@@ -365,6 +352,39 @@ export function WorkbenchProvider({
   const [providerHealthById, setProviderHealthById] = useState<
     Record<ProviderInstanceId, ProviderInstanceHealth>
   >({});
+  const healthProbeSeqRef = useRef(0);
+  const lastHealthUpdateSeqByIdRef = useRef<Record<ProviderInstanceId, number>>({});
+  const applyHealthInstances = useCallback(
+    (
+      instances: readonly ProviderInstanceHealth[],
+      probeSeq: number,
+      opts?: { pruneToIds?: ReadonlySet<ProviderInstanceId> },
+    ) => {
+      const seqById = lastHealthUpdateSeqByIdRef.current;
+      const accepted: ProviderInstanceHealth[] = [];
+      for (const h of instances) {
+        if ((seqById[h.instance_id] ?? 0) > probeSeq) continue;
+        seqById[h.instance_id] = probeSeq;
+        accepted.push(h);
+      }
+      setProviderHealthById((prev) => {
+        const next: Record<ProviderInstanceId, ProviderInstanceHealth> = { ...prev };
+        if (opts?.pruneToIds) {
+          for (const id of Object.keys(next)) {
+            if (!opts.pruneToIds.has(id) && (seqById[id] ?? 0) <= probeSeq) {
+              delete next[id];
+              delete seqById[id];
+            }
+          }
+        }
+        for (const h of accepted) {
+          next[h.instance_id] = h;
+        }
+        return next;
+      });
+    },
+    [],
+  );
   const [sessionModels, setSessionModels] = useState<Record<ThreadId, ModelInfo | null>>({});
   const [queues, setQueues] = useState<Record<ThreadId, ThreadQueue>>({});
   const applyQueue = useCallback((id: ThreadId, queue: ThreadQueue) => {
@@ -420,6 +440,11 @@ export function WorkbenchProvider({
   );
   const threadScrollTopsRef = useRef(new Map<ThreadId, number>());
   const markReadSentSeqRef = useRef(new Map<ThreadId, EventSeq>());
+  const sessionGenRef = useRef(0);
+  const coreEpochRef = useRef(0);
+  const lastAppliedCoreEpochRef = useRef(0);
+  const providerEpochRef = useRef(0);
+  const lastAppliedProviderEpochRef = useRef(0);
   const pendingDeltaQueueRef = useRef(new Map<ThreadId, ThreadEvent[]>());
   const deltaFlushHandleRef = useRef<{ kind: "raf" | "timeout"; id: number } | null>(null);
 
@@ -432,6 +457,10 @@ export function WorkbenchProvider({
   const turnJumpNonceRef = useRef(0);
   const scrollRestoreNonceRef = useRef(0);
   const navScopeSwitchOnlyRef = useRef<DiffScope | null>(null);
+  const navDiffOpenOnlyRef = useRef(false);
+  const isDiffPaneVisible = panes.inspectorOpen && panes.inspectorTab === "diff";
+  const isDiffPaneVisibleRef = useRef(isDiffPaneVisible);
+  isDiffPaneVisibleRef.current = isDiffPaneVisible;
   const inFlightBatchSendByWsRef = useRef(new Set<WorkspaceId>());
   const [diffScope, setDiffScopeState] = useState<DiffScope>("working_tree");
   const [activeDiffResult, setActiveDiffResult] = useState<WorkspaceDiffResult | null>(null);
@@ -451,6 +480,8 @@ export function WorkbenchProvider({
   workspacesRef.current = workspaces;
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
+  const providerInstancesRef = useRef(providerInstances);
+  providerInstancesRef.current = providerInstances;
   const activeWorkspaceIdRef = useRef(activeWorkspaceId);
   activeWorkspaceIdRef.current = activeWorkspaceId;
   const composingNewThreadRef = useRef(composingNewThread);
@@ -463,9 +494,16 @@ export function WorkbenchProvider({
   const latestAnnFetchSeqRef = useRef(0);
   const latestAnnMutCommitSeqRef = useRef(0);
   const annLoadedWsRef = useRef<WorkspaceId | null>(null);
-  const lastDiffContextRef = useRef<{ workspaceId: WorkspaceId | null; scope: DiffScope }>({
+  const annLiveReconciledWsRef = useRef<WorkspaceId | null>(null);
+  const diffDetailRequestedRef = useRef<DiffDetail | null>(null);
+  const lastDiffContextRef = useRef<{
+    workspaceId: WorkspaceId | null;
+    scope: DiffScope;
+    wasDiffVisible: boolean;
+  }>({
     workspaceId: null,
     scope: "working_tree",
+    wasDiffVisible: false,
   });
 
   const [draftsByKey, setDraftsByKey] = useState<Record<string, ThreadDraftState>>({});
@@ -783,50 +821,152 @@ export function WorkbenchProvider({
     [clearPendingThreadSend, updateDraftEntry],
   );
 
-  const refreshCoreLists = useCallback(
+  const refreshProviderInstances = useCallback(async () => {
+    const startSessionGen = sessionGenRef.current;
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const startEpoch = attempt === 0 ? ++providerEpochRef.current : providerEpochRef.current;
+      let provRes: { instances: ProviderInstance[] };
+      try {
+        provRes = await transport.call(METHOD_PROVIDER_LIST_INSTANCES, {});
+      } catch (err) {
+        if (attempt === 0) throw err;
+        return providerInstancesRef.current;
+      }
+      if (
+        activeTransportRef.current !== transport ||
+        sessionGenRef.current !== startSessionGen
+      ) {
+        return providerInstancesRef.current;
+      }
+      if (providerEpochRef.current === startEpoch) {
+        lastAppliedProviderEpochRef.current = startEpoch;
+        providerInstancesRef.current = provRes.instances;
+        setProviderInstances(provRes.instances);
+        return provRes.instances;
+      }
+      if (lastAppliedProviderEpochRef.current === providerEpochRef.current) {
+        return providerInstancesRef.current;
+      }
+    }
+    return providerInstancesRef.current;
+  }, [transport]);
+
+  const refreshCore = useCallback(
     async (helloOverride?: SystemHelloResult | null) => {
-      const [projRes, wsRes, thrRes, provRes] = await Promise.all([
-        transport.call(METHOD_PROJECT_LIST, {}),
-        transport.call(METHOD_WORKSPACE_LIST, {}),
-        transport.call(METHOD_THREAD_LIST, {}),
-        transport.call(METHOD_PROVIDER_LIST_INSTANCES, {}),
-      ]);
-      setProjects(projRes.projects);
-      setWorkspaces(wsRes.workspaces);
-      threadsRef.current = thrRes.threads;
-      setThreads(thrRes.threads);
-      setProviderInstances(provRes.instances);
-      if (activeTransportRef.current === transport) {
-        for (const tid of Object.keys(pendingSendsByThreadIdRef.current)) {
-          restoreUnverifiedPendingSendIfAbsent(tid, transport);
+      const startSessionGen = sessionGenRef.current;
+      const maxAttempts = 4;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const startEpoch = attempt === 0 ? ++coreEpochRef.current : coreEpochRef.current;
+        let projRes: { projects: Project[] };
+        let wsRes: { workspaces: Workspace[] };
+        let thrRes: { threads: Thread[] };
+        try {
+          [projRes, wsRes, thrRes] = await Promise.all([
+            transport.call(METHOD_PROJECT_LIST, {}),
+            transport.call(METHOD_WORKSPACE_LIST, {}),
+            transport.call(METHOD_THREAD_LIST, {}),
+          ]);
+        } catch (err) {
+          if (attempt === 0) throw err;
+          return {
+            projects: projectsRef.current,
+            workspaces: workspacesRef.current,
+            threads: threadsRef.current,
+          };
+        }
+        if (
+          activeTransportRef.current !== transport ||
+          sessionGenRef.current !== startSessionGen
+        ) {
+          return {
+            projects: projectsRef.current,
+            workspaces: workspacesRef.current,
+            threads: threadsRef.current,
+          };
+        }
+        if (coreEpochRef.current === startEpoch) {
+          lastAppliedCoreEpochRef.current = startEpoch;
+          projectsRef.current = projRes.projects;
+          workspacesRef.current = wsRes.workspaces;
+          threadsRef.current = thrRes.threads;
+          setProjects(projRes.projects);
+          setWorkspaces(wsRes.workspaces);
+          setThreads(thrRes.threads);
+          for (const tid of Object.keys(pendingSendsByThreadIdRef.current)) {
+            restoreUnverifiedPendingSendIfAbsent(tid, transport);
+          }
+          if (transport.extensions) {
+            const [envs, cands] = await Promise.all([
+              transport.extensions.listEnvironments(),
+              transport.extensions.listSshCandidates(),
+            ]);
+            if (
+              activeTransportRef.current === transport &&
+              sessionGenRef.current === startSessionGen &&
+              coreEpochRef.current === startEpoch
+            ) {
+              setEnvironments(envs);
+              setSshCandidates(cands);
+            }
+          } else {
+            setEnvironments([
+              synthesizeLocalEnvironment(helloOverride ?? helloRef.current, "online"),
+            ]);
+            setSshCandidates([]);
+          }
+          return {
+            projects: projRes.projects,
+            workspaces: wsRes.workspaces,
+            threads: thrRes.threads,
+          };
+        }
+        if (lastAppliedCoreEpochRef.current === coreEpochRef.current) {
+          return {
+            projects: projectsRef.current,
+            workspaces: workspacesRef.current,
+            threads: threadsRef.current,
+          };
         }
       }
-
-      if (transport.extensions) {
-        const [envs, cands] = await Promise.all([
-          transport.extensions.listEnvironments(),
-          transport.extensions.listSshCandidates(),
-        ]);
-        setEnvironments(envs);
-        setSshCandidates(cands);
-      } else {
-        setEnvironments([
-          synthesizeLocalEnvironment(helloOverride ?? helloRef.current, "online"),
-        ]);
-        setSshCandidates([]);
-      }
-      return { projects: projRes.projects, workspaces: wsRes.workspaces, threads: thrRes.threads };
+      return {
+        projects: projectsRef.current,
+        workspaces: workspacesRef.current,
+        threads: threadsRef.current,
+      };
     },
     [transport, restoreUnverifiedPendingSendIfAbsent],
   );
 
+  const refreshCoreLists = useCallback(
+    async (helloOverride?: SystemHelloResult | null) => {
+      const [core, providerInstances] = await Promise.all([
+        refreshCore(helloOverride),
+        refreshProviderInstances(),
+      ]);
+      return {
+        ...core,
+        providerInstances,
+      };
+    },
+    [refreshCore, refreshProviderInstances],
+  );
+
   const refreshAnnotationsSilent = useCallback(
-    async (targetWsId: WorkspaceId, fetchTransport: RpcTransport) => {
+    async (
+      targetWsId: WorkspaceId,
+      fetchTransport: RpcTransport,
+      reconcile: AnnotationReconcileMode = "live",
+    ) => {
       const annSeq = ++annReqSeqRef.current;
       latestAnnFetchSeqRef.current = annSeq;
+      if (reconcile === "live") {
+        annLiveReconciledWsRef.current = targetWsId;
+      }
       try {
         const listRes = await fetchTransport.call(METHOD_ANNOTATION_LIST, {
           workspace_id: targetWsId,
+          reconcile,
         });
         if (
           activeTransportRef.current !== fetchTransport ||
@@ -840,6 +980,9 @@ export function WorkbenchProvider({
         setActiveAnnotations(listRes.annotations);
         setAnnotationsError(null);
       } catch {
+        if (reconcile === "live" && annLiveReconciledWsRef.current === targetWsId) {
+          annLiveReconciledWsRef.current = null;
+        }
         // Silent follow-up refresh never masks a committed mutation.
       }
     },
@@ -850,7 +993,6 @@ export function WorkbenchProvider({
     (
       targetWsId: WorkspaceId,
       callTransport: RpcTransport,
-      mutSeq: number,
       patchFn: (prev: readonly DiffAnnotation[]) => DiffAnnotation[],
     ) => {
       if (
@@ -859,20 +1001,20 @@ export function WorkbenchProvider({
       ) {
         return;
       }
-      // Never invalidate a newer `annotation.list` started after this mutation (e.g. A -> B -> A).
-      if (latestAnnFetchSeqRef.current > mutSeq) {
-        if (annLoadedWsRef.current === targetWsId) {
-          setActiveAnnotations((prev) => patchFn(prev));
-          setAnnotationsError(null);
-        }
-        return;
-      }
-      latestAnnMutCommitSeqRef.current = Math.max(latestAnnMutCommitSeqRef.current, mutSeq);
+      // Advance the commit watermark at commit time so any concurrently started read (including
+      // lock-free `reconcile: "skip"` fetches that observed pre-commit rows) is discarded rather
+      // than overwriting this committed mutation.
+      const commitSeq = ++annReqSeqRef.current;
+      latestAnnMutCommitSeqRef.current = commitSeq;
       if (annLoadedWsRef.current === targetWsId) {
         setActiveAnnotations((prev) => patchFn(prev));
         setAnnotationsError(null);
       } else {
-        void refreshAnnotationsSilent(targetWsId, callTransport);
+        void refreshAnnotationsSilent(
+          targetWsId,
+          callTransport,
+          isDiffPaneVisibleRef.current ? "live" : "skip",
+        );
       }
     },
     [refreshAnnotationsSilent],
@@ -883,11 +1025,27 @@ export function WorkbenchProvider({
       targetWsId: WorkspaceId,
       targetScope: DiffScope,
       fetchTransport: RpcTransport,
-      opts?: { silent?: boolean; clearDiff?: boolean; clearAnnotations?: boolean },
+      opts?: {
+        silent?: boolean;
+        clearDiff?: boolean;
+        clearAnnotations?: boolean;
+        detail?: DiffDetail;
+        reconcile?: AnnotationReconcileMode;
+      },
     ) => {
+      const targetDetail: DiffDetail =
+        opts?.detail ?? (isDiffPaneVisibleRef.current ? "full" : "summary");
+      const targetReconcile: AnnotationReconcileMode =
+        opts?.reconcile ?? (isDiffPaneVisibleRef.current ? "live" : "skip");
       const diffSeq = ++diffFetchSeqRef.current;
       const annSeq = ++annReqSeqRef.current;
       latestAnnFetchSeqRef.current = annSeq;
+      diffDetailRequestedRef.current = targetDetail;
+      if (targetReconcile === "live") {
+        annLiveReconciledWsRef.current = targetWsId;
+      } else {
+        annLiveReconciledWsRef.current = null;
+      }
       if (opts?.clearDiff) {
         setActiveDiffResult(null);
         setDiffError(null);
@@ -907,9 +1065,11 @@ export function WorkbenchProvider({
         fetchTransport.call(METHOD_WORKSPACE_DIFF, {
           workspace_id: targetWsId,
           scope: targetScope,
+          detail: targetDetail,
         }),
         fetchTransport.call(METHOD_ANNOTATION_LIST, {
           workspace_id: targetWsId,
+          reconcile: targetReconcile,
         }),
       ]);
 
@@ -925,6 +1085,7 @@ export function WorkbenchProvider({
           setActiveDiffResult(diffRes.value);
           setDiffError(null);
         } else {
+          diffDetailRequestedRef.current = null;
           setActiveDiffResult(null);
           setDiffError(
             diffRes.reason instanceof Error
@@ -938,8 +1099,12 @@ export function WorkbenchProvider({
 
       if (annSeq === latestAnnFetchSeqRef.current) {
         if (annSeq < latestAnnMutCommitSeqRef.current) {
-          if (annLoadedWsRef.current !== targetWsId) {
-            void refreshAnnotationsSilent(targetWsId, fetchTransport);
+          if (annLoadedWsRef.current !== targetWsId || targetReconcile === "live") {
+            void refreshAnnotationsSilent(
+              targetWsId,
+              fetchTransport,
+              isDiffPaneVisibleRef.current ? "live" : targetReconcile,
+            );
           }
           return;
         }
@@ -948,6 +1113,9 @@ export function WorkbenchProvider({
           setActiveAnnotations(annRes.value.annotations);
           setAnnotationsError(null);
         } else {
+          if (targetReconcile === "live" && annLiveReconciledWsRef.current === targetWsId) {
+            annLiveReconciledWsRef.current = null;
+          }
           setAnnotationsError(
             annRes.reason instanceof Error
               ? annRes.reason.message
@@ -964,11 +1132,13 @@ export function WorkbenchProvider({
   const fetchDiffOnlySilent = useCallback(
     async (targetWsId: WorkspaceId, targetScope: DiffScope, fetchTransport: RpcTransport) => {
       const diffSeq = ++diffFetchSeqRef.current;
+      diffDetailRequestedRef.current = "full";
       setDiffRefreshing(true);
       try {
         const diffRes = await fetchTransport.call(METHOD_WORKSPACE_DIFF, {
           workspace_id: targetWsId,
           scope: targetScope,
+          detail: "full",
         });
         if (
           activeTransportRef.current !== fetchTransport ||
@@ -990,6 +1160,7 @@ export function WorkbenchProvider({
           return;
         }
         if (diffSeq === diffFetchSeqRef.current && diffScopeRef.current === targetScope) {
+          diffDetailRequestedRef.current = null;
           setActiveDiffResult(null);
           setDiffError(
             err instanceof Error ? err.message : "Failed to load workspace diff",
@@ -1006,6 +1177,8 @@ export function WorkbenchProvider({
     setBooted(false);
     setConnectionState("connecting");
     setConnectionError(null);
+    lastHealthUpdateSeqByIdRef.current = {};
+    setProviderHealthById({});
     if (pendingCloseRef.current) {
       clearTimeout(pendingCloseRef.current.timer);
       pendingCloseRef.current = null;
@@ -1079,6 +1252,7 @@ export function WorkbenchProvider({
         if (status.state !== "ready") {
           markReadSentSeqRef.current.delete(thread_id);
         }
+        coreEpochRef.current += 1;
         threadsRef.current = threadsRef.current.map((t) =>
           t.id === thread_id ? { ...t, status } : t,
         );
@@ -1104,6 +1278,15 @@ export function WorkbenchProvider({
         });
       } else if (notif.method === NOTIF_QUOTA_UPDATED) {
         const { provider_instance_id, quota_snapshot, updated_at_ms } = notif.params;
+        const currentInst = providerInstancesRef.current.find((i) => i.id === provider_instance_id);
+        if (!currentInst || updated_at_ms >= (currentInst.quota_updated_at_ms ?? 0)) {
+          providerEpochRef.current += 1;
+        }
+        providerInstancesRef.current = providerInstancesRef.current.map((inst) =>
+          inst.id === provider_instance_id && updated_at_ms >= (inst.quota_updated_at_ms ?? 0)
+            ? { ...inst, quota_snapshot, quota_updated_at_ms: updated_at_ms }
+            : inst,
+        );
         setProviderInstances((prev) =>
           prev.map((inst) =>
             inst.id === provider_instance_id && updated_at_ms >= (inst.quota_updated_at_ms ?? 0)
@@ -1139,20 +1322,13 @@ export function WorkbenchProvider({
         maxKnownSeqRef.current = Math.max(maxKnownSeqRef.current, helloRes.latest_event_seq);
         setHello(helloRes);
 
-        const [statusRes, healthRes, core] = await Promise.all([
+        const [statusRes, core] = await Promise.all([
           transport.call(METHOD_SYSTEM_STATUS, {}),
-          transport.call(METHOD_PROVIDER_PROBE_HEALTH, {}),
           refreshCoreLists(helloRes),
         ]);
         if (cancelled) return;
         setSystemStatus(statusRes);
         setFocusCounts(statusRes.focus_counts);
-
-        const healthMap: Record<ProviderInstanceId, ProviderInstanceHealth> = {};
-        for (const h of healthRes.instances) {
-          healthMap[h.instance_id] = h;
-        }
-        setProviderHealthById(healthMap);
         setSessionModels({});
 
         const decisionThread = core.threads.find((t) => t.status.state === "needs_decision");
@@ -1177,6 +1353,32 @@ export function WorkbenchProvider({
           setConnectionState("connected");
           setConnectionError(null);
           setBooted(true);
+
+          if (core.providerInstances.length === 0) {
+            lastHealthUpdateSeqByIdRef.current = {};
+            setProviderHealthById({});
+          } else {
+            const bootIds = new Set(core.providerInstances.map((inst) => inst.id));
+            const probeSeq = ++healthProbeSeqRef.current;
+            const probeTransport = transport;
+            // Prune entries for removed providers immediately, then probe each account
+            // independently so a slow or offline provider never stalls fast healthy accounts.
+            applyHealthInstances([], probeSeq, { pruneToIds: bootIds });
+            for (const inst of core.providerInstances) {
+              void probeTransport
+                .call(METHOD_PROVIDER_PROBE_HEALTH, {
+                  instance_id: inst.id,
+                  freshness: "cached_or_probe",
+                })
+                .then((healthRes) => {
+                  if (cancelled || activeTransportRef.current !== probeTransport) return;
+                  applyHealthInstances(healthRes.instances, probeSeq);
+                })
+                .catch(() => {
+                  // Non-fatal background health probe failure; users can retry in Providers settings.
+                });
+            }
+          }
         }
       } catch (err) {
         helloPromiseByTransportRef.current.delete(transport);
@@ -1199,6 +1401,9 @@ export function WorkbenchProvider({
       cancelScheduledDeltaFlush();
       pendingDeltaQueueRef.current.clear();
       markReadSentSeqRef.current.clear();
+      sessionGenRef.current += 1;
+      lastAppliedCoreEpochRef.current = ++coreEpochRef.current;
+      lastAppliedProviderEpochRef.current = ++providerEpochRef.current;
       setLoadedThreadIds(new Set());
       if (isOwnedTransport) {
         // Defer closing by one macrotask so React StrictMode's synchronous double-effect remount
@@ -1217,6 +1422,7 @@ export function WorkbenchProvider({
     transport,
     reconnectSeq,
     refreshCoreLists,
+    applyHealthInstances,
     isOwnedTransport,
     fetchDiffAndAnnotations,
     applyQueue,
@@ -1299,11 +1505,18 @@ export function WorkbenchProvider({
     if (!booted || connectionState !== "connected" || !activeWorkspaceId) {
       diffFetchSeqRef.current += 1;
       navScopeSwitchOnlyRef.current = null;
+      navDiffOpenOnlyRef.current = false;
       const cancelSeq = ++annReqSeqRef.current;
       latestAnnFetchSeqRef.current = cancelSeq;
       latestAnnMutCommitSeqRef.current = 0;
       annLoadedWsRef.current = null;
-      lastDiffContextRef.current = { workspaceId: null, scope: diffScope };
+      annLiveReconciledWsRef.current = null;
+      diffDetailRequestedRef.current = null;
+      lastDiffContextRef.current = {
+        workspaceId: null,
+        scope: diffScope,
+        wasDiffVisible: isDiffPaneVisible,
+      };
       if (!activeWorkspaceId) {
         setActiveDiffResult(null);
         setDiffError(null);
@@ -1318,32 +1531,66 @@ export function WorkbenchProvider({
     const prev = lastDiffContextRef.current;
     const workspaceChanged = prev.workspaceId !== activeWorkspaceId;
     const scopeChanged = prev.scope !== diffScope;
-    lastDiffContextRef.current = { workspaceId: activeWorkspaceId, scope: diffScope };
+    const diffPaneOpened = !prev.wasDiffVisible && isDiffPaneVisible;
+    lastDiffContextRef.current = {
+      workspaceId: activeWorkspaceId,
+      scope: diffScope,
+      wasDiffVisible: isDiffPaneVisible,
+    };
 
-    // Navigation-driven scope switches (`Open Diff` / `Switch to ...`) must stay read-only so
-    // navigation never calls `annotation.list` and triggers daemon reconciliation/detachment.
-    const isNavOnlyScopeSwitch =
-      !workspaceChanged && scopeChanged && navScopeSwitchOnlyRef.current === diffScope;
-    navScopeSwitchOnlyRef.current = null;
+    if (workspaceChanged || scopeChanged) {
+      // Navigation-driven scope switches (`Open Diff` / `Switch to ...`) must stay read-only so
+      // navigation never calls `annotation.list` and triggers daemon reconciliation/detachment.
+      const isNavOnlyScopeSwitch =
+        !workspaceChanged && scopeChanged && navScopeSwitchOnlyRef.current === diffScope;
+      navScopeSwitchOnlyRef.current = null;
+      navDiffOpenOnlyRef.current = false;
 
-    if (isNavOnlyScopeSwitch) {
-      setActiveDiffResult(null);
-      setDiffError(null);
-      void fetchDiffOnlySilent(activeWorkspaceId, diffScope, transport);
-    } else {
-      void fetchDiffAndAnnotations(activeWorkspaceId, diffScope, transport, {
-        clearDiff: workspaceChanged || scopeChanged,
-        clearAnnotations: workspaceChanged,
-      });
+      if (isNavOnlyScopeSwitch) {
+        setActiveDiffResult(null);
+        setDiffError(null);
+        void fetchDiffOnlySilent(activeWorkspaceId, diffScope, transport);
+      } else {
+        const detail: DiffDetail = isDiffPaneVisible ? "full" : "summary";
+        const reconcile: AnnotationReconcileMode = isDiffPaneVisible ? "live" : "skip";
+        void fetchDiffAndAnnotations(activeWorkspaceId, diffScope, transport, {
+          clearDiff: workspaceChanged || scopeChanged,
+          clearAnnotations: workspaceChanged,
+          detail,
+          reconcile,
+        });
+      }
+      return;
+    }
+
+    if (diffPaneOpened) {
+      const isNavDiffOpenOnly = navDiffOpenOnlyRef.current;
+      navDiffOpenOnlyRef.current = false;
+      if (isNavDiffOpenOnly) {
+        // Precision jump from a closed Diff panel already launched `fetchDiffOnlySilent(..., "full")`.
+        return;
+      }
+      const needsFullDiff = diffDetailRequestedRef.current !== "full";
+      const needsLiveReconcile = annLiveReconciledWsRef.current !== activeWorkspaceId;
+      if (needsFullDiff) {
+        void fetchDiffAndAnnotations(activeWorkspaceId, diffScope, transport, {
+          detail: "full",
+          reconcile: "live",
+        });
+      } else if (needsLiveReconcile) {
+        void refreshAnnotationsSilent(activeWorkspaceId, transport, "live");
+      }
     }
   }, [
     booted,
     connectionState,
     activeWorkspaceId,
     diffScope,
+    isDiffPaneVisible,
     transport,
     fetchDiffAndAnnotations,
     fetchDiffOnlySilent,
+    refreshAnnotationsSilent,
   ]);
 
   const markThreadRead = useCallback(
@@ -1510,6 +1757,7 @@ export function WorkbenchProvider({
       });
       if (needsScopeSwitch && req.lineTarget) {
         navScopeSwitchOnlyRef.current = req.lineTarget.scope;
+        navDiffOpenOnlyRef.current = !isDiffPaneVisibleRef.current;
         setDiffScopeState(req.lineTarget.scope);
       } else if (
         req.lineTarget &&
@@ -1517,6 +1765,7 @@ export function WorkbenchProvider({
         bootedRef.current &&
         connectionStateRef.current === "connected"
       ) {
+        navDiffOpenOnlyRef.current = !isDiffPaneVisibleRef.current;
         void fetchDiffOnlySilent(wsId, diffScopeRef.current, activeTransportRef.current);
       }
       panes.setInspectorTab("diff");
@@ -1999,11 +2248,13 @@ export function WorkbenchProvider({
         permission_mode: params.permissionMode ?? null,
         title: params.title ?? null,
       });
-      await refreshCoreLists();
-      selectThread(params.workspaceId, res.thread.id);
+      const core = await refreshCore();
+      if (core.threads.some((t) => t.id === res.thread.id)) {
+        selectThread(params.workspaceId, res.thread.id);
+      }
       return res.thread;
     },
-    [transport, refreshCoreLists, selectThread],
+    [transport, refreshCore, selectThread],
   );
 
   const startThreadAndSend = useCallback(
@@ -2089,7 +2340,9 @@ export function WorkbenchProvider({
       clearPendingNewSend(params.workspaceId, localId);
       setPendingThreadSend(created.id, pendingOnThread);
 
-      // Upsert created thread locally so it renders immediately without a stale thread.list race.
+      // Upsert created thread locally and bump `coreEpochRef` so any in-flight list refresh
+      // re-reads post-creation state instead of overwriting this thread.
+      coreEpochRef.current += 1;
       if (!threadsRef.current.some((t) => t.id === created.id)) {
         const updatedThreads = [...threadsRef.current, created];
         threadsRef.current = updatedThreads;
@@ -2195,13 +2448,15 @@ export function WorkbenchProvider({
         branch_or_change: req.branchOrChange?.trim() || null,
         base_ref: req.baseRef?.trim() || null,
       });
-      await refreshCoreLists();
-      setActiveWorkspaceId(res.workspace.id);
-      setComposingNewThread(false);
+      const core = await refreshCore();
+      if (core.workspaces.some((w) => w.id === res.workspace.id)) {
+        setActiveWorkspaceId(res.workspace.id);
+        setComposingNewThread(false);
+      }
       notify(`Registered workspace ${res.workspace.name}`);
       return res.workspace;
     },
-    [transport, refreshCoreLists, notify],
+    [transport, refreshCore, notify],
   );
 
   const addProject = useCallback(
@@ -2237,9 +2492,11 @@ export function WorkbenchProvider({
         }
       }
 
-      const core = await refreshCoreLists();
+      const core = await refreshCore();
       const firstWs =
-        registeredWs ?? core.workspaces.find((w) => w.project_id === res.project.id) ?? null;
+        core.workspaces.find((w) =>
+          registeredWs ? w.id === registeredWs.id : w.project_id === res.project.id,
+        ) ?? null;
       if (firstWs) {
         setActiveWorkspaceId(firstWs.id);
         setComposingNewThread(false);
@@ -2252,7 +2509,7 @@ export function WorkbenchProvider({
             : `Added project ${res.project.name}`,
       );
     },
-    [transport, refreshCoreLists, notify],
+    [transport, refreshCore, notify],
   );
 
   const addProviderAccount = useCallback(
@@ -2269,18 +2526,14 @@ export function WorkbenchProvider({
         isolation: params.isolation,
       });
       try {
-        await refreshCoreLists();
+        await refreshProviderInstances();
+        const probeSeq = ++healthProbeSeqRef.current;
         const healthRes = await transport.call(METHOD_PROVIDER_PROBE_HEALTH, {
           instance_id: res.instance.id,
+          freshness: "force_refresh",
         });
-        setProviderHealthById((prev) => {
-          const next = { ...prev };
-          for (const h of healthRes.instances) {
-            next[h.instance_id] = h;
-          }
-          return next;
-        });
-        await refreshCoreLists();
+        applyHealthInstances(healthRes.instances, probeSeq);
+        await refreshProviderInstances();
       } catch (err) {
         notify(
           err instanceof Error
@@ -2292,19 +2545,25 @@ export function WorkbenchProvider({
       notify(`Added account ${res.instance.label}`);
       return res.instance;
     },
-    [transport, refreshCoreLists, notify],
+    [transport, refreshProviderInstances, applyHealthInstances, notify],
   );
 
   // Each catalog entry belongs to one instance and model. A full refresh replaces its identity.
   const modelProbes = useRef(new WeakMap<ModelInfo, Promise<void>>());
   const probeModel = useCallback(
-    (instanceId: ProviderInstanceId, model: ModelInfo) => {
+    (
+      instanceId: ProviderInstanceId,
+      model: ModelInfo,
+      opts?: { freshness?: ProbeFreshness },
+    ) => {
+      const freshness: ProbeFreshness = opts?.freshness ?? "cached_or_probe";
       const pending = modelProbes.current.get(model);
-      if (pending) return pending;
-      const probe = runProviderQuery(transport, async (client) => {
-        const { instances } = await client.call(METHOD_PROVIDER_PROBE_HEALTH, {
+      if (pending && freshness !== "force_refresh") return pending;
+      const probe = (async () => {
+        const { instances } = await transport.call(METHOD_PROVIDER_PROBE_HEALTH, {
           instance_id: instanceId,
           model_id: model.id,
+          freshness,
         });
         const health = instances[0]?.health;
         if (health?.state === "unavailable") throw new Error(health.error.message);
@@ -2326,7 +2585,11 @@ export function WorkbenchProvider({
           );
           return { ...prev, [instanceId]: { ...entry, health: { ...entry.health, models } } };
         });
-      }).finally(() => modelProbes.current.delete(model));
+      })().finally(() => {
+        if (modelProbes.current.get(model) === probe) {
+          modelProbes.current.delete(model);
+        }
+      });
       modelProbes.current.set(model, probe);
       return probe;
     },
@@ -2339,6 +2602,16 @@ export function WorkbenchProvider({
         instance_id: instanceId,
         system_prompt_append: append,
       });
+      providerEpochRef.current += 1;
+      providerInstancesRef.current = providerInstancesRef.current.map((inst) =>
+        inst.id === instanceId
+          ? {
+              ...inst,
+              system_prompt_append: updated.system_prompt_append,
+              updated_at_ms: Math.max(inst.updated_at_ms, updated.updated_at_ms),
+            }
+          : inst,
+      );
       setProviderInstances((prev) =>
         prev.map((inst) => inst.id === instanceId
           ? { ...inst, system_prompt_append: updated.system_prompt_append,
@@ -2353,43 +2626,48 @@ export function WorkbenchProvider({
   const probeProviderHealth = useCallback(
     async (instanceId?: ProviderInstanceId) => {
       try {
+        const probeSeq = ++healthProbeSeqRef.current;
         const healthRes = await transport.call(METHOD_PROVIDER_PROBE_HEALTH, {
           instance_id: instanceId ?? null,
+          freshness: "force_refresh",
         });
-        setProviderHealthById((prev) => {
-          const next = { ...prev };
-          for (const h of healthRes.instances) {
-            next[h.instance_id] = h;
-          }
-          return next;
-        });
-        await refreshCoreLists();
+        applyHealthInstances(healthRes.instances, probeSeq);
+        await refreshProviderInstances();
         notify("Provider health refreshed");
       } catch (err) {
         notify(err instanceof Error ? err.message : "Failed to probe provider health");
       }
     },
-    [transport, refreshCoreLists, notify],
+    [transport, applyHealthInstances, refreshProviderInstances, notify],
   );
 
   const refreshQuotas = useCallback(async (instanceId?: ProviderInstanceId) => {
     try {
-      const res = await runProviderQuery(transport, (client) =>
-        client.call(METHOD_PROVIDER_REFRESH_QUOTA, { instance_id: instanceId }),
-      );
-      if (res.quotas.length > 0) {
+      const startSessionGen = sessionGenRef.current;
+      const startEpoch = providerEpochRef.current;
+      const res = await transport.call(METHOD_PROVIDER_REFRESH_QUOTA, { instance_id: instanceId });
+      if (
+        res.quotas.length > 0 &&
+        activeTransportRef.current === transport &&
+        sessionGenRef.current === startSessionGen &&
+        providerEpochRef.current === startEpoch
+      ) {
+        providerEpochRef.current += 1;
         const byId = new Map(res.quotas.map((q) => [q.instance_id, q]));
-        setProviderInstances((prev) =>
-          prev.map((inst) => {
+        const applyQuotaEntries = (list: readonly ProviderInstance[]) =>
+          list.map((inst) => {
             const updated = byId.get(inst.id);
-            if (!updated || (updated.updated_at_ms ?? 0) < (inst.quota_updated_at_ms ?? 0)) return inst;
+            if (!updated || (updated.updated_at_ms ?? 0) < (inst.quota_updated_at_ms ?? 0)) {
+              return inst;
+            }
             return {
               ...inst,
               quota_snapshot: updated.quota_snapshot ?? inst.quota_snapshot,
               quota_updated_at_ms: updated.updated_at_ms ?? inst.quota_updated_at_ms,
             };
-          }),
-        );
+          });
+        providerInstancesRef.current = applyQuotaEntries(providerInstancesRef.current);
+        setProviderInstances((prev) => applyQuotaEntries(prev));
       }
       const error = res.quotas.find((q) => q.refresh_error)?.refresh_error ?? null;
       if (!instanceId) notify(error ?? "Quota snapshots refreshed");
@@ -2404,13 +2682,15 @@ export function WorkbenchProvider({
   const createWorkspace = useCallback(
     async (params: WorkspaceCreateParams) => {
       const res = await transport.call(METHOD_WORKSPACE_CREATE, params);
-      await refreshCoreLists();
-      setActiveWorkspaceId(res.workspace.id);
-      setComposingNewThread(false);
+      const core = await refreshCore();
+      if (core.workspaces.some((w) => w.id === res.workspace.id)) {
+        setActiveWorkspaceId(res.workspace.id);
+        setComposingNewThread(false);
+      }
       notify(`Created workspace ${res.workspace.name}`);
       return res.workspace;
     },
-    [transport, refreshCoreLists, notify],
+    [transport, refreshCore, notify],
   );
 
   const cleanupRemovedWorkspaceSelection = useCallback(
@@ -2612,14 +2892,18 @@ export function WorkbenchProvider({
         let remainingWorkspaces: Workspace[];
         let refreshError: string | null = null;
         try {
-          const core = await refreshCoreLists();
+          const core = await refreshCore();
           remainingWorkspaces = core.workspaces;
         } catch (err) {
           refreshError = err instanceof Error ? err.message : "unknown error";
-          // Reconcile local state so already-deleted workspaces cannot trigger duplicate deletes.
+          // Bump `coreEpochRef` without advancing `lastAppliedCoreEpochRef` so any pre-removal
+          // read discards its stale snapshot and converges to authoritative daemon state.
+          coreEpochRef.current += 1;
           remainingWorkspaces = workspacesRef.current
             .filter((w) => !removedSet.has(w.id))
             .map((w) => (detachedSet.has(w.id) ? { ...w, parent_workspace_id: null } : w));
+          workspacesRef.current = remainingWorkspaces;
+          threadsRef.current = threadsRef.current.filter((t) => !removedSet.has(t.workspace_id));
           setWorkspaces((prev) =>
             prev
               .filter((w) => !removedSet.has(w.id))
@@ -2657,7 +2941,7 @@ export function WorkbenchProvider({
         for (const k of lockKeys) inFlightRemovalsRef.current.delete(k);
       }
     },
-    [transport, refreshCoreLists, cleanupRemovedWorkspaceSelection, notify],
+    [transport, refreshCore, cleanupRemovedWorkspaceSelection, notify],
   );
 
   const removeProject = useCallback(
@@ -2688,14 +2972,18 @@ export function WorkbenchProvider({
         let remainingWorkspaces: Workspace[];
         let refreshError: string | null = null;
         try {
-          const core = await refreshCoreLists();
+          const core = await refreshCore();
           remainingWorkspaces = core.workspaces;
         } catch (err) {
           refreshError = err instanceof Error ? err.message : "unknown error";
+          coreEpochRef.current += 1;
+          projectsRef.current = projectsRef.current.filter((p) => p.id !== res.project_id);
           setProjects((prev) => prev.filter((p) => p.id !== res.project_id));
           remainingWorkspaces = workspacesRef.current.filter(
             (w) => !removedSet.has(w.id) && w.project_id !== res.project_id,
           );
+          workspacesRef.current = remainingWorkspaces;
+          threadsRef.current = threadsRef.current.filter((t) => !removedSet.has(t.workspace_id));
           setWorkspaces((prev) =>
             prev.filter((w) => !removedSet.has(w.id) && w.project_id !== res.project_id),
           );
@@ -2722,7 +3010,7 @@ export function WorkbenchProvider({
         for (const k of lockKeys) inFlightRemovalsRef.current.delete(k);
       }
     },
-    [transport, refreshCoreLists, cleanupRemovedWorkspaceSelection, notify],
+    [transport, refreshCore, cleanupRemovedWorkspaceSelection, notify],
   );
 
   const connectSshHost = useCallback(
@@ -2772,7 +3060,6 @@ export function WorkbenchProvider({
         throw new Error("Select a workspace before creating a review note");
       }
       const callTransport = transport;
-      const mutSeq = ++annReqSeqRef.current;
       const res = await callTransport.call(METHOD_ANNOTATION_CREATE, {
         workspace_id: targetWsId,
         file_path: input.filePath,
@@ -2784,7 +3071,7 @@ export function WorkbenchProvider({
         body_md: input.bodyMd,
       });
 
-      applyCommittedAnnotationMutation(targetWsId, callTransport, mutSeq, (prev) => {
+      applyCommittedAnnotationMutation(targetWsId, callTransport, (prev) => {
         const withoutDup = prev.filter((item) => item.id !== res.annotation.id);
         return sortAnnotations([...withoutDup, res.annotation]);
       });
@@ -2801,7 +3088,6 @@ export function WorkbenchProvider({
   const updateDiffAnnotation = useCallback(
     async (input: UpdateDiffAnnotationInput): Promise<DiffAnnotation> => {
       const callTransport = transport;
-      const mutSeq = ++annReqSeqRef.current;
       const res = await callTransport.call(METHOD_ANNOTATION_UPDATE, {
         annotation_id: input.annotationId,
         body_md: input.bodyMd ?? null,
@@ -2810,7 +3096,7 @@ export function WorkbenchProvider({
         end_line: input.endLine ?? null,
         hunk_fingerprint: input.hunkFingerprint ?? null,
       });
-      applyCommittedAnnotationMutation(res.annotation.workspace_id, callTransport, mutSeq, (prev) =>
+      applyCommittedAnnotationMutation(res.annotation.workspace_id, callTransport, (prev) =>
         sortAnnotations(
           prev.map((item) => (item.id === res.annotation.id ? res.annotation : item)),
         ),
@@ -2831,10 +3117,9 @@ export function WorkbenchProvider({
     async (annotationId: AnnotationId): Promise<void> => {
       const targetWsId = activeWorkspaceIdRef.current;
       const callTransport = transport;
-      const mutSeq = ++annReqSeqRef.current;
       await callTransport.call(METHOD_ANNOTATION_DELETE, { annotation_id: annotationId });
       if (targetWsId) {
-        applyCommittedAnnotationMutation(targetWsId, callTransport, mutSeq, (prev) =>
+        applyCommittedAnnotationMutation(targetWsId, callTransport, (prev) =>
           prev.filter((item) => item.id !== annotationId),
         );
       }
@@ -2855,7 +3140,6 @@ export function WorkbenchProvider({
       inFlightBatchSendByWsRef.current.add(targetWsId);
       const callTransport = transport;
       const startThreadId = activeThreadIdRef.current;
-      const mutSeq = ++annReqSeqRef.current;
       try {
         const res = await callTransport.call(METHOD_ANNOTATION_SEND_BATCH, {
           workspace_id: targetWsId,
@@ -2864,18 +3148,23 @@ export function WorkbenchProvider({
           extra_note: input.extraNote?.trim() ? input.extraNote.trim() : null,
         });
 
-        // Batch is committed and turn dispatched; apply returned DTOs without invalidating a
-        // newer `annotation.list`, and never misreport follow-up refresh errors as send failures.
+        // Batch is committed and turn dispatched; advance commit watermark so older in-flight
+        // reads cannot regress state, and silently reconcile with the visible pane policy.
+        const wasLoaded = annLoadedWsRef.current === targetWsId;
         const updatedById = new Map(res.annotations.map((ann) => [ann.id, ann]));
-        applyCommittedAnnotationMutation(targetWsId, callTransport, mutSeq, (prev) =>
+        applyCommittedAnnotationMutation(targetWsId, callTransport, (prev) =>
           sortAnnotations(prev.map((ann) => updatedById.get(ann.id) ?? ann)),
         );
         if (
+          wasLoaded &&
           activeTransportRef.current === callTransport &&
-          activeWorkspaceIdRef.current === targetWsId &&
-          latestAnnFetchSeqRef.current <= mutSeq
+          activeWorkspaceIdRef.current === targetWsId
         ) {
-          void refreshAnnotationsSilent(targetWsId, callTransport);
+          void refreshAnnotationsSilent(
+            targetWsId,
+            callTransport,
+            isDiffPaneVisibleRef.current ? "live" : "skip",
+          );
         }
         // Do not hijack navigation if the user switched workspaces, switched threads, or opened
         // a new-thread draft while `annotation.send_batch` was in flight.
