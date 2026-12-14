@@ -2,7 +2,8 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
-import { useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
+import { useThreadEvents, useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
+import { WorkbenchController, type WorkbenchSnapshot } from "@/state/workbenchController";
 import {
   JSONRPC_VERSION,
   METHOD_ANNOTATION_CREATE,
@@ -37,6 +38,7 @@ import {
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_MODEL_CHANGED,
+  NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
   RPC_CODE_ANNOTATION_DETACHED,
   RPC_CODE_BRANCH_IN_USE,
@@ -164,6 +166,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   private events: ThreadEvent[];
   private seq: number;
   private nextAnnSeq = 1;
+  private bootProjectionNotifications: RpcNotificationEvent[];
   private listeners = new Set<(event: RpcNotificationEvent) => void>();
 
   constructor(
@@ -184,6 +187,7 @@ class FakeGate1LiveTransport implements RpcTransport {
       instances?: ProviderInstance[];
       threads?: Thread[];
       events?: ThreadEvent[];
+      bootProjectionNotifications?: RpcNotificationEvent[];
     } = {},
   ) {
     this.failHelloCount = opts.failHelloCount ?? 0;
@@ -216,6 +220,7 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.threads = (opts.threads ?? []).map((t) => ({ ...t }));
     this.events = [...(opts.events ?? [])];
     this.seq = this.events.reduce((max, e) => Math.max(max, e.seq), 0);
+    this.bootProjectionNotifications = [...(opts.bootProjectionNotifications ?? [])];
   }
 
   setFailNextSend(fail: boolean): void {
@@ -456,6 +461,11 @@ class FakeGate1LiveTransport implements RpcTransport {
     for (const l of this.closeListeners) l(reason);
   }
 
+  removeWorkspaceSilently(workspaceId: string): void {
+    this.workspaces = this.workspaces.filter((w) => w.id !== workspaceId);
+    this.threads = this.threads.filter((t) => t.workspace_id !== workspaceId);
+  }
+
   close(): void {
     this.listeners.clear();
     this.closeListeners.clear();
@@ -511,6 +521,9 @@ class FakeGate1LiveTransport implements RpcTransport {
               provider_instances: this.instances.map((i) => ({ ...i })),
             },
           });
+          for (const notif of this.bootProjectionNotifications) {
+            this.emit(notif);
+          }
         }
         return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
       }
@@ -6451,5 +6464,361 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     // Entire session executed with ZERO legacy list polling RPCs.
     expect(listRpcCalls()).toEqual([]);
+  });
+
+  it("prunes stale activeModal and deleted workspace/thread state on reconnect catalog.snapshot after disconnect", async () => {
+    const { now, project, workspace: wsDeleted, instance } = makeBaseSeed();
+    const wsKept: Workspace = {
+      ...wsDeleted,
+      id: "ws_kept",
+      name: "feat/kept",
+      branch_or_change: "feat/kept",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_live/kept",
+      sort_order: 1,
+    };
+    const thrDeleted: Thread = {
+      id: "thr_deleted",
+      workspace_id: wsDeleted.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Deleted Workspace Thread",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const thrKept: Thread = {
+      id: "thr_kept",
+      workspace_id: wsKept.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "Kept Workspace Thread",
+      status: { state: "ready" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now + 1,
+      updated_at_ms: now + 1,
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [wsDeleted, wsKept],
+      instances: [instance],
+      threads: [thrDeleted, thrKept],
+    });
+
+    const { result } = renderHook(
+      () => ({
+        wb: useWorkbench(),
+        deletedEvents: useThreadEvents(thrDeleted.id),
+      }),
+      {
+        wrapper: ({ children }) => (
+          <WorkbenchProvider transport={transport}>{children}</WorkbenchProvider>
+        ),
+      },
+    );
+
+    await waitFor(() => expect(result.current.wb.booted).toBe(true));
+
+    // Populate per-workspace/per-thread state targeting `wsDeleted` / `thrDeleted`.
+    act(() => {
+      result.current.wb.selectThread(wsDeleted.id, thrDeleted.id);
+      result.current.wb.setComposerDraft("unsent draft on deleted thread");
+      transport.pushThreadEvent({
+        seq: 1,
+        thread_id: thrDeleted.id,
+        turn_id: "trn_1",
+        kind: "user_message",
+        payload: { text: "hello before disconnect" },
+        created_at_ms: now + 2,
+      });
+    });
+    expect(result.current.deletedEvents).toHaveLength(1);
+    expect(result.current.wb.composerDraft).toBe("unsent draft on deleted thread");
+
+    // Jump to `wsKept` so `prevJumpOrigin` points to `wsDeleted`, then populate diff review state
+    // and open a modal targeting `wsDeleted`.
+    act(() => {
+      result.current.wb.jumpNextFocus("ready");
+    });
+    expect(result.current.wb.prevJumpOrigin?.workspaceId).toBe(wsDeleted.id);
+
+    act(() => {
+      result.current.wb.openDiffReview({
+        lineTarget: {
+          workspaceId: wsDeleted.id,
+          scope: "working_tree",
+          filePath: "src/lib.rs",
+          side: "new",
+          startLine: 1,
+          endLine: 1,
+        },
+        origin: {
+          workspaceId: wsDeleted.id,
+          threadId: thrDeleted.id,
+          scrollTop: 42,
+        },
+      });
+      result.current.wb.setActiveModal({ kind: "remove_workspace", workspaceId: wsDeleted.id });
+    });
+    expect(result.current.wb.diffReview?.workspaceId).toBe(wsDeleted.id);
+    expect(result.current.wb.diffReviewOrigin?.workspaceId).toBe(wsDeleted.id);
+    expect(result.current.wb.activeModal).toEqual({
+      kind: "remove_workspace",
+      workspaceId: wsDeleted.id,
+    });
+
+    // Disconnect, delete `wsDeleted` on the server while offline, then reconnect via `retryConnection()`.
+    act(() => {
+      transport.simulateDisconnect("socket closed");
+    });
+    expect(result.current.wb.connectionState).toBe("error");
+
+    transport.removeWorkspaceSilently(wsDeleted.id);
+
+    act(() => {
+      result.current.wb.retryConnection();
+    });
+    await waitFor(() => {
+      expect(result.current.wb.booted).toBe(true);
+      expect(result.current.wb.connectionState).toBe("connected");
+    });
+
+    // Reconnect `catalog.snapshot` must have pruned all deleted workspace/thread state & stale modal.
+    expect(result.current.wb.workspaces.map((w) => w.id)).toEqual([wsKept.id]);
+    expect(result.current.wb.threads.map((t) => t.id)).toEqual([thrKept.id]);
+    expect(result.current.wb.activeWorkspaceId).toBe(wsKept.id);
+    expect(result.current.wb.activeThreadId).toBe(thrKept.id);
+    expect(result.current.wb.activeModal).toBeNull();
+    expect(result.current.wb.prevJumpOrigin).toBeNull();
+    expect(result.current.wb.diffReview).toBeNull();
+    expect(result.current.wb.diffReviewOrigin).toBeNull();
+    expect(result.current.deletedEvents).toEqual([]);
+
+    // Re-upserting the same IDs confirms the pruned draft was cleared rather than lingering.
+    act(() => {
+      transport.pushCatalogChanged({ kind: "workspace_upserted", workspace: wsDeleted });
+      transport.pushCatalogChanged({ kind: "thread_upserted", thread: thrDeleted });
+      result.current.wb.selectThread(wsDeleted.id, thrDeleted.id);
+    });
+    expect(result.current.wb.composerDraft).toBe("");
+  });
+
+  it("batches the initial boot projection burst into a single atomic emit once booted flips to true", async () => {
+    const { now, project, workspace, instance: inst1 } = makeBaseSeed();
+    const inst2: ProviderInstance = {
+      id: "prv_live_2",
+      driver_kind: "acp",
+      acp_registry_id: "agy",
+      label: "Agy Live",
+      isolated_home_dir: null,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const makeThread = (id: string, title: string): Thread => ({
+      id,
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: inst1.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title,
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    });
+    const thr1 = makeThread("thr_boot_1", "Boot Thread 1");
+    const thr2 = makeThread("thr_boot_2", "Boot Thread 2");
+    const thr3 = makeThread("thr_boot_3", "Boot Thread 3");
+    const makeQuota = (usedPercent: number): QuotaSnapshot => ({
+      model_groups: [],
+      plan_type: "pro",
+      ordinary_usage_allowed: true,
+      buckets: [
+        {
+          limit_id: "main",
+          limit_name: "Main",
+          primary: { used_percent: usedPercent, window_duration_mins: 300, resets_at_ms: null },
+        },
+      ],
+    });
+
+    const bootProjectionNotifications: RpcNotificationEvent[] = [
+      {
+        method: NOTIF_THREAD_MODEL_CHANGED,
+        params: {
+          thread_id: thr1.id,
+          workspace_id: workspace.id,
+          model: { id: "gpt-5.4-mini", display_name: "GPT-5.4 Mini", is_default: false },
+        },
+      },
+      {
+        method: NOTIF_THREAD_QUEUE_CHANGED,
+        params: {
+          thread_id: thr2.id,
+          workspace_id: workspace.id,
+          queue: {
+            revision: 1,
+            paused: false,
+            items: [{ text: "follow-up" }],
+          },
+        },
+      },
+      {
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr1.id,
+          workspace_id: workspace.id,
+          status: { state: "running", turn_id: "trn_1" },
+        },
+      },
+      {
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr2.id,
+          workspace_id: workspace.id,
+          status: { state: "ready" },
+        },
+      },
+      {
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: {
+          thread_id: thr3.id,
+          workspace_id: workspace.id,
+          status: { state: "needs_decision", turn_id: "trn_3", approval_id: "apr_3" },
+        },
+      },
+      {
+        method: NOTIF_FOCUS_COUNTS_CHANGED,
+        params: { needs_decision: 1, ready: 1, error: 0 },
+      },
+      {
+        method: NOTIF_QUOTA_UPDATED,
+        params: {
+          provider_instance_id: inst1.id,
+          quota_snapshot: makeQuota(35),
+          updated_at_ms: now + 100,
+        },
+      },
+      {
+        method: NOTIF_QUOTA_UPDATED,
+        params: {
+          provider_instance_id: inst2.id,
+          quota_snapshot: makeQuota(72),
+          updated_at_ms: now + 101,
+        },
+      },
+    ];
+
+    // 1. Direct controller emission check: 9 projection frames produce 0 intermediate emits
+    //    before the single atomic `booted: true` snapshot.
+    const controllerTransport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [inst1, inst2],
+      threads: [thr1, thr2, thr3],
+      bootProjectionNotifications,
+    });
+    const controller = new WorkbenchController(controllerTransport);
+    const emitted: WorkbenchSnapshot[] = [];
+    const unsubscribe = controller.subscribe(() => {
+      emitted.push(controller.getSnapshot());
+    });
+    controller.connect(controllerTransport);
+    await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+    unsubscribe();
+    controller.disconnect();
+
+    const bootEmitIdx = emitted.findIndex((snap) => snap.booted);
+    expect(bootEmitIdx).toBe(1);
+    const preBootSnap = emitted[0]!;
+    const bootedSnap = emitted[bootEmitIdx]!;
+    expect(preBootSnap.booted).toBe(false);
+    expect(preBootSnap.connectionState).toBe("connecting");
+    expect(preBootSnap.projects).toEqual([]);
+    expect(preBootSnap.workspaces).toEqual([]);
+    expect(preBootSnap.threads).toEqual([]);
+    expect(preBootSnap.providerInstances).toEqual([]);
+    expect(preBootSnap.activeWorkspaceId).toBeNull();
+
+    expect(bootedSnap.booted).toBe(true);
+    expect(bootedSnap.connectionState).toBe("connected");
+    expect(bootedSnap.activeWorkspaceId).toBe(workspace.id);
+    expect(bootedSnap.activeThreadId).toBe(thr3.id);
+    expect(bootedSnap.threads.map((t) => [t.id, t.status.state])).toEqual([
+      [thr1.id, "running"],
+      [thr2.id, "ready"],
+      [thr3.id, "needs_decision"],
+    ]);
+    expect(bootedSnap.sessionModels[thr1.id]?.id).toBe("gpt-5.4-mini");
+    expect(bootedSnap.focusCounts).toEqual({ needs_decision: 1, ready: 1, error: 0 });
+    expect(
+      bootedSnap.providerInstances.map(
+        (p) => p.quota_snapshot?.buckets[0]?.primary?.used_percent ?? null,
+      ),
+    ).toEqual([35, 72]);
+
+    // 2. React consumer check: WorkbenchProvider never flashes populated lists with
+    //    `booted: false` or `activeWorkspaceId: null` across the burst.
+    const reactTransport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [inst1, inst2],
+      threads: [thr1, thr2, thr3],
+      bootProjectionNotifications,
+    });
+    const observedRenders: Array<{
+      booted: boolean;
+      workspacesLen: number;
+      threadsLen: number;
+      providersLen: number;
+      activeWorkspaceId: string | null;
+    }> = [];
+    function BootObserver() {
+      const wb = useWorkbench();
+      observedRenders.push({
+        booted: wb.booted,
+        workspacesLen: wb.workspaces.length,
+        threadsLen: wb.threads.length,
+        providersLen: wb.providerInstances.length,
+        activeWorkspaceId: wb.activeWorkspaceId,
+      });
+      return null;
+    }
+
+    render(
+      <WorkbenchProvider transport={reactTransport}>
+        <BootObserver />
+      </WorkbenchProvider>,
+    );
+    await waitFor(() => expect(observedRenders.some((r) => r.booted)).toBe(true));
+
+    const preBootRenders = observedRenders.filter((r) => !r.booted);
+    for (const r of preBootRenders) {
+      expect(r.workspacesLen).toBe(0);
+      expect(r.threadsLen).toBe(0);
+      expect(r.providersLen).toBe(0);
+      expect(r.activeWorkspaceId).toBeNull();
+    }
+    const firstBootedRender = observedRenders.find((r) => r.booted)!;
+    expect(firstBootedRender).toEqual({
+      booted: true,
+      workspacesLen: 1,
+      threadsLen: 3,
+      providersLen: 2,
+      activeWorkspaceId: workspace.id,
+    });
   });
 });

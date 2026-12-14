@@ -206,6 +206,7 @@ export class WorkbenchController {
   private readonly listeners = new Set<() => void>();
   private batchDepth = 0;
   private batchDirty = false;
+  private emitSuppressed = false;
 
   private transport: RpcTransport;
   private isOwnedTransport: boolean;
@@ -1572,13 +1573,19 @@ export class WorkbenchController {
     sessionTransport: RpcTransport,
     onFirstCatalog: () => void,
   ): void {
-    switch (notif.method) {
-      case NOTIF_CATALOG_SNAPSHOT: {
-        const prevCatalog = this.catalog;
-        this.batch(() => {
-          this.catalog = applyCatalogSnapshot(prevCatalog, notif.params);
+    // Suppress emissions while `!this.booted` so boot/reconnect projection bursts
+    // emit once atomically when `startSession` flips `this.booted = true`.
+    const prevSuppressed = this.emitSuppressed;
+    if (!this.booted) {
+      this.emitSuppressed = true;
+    }
+    try {
+      switch (notif.method) {
+        case NOTIF_CATALOG_SNAPSHOT: {
+          const prevCatalog = this.catalog;
+          this.batch(() => {
+            this.catalog = applyCatalogSnapshot(prevCatalog, notif.params);
 
-          if (this.booted) {
             const survivingProjIds = new Set(this.catalog.projects.map((p) => p.id));
             const survivingWsIds = new Set(this.catalog.workspaces.map((w) => w.id));
             const survivingThrIds = new Set(this.catalog.threads.map((t) => t.id));
@@ -1598,131 +1605,137 @@ export class WorkbenchController {
               this.cleanupRemovedSelection(removedWsIds, removedThrIds, null, null);
             }
 
-            const survivingProvIds = new Set(this.catalog.providerInstances.map((i) => i.id));
-            this.pruneProviderHealth(survivingProvIds);
-            this.syncSelectionAndSideEffects();
-          }
-          this.scheduleEmit();
-        });
-        if (this.booted) {
-          this.restoreUnverifiedPendingSends(sessionTransport);
-        }
-        onFirstCatalog();
-        break;
-      }
-
-      case NOTIF_CATALOG_CHANGED: {
-        const prevCatalog = this.catalog;
-        this.batch(() => {
-          this.catalog = applyCatalogChanged(prevCatalog, notif.params);
-
-          if (notif.params.kind === "workspaces_removed") {
-            const removedSet = new Set(notif.params.removed_workspace_ids);
-            const removedThreadIds = new Set(
-              prevCatalog.threads.filter((t) => removedSet.has(t.workspace_id)).map((t) => t.id),
-            );
-            const firstRemovedWs = prevCatalog.workspaces.find((w) => removedSet.has(w.id));
-            this.cleanupRemovedSelection(
-              notif.params.removed_workspace_ids,
-              removedThreadIds,
-              firstRemovedWs?.project_id ?? null,
-              null,
-            );
-          } else if (notif.params.kind === "project_removed") {
-            const removedSet = new Set(notif.params.removed_workspace_ids);
-            for (const ws of prevCatalog.workspaces) {
-              if (ws.project_id === notif.params.project_id) {
-                removedSet.add(ws.id);
-              }
+            if (this.booted) {
+              const survivingProvIds = new Set(this.catalog.providerInstances.map((i) => i.id));
+              this.pruneProviderHealth(survivingProvIds);
+              this.syncSelectionAndSideEffects();
+              this.scheduleEmit();
             }
-            const removedThreadIds = new Set(
-              prevCatalog.threads.filter((t) => removedSet.has(t.workspace_id)).map((t) => t.id),
-            );
-            this.cleanupRemovedSelection(
-              [...removedSet],
-              removedThreadIds,
-              null,
-              notif.params.project_id,
+          });
+          if (this.booted) {
+            this.restoreUnverifiedPendingSends(sessionTransport);
+          }
+          onFirstCatalog();
+          break;
+        }
+
+        case NOTIF_CATALOG_CHANGED: {
+          const prevCatalog = this.catalog;
+          this.batch(() => {
+            this.catalog = applyCatalogChanged(prevCatalog, notif.params);
+
+            if (notif.params.kind === "workspaces_removed") {
+              const removedSet = new Set(notif.params.removed_workspace_ids);
+              const removedThreadIds = new Set(
+                prevCatalog.threads.filter((t) => removedSet.has(t.workspace_id)).map((t) => t.id),
+              );
+              const firstRemovedWs = prevCatalog.workspaces.find((w) => removedSet.has(w.id));
+              this.cleanupRemovedSelection(
+                notif.params.removed_workspace_ids,
+                removedThreadIds,
+                firstRemovedWs?.project_id ?? null,
+                null,
+              );
+            } else if (notif.params.kind === "project_removed") {
+              const removedSet = new Set(notif.params.removed_workspace_ids);
+              for (const ws of prevCatalog.workspaces) {
+                if (ws.project_id === notif.params.project_id) {
+                  removedSet.add(ws.id);
+                }
+              }
+              const removedThreadIds = new Set(
+                prevCatalog.threads.filter((t) => removedSet.has(t.workspace_id)).map((t) => t.id),
+              );
+              this.cleanupRemovedSelection(
+                [...removedSet],
+                removedThreadIds,
+                null,
+                notif.params.project_id,
+              );
+            }
+
+            if (this.booted) {
+              this.syncSelectionAndSideEffects();
+              this.scheduleEmit();
+            }
+          });
+          break;
+        }
+
+        case NOTIF_EVENT_APPENDED:
+          this.threadStream.ingestNotificationEvent(notif.params);
+          break;
+
+        case NOTIF_THREAD_MODEL_CHANGED:
+          this.catalog = applyThreadModelChanged(this.catalog, notif.params);
+          this.scheduleEmit();
+          break;
+
+        case NOTIF_THREAD_QUEUE_CHANGED: {
+          const next = applyThreadQueueChanged(this.catalog, notif.params);
+          if (next !== this.catalog) {
+            this.catalog = next;
+            this.scheduleEmit();
+          }
+          break;
+        }
+
+        case NOTIF_THREAD_STATUS_CHANGED: {
+          const { thread_id, workspace_id, status } = notif.params;
+          this.threadStream.flushPendingDeltas(thread_id);
+          const prevThread = this.catalog.threads.find((t) => t.id === thread_id);
+          const transitionedToReady =
+            status.state === "ready" &&
+            prevThread !== undefined &&
+            prevThread.status.state !== "ready";
+          if (status.state !== "ready") {
+            this.threadStream.clearMarkRead(thread_id);
+          }
+          const next = applyThreadStatusChanged(this.catalog, notif.params);
+          if (next !== this.catalog) {
+            this.catalog = next;
+            this.scheduleEmit();
+          }
+          if (status.state !== "running" && this.transport === sessionTransport) {
+            const updatedThread = this.catalog.threads.find((t) => t.id === thread_id);
+            this.threadStream.restoreUnverifiedPendingSendIfAbsent(
+              thread_id,
+              sessionTransport,
+              updatedThread,
             );
           }
+          if (
+            transitionedToReady &&
+            this.booted &&
+            this.connectionState === "connected" &&
+            workspace_id === this.activeWorkspaceId
+          ) {
+            void this.diffStore.fetchDiffAndAnnotations(
+              workspace_id,
+              this.diffStore.getState().diffScope,
+              sessionTransport,
+              { silent: true },
+            );
+          }
+          break;
+        }
 
-          this.syncSelectionAndSideEffects();
+        case NOTIF_FOCUS_COUNTS_CHANGED:
+          this.catalog = applyFocusCountsChanged(this.catalog, notif.params);
           this.scheduleEmit();
-        });
-        break;
+          break;
+
+        case NOTIF_QUOTA_UPDATED: {
+          const next = applyQuotaUpdated(this.catalog, notif.params);
+          if (next !== this.catalog) {
+            this.catalog = next;
+            this.scheduleEmit();
+          }
+          break;
+        }
       }
-
-      case NOTIF_EVENT_APPENDED:
-        this.threadStream.ingestNotificationEvent(notif.params);
-        break;
-
-      case NOTIF_THREAD_MODEL_CHANGED:
-        this.catalog = applyThreadModelChanged(this.catalog, notif.params);
-        this.scheduleEmit();
-        break;
-
-      case NOTIF_THREAD_QUEUE_CHANGED: {
-        const next = applyThreadQueueChanged(this.catalog, notif.params);
-        if (next !== this.catalog) {
-          this.catalog = next;
-          this.scheduleEmit();
-        }
-        break;
-      }
-
-      case NOTIF_THREAD_STATUS_CHANGED: {
-        const { thread_id, workspace_id, status } = notif.params;
-        this.threadStream.flushPendingDeltas(thread_id);
-        const prevThread = this.catalog.threads.find((t) => t.id === thread_id);
-        const transitionedToReady =
-          status.state === "ready" &&
-          prevThread !== undefined &&
-          prevThread.status.state !== "ready";
-        if (status.state !== "ready") {
-          this.threadStream.clearMarkRead(thread_id);
-        }
-        const next = applyThreadStatusChanged(this.catalog, notif.params);
-        if (next !== this.catalog) {
-          this.catalog = next;
-          this.scheduleEmit();
-        }
-        if (status.state !== "running" && this.transport === sessionTransport) {
-          const updatedThread = this.catalog.threads.find((t) => t.id === thread_id);
-          this.threadStream.restoreUnverifiedPendingSendIfAbsent(
-            thread_id,
-            sessionTransport,
-            updatedThread,
-          );
-        }
-        if (
-          transitionedToReady &&
-          this.booted &&
-          this.connectionState === "connected" &&
-          workspace_id === this.activeWorkspaceId
-        ) {
-          void this.diffStore.fetchDiffAndAnnotations(
-            workspace_id,
-            this.diffStore.getState().diffScope,
-            sessionTransport,
-            { silent: true },
-          );
-        }
-        break;
-      }
-
-      case NOTIF_FOCUS_COUNTS_CHANGED:
-        this.catalog = applyFocusCountsChanged(this.catalog, notif.params);
-        this.scheduleEmit();
-        break;
-
-      case NOTIF_QUOTA_UPDATED: {
-        const next = applyQuotaUpdated(this.catalog, notif.params);
-        if (next !== this.catalog) {
-          this.catalog = next;
-          this.scheduleEmit();
-        }
-        break;
-      }
+    } finally {
+      this.emitSuppressed = prevSuppressed;
     }
   }
 
@@ -2089,6 +2102,7 @@ export class WorkbenchController {
   }
 
   private scheduleEmit(): void {
+    if (this.emitSuppressed) return;
     if (this.batchDepth > 0) {
       this.batchDirty = true;
       return;
