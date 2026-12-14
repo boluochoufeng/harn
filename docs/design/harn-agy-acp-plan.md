@@ -52,7 +52,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 手选的 ACP 思考强度只对下一条消息生效。发送或入队成功后清除已使用的选择，保留等待期间新选的档位。使用 `agy 1.5.30` 和 Gemini 4 Neon，网页首轮选择 Low，第二个客户端将同一会话切到 High。网页随之更新，第三轮未指定强度，实际沿用 High。第四轮选择 Low，入队的第五轮按 Medium 执行。五轮均返回 `end_turn`。
 - [x] [Web](../../apps/web/src/state/workbenchStore.tsx) 通过独立连接探测非默认模型，同一目录项的并发探测共享请求。测试期间延迟真实 Carbon 探测，连续选择 Carbon、Neon、Carbon 只触发一次 Carbon 探测。探测结束前，原聊天连接的单次允许已送达 Agy，命令返回 `42`。[回归测试](../../apps/web/src/test/liveMode.test.tsx)覆盖探测失败后关闭连接和再次探测。
-- [x] daemon 移出会话后会清除单线程模型配置。旧会话关闭时若已有新会话接管，则保留新配置。[回归测试](../../crates/harn-daemon/tests/gate1_runtime.rs)验证驱动流报错、清空和重试的顺序。使用真实 Neon 会话时，测试代理在第二次生成结束后断开 ACP 输入，并在下一次真实恢复握手后模拟返回错误。订阅端收到 `model: null`，网页从 Low 回到目录默认 High。再次恢复并选 Medium 后，模型成功生成。
+- [x] daemon 移出会话后会清除单线程模型配置。旧会话关闭时若已有新会话接管，则保留新配置。[回归测试](../../crates/harn-daemon/tests/runtime.rs)验证驱动流报错、清空和重试的顺序。使用真实 Neon 会话时，测试代理在第二次生成结束后断开 ACP 输入，并在下一次真实恢复握手后模拟返回错误。订阅端收到 `model: null`，网页从 Low 回到目录默认 High。再次恢复并选 Medium 后，模型成功生成。
 
 ## A2 · 套餐、账户额度与轮次用量
 
@@ -88,7 +88,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 在独立 Web、daemon 和 Git 工作区使用 `agy 1.5.30`。Gemini 4 Carbon 新建会话返回第一枚随机校验码，保存第二枚后当前会话仍返回第一枚。重启 daemon 后走 `session/resume`，再选中 Carbon，当前轮和排队轮均返回第二枚。测试代理只从握手中隐藏 `resume`，让 Harn 使用真实 `session/load`，模型返回第三枚。三次指令与实际请求的摘要逐一匹配。
 - [x] 测试代理隐藏追加能力时，实例页提示未应用，Gemini 4 Neon 正常生成。恢复能力并清空设置后，新会话也没有追加字段。以上七轮均收到 `end_turn`。逐一核对 ACP 请求、实际队列和 60 条 Harn 事件，用户消息不含校验码，队列和事件没有追加指令正文。模型按要求返回的校验码保留在回答中。
-- [x] [进程测试](../../crates/harn-agent/tests/acp_live.rs)与[回放](../../crates/harn-agent/tests/acp_replay.rs)覆盖未配置、扩展缺失、其他 ACP、逐轮发送和错误回显脱敏。[RPC 测试](../../crates/harn-daemon/tests/gate1_runtime.rs)验证实例隔离、持久化读取和清空。
+- [x] [进程测试](../../crates/harn-agent/tests/acp_live.rs)与[回放](../../crates/harn-agent/tests/acp_replay.rs)覆盖未配置、扩展缺失、其他 ACP、逐轮发送和错误回显脱敏。[RPC 测试](../../crates/harn-daemon/tests/runtime.rs)验证实例隔离、持久化读取和清空。
 
 **审查后复验 · 2026-12-13**
 

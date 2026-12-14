@@ -1246,7 +1246,11 @@ async fn diff_working_tree_and_against_base_use_merge_base_and_stay_read_only() 
         .await
         .unwrap();
     assert!(!wt_diff.is_truncated);
-    let wt_paths: Vec<&str> = wt_diff.files.iter().map(|f| f.display_path()).collect();
+    let wt_paths: Vec<&str> = wt_diff
+        .files
+        .iter()
+        .map(harn_vcs::FileDiff::display_path)
+        .collect();
     assert_eq!(wt_paths, vec![".gitignore", "feature.rs", "notes.md"]);
 
     let wt_feature = wt_diff
@@ -1289,7 +1293,11 @@ async fn diff_working_tree_and_against_base_use_merge_base_and_stay_read_only() 
         )
         .await
         .unwrap();
-    let base_paths: Vec<&str> = base_diff.files.iter().map(|f| f.display_path()).collect();
+    let base_paths: Vec<&str> = base_diff
+        .files
+        .iter()
+        .map(harn_vcs::FileDiff::display_path)
+        .collect();
     assert_eq!(base_paths, vec![".gitignore", "feature.rs", "notes.md"]);
     assert!(
         !base_paths.contains(&"teammate.rs"),
@@ -1498,7 +1506,11 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
         .diff(&unborn, VcsDiffScope::WorkingTree, DiffDetail::Full)
         .await
         .unwrap();
-    let unborn_paths: Vec<&str> = unborn_wt.files.iter().map(|f| f.display_path()).collect();
+    let unborn_paths: Vec<&str> = unborn_wt
+        .files
+        .iter()
+        .map(harn_vcs::FileDiff::display_path)
+        .collect();
     assert_eq!(unborn_paths, vec!["staged.rs", "untracked.rs"]);
 
     let unborn_base = vcs
@@ -1569,7 +1581,11 @@ async fn diff_and_snapshot_facts_handle_unborn_orphan_detached_and_errors() {
         )
         .await
         .unwrap();
-    let orphan_paths: Vec<&str> = orphan_diff.files.iter().map(|f| f.display_path()).collect();
+    let orphan_paths: Vec<&str> = orphan_diff
+        .files
+        .iter()
+        .map(harn_vcs::FileDiff::display_path)
+        .collect();
     assert_eq!(orphan_paths, vec!["README.md", "orphan.txt"]);
 
     // 3. Detached HEAD snapshot_facts reports `VcsHeadRef::Detached`.
@@ -1983,6 +1999,14 @@ async fn diff_summary_skips_mtime_only_preserves_chmod_and_matches_full_on_binar
 async fn diff_caps_untracked_scan_batches_to_remaining_file_budget() {
     use std::os::unix::fs::PermissionsExt as _;
 
+    // Restore permissions unconditionally on cleanup (even if assertions fail).
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
     let (_temp, repo) = init_temp_repo("main");
     let vcs = GitVcs::new();
 
@@ -1996,13 +2020,6 @@ async fn diff_caps_untracked_scan_batches_to_remaining_file_budget() {
     fs::write(&beyond_budget, "secret\n").unwrap();
     fs::set_permissions(&beyond_budget, fs::Permissions::from_mode(0o000)).unwrap();
 
-    // Restore permissions unconditionally on cleanup (even if assertions fail).
-    struct RestorePerms(PathBuf);
-    impl Drop for RestorePerms {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
-        }
-    }
     let _restore = RestorePerms(beyond_budget.clone());
 
     // Only assert unreadable-file avoidance when the OS enforces mode 000 (non-root).

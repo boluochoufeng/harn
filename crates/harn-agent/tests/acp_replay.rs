@@ -100,7 +100,7 @@ impl Transcript {
                                 transcript.messages.push_str(&text.text);
                             }
                             acp::SessionUpdate::ToolCall(call) => {
-                                transcript.tools.push(call.tool_call_id.to_string())
+                                transcript.tools.push(call.tool_call_id.to_string());
                             }
                             _ => {}
                         }

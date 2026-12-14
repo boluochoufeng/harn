@@ -1,4 +1,4 @@
-//! Gate 1 integration tests for `harn-daemon`:
+//! End-to-end runtime integration tests for `harn-daemon`:
 //! full thread state machine, approvals/questions, cancel, rate limits & `QuotaTracker`,
 //! `system.subscribe_events` `after_seq` replay + live push, restart resume, and shutdown cleanup.
 
@@ -353,7 +353,7 @@ impl AgentDriver for ScriptedFakeDriver {
                     display_name: "GPT-5 Codex".to_owned(),
                     is_default: true,
                     supported_reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
-                    reasoning_effort_labels: Default::default(),
+                    reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: Some("medium".to_owned()),
                 }],
                 allowed_permission_modes: self.capabilities().native_permission_modes,
@@ -2003,7 +2003,7 @@ async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path
         display_name: "Live".into(),
         is_default: true,
         supported_reasoning_efforts: vec!["low".into()],
-        reasoning_effort_labels: Default::default(),
+        reasoning_effort_labels: BTreeMap::default(),
         default_reasoning_effort: Some("low".into()),
     });
     let fake_driver = Arc::new(driver);
@@ -4590,10 +4590,13 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
 
     // 2. While refresh is in flight, a turn fails with `RateLimited` -> advances ticket and marks
     //    the account rate-limited in QuotaTracker.
-    let future_reset_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
+    let future_reset_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
         + 600_000;
     *driver.first_turn_failure.lock().unwrap() = Some(TurnFailure {
         kind: TurnFailureKind::RateLimited {

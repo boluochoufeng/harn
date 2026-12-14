@@ -513,9 +513,7 @@ pub(crate) fn parse_raw_numstat_z(
             } else {
                 out.is_truncated = true;
             }
-        } else if raw_rec.can_be_omitted_by_numstat {
-            continue;
-        } else {
+        } else if !raw_rec.can_be_omitted_by_numstat {
             return Err(raw_numstat_parse_error(&format!(
                 "unmatched --raw {:?} record for `{}`",
                 raw_rec.status,

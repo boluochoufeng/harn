@@ -1591,7 +1591,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_gate2a_project_rm_and_ws_create_rm_commands() {
+    fn parses_project_rm_and_ws_create_rm_commands() {
         assert_eq!(
             parse_args(os_args(&["project", "rm", "prj_1"])).unwrap(),
             Command::ProjectRemove {
@@ -1735,7 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_gate2a_flag_combinations_and_missing_args() {
+    fn rejects_invalid_project_and_ws_flag_combinations_and_missing_args() {
         let no_wt_parent = parse_args(os_args(&[
             "ws",
             "create",

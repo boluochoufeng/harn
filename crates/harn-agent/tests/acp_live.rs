@@ -158,10 +158,10 @@ cat "$HOME/usage.json"
     let groups = &quota.model_groups;
     assert_eq!(groups[0].name, "Gemini");
     assert_eq!(groups[0].pools[0].remaining_basis_points, Some(2500));
-    assert_eq!(groups[0].pools[0].resets_at_ms, Some(1797148925123));
+    assert_eq!(groups[0].pools[0].resets_at_ms, Some(1_797_148_925_123));
     assert_eq!(groups[0].pools[1].remaining_basis_points, Some(0));
     assert_eq!(groups[1].pools[0].remaining_basis_points, None);
-    assert_eq!(groups[1].pools[0].resets_at_ms, Some(1797148925000));
+    assert_eq!(groups[1].pools[0].resets_at_ms, Some(1_797_148_925_000));
     std::fs::write(home.join("usage.json"), r#"{"command":"invalid"}"#).unwrap();
     assert!(driver.refresh_quota(probe_spec(home, "agy")).await.is_err());
 }
@@ -850,10 +850,11 @@ async fn unknown_updates_are_ignored_but_malformed_known_updates_fail() {
 
 #[tokio::test]
 async fn startup_errors_preserve_json_sources_and_redact_stderr() {
+    const SECRET: &str = "source-secret";
+
     let root = TempDir::new().unwrap();
     let mut spec = session_spec(root.path(), "mock", "interactive");
     std::fs::create_dir(spec.isolated_home_dir.as_ref().unwrap()).unwrap();
-    const SECRET: &str = "source-secret";
     spec.shared_mcp_servers = vec![McpServerSpec::Stdio {
         name: "local".into(),
         command: "/mock".into(),

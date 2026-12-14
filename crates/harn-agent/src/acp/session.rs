@@ -242,7 +242,7 @@ impl SessionActor {
                     let selection = self.state.select(
                         &mut self.connection,
                         &self.id,
-                        acp::SessionConfigOptionCategory::ThoughtLevel,
+                        &acp::SessionConfigOptionCategory::ThoughtLevel,
                         &effort,
                     );
                     let result = timeout(self.config_timeout, selection).await;

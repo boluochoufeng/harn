@@ -1,4 +1,4 @@
-//! Gate 2a end-to-end integration tests for `harn-daemon`:
+//! End-to-end workspace lifecycle & VCS integration tests for `harn-daemon`:
 //! `project.add` default-branch detection, `project.remove`, `workspace.create`,
 //! `workspace.remove` (`Safe`/`Force`, `KeepChildren`/`RemoveChildren`), Exception #8/#9,
 //! in-place `GitBranch` safety, sibling worktree layout, per-project serialization, and
@@ -866,7 +866,7 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let listed: Value = client
         .call(harn_protocol::METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
         .await;
-    assert_eq!(prompts.len(), edits as usize);
+    assert_eq!(prompts.len(), usize::try_from(edits).unwrap());
     assert_eq!(
         prompts.last().unwrap(),
         &listed["instances"][0]["system_prompt_append"]

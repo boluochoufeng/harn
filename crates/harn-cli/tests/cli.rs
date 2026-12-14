@@ -1,5 +1,6 @@
 //! End-to-end integration tests for the `harn` CLI binary against a live `DaemonServer`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -423,7 +424,7 @@ impl AgentDriver for CliFakeDriver {
                     display_name: "GPT-5 Codex".to_owned(),
                     is_default: true,
                     supported_reasoning_efforts: Vec::new(),
-                    reasoning_effort_labels: Default::default(),
+                    reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: None,
                 }],
                 allowed_permission_modes: self.capabilities().native_permission_modes,
@@ -724,8 +725,8 @@ async fn wait_for_cli_thread_status(sock: &Path, expected: &ThreadStatus) {
 }
 
 #[tokio::test]
-async fn harn_cli_gate1_project_ws_provider_and_thread_workflow_end_to_end() {
-    let temp = ShortTempDir::new("gate1");
+async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
+    let temp = ShortTempDir::new("cli-e2e");
     let repo_dir = temp.root.join("demo-repo");
     fs::create_dir_all(&repo_dir).unwrap();
     let config = DaemonConfig::from_data_dir(temp.data_dir());
@@ -1035,7 +1036,7 @@ fn init_git_repo(dir: &Path, default_branch: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn harn_cli_gate2a_ws_create_lineage_no_worktree_and_branch_in_use() {
+async fn harn_cli_ws_create_lineage_no_worktree_and_branch_in_use() {
     let temp = ShortTempDir::new("g2a-create");
     let repo = init_git_repo(&temp.root.join("repo"), "trunk");
     git_in(&repo, &["branch", "alt"]);
@@ -1200,7 +1201,7 @@ async fn harn_cli_gate2a_ws_create_lineage_no_worktree_and_branch_in_use() {
 }
 
 #[tokio::test]
-async fn harn_cli_gate2a_ws_rm_dirty_children_policies_and_project_rm() {
+async fn harn_cli_ws_rm_dirty_children_policies_and_project_rm() {
     let temp = ShortTempDir::new("g2a-rm");
     let repo = init_git_repo(&temp.root.join("repo"), "main");
 

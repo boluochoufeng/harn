@@ -961,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_gate2a_project_and_workspace_results_human_and_json() {
+    fn renders_project_and_workspace_results_human_and_json() {
         let child_ws = sample_workspace(
             "ws_child",
             Some("ws_parent"),

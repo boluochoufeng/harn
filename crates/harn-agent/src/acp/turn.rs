@@ -1,6 +1,7 @@
 //! ACP turn state and translation to normalized driver events.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use agent_client_protocol::v1::schema as acp;
 use harn_protocol::{
@@ -149,10 +150,10 @@ impl Turn {
     pub fn update(&mut self, update: acp::SessionUpdate) {
         match update {
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
-                self.text_chunk(TextKind::Message, chunk.content)
+                self.text_chunk(TextKind::Message, chunk.content);
             }
             acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.text_chunk(TextKind::Reasoning, chunk.content)
+                self.text_chunk(TextKind::Reasoning, chunk.content);
             }
             acp::SessionUpdate::ToolCall(call) => {
                 self.flush_text();
@@ -181,7 +182,7 @@ impl Turn {
             acp::SessionUpdate::Plan(plan) => self.plan(None, plan.entries),
             acp::SessionUpdate::PlanUpdate(update) => match update.plan {
                 acp::PlanUpdateContent::Items(items) => {
-                    self.plan(Some(items.plan_id), items.entries)
+                    self.plan(Some(items.plan_id), items.entries);
                 }
                 acp::PlanUpdateContent::Markdown(markdown) => {
                     self.visible_plan = Some(markdown.plan_id);
@@ -710,10 +711,10 @@ fn tool_output(call: &acp::ToolCall) -> Option<String> {
             _ => None,
         })
         .collect();
-    if !parts.is_empty() {
-        Some(parts.join("\n"))
-    } else {
+    if parts.is_empty() {
         call.raw_output.as_ref().map(Value::to_string)
+    } else {
+        Some(parts.join("\n"))
     }
 }
 
@@ -728,17 +729,17 @@ fn file_changes(call: &acp::ToolCall) -> Vec<FileChangeEntry> {
             let path = diff.path.to_string_lossy().into_owned();
             let old = diff.old_text.as_deref().unwrap_or_default();
             let new = &diff.new_text;
-            let patch = format!(
-                "--- {path}\n+++ {path}\n@@ -1,{} +1,{} @@\n{}{}",
+            let mut unified_diff = format!(
+                "--- {path}\n+++ {path}\n@@ -1,{} +1,{} @@\n",
                 old.lines().count(),
                 new.lines().count(),
-                old.lines()
-                    .map(|line| format!("-{line}\n"))
-                    .collect::<String>(),
-                new.lines()
-                    .map(|line| format!("+{line}\n"))
-                    .collect::<String>()
             );
+            for line in old.lines() {
+                let _ = writeln!(unified_diff, "-{line}");
+            }
+            for line in new.lines() {
+                let _ = writeln!(unified_diff, "+{line}");
+            }
             Some(FileChangeEntry {
                 path,
                 change: if call.kind == acp::ToolKind::Delete {
@@ -748,7 +749,7 @@ fn file_changes(call: &acp::ToolCall) -> Vec<FileChangeEntry> {
                 } else {
                     FileChangeKind::Update { move_path: None }
                 },
-                diff: Some(patch),
+                diff: Some(unified_diff),
             })
         })
         .collect();

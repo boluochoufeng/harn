@@ -1521,7 +1521,6 @@ fn reconcile_new_side(
     // Only relocate when content and context uniquely identify one target; duplicate shifted
     // blocks with tied context detach so batch sends never attach to the wrong copy.
     let new_start = match top_candidates.as_slice() {
-        [] => return ReconcileOutcome::Detached,
         [(_, start)] => *start,
         _ => return ReconcileOutcome::Detached,
     };
@@ -1780,8 +1779,7 @@ fn assemble_batch_submission(
         let parsed_anchor = parse_anchor(&rec.anchor_json);
         let excerpt_lines = parsed_anchor
             .as_ref()
-            .map(|a| a.target_lines.as_slice())
-            .unwrap_or_default();
+            .map_or_default(|a| a.target_lines.as_slice());
         if !excerpt_lines.is_empty() {
             let excerpt_body = match rec.side {
                 DiffSide::Old => excerpt_lines

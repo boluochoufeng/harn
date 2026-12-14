@@ -675,10 +675,7 @@ fn decode_collab_agent_tool_call(raw_item: Value) -> Result<DecodedToolItem, Dri
     })?;
 
     let tool = non_empty_trimmed(&item.tool);
-    let title = tool
-        .map(humanize_collab_tool)
-        .unwrap_or("delegate")
-        .to_owned();
+    let title = tool.map_or("delegate", humanize_collab_tool).to_owned();
 
     let mut args = Map::new();
     if let Some(t) = tool {

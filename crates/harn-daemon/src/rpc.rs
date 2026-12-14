@@ -153,7 +153,7 @@ pub(crate) enum FrameReadError {
     Protocol(String),
 }
 
-/// Cancel-safe RPC frame transport shared by Unix NDJSON sockets and loopback WebSockets.
+/// Cancel-safe RPC frame transport shared by Unix NDJSON sockets and loopback `WebSockets`.
 pub(crate) trait RpcFrameTransport: Send {
     /// Reads the next incoming frame. Implementations must be cancel-safe across `tokio::select!`.
     fn next_frame(&mut self) -> impl Future<Output = Result<IncomingFrame, FrameReadError>> + Send;

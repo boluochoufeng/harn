@@ -149,7 +149,7 @@ impl AgentDriver for FakeDriver {
                     display_name: "GPT-6.2 Sol".to_owned(),
                     is_default: true,
                     supported_reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
-                    reasoning_effort_labels: Default::default(),
+                    reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: Some("medium".to_owned()),
                 }],
                 allowed_permission_modes: codex_baseline_capabilities().native_permission_modes,

@@ -433,7 +433,7 @@ async fn schema_strict_and_check_constraints_reject_invalid_writes() {
     let seed = seed_minimal_chain(&store).await;
     store.close().await.unwrap();
 
-    let (_db, conn) = open_raw_turso(&db_path).await;
+    let (db, conn) = open_raw_turso(&db_path).await;
 
     // STRICT rejects TEXT in INTEGER column.
     let strict_err = conn
@@ -489,7 +489,7 @@ async fn schema_strict_and_check_constraints_reject_invalid_writes() {
     .await
     .unwrap();
     drop(conn);
-    drop(_db);
+    drop(db);
 
     let store = TursoStore::open(&db_path).await.unwrap();
     let corrupt_err = store
@@ -1330,8 +1330,8 @@ async fn object_safe_arc_dyn_store_and_non_blocking_drop() {
 }
 
 #[tokio::test]
-async fn gate1_point_lookups_and_provider_quota_persist() {
-    let temp = TempDbDir::new("gate1-dao");
+async fn point_lookups_and_provider_quota_persist() {
+    let temp = TempDbDir::new("store-dao");
     let store = TursoStore::open(temp.db_path()).await.unwrap();
     store.migrate().await.unwrap();
     let seed = seed_minimal_chain(&store).await;
@@ -1393,8 +1393,8 @@ async fn gate1_point_lookups_and_provider_quota_persist() {
 }
 
 #[tokio::test]
-async fn gate1_thread_session_and_token_usage_persist_across_reopen() {
-    let temp = TempDbDir::new("gate1-thr-upd");
+async fn thread_session_and_token_usage_persist_across_reopen() {
+    let temp = TempDbDir::new("store-thr-upd");
     let db_path = temp.db_path();
     let store = TursoStore::open(&db_path).await.unwrap();
     store.migrate().await.unwrap();
@@ -1470,8 +1470,8 @@ async fn append_text_event(
 }
 
 #[tokio::test]
-async fn gate1_thread_and_workspace_event_queries_filter_correctly() {
-    let temp = TempDbDir::new("gate1-events");
+async fn thread_and_workspace_event_queries_filter_correctly() {
+    let temp = TempDbDir::new("store-events");
     let store = TursoStore::open(temp.db_path()).await.unwrap();
     store.migrate().await.unwrap();
     let seed = seed_minimal_chain(&store).await;

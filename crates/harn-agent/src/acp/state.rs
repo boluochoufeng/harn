@@ -1,5 +1,7 @@
 //! Dynamic ACP session configuration and capability-filtered MCP overlays.
 
+use std::collections::BTreeMap;
+
 use agent_client_protocol::v1::schema as acp;
 use harn_protocol::{McpServerSpec, ModelInfo, PermissionModeOption};
 
@@ -31,13 +33,13 @@ impl SessionState {
             self.set_config_options(options);
         }
         self.initial_model = self
-            .selector(acp::SessionConfigOptionCategory::Model)
+            .selector(&acp::SessionConfigOptionCategory::Model)
             .map(|(_, selector)| selector.current_value.to_string());
     }
 
     pub fn set_config_options(&mut self, options: Vec<acp::SessionConfigOption>) {
         self.config_options = options;
-        if let Some((_, selector)) = self.selector(acp::SessionConfigOptionCategory::Mode) {
+        if let Some((_, selector)) = self.selector(&acp::SessionConfigOptionCategory::Mode) {
             self.current_mode = Some(selector.current_value.to_string());
             self.mode_revision += 1;
         }
@@ -58,15 +60,15 @@ impl SessionState {
 
     pub fn selector(
         &self,
-        category: acp::SessionConfigOptionCategory,
+        category: &acp::SessionConfigOptionCategory,
     ) -> Option<(&acp::SessionConfigOption, &acp::SessionConfigSelect)> {
         self.config_options.iter().find_map(|option| {
             let acp::SessionConfigKind::Select(selector) = &option.kind else {
                 return None;
             };
-            (option.category.as_ref() == Some(&category)
+            (option.category.as_ref() == Some(category)
                 || matches!(
-                    (&category, option.id.0.as_ref()),
+                    (category, option.id.0.as_ref()),
                     (acp::SessionConfigOptionCategory::Mode, "mode")
                         | (acp::SessionConfigOptionCategory::Model, "model")
                         | (
@@ -82,7 +84,7 @@ impl SessionState {
         &mut self,
         connection: &mut Connection,
         session_id: &acp::SessionId,
-        category: acp::SessionConfigOptionCategory,
+        category: &acp::SessionConfigOptionCategory,
         value: &str,
     ) -> Result<(), DriverError> {
         let name = match category {
@@ -90,7 +92,7 @@ impl SessionState {
             acp::SessionConfigOptionCategory::ThoughtLevel => "reasoning effort",
             _ => "configuration",
         };
-        let (option, selector) = self.selector(category.clone()).ok_or_else(|| {
+        let (option, selector) = self.selector(category).ok_or_else(|| {
             DriverError::protocol(format!("ACP agent has no {name} selector for '{value}'"))
         })?;
         if selector.current_value.0.as_ref() == value {
@@ -135,7 +137,7 @@ impl SessionState {
                 is_read_only_hint: None,
             })
             .collect();
-        if let Some((_, selector)) = self.selector(acp::SessionConfigOptionCategory::Mode) {
+        if let Some((_, selector)) = self.selector(&acp::SessionConfigOptionCategory::Mode) {
             for option in values(selector) {
                 let mode = PermissionModeOption {
                     id: option.value.to_string(),
@@ -182,7 +184,7 @@ impl SessionState {
     }
 
     pub fn models(&self) -> Vec<ModelInfo> {
-        let Some((_, selector)) = self.selector(acp::SessionConfigOptionCategory::Model) else {
+        let Some((_, selector)) = self.selector(&acp::SessionConfigOptionCategory::Model) else {
             return Vec::new();
         };
         values(selector)
@@ -192,7 +194,7 @@ impl SessionState {
     }
 
     pub fn active_model(&self) -> Option<ModelInfo> {
-        let (_, selector) = self.selector(acp::SessionConfigOptionCategory::Model)?;
+        let (_, selector) = self.selector(&acp::SessionConfigOptionCategory::Model)?;
         let option = values(selector)
             .into_iter()
             .find(|option| option.value == selector.current_value)?;
@@ -209,12 +211,13 @@ impl SessionState {
             display_name: option.name.clone(),
             is_default: self.initial_model.as_deref() == Some(option.value.0.as_ref()),
             supported_reasoning_efforts: Vec::new(),
-            reasoning_effort_labels: Default::default(),
+            reasoning_effort_labels: BTreeMap::default(),
             default_reasoning_effort: None,
         };
         // ACP only describes the effort selector for the currently selected model.
         if option.value == model.current_value
-            && let Some((_, effort)) = self.selector(acp::SessionConfigOptionCategory::ThoughtLevel)
+            && let Some((_, effort)) =
+                self.selector(&acp::SessionConfigOptionCategory::ThoughtLevel)
         {
             info.default_reasoning_effort = Some(effort.current_value.to_string());
             for level in values(effort) {

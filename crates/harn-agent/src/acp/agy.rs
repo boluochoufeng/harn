@@ -141,7 +141,15 @@ fn parse_usage(bytes: &[u8]) -> Result<QuotaSnapshot, DriverError> {
                 None => None,
                 Some(0.0) => Some(0),
                 // A small positive balance must never round to exhausted.
-                Some(f) if (0.0..=1.0).contains(&f) => Some(((f * 10_000.0).round() as u32).max(1)),
+                Some(f) if (0.0..=1.0).contains(&f) => {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "f is validated in 0.0..=1.0 so (f * 10_000.0).round() fits in 0..=10_000"
+                    )]
+                    let bp = (f * 10_000.0).round() as u32;
+                    Some(bp.max(1))
+                }
                 Some(_) => return Err(DriverError::protocol("invalid agy remaining_fraction")),
             };
             let resets_at_ms = bucket

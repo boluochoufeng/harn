@@ -1535,7 +1535,7 @@ fn codex_dynamic_collab_subagent_and_image_items_translate_cleanly() {
                         "id": "ig_2",
                         "status": "failed",
                         "result": "",
-                        "failure": { "type": "usageLimitExceeded", "limitId": "images", "resetsAt": 1796888118 }
+                        "failure": { "type": "usageLimitExceeded", "limitId": "images", "resetsAt": 1_796_888_118 }
                     }
                 }
             })

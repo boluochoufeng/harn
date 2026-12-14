@@ -11,10 +11,10 @@ pub fn mock_driver(args: Vec<String>) -> AcpDriver {
     AcpDriver::with_config(mock_config(args))
 }
 
-pub fn mock_config(args: Vec<String>) -> AcpDriverConfig {
+pub fn mock_config(extra_args: Vec<String>) -> AcpDriverConfig {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_acp_agent.py");
     let mut argv = vec![script.to_string_lossy().into_owned()];
-    argv.extend(args);
+    argv.extend(extra_args);
     AcpDriverConfig {
         launch_override: Some(AcpLaunch {
             executable: PathBuf::from("python3"),

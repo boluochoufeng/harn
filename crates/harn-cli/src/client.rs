@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_structured_gate2a_rpc_errors_with_details_and_hints() {
+    fn formats_structured_workspace_rpc_errors_with_details_and_hints() {
         let dirty_ws = RpcErrorObject::from_kind(
             RpcErrorKind::DirtyWorkspace {
                 dirty_files: 3,

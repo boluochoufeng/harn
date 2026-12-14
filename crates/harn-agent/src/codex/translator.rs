@@ -948,7 +948,7 @@ impl CodexTranslator {
             NOTIF_COMMAND_OUTPUT_DELTA => self.handle_command_output_delta(params),
             NOTIF_MCP_TOOL_CALL_PROGRESS => self.handle_mcp_tool_call_progress(params),
             NOTIF_THREAD_COMPACTED => self.handle_thread_compacted(params),
-            NOTIF_AUTO_APPROVAL_REVIEW_STARTED => self.handle_auto_approval_review_started(params),
+            NOTIF_AUTO_APPROVAL_REVIEW_STARTED => Self::handle_auto_approval_review_started(params),
             NOTIF_AUTO_APPROVAL_REVIEW_COMPLETED => {
                 self.handle_auto_approval_review_completed(params)
             }
@@ -1447,10 +1447,7 @@ impl CodexTranslator {
         }])
     }
 
-    fn handle_auto_approval_review_started(
-        &mut self,
-        params: Value,
-    ) -> Result<Vec<DriverEvent>, DriverError> {
+    fn handle_auto_approval_review_started(params: Value) -> Result<Vec<DriverEvent>, DriverError> {
         let _parsed: RawAutoApprovalReviewParams =
             serde_json::from_value(params).map_err(|err| {
                 DriverError::protocol_json(

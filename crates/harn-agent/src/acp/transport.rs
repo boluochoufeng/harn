@@ -311,7 +311,7 @@ impl Connection {
                 Frame::Update(update) => state.update(&update.update),
                 Frame::Permission(id, _) => {
                     self.permission_response(&id, acp::RequestPermissionOutcome::Cancelled)
-                        .await?
+                        .await?;
                 }
                 Frame::UnsupportedRequest(id) => self.unsupported_request(&id).await?,
                 _ => {}
@@ -332,14 +332,13 @@ impl Connection {
 
     async fn reap(&mut self) -> Result<ExitStatus, DriverError> {
         self.stdin.take();
-        let exit = match timeout(self.shutdown_timeout, self.child.wait()).await {
-            Ok(result) => result,
-            Err(_) => {
-                self.kill();
-                timeout(self.shutdown_timeout, self.child.wait())
-                    .await
-                    .map_err(|_| runtime("ACP child did not exit after termination"))?
-            }
+        let exit = if let Ok(result) = timeout(self.shutdown_timeout, self.child.wait()).await {
+            result
+        } else {
+            self.kill();
+            timeout(self.shutdown_timeout, self.child.wait())
+                .await
+                .map_err(|_| runtime("ACP child did not exit after termination"))?
         };
         let status = exit.map_err(|err| runtime(format!("could not reap ACP child: {err}")))?;
         // Once the leader has been reaped, its process-group ID may be reused.

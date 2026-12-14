@@ -1078,7 +1078,7 @@ fn mcp_redaction_and_approval_action_round_trip() {
 }
 
 #[test]
-fn gate1_domain_enums_and_method_constants_round_trip() {
+fn domain_enums_and_method_constants_round_trip() {
     assert_eq!(METHOD_SYSTEM_SUBSCRIBE_EVENTS, "system.subscribe_events");
     assert_eq!(METHOD_PROJECT_LIST, "project.list");
     assert_eq!(METHOD_PROJECT_ADD, "project.add");
@@ -1183,7 +1183,7 @@ fn sample_quota_snapshot() -> QuotaSnapshot {
 }
 
 #[test]
-fn gate1_project_workspace_and_subscribe_dtos_round_trip() {
+fn project_workspace_and_subscribe_dtos_round_trip() {
     let project_id = ProjectId::try_new("prj_1").unwrap();
     let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
 
@@ -1250,7 +1250,7 @@ fn gate1_project_workspace_and_subscribe_dtos_round_trip() {
 }
 
 #[test]
-fn gate1_provider_dtos_round_trip() {
+fn provider_dtos_round_trip() {
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
     let quota = sample_quota_snapshot();
     let instance = ProviderInstance {
@@ -1306,7 +1306,7 @@ fn gate1_provider_dtos_round_trip() {
                         display_name: "GPT-5 Codex".to_owned(),
                         is_default: true,
                         supported_reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
-                        reasoning_effort_labels: Default::default(),
+                        reasoning_effort_labels: BTreeMap::default(),
                         default_reasoning_effort: Some("medium".to_owned()),
                     }],
                     allowed_permission_modes: vec![PermissionModeOption {
@@ -1348,7 +1348,7 @@ fn gate1_provider_dtos_round_trip() {
 }
 
 #[test]
-fn gate1_thread_dtos_round_trip() {
+fn thread_dtos_round_trip() {
     let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
     let thread_id = ThreadId::try_new("thr_1").unwrap();
@@ -1482,7 +1482,7 @@ fn catalog_notifications_preserve_empty_collections_and_explicit_prompt_reset() 
 }
 
 #[test]
-fn gate1_notification_dtos_round_trip() {
+fn notification_dtos_round_trip() {
     let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
     let thread_id = ThreadId::try_new("thr_1").unwrap();
@@ -1522,7 +1522,7 @@ fn gate1_notification_dtos_round_trip() {
 }
 
 #[test]
-fn gate2a_project_and_workspace_lifecycle_dtos_round_trip() {
+fn project_and_workspace_lifecycle_dtos_round_trip() {
     assert_eq!(METHOD_PROJECT_REMOVE, "project.remove");
     assert_eq!(METHOD_WORKSPACE_CREATE, "workspace.create");
     assert_eq!(METHOD_WORKSPACE_REMOVE, "workspace.remove");
@@ -1799,7 +1799,7 @@ fn diff_and_vcs_snapshot_domain_types_round_trip() {
 }
 
 #[test]
-fn gate2b_workspace_diff_and_annotation_rpc_dtos_round_trip() {
+fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
     assert_eq!(METHOD_WORKSPACE_DIFF, "workspace.diff");
     assert_eq!(METHOD_ANNOTATION_LIST, "annotation.list");
     assert_eq!(METHOD_ANNOTATION_CREATE, "annotation.create");

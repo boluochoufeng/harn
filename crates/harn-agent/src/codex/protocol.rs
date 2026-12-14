@@ -579,7 +579,7 @@ impl CodexModelListResult {
                     display_name,
                     is_default: entry.is_default,
                     supported_reasoning_efforts,
-                    reasoning_effort_labels: Default::default(),
+                    reasoning_effort_labels: BTreeMap::default(),
                     default_reasoning_effort: entry.default_reasoning_effort.clone(),
                 }
             })

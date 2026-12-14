@@ -117,6 +117,10 @@ impl fmt::Debug for SecretRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretRedactor")
             .field("count", &self.secrets.len())
-            .finish()
+            .field(
+                "has_standalone_instruction",
+                &self.standalone_instruction.is_some(),
+            )
+            .finish_non_exhaustive()
     }
 }

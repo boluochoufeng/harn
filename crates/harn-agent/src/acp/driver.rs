@@ -64,7 +64,7 @@ impl AcpDriver {
                                 .select(
                                     &mut connection,
                                     &session.session_id,
-                                    acp::SessionConfigOptionCategory::Model,
+                                    &acp::SessionConfigOptionCategory::Model,
                                     model,
                                 )
                                 .await
@@ -91,7 +91,7 @@ impl AcpDriver {
                     code: ACP_ERR_AUTH_REQUIRED,
                     ..
                 }) => AuthStatus::Unauthenticated {
-                    login_hint: login_hint(&init, &name),
+                    login_hint: Some(login_hint(&init, &name)),
                 },
                 Err(err) => return Err(err),
             };
@@ -142,7 +142,7 @@ impl AcpDriver {
                     return Err(DriverError::Unauthenticated {
                         driver: DriverKind::Acp,
                         detail: message,
-                        login_hint: login_hint(&init, &name),
+                        login_hint: Some(login_hint(&init, &name)),
                     });
                 }
                 result => result?,
@@ -260,16 +260,16 @@ fn agent_name(init: &acp::InitializeResponse, launch: &AcpLaunch, id: Option<&st
         })
 }
 
-fn login_hint(init: &acp::InitializeResponse, name: &str) -> Option<String> {
+fn login_hint(init: &acp::InitializeResponse, name: &str) -> String {
     let methods: Vec<_> = init
         .auth_methods
         .iter()
         .map(acp::AuthMethod::name)
         .collect();
     if methods.is_empty() {
-        Some(format!("Authenticate using the {name} CLI."))
+        format!("Authenticate using the {name} CLI.")
     } else {
-        Some(format!("Authenticate using {name}: {}", methods.join(", ")))
+        format!("Authenticate using {name}: {}", methods.join(", "))
     }
 }
 
@@ -338,7 +338,7 @@ async fn configure_session(
             .select(
                 connection,
                 id,
-                acp::SessionConfigOptionCategory::Model,
+                &acp::SessionConfigOptionCategory::Model,
                 model,
             )
             .await?;
@@ -382,7 +382,7 @@ async fn configure_session(
                 });
             }
             state.current_mode = Some(mode.clone());
-        } else if let Some((option, _)) = state.selector(acp::SessionConfigOptionCategory::Mode) {
+        } else if let Some((option, _)) = state.selector(&acp::SessionConfigOptionCategory::Mode) {
             let response = connection
                 .call(
                     acp::SetSessionConfigOptionRequest::new(

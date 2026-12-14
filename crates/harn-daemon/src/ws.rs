@@ -87,14 +87,19 @@ impl RpcFrameTransport for WsTransport {
                 }
                 Ok(IncomingFrame::Text(text.to_string()))
             }
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(IncomingFrame::Control),
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
+                Ok(IncomingFrame::Control)
+            }
             Some(Ok(Message::Close(_))) => Ok(IncomingFrame::PeerClose),
-            None => Ok(IncomingFrame::Eof),
+            None
+            | Some(Err(
+                WsError::ConnectionClosed
+                | WsError::AlreadyClosed
+                | WsError::Protocol(WsProtocolError::ResetWithoutClosingHandshake),
+            )) => Ok(IncomingFrame::Eof),
             Some(Ok(Message::Binary(_))) => Err(FrameReadError::InvalidFrame(
                 "binary websocket frames are not supported; send utf-8 json-rpc text".to_owned(),
             )),
-            Some(Ok(Message::Frame(_))) => Ok(IncomingFrame::Control),
-            Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => Ok(IncomingFrame::Eof),
             Some(Err(WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
                 Err(FrameReadError::FrameTooLarge {
                     max: MAX_FRAME_BYTES,
@@ -102,9 +107,6 @@ impl RpcFrameTransport for WsTransport {
             }
             Some(Err(WsError::Utf8(err))) => Err(FrameReadError::InvalidUtf8(err)),
             Some(Err(WsError::Io(io_err))) => Err(FrameReadError::Io(io_err)),
-            Some(Err(WsError::Protocol(WsProtocolError::ResetWithoutClosingHandshake))) => {
-                Ok(IncomingFrame::Eof)
-            }
             Some(Err(other)) => Err(FrameReadError::Protocol(other.to_string())),
         }
     }

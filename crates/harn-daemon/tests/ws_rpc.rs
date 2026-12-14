@@ -119,7 +119,7 @@ impl WsTestClient {
                 Message::Text(text) => {
                     return Some(decode_frame(&text).expect("server frame should be valid rpc"));
                 }
-                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Ping(_) | Message::Pong(_) => {}
                 Message::Close(_) => return None,
                 other => panic!("unexpected websocket message from server: {other:?}"),
             }
@@ -348,7 +348,7 @@ async fn ws_handshake_origin_validation_and_mandatory_system_hello() {
 }
 
 #[tokio::test]
-async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
+async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
     let temp = ShortTempDir::new("live");
     let config = DaemonConfig::from_data_dir(temp.data_dir())
         .with_ws_listen("127.0.0.1:0".parse().unwrap())
@@ -557,7 +557,7 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
             }),
         )
         .await;
-    let prov: ProviderAddInstanceResult = actor
+    let provider: ProviderAddInstanceResult = actor
         .call_ok(
             5,
             METHOD_PROVIDER_ADD_INSTANCE,
@@ -575,7 +575,7 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
                 workspace_id: ws.workspace.id.clone(),
-                provider_instance_id: prov.instance.id,
+                provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: Some("ask".to_owned()),
                 title: Some("WS Thread".to_owned()),

@@ -1,4 +1,4 @@
-//! Gate 2b end-to-end integration tests for `harn-daemon`:
+//! End-to-end workspace diff & annotation integration tests for `harn-daemon`:
 //! `workspace.diff` (`WorkingTree` & `AgainstBase`), `annotation.{create,list,update,delete}`,
 //! Exception #6 re-anchoring and detachment on both `New` and `Old` diff sides, transient VCS
 //! error non-corruption, and `annotation.send_batch` Markdown assembly & atomic guards.
@@ -619,7 +619,11 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
     assert_eq!(wt_diff.scope, DiffScope::WorkingTree);
     assert_eq!(wt_diff.base_ref, "main");
     assert!(!wt_diff.is_truncated);
-    let wt_paths: Vec<&str> = wt_diff.files.iter().map(|f| f.display_path()).collect();
+    let wt_paths: Vec<&str> = wt_diff
+        .files
+        .iter()
+        .map(harn_protocol::FileDiff::display_path)
+        .collect();
     assert_eq!(wt_paths, vec!["notes.txt", "src.rs"]);
 
     // AgainstBase diff includes `committed.rs`, `notes.txt`, and `src.rs`, excluding `main_only.txt`.
@@ -634,7 +638,11 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
         )
         .await;
     assert_eq!(base_diff.scope, DiffScope::AgainstBase);
-    let base_paths: Vec<&str> = base_diff.files.iter().map(|f| f.display_path()).collect();
+    let base_paths: Vec<&str> = base_diff
+        .files
+        .iter()
+        .map(harn_protocol::FileDiff::display_path)
+        .collect();
     assert_eq!(base_paths, vec!["committed.rs", "notes.txt", "src.rs"]);
 
     // Missing workspace returns NotFound (-32001).

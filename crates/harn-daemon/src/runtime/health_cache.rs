@@ -134,7 +134,9 @@ impl HealthProbeCache {
             }
 
             let now = Instant::now();
-            if !matches!(freshness, ProbeFreshness::ForceRefresh) {
+            if matches!(freshness, ProbeFreshness::ForceRefresh) {
+                Self::spawn_probe_locked(&mut inner, &self.inner, key, run_probe)
+            } else {
                 if let Some(cached) = inner.entries.get(&key)
                     && cached.expires_at > now
                 {
@@ -145,8 +147,6 @@ impl HealthProbeCache {
                 } else {
                     Self::spawn_probe_locked(&mut inner, &self.inner, key, run_probe)
                 }
-            } else {
-                Self::spawn_probe_locked(&mut inner, &self.inner, key, run_probe)
             }
         };
 
