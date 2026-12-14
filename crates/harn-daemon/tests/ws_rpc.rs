@@ -1,5 +1,6 @@
 //! Integration tests for the loopback-only `harnd` WebSocket JSON-RPC bridge.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -77,6 +78,7 @@ impl Drop for ShortTempDir {
 
 struct WsTestClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    buffered_notifications: VecDeque<RpcNotification>,
 }
 
 impl WsTestClient {
@@ -94,7 +96,10 @@ impl WsTestClient {
             );
         }
         let (ws, _resp) = connect_async(req).await?;
-        Ok(Self { ws })
+        Ok(Self {
+            ws,
+            buffered_notifications: VecDeque::new(),
+        })
     }
 
     async fn send_frame(&mut self, frame: &RpcFrame) {
@@ -135,15 +140,21 @@ impl WsTestClient {
         )))
         .await;
 
-        match self.recv_frame().await {
-            Some(RpcFrame::Response(RpcResponse::Ok {
-                id: resp_id,
-                result,
-            })) => {
-                assert_eq!(resp_id, RequestId::Int(id));
-                serde_json::from_value(result).expect("response result should deserialize")
+        loop {
+            match self.recv_frame().await {
+                Some(RpcFrame::Notification(notif)) => {
+                    self.buffered_notifications.push_back(notif);
+                }
+                Some(RpcFrame::Response(RpcResponse::Ok {
+                    id: resp_id,
+                    result,
+                })) => {
+                    assert_eq!(resp_id, RequestId::Int(id));
+                    return serde_json::from_value(result)
+                        .expect("response result should deserialize");
+                }
+                other => panic!("expected ok response for {method}, got {other:?}"),
             }
-            other => panic!("expected ok response for {method}, got {other:?}"),
         }
     }
 
@@ -160,6 +171,9 @@ impl WsTestClient {
     }
 
     async fn recv_notification(&mut self) -> RpcNotification {
+        if let Some(notif) = self.buffered_notifications.pop_front() {
+            return notif;
+        }
         match self.recv_frame().await {
             Some(RpcFrame::Notification(notif)) => notif,
             other => panic!("expected server notification, got {other:?}"),
@@ -451,6 +465,20 @@ async fn ws_gate1_roundtrip_live_event_push_and_graceful_shutdown() {
         )
         .await;
     assert!(sub_res.subscribed);
+    // Replay + full initial projection burst must arrive on the wire BEFORE `subscribe_events` resolves.
+    assert_eq!(
+        subscriber
+            .buffered_notifications
+            .iter()
+            .map(|notif| notif.method.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            NOTIF_EVENT_APPENDED,
+            harn_protocol::NOTIF_CATALOG_SNAPSHOT,
+            NOTIF_THREAD_STATUS_CHANGED,
+            NOTIF_FOCUS_COUNTS_CHANGED,
+        ]
+    );
 
     let replayed_event = subscriber.recv_notification().await;
     assert_eq!(replayed_event.method, NOTIF_EVENT_APPENDED);

@@ -1390,32 +1390,13 @@ export class WorkbenchController {
       this.scheduleEmit();
     });
 
-    let resolveFirstCatalog!: () => void;
-    let rejectFirstCatalog!: (reason: unknown) => void;
-    let firstCatalogSettled = false;
-    const firstCatalogPromise = new Promise<void>((resolve, reject) => {
-      resolveFirstCatalog = () => {
-        if (firstCatalogSettled) return;
-        firstCatalogSettled = true;
-        resolve();
-      };
-      rejectFirstCatalog = (reason) => {
-        if (firstCatalogSettled) return;
-        firstCatalogSettled = true;
-        reject(reason);
-      };
-    });
-    // Suppress unhandled rejection if teardown occurs before boot awaits `firstCatalogPromise`.
-    firstCatalogPromise.catch(() => {});
-
     const unsubNotif = sessionTransport.onNotification((notif) => {
       if (this.sessionGen !== myGen) return;
-      this.handleNotification(notif, sessionTransport, resolveFirstCatalog);
+      this.handleNotification(notif, sessionTransport);
     });
 
     const unsubClose = sessionTransport.onClose?.((reason) => {
       if (this.sessionGen !== myGen) return;
-      rejectFirstCatalog(new Error(reason));
       this.batch(() => {
         this.connectionState = "error";
         this.connectionError = reason;
@@ -1461,7 +1442,6 @@ export class WorkbenchController {
           sessionTransport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, {
             after_seq: helloRes.latest_event_seq,
           }),
-          firstCatalogPromise,
         ]);
         const extRes = extPromise ? await extPromise : null;
         if (this.sessionGen !== myGen) return;
@@ -1571,7 +1551,6 @@ export class WorkbenchController {
   private handleNotification(
     notif: RpcNotificationEvent,
     sessionTransport: RpcTransport,
-    onFirstCatalog: () => void,
   ): void {
     // Suppress emissions while `!this.booted` so boot/reconnect projection bursts
     // emit once atomically when `startSession` flips `this.booted = true`.
@@ -1615,7 +1594,6 @@ export class WorkbenchController {
           if (this.booted) {
             this.restoreUnverifiedPendingSends(sessionTransport);
           }
-          onFirstCatalog();
           break;
         }
 

@@ -573,17 +573,20 @@ where
             after_seq,
             workspace_filter,
         } => {
-            if let Err(io_err) = transport.send_frame(&RpcFrame::Response(response)).await {
-                log_connection_io_error("write", &io_err);
-                return false;
-            }
             let mut sub = ConnectionSubscription {
                 rx,
                 workspace_filter,
                 last_sent_seq: after_seq,
                 min_projection_bus_seq: 0,
             };
+            // Deliver initial replay and the complete projection burst (`catalog.snapshot`,
+            // thread/focus/quota projections) before `RpcResponse` so callers observe a
+            // fully hydrated, consistent state as soon as `system.subscribe_events` resolves.
             if !sync_events_and_projections(&mut sub, transport, runtime).await {
+                return false;
+            }
+            if let Err(io_err) = transport.send_frame(&RpcFrame::Response(response)).await {
+                log_connection_io_error("write", &io_err);
                 return false;
             }
             *subscription = Some(sub);
