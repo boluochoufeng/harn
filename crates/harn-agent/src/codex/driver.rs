@@ -139,8 +139,7 @@ impl CodexDriver {
             SandboxLaunchPolicy::Direct => {}
         }
 
-        let target_mode =
-            CodexPermissionMode::resolve_for_session(Some(spec.permission_mode.as_str()));
+        let target_mode = CodexPermissionMode::resolve_for_session(spec.permission_mode.as_deref());
         let redactor = SecretRedactor::from_mcp_servers(&spec.shared_mcp_servers);
         let launch_args = CodexLaunchArgs::build(
             &self.config,
@@ -482,7 +481,6 @@ async fn run_health_probe(
     Ok(DriverHealth {
         supports_system_prompt_append: None,
         quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-        supports_per_model_effort_probe: false,
         tier: None,
         kind: DriverKind::Codex,
         agent_name: Some("Codex".to_owned()),

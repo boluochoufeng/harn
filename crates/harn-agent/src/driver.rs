@@ -67,8 +67,6 @@ pub struct DriverHealth {
     pub supports_system_prompt_append: Option<bool>,
     /// Describes how the instance refreshes account quota.
     pub quota_support: harn_protocol::ProviderQuotaSupport,
-    /// Indicates whether a model probe can reveal additional reasoning efforts.
-    pub supports_per_model_effort_probe: bool,
     /// Subscription metadata independent of authentication and quota.
     pub tier: Option<harn_protocol::SubscriptionTier>,
     /// Probed authentication state for the target account / isolated home.
@@ -94,7 +92,7 @@ pub struct SessionStartSpec {
     pub model_id: Option<String>,
     /// Driver-native permission mode identifier (for example, Codex `"own"` / `"ask"` / `"auto"` /
     /// `"full-access"`, or ACP `"default"`).
-    pub permission_mode: String,
+    pub permission_mode: Option<String>,
     /// Optional isolated home directory for multi-account credential separation.
     pub isolated_home_dir: Option<PathBuf>,
     /// Additional system instructions for the provider's session handshake.

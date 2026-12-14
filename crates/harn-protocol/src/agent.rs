@@ -1,6 +1,5 @@
 //! Cross-driver agent capability, approval, usage, quota, and MCP DTOs.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -508,6 +507,38 @@ pub enum ApprovalAction {
     },
 }
 
+/// Single reasoning effort level advertised by a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReasoningEffortOption {
+    /// Wire identifier passed in `thread.send_message.reasoning_effort`.
+    pub id: String,
+    /// Display label supplied by the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
+}
+
+/// Reasoning effort capabilities known for a [`ModelInfo`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReasoningEffortCatalog {
+    /// Requires selecting the model in a probe session to discover its options.
+    RequiresModelProbe,
+    /// Indicates that the model lacks configurable reasoning effort.
+    #[default]
+    Unsupported,
+    /// Offers a choice of reasoning effort levels.
+    Supported {
+        /// Ordered effort options advertised by the driver.
+        options: Vec<ReasoningEffortOption>,
+        /// Initial or currently active effort identifier, if advertised.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        default: Option<String>,
+    },
+}
+
 /// Model entry discovered during driver health probing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ModelInfo {
@@ -517,15 +548,9 @@ pub struct ModelInfo {
     pub display_name: String,
     /// Whether the provider designates this model as its default selection.
     pub is_default: bool,
-    /// Supported reasoning effort levels (for example, `["low", "medium", "high"]`), if advertised.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub supported_reasoning_efforts: Vec<String>,
-    /// Provider display labels keyed by the effort IDs above, when available.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub reasoning_effort_labels: BTreeMap<String, String>,
-    /// Initial reasoning effort or the current selection for a live session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_reasoning_effort: Option<String>,
+    /// Known reasoning effort support for this model.
+    #[serde(default)]
+    pub reasoning_efforts: ReasoningEffortCatalog,
 }
 
 /// Authentication state observed for a provider instance during health probing.

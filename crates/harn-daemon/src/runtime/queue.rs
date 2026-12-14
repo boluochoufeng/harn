@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use harn_protocol::{
-    PromptContext, QueueAction, QueuedMessage, RpcErrorKind, RpcErrorObject, ThreadId, ThreadQueue,
-    ThreadQueueParams, ThreadStatus, WorkspaceId,
+    PromptAttachment, PromptContext, QueueAction, QueuedMessage, RpcErrorKind, RpcErrorObject,
+    ThreadId, ThreadQueue, ThreadQueueParams, ThreadStatus, WorkspaceId,
 };
 use harn_store::{Store, StoreError, ThreadRecord};
 
@@ -31,12 +31,16 @@ pub(super) fn validated_message(
     }
     if let Some(ref ctx) = context {
         for att in &ctx.attachments {
-            if let Some(ref note) = att.diff_note
+            if let PromptAttachment::DiffNote {
+                id,
+                diff_note: note,
+                ..
+            } = att
                 && (note.start_line == 0 || note.end_line < note.start_line)
             {
                 return Err(RpcErrorObject::invalid_params(format!(
-                    "diff_note attachment `{}` has invalid line range {}..={}",
-                    att.id, note.start_line, note.end_line
+                    "diff_note attachment `{id}` has invalid line range {}..={}",
+                    note.start_line, note.end_line
                 )));
             }
         }

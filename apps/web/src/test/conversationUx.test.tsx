@@ -250,10 +250,9 @@ class Phase1TestTransport implements RpcTransport {
             health: {
               state: "healthy" as const,
               quota_support: "included_in_health_probe",
-              supports_per_model_effort_probe: false,
               cli_version: "0.173.0",
               auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "pro" },
-              models: [{ id: "gpt-5.4", display_name: "gpt-5.4", is_default: true }],
+              models: [{ id: "gpt-5.4", display_name: "gpt-5.4", is_default: true, reasoning_efforts: { state: "unsupported" } }],
               allowed_permission_modes: [
                 { id: "own", label: "Own" },
                 { id: "ask", label: "Ask", description: "Ask before shell" },
@@ -590,6 +589,7 @@ function makeSeed() {
     driver_kind: "codex",
     label: "Codex · Work",
     isolated_home_dir: "~/.harn/homes/codex-work",
+    quota_availability: { state: "unknown" },
     quota_snapshot: null,
     quota_updated_at_ms: null,
     created_at_ms: now,

@@ -10,9 +10,8 @@ import {
   Terminal,
 } from "lucide-react";
 import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
-import { driverDisplayName, usesXdgIsolation } from "@/lib/driver";
+import { driverDisplayName, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
-import { isQuotaSnapshotRateLimited } from "@/lib/quota";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ModelQuotaGroups } from "@/components/ModelQuotaGroups";
 import { AddProviderView } from "./AddProviderView";
@@ -304,7 +303,7 @@ export function ProvidersSettingsSection({
             const bucketsWithWindows = (inst.quota_snapshot?.buckets ?? []).filter(
               (b) => Boolean(b.primary || b.secondary),
             );
-            const isLimited = isQuotaSnapshotRateLimited(inst.quota_snapshot);
+            const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
             const isUnavailable = health?.state === "unavailable";
             const isUnauth =
               health?.state === "healthy" && health.auth.state === "unauthenticated";

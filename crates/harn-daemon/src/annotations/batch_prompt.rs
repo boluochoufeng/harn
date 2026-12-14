@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use harn_protocol::{
-    DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, DiffSide, PromptAttachment,
-    PromptAttachmentKind, PromptContext, RpcErrorObject,
+    DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, DiffSide, PromptAttachment, PromptContext,
+    RpcErrorObject,
 };
 use harn_store::AnnotationRecord;
 
@@ -115,15 +115,12 @@ pub(super) fn assemble_batch_submission(
             )));
         }
 
-        attachments.push(PromptAttachment {
+        attachments.push(PromptAttachment::DiffNote {
             id: format!("ann:{}", rec.id),
-            kind: PromptAttachmentKind::DiffNote,
             label: format_diff_note_chip_label(&rec.file_path, rec.side, &range_label),
             payload: trimmed_body.to_owned(),
-            file_path: Some(rec.file_path.clone()),
-            source_thread_id: None,
-            source_turn_id: None,
-            diff_note: Some(DiffNoteAttachmentRef {
+            file_path: rec.file_path.clone(),
+            diff_note: DiffNoteAttachmentRef {
                 annotation_id: rec.id.clone(),
                 scope: rec.scope,
                 side: rec.side,
@@ -132,7 +129,7 @@ pub(super) fn assemble_batch_submission(
                 hunk_fingerprint: rec.hunk_fingerprint.clone(),
                 origin: DiffNoteAttachmentOrigin::Batch,
                 anchor: parsed_anchor.map(AnnotationAnchor::into_snapshot),
-            }),
+            },
         });
     }
 

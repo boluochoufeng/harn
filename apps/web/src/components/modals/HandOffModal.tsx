@@ -97,7 +97,7 @@ export function HandOffModal({
           }}
         >
           <strong>Permission safety reset:</strong> Source mode{" "}
-          <code className="harn-mono">{srcThread.permission_mode}</code> never inherits silently.
+          <code className="harn-mono">{srcThread.permission_mode ?? "default"}</code> never inherits silently.
           Target thread resets to <code className="harn-mono">{resetModeLabel}</code>.
         </div>
 

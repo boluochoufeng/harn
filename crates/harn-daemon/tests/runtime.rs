@@ -324,7 +324,6 @@ impl AgentDriver for ScriptedFakeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),
@@ -337,9 +336,13 @@ impl AgentDriver for ScriptedFakeDriver {
                     id: "gpt-5-codex".to_owned(),
                     display_name: "GPT-5 Codex".to_owned(),
                     is_default: true,
-                    supported_reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
-                    reasoning_effort_labels: BTreeMap::default(),
-                    default_reasoning_effort: Some("medium".to_owned()),
+                    reasoning_efforts: harn_protocol::ReasoningEffortCatalog::Supported {
+                        options: ["low".to_owned(), "high".to_owned()]
+                            .into_iter()
+                            .map(|id| harn_protocol::ReasoningEffortOption { id, label: None })
+                            .collect(),
+                        default: Some("medium".to_owned()),
+                    },
                 }],
                 allowed_permission_modes: vec![
                     PermissionModeOption {
@@ -2008,9 +2011,13 @@ async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path
         id: "live".into(),
         display_name: "Live".into(),
         is_default: true,
-        supported_reasoning_efforts: vec!["low".into()],
-        reasoning_effort_labels: BTreeMap::default(),
-        default_reasoning_effort: Some("low".into()),
+        reasoning_efforts: harn_protocol::ReasoningEffortCatalog::Supported {
+            options: ["low".into()]
+                .into_iter()
+                .map(|id| harn_protocol::ReasoningEffortOption { id, label: None })
+                .collect(),
+            default: Some("low".into()),
+        },
     });
     let fake_driver = Arc::new(driver);
     let telemetry = fake_driver.telemetry();
@@ -2222,6 +2229,76 @@ async fn resumed_session_after_restart_does_not_double_count_cumulative_usage() 
 }
 
 #[tokio::test]
+async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clients() {
+    let temp = ShortTempDir::new("limit");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (_, ws_id, provider) = seed_project_ws_provider(
+        &mut client,
+        &temp.make_dir("repo"),
+        HomeIsolation::HostDefault,
+    )
+    .await;
+    let thread = create_thread(&mut client, &ws_id, &provider.id, None).await;
+    let expected = QuotaAvailability::RateLimited {
+        earliest_reset_at_ms: Some(4_102_444_800_000),
+    };
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = sub.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    send_message(&mut client, &thread.id, "stream_rate_limit_err").await;
+    let live = loop {
+        let notif = sub.next_notification().await;
+        if notif.method == NOTIF_QUOTA_UPDATED {
+            break serde_json::from_value::<QuotaUpdatedNotification>(notif.params.unwrap())
+                .unwrap();
+        }
+    };
+    assert_eq!(live.provider_instance_id, provider.id);
+    assert_eq!(live.quota_availability, expected);
+    assert_eq!(live.quota_snapshot, None);
+    assert_eq!(live.updated_at_ms, None);
+    let listed: ProviderListInstancesResult = client
+        .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
+        .await;
+    assert_eq!(listed.instances[0].quota_availability, expected);
+
+    let mut reconnect = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = reconnect
+        .call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>)
+        .await;
+    let mut catalog_seen = false;
+    loop {
+        let notif = reconnect.next_notification().await;
+        match notif.method.as_str() {
+            harn_protocol::NOTIF_CATALOG_SNAPSHOT => {
+                let catalog: harn_protocol::CatalogSnapshotNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                assert_eq!(catalog.provider_instances, listed.instances);
+                catalog_seen = true;
+            }
+            NOTIF_QUOTA_UPDATED => {
+                assert_eq!(
+                    serde_json::from_value::<QuotaUpdatedNotification>(notif.params.unwrap())
+                        .unwrap(),
+                    live
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(catalog_seen);
+    drop((client, sub, reconnect));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() {
     let temp = ShortTempDir::new("lag-resync");
     let repo_dir = temp.make_dir("repo");
@@ -2326,8 +2403,8 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
                     serde_json::from_value(notif.params.unwrap()).unwrap();
                 let used = q
                     .quota_snapshot
-                    .buckets
-                    .first()
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.buckets.first())
                     .and_then(|b| b.primary.as_ref())
                     .map(|p| p.used_percent);
                 if q.provider_instance_id == prov.id && used == Some(35) {
@@ -2892,15 +2969,11 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
                 text: "[Context: File · src/main.rs]\n\nThink deeply".to_owned(),
                 context: Some(harn_protocol::PromptContext {
                     body_text: "Think deeply".to_owned(),
-                    attachments: vec![harn_protocol::PromptAttachment {
+                    attachments: vec![harn_protocol::PromptAttachment::File {
                         id: "a".into(),
-                        kind: harn_protocol::PromptAttachmentKind::File,
                         label: "src/main.rs".into(),
                         payload: "src/main.rs".into(),
-                        file_path: Some("src/main.rs".into()),
-                        source_thread_id: None,
-                        source_turn_id: None,
-                        diff_note: None,
+                        file_path: "src/main.rs".into(),
                     }],
                 }),
                 reasoning_effort: Some("xhigh".to_owned()),
@@ -2926,9 +2999,8 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
         panic!("expected UserMessage payload");
     };
     let user_ctx = user.context.as_ref().expect("user context should exist");
-    assert_eq!(
-        user_ctx.attachments[0].file_path.as_deref(),
-        Some("src/main.rs")
+    assert!(
+        matches!(&user_ctx.attachments[0], harn_protocol::PromptAttachment::File { file_path, .. } if file_path == "src/main.rs")
     );
     assert_eq!(user_ctx.body_text, "Think deeply");
     assert_eq!(
@@ -3189,7 +3261,6 @@ impl AgentDriver for BarrierProbeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind,
                 agent_name: Some(format!("{kind:?}")),
@@ -3662,7 +3733,7 @@ async fn stale_slow_probe_cannot_rollback_newer_force_refresh_or_refresh_quota()
     assert_eq!(notif.method, NOTIF_QUOTA_UPDATED);
     let q_notif: QuotaUpdatedNotification = serde_json::from_value(notif.params.unwrap()).unwrap();
     assert_eq!(
-        q_notif.quota_snapshot.buckets[0]
+        q_notif.quota_snapshot.unwrap().buckets[0]
             .primary
             .as_ref()
             .unwrap()
@@ -3791,7 +3862,6 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         cli_version: Some("1.0".to_owned()),
         supports_system_prompt_append: None,
         quota_support: harn_protocol::ProviderQuotaSupport::None,
-        supports_per_model_effort_probe: false,
         tier: None,
         auth: AuthStatus::Unknown,
         models: Vec::new(),
@@ -3910,7 +3980,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
     gate.notify_waiters();
     let _ = boot_probe.await.unwrap();
     let created = early_create.await.unwrap();
-    assert_eq!(created.thread.permission_mode, "agent");
+    assert_eq!(created.thread.permission_mode.as_deref(), Some("agent"));
     assert_eq!(
         driver.probe_calls.load(Ordering::SeqCst),
         1,
@@ -3978,14 +4048,44 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
             }),
         )
         .await;
-    assert_eq!(explicit.thread.permission_mode, "yolo");
+    assert_eq!(explicit.thread.permission_mode.as_deref(), Some("yolo"));
     assert_eq!(
         driver.probe_calls.load(Ordering::SeqCst),
         calls_before_explicit
     );
 
-    // 3. Unauthenticated ACP provider fails fast when `permission_mode` is omitted instead of
-    //    persisting an empty permission mode.
+    driver
+        .health
+        .lock()
+        .unwrap()
+        .allowed_permission_modes
+        .clear();
+    let _: ProviderProbeHealthResult = client
+        .call(
+            METHOD_PROVIDER_PROBE_HEALTH,
+            Some(ProviderProbeHealthParams {
+                instance_id: Some(unsafe_provider.id.clone()),
+                model_id: None,
+                freshness: ProbeFreshness::ForceRefresh,
+            }),
+        )
+        .await;
+    let defaults: ThreadCreateResult = client
+        .call(
+            METHOD_THREAD_CREATE,
+            Some(ThreadCreateParams {
+                workspace_id: ws.workspace.id.clone(),
+                provider_instance_id: unsafe_provider.id,
+                model_id: Some("  ".to_owned()),
+                permission_mode: None,
+                title: None,
+            }),
+        )
+        .await;
+    assert_eq!(defaults.thread.model_id, None);
+    assert_eq!(defaults.thread.permission_mode, None);
+
+    // An unauthenticated agent may advertise no modes until login.
     {
         let mut h = driver.health.lock().unwrap();
         h.auth = AuthStatus::Unauthenticated {
@@ -4199,7 +4299,6 @@ impl AgentDriver for ScriptedShutdownDriver {
                 cli_version: Some(ver),
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 auth: AuthStatus::Authenticated {
                     auth_mode: "chatgpt".to_owned(),

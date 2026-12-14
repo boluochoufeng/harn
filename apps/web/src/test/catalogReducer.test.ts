@@ -88,6 +88,7 @@ function makeProvider(
     label: id,
     isolated_home_dir: null,
     system_prompt_append: null,
+    quota_availability: { state: "unknown" },
     quota_snapshot: null,
     quota_updated_at_ms: null,
     created_at_ms: NOW,
@@ -112,7 +113,7 @@ function makeQuota(usedPercent: number): QuotaSnapshot {
 
 describe("catalogReducer", () => {
   it("replaces catalog arrays, recomputes focusCounts, and resets sessionModels/queues on snapshot", () => {
-    const model: ModelInfo = { id: "gpt-5.4", display_name: "GPT-5.4", is_default: true };
+    const model: ModelInfo = { id: "gpt-5.4", display_name: "GPT-5.4", is_default: true, reasoning_efforts: { state: "unsupported" } };
     const queue: ThreadQueue = { revision: 3, paused: false, items: [] };
 
     let state = createInitialCatalogState();
@@ -172,7 +173,7 @@ describe("catalogReducer", () => {
       provider_instances: [prov1],
     });
 
-    const model: ModelInfo = { id: "neon", display_name: "Neon", is_default: true };
+    const model: ModelInfo = { id: "neon", display_name: "Neon", is_default: true, reasoning_efforts: { state: "unsupported" } };
     state = applyThreadModelChanged(state, {
       thread_id: "thr_1",
       workspace_id: "ws_1",
@@ -279,6 +280,7 @@ describe("catalogReducer", () => {
     });
     state = applyQuotaUpdated(state, {
       provider_instance_id: prov.id,
+      quota_availability: { state: "available" },
       quota_snapshot: makeQuota(40),
       updated_at_ms: NOW + 20,
     });
@@ -291,6 +293,7 @@ describe("catalogReducer", () => {
     // Order B: equal-ms quota update followed by prompt update keeps both fields intact
     state = applyQuotaUpdated(state, {
       provider_instance_id: prov.id,
+      quota_availability: { state: "available" },
       quota_snapshot: makeQuota(95),
       updated_at_ms: NOW + 20,
     });
@@ -336,7 +339,7 @@ describe("catalogReducer", () => {
     state = applyFocusCountsChanged(state, { needs_decision: 2, ready: 3, error: 1 });
     expect(state.focusCounts).toEqual({ needs_decision: 2, ready: 3, error: 1 });
 
-    const model: ModelInfo = { id: "carbon", display_name: "Carbon", is_default: false };
+    const model: ModelInfo = { id: "carbon", display_name: "Carbon", is_default: false, reasoning_efforts: { state: "unsupported" } };
     state = applyThreadModelChanged(state, {
       thread_id: "thr_1",
       workspace_id: "ws_1",

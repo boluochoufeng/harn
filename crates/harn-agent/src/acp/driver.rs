@@ -98,7 +98,7 @@ impl AcpDriver {
                 },
                 Err(err) => return Err(err),
             };
-            let models = state.models();
+            let models = state.models(preset.eager_per_model_effort_probe);
             Ok(DriverHealth {
                 kind: self.kind(),
                 agent_name: Some(name),
@@ -107,10 +107,6 @@ impl AcpDriver {
                     .accepts_system_prompt_append
                     .then(|| super::agy::supports_append(&init.agent_capabilities)),
                 quota_support: preset.quota_support,
-                supports_per_model_effort_probe: preset.eager_per_model_effort_probe
-                    || models
-                        .iter()
-                        .any(|model| !model.supported_reasoning_efforts.is_empty()),
                 tier,
                 auth,
                 models,
@@ -362,10 +358,15 @@ async fn configure_session(
     }
 
     let modes = state.permission_modes();
-    let mode = &spec.permission_mode;
-    if modes.is_empty() {
-        return Ok(());
-    }
+    let Some(mode) = &spec.permission_mode else {
+        if modes.is_empty() {
+            return Ok(());
+        }
+        return Err(DriverError::UnsupportedPermissionMode {
+            mode: "<default>".to_owned(),
+            reason: "this ACP agent requires an explicit permission mode".to_owned(),
+        });
+    };
     if !modes.iter().any(|entry| &entry.id == mode) {
         return Err(DriverError::UnsupportedPermissionMode {
             mode: mode.clone(),

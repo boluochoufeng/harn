@@ -6,7 +6,6 @@ import type {
   ApprovalId,
   ApprovalOptionKind,
   DiffAnnotation,
-  DiffNoteAttachmentRef,
   DiffScope,
   DiffSide,
   DriverKind,
@@ -20,7 +19,7 @@ import type {
   Project,
   ProjectId,
   ProjectRemoveResult,
-  PromptAttachmentKind,
+  PromptAttachment,
   ProviderInstance,
   ProviderInstanceHealth,
   ProviderInstanceId,
@@ -94,24 +93,12 @@ export interface SidePane {
   kind: InspectorTab;
 }
 
-export interface ComposerChip {
-  id: string;
-  kind: PromptAttachmentKind;
-  label: string;
-  payload: string;
-  /** Optional workspace-relative path for jump-to-source links. */
-  filePath?: string;
-  /** Optional originating thread id for cross-tab quote continuation. */
-  sourceThreadId?: ThreadId;
-  /** Optional originating turn id for quote chips. */
-  sourceTurnId?: string | null;
-  /** Optional structured diff-note snapshot for exact diff navigation and staleness checks. */
-  diffNote?: DiffNoteAttachmentRef;
-}
+export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type PromptAttachmentDraft = DistributiveOmit<PromptAttachment, "id">;
 
 export interface ThreadDraftState {
   text: string;
-  chips: ComposerChip[];
+  chips: PromptAttachment[];
 }
 
 export interface PendingTurnSend {
@@ -121,7 +108,7 @@ export interface PendingTurnSend {
   stage: "creating_thread" | "sending";
   text: string;
   fullText: string;
-  chips: ComposerChip[];
+  chips: PromptAttachment[];
   reasoningEffort?: string;
   createdAtMs: number;
   baselineSeq: number;
@@ -282,7 +269,7 @@ export interface WorkbenchContextValue {
 
   activeDraftKey: string | null;
   composerDraft: string;
-  composerChips: ComposerChip[];
+  composerChips: PromptAttachment[];
   pendingSend: PendingTurnSend | null;
   activeQueue: ThreadQueue | undefined;
   updateQueue: (threadId: ThreadId, revision: number, action: QueueAction) => Promise<boolean>;
@@ -304,7 +291,7 @@ export interface WorkbenchContextValue {
   startNewThreadDraft: () => void;
   startNewThreadDraftWith: (prefill: {
     text?: string;
-    chips?: Omit<ComposerChip, "id">[];
+    chips?: PromptAttachmentDraft[];
   }) => void;
   cancelNewThreadDraft: () => void;
   jumpNextFocus: (preferredState?: "needs_decision" | "ready" | "error") => void;
@@ -334,7 +321,7 @@ export interface WorkbenchContextValue {
     value: string | ((prev: string) => string),
     targetKey?: string,
   ) => void;
-  addComposerChip: (chip: Omit<ComposerChip, "id">, targetKey?: string) => void;
+  addComposerChip: (chip: PromptAttachmentDraft, targetKey?: string) => void;
   removeComposerChip: (chipId: string, targetKey?: string) => void;
   updateComposerChipPayload: (chipId: string, payload: string, targetKey?: string) => void;
   clearComposerChips: (targetKey?: string) => void;

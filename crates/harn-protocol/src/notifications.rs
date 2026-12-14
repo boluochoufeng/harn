@@ -7,6 +7,7 @@ use crate::agent::{ModelInfo, QuotaSnapshot};
 use crate::domain::{EventKind, FocusCounts, ThreadStatus};
 use crate::event::EventPayload;
 use crate::ids::{EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
+use crate::provider::QuotaAvailability;
 use crate::{Project, ProviderInstance, Thread, Workspace};
 
 /// Replaces the global catalog on subscription or lag recovery.
@@ -101,7 +102,7 @@ pub const NOTIF_THREAD_STATUS_CHANGED: &str = "thread.status_changed";
 /// Server push notification emitted whenever global Focus Bar attention counts change.
 pub const NOTIF_FOCUS_COUNTS_CHANGED: &str = "focus.counts_changed";
 
-/// Server push notification emitted whenever a provider account's quota snapshot updates.
+/// Publishes changes to an account's quota snapshot or availability.
 pub const NOTIF_QUOTA_UPDATED: &str = "quota.updated";
 
 /// Payload for [`NOTIF_EVENT_APPENDED`] (`event.appended`).
@@ -176,12 +177,17 @@ impl From<FocusCountsChangedNotification> for FocusCounts {
 /// Payload for [`NOTIF_QUOTA_UPDATED`] (`quota.updated`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct QuotaUpdatedNotification {
-    /// Provider account instance whose quota snapshot changed.
+    /// Provider account instance whose quota state changed.
     pub provider_instance_id: ProviderInstanceId,
-    /// Latest merged quota snapshot.
-    pub quota_snapshot: QuotaSnapshot,
+    /// Reports account availability evaluated by the daemon.
+    #[serde(default)]
+    pub quota_availability: QuotaAvailability,
+    /// Latest merged quota snapshot, if observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_snapshot: Option<QuotaSnapshot>,
     /// Snapshot timestamp in Unix epoch milliseconds.
-    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 /// Publishes a full queue snapshot on mutation and subscription.

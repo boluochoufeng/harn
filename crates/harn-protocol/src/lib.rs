@@ -24,8 +24,9 @@ pub use agent::{
     AuthStatus, CommandAction, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind,
     HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption,
     PlanStep, PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits,
-    QuotaSnapshot, QuotaWindow, SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind,
-    ToolCallStatus, UsageReport, UsageScope,
+    QuotaSnapshot, QuotaWindow, ReasoningEffortCatalog, ReasoningEffortOption,
+    SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport,
+    UsageScope,
 };
 pub use annotation::{
     AnnotationAnchorChange, AnnotationAnchorSnapshot, AnnotationCreateParams,
@@ -85,7 +86,7 @@ pub use provider::{
     ProviderInstance, ProviderInstanceHealth, ProviderListInstancesResult,
     ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry, ProviderQuotaSupport,
     ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
-    SubscriptionTier,
+    QuotaAvailability, SubscriptionTier,
 };
 pub use rpc::{
     JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,
@@ -101,10 +102,10 @@ pub use thread::{
     DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
     METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
     METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL,
-    METHOD_THREAD_SEND_MESSAGE, PromptAttachment, PromptAttachmentKind, PromptContext, QueueAction,
-    QueuedMessage, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
-    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    METHOD_THREAD_SEND_MESSAGE, PromptAttachment, PromptContext, QueueAction, QueuedMessage,
+    Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
+    ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadEvent,
+    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
     ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueue, ThreadQueueParams,
     ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
     ThreadSendMessageResult,

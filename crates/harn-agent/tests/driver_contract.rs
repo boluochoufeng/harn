@@ -28,7 +28,7 @@ use harn_agent::{
 };
 use harn_protocol::{
     ApprovalAction, ApprovalDecision, ApprovalId, DriverKind, McpServerSpec,
-    RPC_CODE_METHOD_NOT_FOUND, ThreadId, TurnId,
+    RPC_CODE_METHOD_NOT_FOUND, ReasoningEffortCatalog, ReasoningEffortOption, ThreadId, TurnId,
 };
 use serde_json::{Value, json};
 
@@ -136,7 +136,6 @@ impl AgentDriver for FakeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),
@@ -149,9 +148,15 @@ impl AgentDriver for FakeDriver {
                     id: "gpt-6.2-sol".to_owned(),
                     display_name: "GPT-6.2 Sol".to_owned(),
                     is_default: true,
-                    supported_reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
-                    reasoning_effort_labels: BTreeMap::default(),
-                    default_reasoning_effort: Some("medium".to_owned()),
+                    reasoning_efforts: ReasoningEffortCatalog::Supported {
+                        options: ["low", "high"]
+                            .map(|id| ReasoningEffortOption {
+                                id: id.to_owned(),
+                                label: None,
+                            })
+                            .to_vec(),
+                        default: Some("medium".to_owned()),
+                    },
                 }],
                 allowed_permission_modes: resolve_allowed_permission_modes(&[], None),
                 default_permission_mode: Some("own".to_owned()),
@@ -230,7 +235,7 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
         thread_id: ThreadId::try_new("thr_01").unwrap(),
         workspace_path: PathBuf::from("/workspace/demo-repo"),
         model_id: Some("gpt-6.2-sol".to_owned()),
-        permission_mode: "own".to_owned(),
+        permission_mode: Some("own".to_owned()),
         isolated_home_dir: None,
         system_prompt_append: None,
         existing_session_id: None,
@@ -807,7 +812,18 @@ fn codex_health_response_parsers_decode_auth_models_profiles_and_requirements() 
     let infos = models.to_model_infos();
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].id, "gpt-6.2-sol");
-    assert_eq!(infos[0].supported_reasoning_efforts, vec!["low", "high"]);
+    assert_eq!(
+        infos[0].reasoning_efforts,
+        ReasoningEffortCatalog::Supported {
+            options: ["low", "high"]
+                .map(|id| ReasoningEffortOption {
+                    id: id.to_owned(),
+                    label: None
+                })
+                .to_vec(),
+            default: Some("medium".to_owned()),
+        }
+    );
 
     let profiles = parse_permission_profile_list(json!({
         "profiles": [

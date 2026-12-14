@@ -407,15 +407,18 @@ class FakeGate1LiveTransport implements RpcTransport {
     instanceId: string,
     quota_snapshot: QuotaSnapshot,
     updated_at_ms: number,
+    quota_availability: ProviderInstance["quota_availability"] = { state: "available" },
   ): void {
     const inst = this.instances.find((i) => i.id === instanceId);
     if (!inst) return;
     inst.quota_snapshot = quota_snapshot;
+    inst.quota_availability = quota_availability;
     inst.quota_updated_at_ms = updated_at_ms;
     this.emit({
       method: NOTIF_QUOTA_UPDATED,
       params: {
         provider_instance_id: inst.id,
+        quota_availability: inst.quota_availability,
         quota_snapshot,
         updated_at_ms,
       },
@@ -1144,6 +1147,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           driver_kind: p.driver_kind,
           label: p.label,
           isolated_home_dir: isolatedHome,
+          quota_availability: { state: "unknown" },
           quota_snapshot: null,
           quota_updated_at_ms: null,
           created_at_ms: now,
@@ -1204,12 +1208,14 @@ class FakeGate1LiveTransport implements RpcTransport {
           const probeQuota = this.quotaOnProbeById.get(inst.id);
           if (probeQuota) {
             this.quotaOnProbeById.delete(inst.id);
+            inst.quota_availability = { state: "available" };
             inst.quota_snapshot = probeQuota.quota_snapshot;
             inst.quota_updated_at_ms = probeQuota.updated_at_ms;
             this.emit({
               method: NOTIF_QUOTA_UPDATED,
               params: {
                 provider_instance_id: inst.id,
+                quota_availability: inst.quota_availability,
                 quota_snapshot: probeQuota.quota_snapshot,
                 updated_at_ms: probeQuota.updated_at_ms,
               },
@@ -1238,7 +1244,6 @@ class FakeGate1LiveTransport implements RpcTransport {
                 quota_support: inst.driver_kind === "codex" ? "included_in_health_probe"
                   : inst.driver_kind === "agy" ? "independent" : "none",
                 supports_system_prompt_append: inst.driver_kind === "agy" ? true : undefined,
-                supports_per_model_effort_probe: inst.driver_kind !== "codex",
                 cli_version: "0.118.0",
                 auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
                 models: [
@@ -1247,7 +1252,7 @@ class FakeGate1LiveTransport implements RpcTransport {
                     display_name: "gpt-5.4",
                     is_default: true,
                     context_window: 272_000,
-                    supported_reasoning_efforts: ["low", "high"],
+                    reasoning_efforts: { state: "supported", options: [{ id: "low" }, { id: "high" }] },
                   },
                 ],
                 allowed_permission_modes: inst.driver_kind === "codex"
@@ -1273,6 +1278,7 @@ class FakeGate1LiveTransport implements RpcTransport {
             if (q.quota_snapshot && q.updated_at_ms != null) {
               const inst = this.instances.find((i) => i.id === q.instance_id);
               if (inst) {
+                inst.quota_availability = q.quota_availability;
                 inst.quota_snapshot = q.quota_snapshot;
                 inst.quota_updated_at_ms = q.updated_at_ms;
               }
@@ -1280,6 +1286,7 @@ class FakeGate1LiveTransport implements RpcTransport {
                 method: NOTIF_QUOTA_UPDATED,
                 params: {
                   provider_instance_id: q.instance_id,
+                  quota_availability: q.quota_availability,
                   quota_snapshot: q.quota_snapshot,
                   updated_at_ms: q.updated_at_ms,
                 },
@@ -1307,7 +1314,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         const resolvedDefault =
           inst && inst.driver_kind !== "codex"
             ? h?.state === "healthy"
-              ? h.default_permission_mode ?? "default"
+              ? h.default_permission_mode
               : "default"
             : "own";
         const thread: Thread = {
@@ -1315,7 +1322,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           workspace_id: p.workspace_id,
           parent_thread_id: null,
           provider_instance_id: p.provider_instance_id,
-          model_id: p.model_id ?? "gpt-5.4",
+          model_id: p.model_id?.trim() || undefined,
           permission_mode: p.permission_mode ?? resolvedDefault,
           provider_session_id: null,
           title: p.title ?? "New thread",
@@ -1426,6 +1433,7 @@ function makeBaseSeed() {
     driver_kind: "codex",
     label: "Codex · Live",
     isolated_home_dir: "/tmp/harn-dev/accounts/prv_1",
+    quota_availability: { state: "unknown" },
     quota_snapshot: null,
     quota_updated_at_ms: null,
     created_at_ms: now,
@@ -1614,7 +1622,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     globalThis.WebSocket = ControllableWebSocket as unknown as typeof WebSocket;
     const { result } = renderHook(useWorkbench, { wrapper: WorkbenchProvider });
     await waitFor(() => expect(result.current.connectionState).toBe("connected"));
-    const model = { id: "carbon", display_name: "Carbon", is_default: false };
+    const model = {
+      id: "carbon", display_name: "Carbon", is_default: false,
+      reasoning_efforts: { state: "requires_model_probe" as const },
+    };
     const [chat] = ControllableWebSocket.instances;
     for (let attempt = 1; attempt <= 2; attempt++) {
       // The test socket advertises an empty catalog, so the same model can be retried.
@@ -1647,7 +1658,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         target: {
           state: "healthy", auth: { state: "unknown" }, models: [],
-          quota_support: "none", supports_per_model_effort_probe: false,
+          quota_support: "none",
           allowed_permission_modes: [{ id: "interactive", label: "" }],
           default_permission_mode: "interactive",
         },
@@ -1700,15 +1711,20 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const { project, workspace, instance } = makeBaseSeed();
     const neon = {
       id: "neon", display_name: "Neon", is_default: true,
-      supported_reasoning_efforts: ["low", "high", "xhigh"],
-      reasoning_effort_labels: { xhigh: "Extra" }, default_reasoning_effort: "high",
+      reasoning_efforts: {
+        state: "supported" as const,
+        options: [{ id: "low" }, { id: "high" }, { id: "xhigh", label: "Extra" }],
+        default: "high",
+      },
     };
-    const carbon = { id: "carbon", display_name: "Carbon", is_default: false };
-    const planner = { id: "planner", display_name: "Planner", is_default: false };
+    const carbon = {
+      id: "carbon", display_name: "Carbon", is_default: false,
+      reasoning_efforts: { state: "requires_model_probe" as const },
+    };
+    const planner = { ...carbon, id: "planner", display_name: "Planner" };
     const health: ProviderHealthStatus = {
       state: "healthy",
       quota_support: "independent",
-      supports_per_model_effort_probe: true,
       auth: { state: "unknown" },
       models: [neon, carbon, planner],
       allowed_permission_modes: [{ id: "default", label: "Default" }],
@@ -1718,7 +1734,14 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       instances: [{ ...instance, driver_kind: "agy" }],
       healthOverrides: {
         [instance.id]: health,
-        [`${instance.id}/carbon`]: { ...health, models: [{ ...carbon, supported_reasoning_efforts: ["low", "high"] }] },
+        [`${instance.id}/carbon`]: {
+          ...health,
+          models: [{ ...carbon, reasoning_efforts: { state: "supported", options: [{ id: "low" }, { id: "high" }] } }],
+        },
+        [`${instance.id}/planner`]: {
+          ...health,
+          models: [{ ...planner, reasoning_efforts: { state: "unsupported" } }],
+        },
       },
     });
     render(<App transport={transport} />);
@@ -1756,7 +1779,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const changeLevel = (level: string) => act(() => transport.emit({
       method: NOTIF_THREAD_MODEL_CHANGED,
       params: { thread_id: "thr_1", workspace_id: workspace.id,
-        model: { ...neon, default_reasoning_effort: level } },
+        model: { ...neon, reasoning_efforts: { ...neon.reasoning_efforts, default: level } } },
     }));
 
     transport.deferNextSend(new Promise<void>((resolve) => { release = resolve; }));
@@ -2485,7 +2508,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         other: {
           state: "healthy",
           quota_support: "independent",
-          supports_per_model_effort_probe: false,
           auth: { state: "unknown" },
           models: [],
           allowed_permission_modes: [],
@@ -2510,7 +2532,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         agy: {
           state: "healthy",
           quota_support: "independent",
-          supports_per_model_effort_probe: true,
           auth: { state: "unknown" },
           models: [],
           allowed_permission_modes: [],
@@ -2562,7 +2583,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         [instance.id]: {
           state: "healthy",
           quota_support: "independent",
-          supports_per_model_effort_probe: true,
           auth: { state: "unknown" },
           tier: { id: "test", name: "Test Plan" },
           models: [],
@@ -2595,7 +2615,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         [instance.id]: {
           state: "healthy",
           quota_support: "included_in_health_probe",
-          supports_per_model_effort_probe: false,
           cli_version: "0.173.0",
           auth: {
             state: "unauthenticated",
@@ -2608,7 +2627,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         prv_2: {
           state: "healthy",
           quota_support: "none",
-          supports_per_model_effort_probe: false,
           cli_version: "0.4.0",
           auth: {
             state: "unauthenticated",
@@ -5637,10 +5655,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         [acpInstance.id]: {
           state: "healthy",
           quota_support: "independent",
-          supports_per_model_effort_probe: true,
           cli_version: "1.2.3",
           auth: { state: "unknown" },
-          models: [{ id: "claude-sonnet", display_name: "Claude Sonnet", is_default: true }],
+          models: [{ id: "claude-sonnet", display_name: "Claude Sonnet", is_default: true, reasoning_efforts: { state: "unsupported" } }],
           allowed_permission_modes: [
             { id: "autoEdit", label: "Auto Edit" },
             { id: "default", label: "Default" },
@@ -5921,6 +5938,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       driver_kind: "codex",
       label: "Codex · Fast",
       isolated_home_dir: null,
+      quota_availability: { state: "unknown" },
       quota_snapshot: null,
       quota_updated_at_ms: null,
       created_at_ms: now,
@@ -5930,18 +5948,17 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       id: "neon",
       display_name: "Neon",
       is_default: true,
-      supported_reasoning_efforts: ["low", "high"],
-      default_reasoning_effort: "high",
+      reasoning_efforts: { state: "supported" as const, options: [{ id: "low" }, { id: "high" }], default: "high" },
     };
     const carbon = {
       id: "carbon",
       display_name: "Carbon",
       is_default: false,
+      reasoning_efforts: { state: "requires_model_probe" as const },
     };
     const acpHealth: ProviderHealthStatus = {
       state: "healthy",
       quota_support: "independent",
-      supports_per_model_effort_probe: true,
       cli_version: "1.5.30",
       auth: { state: "unknown" },
       models: [neon, carbon],
@@ -5954,10 +5971,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const codexHealth: ProviderHealthStatus = {
       state: "healthy",
       quota_support: "included_in_health_probe",
-      supports_per_model_effort_probe: false,
       cli_version: "0.177.3",
       auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
-      models: [{ id: "gpt-5.4-fast", display_name: "GPT-5.4 Fast", is_default: true }],
+      models: [{ id: "gpt-5.4-fast", display_name: "GPT-5.4 Fast", is_default: true, reasoning_efforts: { state: "unsupported" } }],
       allowed_permission_modes: [{ id: "own", label: "Own" }, { id: "ask", label: "Ask" }],
       default_permission_mode: "own",
     };
@@ -5972,7 +5988,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         [codexInstance.id]: codexHealth,
         [`${acpInstance.id}/carbon`]: {
           ...acpHealth,
-          models: [{ ...carbon, supported_reasoning_efforts: ["low", "high"], default_reasoning_effort: "high" }],
+          models: [{ ...carbon, reasoning_efforts: neon.reasoning_efforts }],
         },
       },
     });
@@ -6288,6 +6304,15 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(
       within(screen.getByRole("region", { name: `Provider ${instance.label}` })).getByText(/88%/),
     ).toBeInTheDocument();
+    await act(async () => {
+      transport.emit({
+        method: NOTIF_QUOTA_UPDATED,
+        params: { provider_instance_id: instance.id, quota_availability: { state: "rate_limited" } },
+      });
+    });
+    const provider = within(screen.getByRole("region", { name: `Provider ${instance.label}` }));
+    expect(provider.getByText("Rate limited")).toBeInTheDocument();
+    expect(provider.getByText(/88%/)).toBeInTheDocument();
     expect(listCalls()).toEqual([]);
 
     fireEvent.keyDown(window, { key: "Escape" });
@@ -6366,6 +6391,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       driver_kind: "codex",
       label: "Codex Sync",
       isolated_home_dir: null,
+      quota_availability: { state: "available" },
       quota_snapshot: makeQuota(25, true),
       quota_updated_at_ms: sharedTs,
       created_at_ms: now,
@@ -6377,6 +6403,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       label: "Agy Sync",
       isolated_home_dir: null,
       system_prompt_append: null,
+      quota_availability: { state: "available" },
       quota_snapshot: makeQuota(10, true),
       quota_updated_at_ms: sharedTs,
       created_at_ms: now,
@@ -6556,7 +6583,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       await result.current.setProviderSystemPrompt(agyInstance.id, "Use short sentences.");
     });
     act(() => {
-      transport.pushQuotaUpdated(agyInstance.id, makeQuota(88, false), sharedTs);
+      transport.pushQuotaUpdated(agyInstance.id, makeQuota(88, false), sharedTs, { state: "rate_limited" });
     });
     expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
       system_prompt_append: "Use short sentences.",
@@ -6752,6 +6779,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       driver_kind: "agy",
       label: "Agy Live",
       isolated_home_dir: null,
+      quota_availability: { state: "unknown" },
       created_at_ms: now,
       updated_at_ms: now,
     };
@@ -6792,7 +6820,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         params: {
           thread_id: thr1.id,
           workspace_id: workspace.id,
-          model: { id: "gpt-5.4-mini", display_name: "GPT-5.4 Mini", is_default: false },
+          model: { id: "gpt-5.4-mini", display_name: "GPT-5.4 Mini", is_default: false, reasoning_efforts: { state: "unsupported" } },
         },
       },
       {
@@ -6839,6 +6867,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         method: NOTIF_QUOTA_UPDATED,
         params: {
           provider_instance_id: inst1.id,
+          quota_availability: { state: "available" },
           quota_snapshot: makeQuota(35),
           updated_at_ms: now + 100,
         },
@@ -6847,6 +6876,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         method: NOTIF_QUOTA_UPDATED,
         params: {
           provider_instance_id: inst2.id,
+          quota_availability: { state: "available" },
           quota_snapshot: makeQuota(72),
           updated_at_ms: now + 101,
         },

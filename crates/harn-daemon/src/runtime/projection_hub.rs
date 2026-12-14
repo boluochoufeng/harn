@@ -165,7 +165,13 @@ impl ProjectionHub {
                     projects: projects.into_iter().map(project_to_dto).collect(),
                     workspaces: workspaces.into_iter().map(workspace_to_dto).collect(),
                     threads: threads.into_iter().map(thread_to_dto).collect(),
-                    provider_instances: instances.into_iter().map(provider_to_dto).collect(),
+                    provider_instances: instances
+                        .into_iter()
+                        .map(|record| {
+                            let availability = quotas.availability(&record.id);
+                            provider_to_dto(record, availability)
+                        })
+                        .collect(),
                 }),
             );
         }
@@ -226,7 +232,7 @@ impl<Order> Publication<'_, Order> {
         self.publish_focus(store).await;
     }
 
-    /// Publishes the last accepted quota snapshot.
+    /// Publishes the current account availability and any cached snapshot.
     pub(super) fn publish_quota_updated(&self, quota: QuotaUpdatedNotification) {
         self.hub.event_bus.publish_quota_updated(quota);
     }

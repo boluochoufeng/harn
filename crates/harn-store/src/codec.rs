@@ -305,6 +305,21 @@ pub(crate) fn decode_thread_status_at(
     )
 }
 
+fn optional_thread_setting(
+    row: &Row,
+    idx: usize,
+    location: &'static str,
+) -> Result<Option<String>, StoreError> {
+    let value = opt_text(row, idx, location)?;
+    if value.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(StoreError::CorruptedData {
+            location,
+            detail: "expected a nonblank value or NULL".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
 pub(crate) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
     Ok(ThreadRecord {
         id: parse_id(
@@ -327,8 +342,8 @@ pub(crate) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
             "threads.provider_instance_id",
             ProviderInstanceId::try_new,
         )?,
-        model_id: req_text(row, 4, "threads.model_id")?,
-        permission_mode: req_text(row, 5, "threads.permission_mode")?,
+        model_id: optional_thread_setting(row, 4, "threads.model_id")?,
+        permission_mode: optional_thread_setting(row, 5, "threads.permission_mode")?,
         provider_session_id: opt_text(row, 6, "threads.provider_session_id")?,
         title: req_text(row, 7, "threads.title")?,
         status: decode_thread_status_at(row, 8)?,

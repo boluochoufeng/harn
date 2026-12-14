@@ -20,8 +20,12 @@ function findMatches(projection: ProjectedTimeline, query: string) {
     switch (item.kind) {
       case "user": {
         const { attachments, bodyText } = parsePromptAttachments(item.text, item.context);
-        attachments.forEach(({ label, payload, filePath, diffNote }, index) => {
-          const excerpt = diffNote?.anchor?.target_lines?.join("\n");
+        attachments.forEach((attachment, index) => {
+          const { label, payload } = attachment;
+          const filePath = "file_path" in attachment ? attachment.file_path : undefined;
+          const excerpt = attachment.kind === "diff_note"
+            ? attachment.diff_note.anchor?.target_lines?.join("\n")
+            : undefined;
           const parts = [label, filePath, excerpt, payload].filter(
             (part): part is string => Boolean(part && part.length > 0),
           );

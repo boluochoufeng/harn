@@ -1,9 +1,9 @@
 //! Dynamic ACP session configuration and capability-filtered MCP overlays.
 
-use std::collections::BTreeMap;
-
 use agent_client_protocol::v1::schema as acp;
-use harn_protocol::{McpServerSpec, ModelInfo, PermissionModeOption};
+use harn_protocol::{
+    McpServerSpec, ModelInfo, PermissionModeOption, ReasoningEffortCatalog, ReasoningEffortOption,
+};
 
 use crate::DriverError;
 
@@ -183,51 +183,70 @@ impl SessionState {
         None
     }
 
-    pub fn models(&self) -> Vec<ModelInfo> {
+    /// Reports effort options only for the model selected in this ACP session.
+    pub(super) fn models(&self, eager_per_model_effort_probe: bool) -> Vec<ModelInfo> {
         let Some((_, selector)) = self.selector(&acp::SessionConfigOptionCategory::Model) else {
             return Vec::new();
         };
+        let active = self.active_efforts();
+        let probe_other_models = eager_per_model_effort_probe
+            || matches!(active, ReasoningEffortCatalog::Supported { .. });
         values(selector)
             .into_iter()
-            .map(|option| self.model_info(option, selector))
+            .map(|option| {
+                let efforts = if option.value == selector.current_value {
+                    active.clone()
+                } else if probe_other_models {
+                    ReasoningEffortCatalog::RequiresModelProbe
+                } else {
+                    ReasoningEffortCatalog::Unsupported
+                };
+                self.model_info(option, efforts)
+            })
             .collect()
     }
 
+    /// Returns the selected model and its current effort selector, if present.
     pub fn active_model(&self) -> Option<ModelInfo> {
         let (_, selector) = self.selector(&acp::SessionConfigOptionCategory::Model)?;
         let option = values(selector)
             .into_iter()
             .find(|option| option.value == selector.current_value)?;
-        Some(self.model_info(option, selector))
+        Some(self.model_info(option, self.active_efforts()))
+    }
+
+    fn active_efforts(&self) -> ReasoningEffortCatalog {
+        let Some((_, effort)) = self.selector(&acp::SessionConfigOptionCategory::ThoughtLevel)
+        else {
+            return ReasoningEffortCatalog::Unsupported;
+        };
+        let levels = values(effort);
+        if levels.is_empty() {
+            return ReasoningEffortCatalog::Unsupported;
+        }
+        ReasoningEffortCatalog::Supported {
+            options: levels
+                .into_iter()
+                .map(|level| ReasoningEffortOption {
+                    id: level.value.to_string(),
+                    label: Some(level.name.clone()),
+                })
+                .collect(),
+            default: Some(effort.current_value.to_string()),
+        }
     }
 
     fn model_info(
         &self,
         option: &acp::SessionConfigSelectOption,
-        model: &acp::SessionConfigSelect,
+        reasoning_efforts: ReasoningEffortCatalog,
     ) -> ModelInfo {
-        let mut info = ModelInfo {
+        ModelInfo {
             id: option.value.to_string(),
             display_name: option.name.clone(),
             is_default: self.initial_model.as_deref() == Some(option.value.0.as_ref()),
-            supported_reasoning_efforts: Vec::new(),
-            reasoning_effort_labels: BTreeMap::default(),
-            default_reasoning_effort: None,
-        };
-        // ACP only describes the effort selector for the currently selected model.
-        if option.value == model.current_value
-            && let Some((_, effort)) =
-                self.selector(&acp::SessionConfigOptionCategory::ThoughtLevel)
-        {
-            info.default_reasoning_effort = Some(effort.current_value.to_string());
-            for level in values(effort) {
-                info.supported_reasoning_efforts
-                    .push(level.value.to_string());
-                info.reasoning_effort_labels
-                    .insert(level.value.to_string(), level.name.clone());
-            }
+            reasoning_efforts,
         }
-        info
     }
 }
 

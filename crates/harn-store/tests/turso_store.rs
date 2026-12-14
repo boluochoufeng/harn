@@ -116,8 +116,8 @@ async fn seed_minimal_chain(store: &dyn Store) -> SeedFixture {
             workspace_id: workspace.clone(),
             parent_thread_id: None,
             provider_instance_id: provider.clone(),
-            model_id: "gpt-5-codex".to_owned(),
-            permission_mode: "ask".to_owned(),
+            model_id: Some("gpt-5-codex".to_owned()),
+            permission_mode: Some("ask".to_owned()),
             provider_session_id: None,
             title: "Implement harn-store".to_owned(),
             created_at_ms: 1_300,
@@ -143,8 +143,8 @@ async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) -> FocusCount
                 workspace_id: seed.workspace.clone(),
                 parent_thread_id: None,
                 provider_instance_id: seed.provider.clone(),
-                model_id: "gpt-5-codex".to_owned(),
-                permission_mode: "ask".to_owned(),
+                model_id: Some("gpt-5-codex".to_owned()),
+                permission_mode: Some("ask".to_owned()),
                 provider_session_id: None,
                 title: title.to_owned(),
                 created_at_ms: 1_350,
@@ -850,8 +850,8 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
             workspace_id: seed.workspace.clone(),
             parent_thread_id: None,
             provider_instance_id: seed.provider.clone(),
-            model_id: "gpt-5-codex".to_owned(),
-            permission_mode: "ask".to_owned(),
+            model_id: Some("gpt-5-codex".to_owned()),
+            permission_mode: Some("ask".to_owned()),
             provider_session_id: None,
             title: "After cascade delete".to_owned(),
             created_at_ms: 2_200,
@@ -1429,6 +1429,40 @@ async fn point_lookups_and_provider_quota_persist() {
 }
 
 #[tokio::test]
+async fn thread_settings_accept_null_and_reject_blank_values() {
+    let temp = TempDbDir::new("store-thread-settings");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+    let thread = NewThread {
+        id: ThreadId::try_new("thr_default").unwrap(),
+        workspace_id: seed.workspace,
+        parent_thread_id: None,
+        provider_instance_id: seed.provider,
+        model_id: None,
+        permission_mode: None,
+        provider_session_id: None,
+        title: "Defaults".to_owned(),
+        created_at_ms: 1_400,
+    };
+    for (model, mode) in [(Some(""), None), (None, Some("  "))] {
+        let invalid = NewThread {
+            model_id: model.map(str::to_owned),
+            permission_mode: mode.map(str::to_owned),
+            ..thread.clone()
+        };
+        assert!(matches!(
+            store.create_thread(invalid).await,
+            Err(StoreError::ConstraintViolation { .. })
+        ));
+    }
+    let created = store.create_thread(thread).await.unwrap();
+    let stored = store.get_thread(&created.id).await.unwrap().unwrap();
+    assert_eq!((stored.model_id, stored.permission_mode), (None, None));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn thread_session_and_token_usage_persist_across_reopen() {
     let temp = TempDbDir::new("store-thr-upd");
     let db_path = temp.db_path();
@@ -1537,8 +1571,8 @@ async fn thread_and_workspace_event_queries_filter_correctly() {
             workspace_id: ws2.clone(),
             parent_thread_id: None,
             provider_instance_id: seed.provider.clone(),
-            model_id: "gpt-5-codex".to_owned(),
-            permission_mode: "ask".to_owned(),
+            model_id: Some("gpt-5-codex".to_owned()),
+            permission_mode: Some("ask".to_owned()),
             provider_session_id: None,
             title: "Second thread".to_owned(),
             created_at_ms: 1_600,
@@ -1613,8 +1647,8 @@ async fn seed_boot_reconcile_threads(
         workspace_id: seed.workspace.clone(),
         parent_thread_id: None,
         provider_instance_id: seed.provider.clone(),
-        model_id: "gpt-5-codex".to_owned(),
-        permission_mode: "ask".to_owned(),
+        model_id: Some("gpt-5-codex".to_owned()),
+        permission_mode: Some("ask".to_owned()),
         provider_session_id: None,
         title: format!("Thread {id}"),
         created_at_ms: 1_500,
@@ -1970,8 +2004,8 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
             workspace_id: child_ws.clone(),
             parent_thread_id: Some(seed.thread.clone()),
             provider_instance_id: seed.provider.clone(),
-            model_id: "gpt-5-codex".to_owned(),
-            permission_mode: "ask".to_owned(),
+            model_id: Some("gpt-5-codex".to_owned()),
+            permission_mode: Some("ask".to_owned()),
             provider_session_id: None,
             title: "Child thread".to_owned(),
             created_at_ms: 1_550,
@@ -2045,8 +2079,8 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
             workspace_id: other_ws.clone(),
             parent_thread_id: None,
             provider_instance_id: seed.provider.clone(),
-            model_id: "gpt-5-codex".to_owned(),
-            permission_mode: "ask".to_owned(),
+            model_id: Some("gpt-5-codex".to_owned()),
+            permission_mode: Some("ask".to_owned()),
             provider_session_id: None,
             title: "Other thread".to_owned(),
             created_at_ms: 1_720,

@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { ChevronUp, RefreshCw, Settings } from "lucide-react";
 import { ModelQuotaGroups } from "@/components/ModelQuotaGroups";
 import { formatCountdown } from "@/lib/format";
-import { isQuotaSnapshotRateLimited } from "@/lib/quota";
+import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
 import { useWorkbench } from "@/state/workbenchStore";
 
 export function QuotaHud() {
@@ -38,13 +38,14 @@ export function QuotaHud() {
   const primaryWindow = hudInstance?.quota_snapshot?.buckets[0]?.primary;
   const anyAttention = wb.providerInstances.some((inst) => {
     const h = wb.providerHealthById[inst.id]?.health;
-    const isLimited = isQuotaSnapshotRateLimited(inst.quota_snapshot);
+    const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
     const isUnavailable = h?.state === "unavailable";
     const isUnauth = h?.state === "healthy" && h.auth.state === "unauthenticated";
     return isLimited || isUnavailable || isUnauth;
   });
 
   const quotaInstances = wb.providerInstances.filter((inst) =>
+    isQuotaAvailabilityRateLimited(inst.quota_availability) ||
     inst.quota_snapshot?.model_groups?.length ||
     (inst.quota_snapshot?.buckets ?? []).some((b) => Boolean(b.primary || b.secondary)),
   );
@@ -175,7 +176,7 @@ export function QuotaHud() {
                 const bucket = inst.quota_snapshot?.buckets.find((b) =>
                   Boolean(b.primary || b.secondary),
                 );
-                const isLimited = isQuotaSnapshotRateLimited(inst.quota_snapshot);
+                const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
 
                 return (
                   <div

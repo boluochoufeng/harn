@@ -5,7 +5,8 @@ use std::path::Path;
 
 use harn_protocol::{
     ApprovalDecision, AssistantMessagePhase, FileChangeEntry, FileChangeKind, QuotaBucket,
-    QuotaCredits, QuotaSnapshot, QuotaWindow, UsageReport, UsageScope,
+    QuotaCredits, QuotaSnapshot, QuotaWindow, ReasoningEffortCatalog, ReasoningEffortOption,
+    UsageReport, UsageScope,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -564,23 +565,31 @@ impl CodexModelListResult {
             .map(|entry| {
                 let id = entry.model.as_deref().unwrap_or(&entry.id).to_owned();
                 let display_name = entry.display_name.clone().unwrap_or_else(|| id.clone());
-                let supported_reasoning_efforts = entry
+                let options: Vec<_> = entry
                     .supported_reasoning_efforts
                     .iter()
                     .filter_map(|val| {
                         val.as_str()
                             .or_else(|| val.get("reasoningEffort").and_then(Value::as_str))
                             .or_else(|| val.get("effort").and_then(Value::as_str))
-                            .map(str::to_owned)
+                            .map(|id| ReasoningEffortOption {
+                                id: id.to_owned(),
+                                label: None,
+                            })
                     })
                     .collect();
                 ModelInfo {
                     id,
                     display_name,
                     is_default: entry.is_default,
-                    supported_reasoning_efforts,
-                    reasoning_effort_labels: BTreeMap::default(),
-                    default_reasoning_effort: entry.default_reasoning_effort.clone(),
+                    reasoning_efforts: if options.is_empty() {
+                        ReasoningEffortCatalog::Unsupported
+                    } else {
+                        ReasoningEffortCatalog::Supported {
+                            options,
+                            default: entry.default_reasoning_effort.clone(),
+                        }
+                    },
                 }
             })
             .collect()

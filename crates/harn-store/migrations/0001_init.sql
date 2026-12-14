@@ -68,8 +68,8 @@ CREATE TABLE IF NOT EXISTS threads (
     workspace_id            TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     parent_thread_id        TEXT REFERENCES threads(id) ON DELETE SET NULL,
     provider_instance_id    TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE RESTRICT,
-    model_id                TEXT NOT NULL,
-    permission_mode         TEXT NOT NULL,   -- 驱动原生权限模式名（默认 'ask'）
+    model_id                TEXT CHECK (model_id IS NULL OR length(trim(model_id)) > 0),
+    permission_mode         TEXT CHECK (permission_mode IS NULL OR length(trim(permission_mode)) > 0),
     provider_session_id     TEXT,            -- 作用域外键；与 threads.id 解耦，预留 V1/V2 同线程切 Agent
     title                   TEXT NOT NULL,
     status                  TEXT NOT NULL CHECK (status IN ('idle', 'running', 'needs_decision', 'ready', 'error')),

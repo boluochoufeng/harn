@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Activity, Cpu, SlidersHorizontal, X } from "lucide-react";
-import { isQuotaSnapshotRateLimited } from "@/lib/quota";
+import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
 import { useWorkbench, type SettingsTab } from "@/state/workbenchStore";
 import {
   DaemonSettingsSection,
@@ -54,7 +54,7 @@ export function SettingsModal({
 
   const anyProviderAttention = wb.providerInstances.some((inst) => {
     const h = wb.providerHealthById[inst.id]?.health;
-    const isLimited = isQuotaSnapshotRateLimited(inst.quota_snapshot);
+    const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
     const isUnavailable = h?.state === "unavailable";
     const isUnauth = h?.state === "healthy" && h.auth.state === "unauthenticated";
     return isLimited || isUnavailable || isUnauth;

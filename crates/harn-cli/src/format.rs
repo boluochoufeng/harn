@@ -401,7 +401,7 @@ pub(crate) fn render_thread_list(format: OutputFormat, res: &ThreadListResult) -
                     "{:<28} {:<16} {:<10} {:<18} {}",
                     thr.id,
                     format_thread_status_short(&thr.status),
-                    thr.permission_mode,
+                    thr.permission_mode.as_deref().unwrap_or("<default>"),
                     tokens,
                     thr.title
                 );
@@ -422,11 +422,7 @@ pub(crate) fn render_thread_created(
 }
 
 fn format_thread_summary(thr: &Thread) -> String {
-    let model = if thr.model_id.is_empty() {
-        "<default>"
-    } else {
-        &thr.model_id
-    };
+    let model = thr.model_id.as_deref().unwrap_or("<default>");
     format!(
         "thread {} ({}) workspace={} provider={} model={} mode={} status={}",
         thr.id,
@@ -434,7 +430,7 @@ fn format_thread_summary(thr: &Thread) -> String {
         thr.workspace_id,
         thr.provider_instance_id,
         model,
-        thr.permission_mode,
+        thr.permission_mode.as_deref().unwrap_or("<default>"),
         format_thread_status_short(&thr.status)
     )
 }

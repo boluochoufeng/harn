@@ -227,9 +227,9 @@ pub struct NewThread {
     /// Provider account instance backing this thread.
     pub provider_instance_id: ProviderInstanceId,
     /// Selected model identifier.
-    pub model_id: String,
+    pub model_id: Option<String>,
     /// Driver-native permission mode name (for example, `"ask"`).
-    pub permission_mode: String,
+    pub permission_mode: Option<String>,
     /// Optional provider-native session identifier decoupled from `id`.
     pub provider_session_id: Option<String>,
     /// Thread title displayed in workspace tabs.
@@ -250,9 +250,9 @@ pub struct ThreadRecord {
     /// Provider account instance backing this thread.
     pub provider_instance_id: ProviderInstanceId,
     /// Selected model identifier.
-    pub model_id: String,
+    pub model_id: Option<String>,
     /// Driver-native permission mode name.
-    pub permission_mode: String,
+    pub permission_mode: Option<String>,
     /// Optional provider-native session identifier.
     pub provider_session_id: Option<String>,
     /// Thread title displayed in workspace tabs.

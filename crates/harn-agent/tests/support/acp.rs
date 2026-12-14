@@ -44,7 +44,7 @@ pub fn session_spec(root: &Path, mode: &str) -> SessionStartSpec {
         thread_id: ThreadId::try_new("thread-acp").expect("static ACP thread ID is valid"),
         workspace_path: root.to_path_buf(),
         model_id: None,
-        permission_mode: mode.to_owned(),
+        permission_mode: Some(mode.to_owned()),
         isolated_home_dir: Some(root.join("home")),
         system_prompt_append: None,
         existing_session_id: None,

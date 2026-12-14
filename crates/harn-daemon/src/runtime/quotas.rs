@@ -89,15 +89,19 @@ impl Quotas {
             .quota_tracker
             .lock()
             .expect("quota tracker mutex poisoned");
+        let now_ms = now_unix_ms();
         tracker
             .iter()
             .filter_map(|entry| {
-                let snapshot = entry.snapshot()?.clone();
-                let updated_at_ms = entry.updated_at_ms().unwrap_or_else(now_unix_ms);
+                let quota_availability = entry.availability(now_ms);
+                if entry.snapshot().is_none() && quota_availability == QuotaAvailability::Unknown {
+                    return None;
+                }
                 Some(QuotaUpdatedNotification {
                     provider_instance_id: entry.instance_id().clone(),
-                    quota_snapshot: snapshot,
-                    updated_at_ms,
+                    quota_snapshot: entry.snapshot().cloned(),
+                    updated_at_ms: entry.updated_at_ms(),
+                    quota_availability,
                 })
             })
             .collect()
@@ -156,7 +160,7 @@ impl Quotas {
         }
 
         let now_ms = now_unix_ms();
-        let (effective_snapshot, effective_ts, should_persist) = {
+        let (effective_snapshot, effective_ts, quota_availability) = {
             let mut tracker = self
                 .quota_tracker
                 .lock()
@@ -168,7 +172,7 @@ impl Quotas {
                 && now_ms < prev_ts
             {
                 // Guard against host wall-clock regression overwriting a fresher persisted snapshot.
-                (prev_snap, prev_ts, false)
+                (prev_snap, prev_ts, None)
             } else {
                 let entry = match order {
                     QuotaCommitOrder::RequestTicket { .. } => tracker.replace_snapshot(
@@ -186,11 +190,11 @@ impl Quotas {
                 };
                 let merged = entry.snapshot().cloned().unwrap_or(snapshot);
                 let ts = entry.updated_at_ms().unwrap_or(now_ms);
-                (merged, ts, true)
+                (merged, ts, Some(tracker.availability(instance_id, now_ms)))
             }
         };
 
-        if should_persist {
+        if let Some(quota_availability) = quota_availability {
             accepted_tickets.insert(instance_id.clone(), ticket);
             if let Ok(json_str) = serde_json::to_string(&effective_snapshot)
                 && let Err(err) = store
@@ -205,8 +209,9 @@ impl Quotas {
             }
             publication.publish_quota_updated(QuotaUpdatedNotification {
                 provider_instance_id: instance_id.clone(),
-                quota_snapshot: effective_snapshot.clone(),
-                updated_at_ms: effective_ts,
+                quota_snapshot: Some(effective_snapshot.clone()),
+                updated_at_ms: Some(effective_ts),
+                quota_availability,
             });
         }
 
@@ -216,17 +221,31 @@ impl Quotas {
     /// Supersedes outstanding requests when a live turn hits a rate limit.
     pub(super) async fn mark_rate_limited(
         &self,
+        projections: &ProjectionHub,
         instance_id: &ProviderInstanceId,
         driver_kind: DriverKind,
         reset_at_ms: Option<i64>,
     ) {
         let mut accepted_tickets = self.quota_update_lock.lock().await;
-        let ticket = self.allocate_ticket();
-        accepted_tickets.insert(instance_id.clone(), ticket);
-        let mut tracker = self
-            .quota_tracker
-            .lock()
-            .expect("quota tracker mutex poisoned");
-        tracker.mark_rate_limited(instance_id.clone(), driver_kind, reset_at_ms, now_unix_ms());
+        let publication = projections.mutation().await;
+        accepted_tickets.insert(instance_id.clone(), self.allocate_ticket());
+        let notification = {
+            let mut tracker = self
+                .quota_tracker
+                .lock()
+                .expect("quota tracker mutex poisoned");
+            let now_ms = now_unix_ms();
+            tracker.mark_rate_limited(instance_id.clone(), driver_kind, reset_at_ms, now_ms);
+            let entry = tracker
+                .get(instance_id)
+                .expect("marking a rate limit registers the account");
+            QuotaUpdatedNotification {
+                provider_instance_id: instance_id.clone(),
+                quota_snapshot: entry.snapshot().cloned(),
+                updated_at_ms: entry.updated_at_ms(),
+                quota_availability: entry.availability(now_ms),
+            }
+        };
+        publication.publish_quota_updated(notification);
     }
 }

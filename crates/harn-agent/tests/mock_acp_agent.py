@@ -110,6 +110,8 @@ turn_number = 0
 
 
 def modes():
+    if args.scenario == "no-modes":
+        return None
     result = {"currentModeId": mode, "availableModes": [
         {"id": "auto", "name": "Automatic"},
         {"id": "interactive", "name": "Interactive", "description": "Ask first."},
@@ -136,7 +138,7 @@ def configs():
             options.append({"value": "xhigh", "name": "Extra"})
         result.append({"id": "thinking", "category": "thought_level", "name": "Thinking",
                        "type": "select", "currentValue": effort, "options": options})
-    if args.scenario in ("legacy-mode", "closed-stdin"):
+    if args.scenario in ("legacy-mode", "closed-stdin", "no-modes"):
         result.pop(1)
     if args.scenario == "no-model-selector":
         result.pop(0)

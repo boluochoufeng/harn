@@ -4,10 +4,11 @@ import type {
   DiffNoteAttachmentOrigin,
   DiffSide,
   FileDiff,
+  PromptAttachment,
   PromptContext,
 } from "@/generated/protocol";
 import { truncateCodePoints } from "@/lib/format";
-import type { ComposerChip } from "@/state/types";
+import type { DistributiveOmit, PromptAttachmentDraft } from "@/state/types";
 
 export function formatDiffNoteRangeLabel(startLine: number, endLine: number): string {
   return startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
@@ -89,7 +90,7 @@ export function buildDiffNoteChip(
     origin?: DiffNoteAttachmentOrigin;
     diffFiles?: readonly FileDiff[];
   },
-): Omit<ComposerChip, "id"> {
+): PromptAttachmentDraft {
   const anchor =
     note.anchor && note.anchor.target_lines?.length
       ? note.anchor
@@ -100,8 +101,8 @@ export function buildDiffNoteChip(
     kind: "diff_note",
     label: formatDiffNoteLabel(note.file_path, note.side, note.start_line, note.end_line),
     payload: note.body_md.trim(),
-    filePath: note.file_path,
-    diffNote: {
+    file_path: note.file_path,
+    diff_note: {
       annotation_id: note.id,
       scope: note.scope,
       side: note.side,
@@ -114,31 +115,22 @@ export function buildDiffNoteChip(
   };
 }
 
-export function promptContext(text: string, chips: readonly ComposerChip[]): PromptContext | undefined {
+export function promptContext(text: string, chips: readonly PromptAttachment[]): PromptContext | undefined {
   const body_text = text.trim();
   // Preserve literal user text that would otherwise look like an attachment on replay.
   if (!chips.length && !body_text.startsWith("[Context: ")) return undefined;
   return {
     body_text,
-    attachments: chips.map(({ id, kind, label, payload, filePath, sourceThreadId, sourceTurnId, diffNote }) => ({
-      id,
-      kind,
-      label,
-      payload,
-      file_path: filePath,
-      source_thread_id: sourceThreadId,
-      source_turn_id: sourceTurnId ?? undefined,
-      diff_note: diffNote,
-    })),
+    attachments: [...chips],
   };
 }
 
 export interface ParsedPrompt {
-  attachments: ComposerChip[];
+  attachments: PromptAttachment[];
   bodyText: string;
 }
 
-const KIND_PREFIX: Record<ComposerChip["kind"], string> = {
+const KIND_PREFIX: Record<PromptAttachment["kind"], string> = {
   dom: "DOM · ",
   diff_note: "Diff · ",
   file: "File · ",
@@ -146,7 +138,7 @@ const KIND_PREFIX: Record<ComposerChip["kind"], string> = {
   paste: "Paste · ",
 };
 
-function formatHeaderLabel(chip: Pick<ComposerChip, "kind" | "label">): string {
+function formatHeaderLabel(chip: Pick<PromptAttachment, "kind" | "label">): string {
   const prefix = KIND_PREFIX[chip.kind];
   if (chip.label.startsWith(prefix)) {
     return chip.label;
@@ -154,24 +146,13 @@ function formatHeaderLabel(chip: Pick<ComposerChip, "kind" | "label">): string {
   return `${prefix}${chip.label}`;
 }
 
-function classifyHeaderLabel(headerLabel: string): {
-  kind: ComposerChip["kind"];
-  label: string;
-  filePath?: string;
-  sourceThreadId?: string;
-  sourceTurnId?: string;
-} {
+function classifyHeaderLabel(headerLabel: string): DistributiveOmit<PromptAttachmentDraft, "payload"> {
   if (headerLabel.startsWith("DOM · ")) {
     return { kind: "dom", label: headerLabel };
   }
   if (headerLabel.startsWith("File · ")) {
-    const path = headerLabel.slice("File · ".length).trim();
-    return { kind: "file", label: path || headerLabel, filePath: path || undefined };
-  }
-  if (headerLabel.startsWith("Diff · ")) {
-    const rest = headerLabel.slice("Diff · ".length).trim();
-    const pathMatch = /^([^:\s]+)/.exec(rest);
-    return { kind: "diff_note", label: rest || headerLabel, filePath: pathMatch?.[1] };
+    const label = headerLabel.slice("File · ".length).trim() || headerLabel;
+    return { kind: "file", label, file_path: label };
   }
   if (headerLabel.startsWith("Quote · ")) {
     return { kind: "quote", label: headerLabel.slice("Quote · ".length).trim() || "Quote" };
@@ -179,6 +160,7 @@ function classifyHeaderLabel(headerLabel: string): {
   if (headerLabel.startsWith("Paste · ")) {
     return { kind: "paste", label: headerLabel.slice("Paste · ".length).trim() || "Pasted text" };
   }
+  // Plain-text Diff headers also land here because they lack an anchor for navigation.
   return { kind: "quote", label: headerLabel };
 }
 
@@ -197,21 +179,21 @@ function safeBacktickFence(content: string): string {
  * Serializes structured composer chips and body text into the canonical plain-text
  * prompt sent over Gate 1 `thread.send_message`.
  */
-export function serializeComposerPrompt(text: string, chips: readonly ComposerChip[]): string {
+export function serializeComposerPrompt(text: string, chips: readonly PromptAttachment[]): string {
   const trimmedBody = text.trim();
   if (chips.length === 0) {
     return trimmedBody;
   }
 
   const blocks = chips.map((chip) => {
-    if (chip.kind === "diff_note" && chip.diffNote) {
-      const range = formatDiffNoteRangeLabel(chip.diffNote.start_line, chip.diffNote.end_line);
-      const sideDesc = chip.diffNote.side === "old" ? `deleted old ${range}` : range;
-      const header = `[Context: Diff · ${chip.filePath ?? chip.label} (${sideDesc})]`;
-      const excerptLines = chip.diffNote.anchor?.target_lines ?? [];
+    if (chip.kind === "diff_note") {
+      const range = formatDiffNoteRangeLabel(chip.diff_note.start_line, chip.diff_note.end_line);
+      const sideDesc = chip.diff_note.side === "old" ? `deleted old ${range}` : range;
+      const header = `[Context: Diff · ${chip.file_path} (${sideDesc})]`;
+      const excerptLines = chip.diff_note.anchor?.target_lines ?? [];
       const excerpt =
         excerptLines.length > 0
-          ? chip.diffNote.side === "old"
+          ? chip.diff_note.side === "old"
             ? excerptLines.map((line) => `-${line}`).join("\n")
             : excerptLines.join("\n")
           : "";
@@ -220,7 +202,7 @@ export function serializeComposerPrompt(text: string, chips: readonly ComposerCh
       return `${header}\n${fence}\n${body}\n${fence}`;
     }
     const header = `[Context: ${formatHeaderLabel(chip)}]`;
-    if (chip.kind === "file" && (!chip.payload || chip.payload === chip.filePath || chip.payload === chip.label)) {
+    if (chip.kind === "file" && (!chip.payload || chip.payload === chip.file_path || chip.payload === chip.label)) {
       return header;
     }
     const fence = safeBacktickFence(chip.payload);
@@ -241,25 +223,14 @@ export function parsePromptAttachments(rawText: string, context?: PromptContext)
   if (context) {
     return {
       bodyText: context.body_text,
-      attachments: context.attachments.map(
-        ({ id, kind, label, payload, file_path, source_thread_id, source_turn_id, diff_note }) => ({
-          id,
-          kind,
-          label,
-          payload,
-          filePath: file_path,
-          sourceThreadId: source_thread_id,
-          sourceTurnId: source_turn_id,
-          diffNote: diff_note,
-        }),
-      ),
+      attachments: context.attachments,
     };
   }
   if (!rawText.startsWith("[Context: ")) {
     return { attachments: [], bodyText: rawText };
   }
 
-  const attachments: ComposerChip[] = [];
+  const attachments: PromptAttachment[] = [];
   let cursor = 0;
   let index = 0;
 
@@ -282,10 +253,8 @@ export function parsePromptAttachments(rawText: string, context?: PromptContext)
     ) {
       attachments.push({
         id: `att_${index++}`,
-        kind: "file",
-        label: classified.label,
-        payload: classified.filePath ?? classified.label,
-        filePath: classified.filePath,
+        ...classified,
+        payload: classified.file_path,
       });
       cursor = afterHeaderOffset;
       while (rawText[cursor] === "\n") cursor += 1;
@@ -304,10 +273,8 @@ export function parsePromptAttachments(rawText: string, context?: PromptContext)
         const payload = rawText.slice(bodyStart, bodyStart + closeMatch.index);
         attachments.push({
           id: `att_${index++}`,
-          kind: classified.kind,
-          label: classified.label,
+          ...classified,
           payload,
-          filePath: classified.filePath,
         });
         cursor = bodyStart + closeMatch.index + closeMatch[0].length;
         while (rawText[cursor] === "\n") cursor += 1;

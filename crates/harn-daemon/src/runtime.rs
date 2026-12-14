@@ -318,7 +318,13 @@ impl DaemonRuntime {
             .await
             .map_err(|err| map_store_error(&err))?;
         Ok(ProviderListInstancesResult {
-            instances: records.into_iter().map(provider_to_dto).collect(),
+            instances: records
+                .into_iter()
+                .map(|record| {
+                    let availability = self.quotas.availability(&record.id);
+                    provider_to_dto(record, availability)
+                })
+                .collect(),
         })
     }
 
@@ -374,7 +380,8 @@ impl DaemonRuntime {
 
             runtime.quotas.register(instance_id, driver_kind);
 
-            let instance = provider_to_dto(record);
+            let availability = runtime.quotas.availability(&record.id);
+            let instance = provider_to_dto(record, availability);
             catalog.publish_catalog_changed(CatalogChangedNotification::ProviderInstanceUpserted {
                 instance: instance.clone(),
             });
@@ -433,7 +440,8 @@ impl DaemonRuntime {
                     updated_at_ms: instance.updated_at_ms,
                 },
             );
-            Ok(provider_to_dto(instance))
+            let availability = runtime.quotas.availability(&instance.id);
+            Ok(provider_to_dto(instance, availability))
         })
         .await
     }
@@ -544,7 +552,6 @@ impl DaemonRuntime {
                     cli_version: probe.cli_version,
                     supports_system_prompt_append: probe.supports_system_prompt_append,
                     quota_support: probe.quota_support,
-                    supports_per_model_effort_probe: probe.supports_per_model_effort_probe,
                     tier: probe.tier,
                     auth: probe.auth,
                     models: probe.models,
@@ -582,6 +589,7 @@ impl DaemonRuntime {
                     ));
                 }
                 return Ok(ProviderQuotaEntry {
+                    quota_availability: self.quotas.availability(&inst.id),
                     refresh_error: Some(format!("Driver {} is unavailable", inst.driver_kind)),
                     instance_id: inst.id,
                     driver_kind: inst.driver_kind,
@@ -606,6 +614,7 @@ impl DaemonRuntime {
                         "failed to refresh quota for provider instance; falling back to cached snapshot"
                     );
                     return Ok(ProviderQuotaEntry {
+                        quota_availability: self.quotas.availability(&inst.id),
                         refresh_error: Some(err.to_string()),
                         instance_id: inst.id,
                         driver_kind: inst.driver_kind,
@@ -628,7 +637,10 @@ impl DaemonRuntime {
                                 &inst_id,
                                 driver_kind,
                                 snapshot,
-                                QuotaCommitOrder::RequestTicket { ticket: quota_ticket, flight: None },
+                                QuotaCommitOrder::RequestTicket {
+                                    ticket: quota_ticket,
+                                    flight: None,
+                                },
                             )
                             .await)
                     })
@@ -650,6 +662,7 @@ impl DaemonRuntime {
             };
 
             Ok(ProviderQuotaEntry {
+                quota_availability: self.quotas.availability(&inst.id),
                 refresh_error: None,
                 instance_id: inst.id,
                 driver_kind: inst.driver_kind,
@@ -748,13 +761,9 @@ impl DaemonRuntime {
                 )
             })?;
 
-        let model_id = params
-            .model_id
-            .as_deref()
-            .map_or_default(str::trim)
-            .to_owned();
+        let model_id = resolve_optional_label(params.model_id.as_deref());
         let permission_mode = match resolve_optional_label(params.permission_mode.as_deref()) {
-            Some(explicit) => explicit,
+            Some(explicit) => Some(explicit),
             None => self.resolve_default_permission_mode(&provider).await?,
         };
         let title = resolve_optional_label(params.title.as_deref())
@@ -791,12 +800,12 @@ impl DaemonRuntime {
     async fn resolve_default_permission_mode(
         self: &Arc<Self>,
         provider: &ProviderInstanceRecord,
-    ) -> Result<String, RpcErrorObject> {
+    ) -> Result<Option<String>, RpcErrorObject> {
         if let Some(mode) = self
             .instance_profile(provider)?
             .static_default_permission_mode
         {
-            return Ok(mode.to_owned());
+            return Ok(Some(mode.to_owned()));
         }
         let health = self
             .probe_single_instance(provider, None, ProbeFreshness::CachedOrProbe)
@@ -819,11 +828,10 @@ impl DaemonRuntime {
                 default_permission_mode,
                 ..
             } => {
-                if let Some(default_mode) = default_permission_mode {
-                    Ok(default_mode)
-                } else if allowed_permission_modes.is_empty() {
-                    // Agent exposes no mode selector; empty mode skips `session/set_mode`.
-                    Ok(String::new())
+                if allowed_permission_modes.is_empty() {
+                    Ok(None)
+                } else if let Some(default_mode) = default_permission_mode {
+                    Ok(Some(default_mode))
                 } else {
                     let choices: Vec<&str> = allowed_permission_modes
                         .iter()
@@ -948,8 +956,7 @@ impl DaemonRuntime {
                                 workspace_id: thread.workspace_id,
                                 instance_id: context.provider.id,
                                 driver_kind: context.provider.driver_kind,
-                                model_id: (!thread.model_id.trim().is_empty())
-                                    .then_some(thread.model_id),
+                                model_id: thread.model_id,
                                 turn_id: turn_id.clone(),
                                 slot,
                                 session_generation,
@@ -1912,7 +1919,12 @@ impl DaemonRuntime {
         let (error_code, reset_at_ms) = classify_driver_error_code(driver_err);
         if matches!(driver_err, DriverError::RateLimited { .. }) {
             self.quotas
-                .mark_rate_limited(&provider.id, provider.driver_kind, reset_at_ms)
+                .mark_rate_limited(
+                    &self.projections,
+                    &provider.id,
+                    provider.driver_kind,
+                    reset_at_ms,
+                )
                 .await;
         }
         if matches!(
@@ -2260,7 +2272,12 @@ impl DaemonRuntime {
         let (code, reset_at_ms) = classify_turn_failure(&failure);
         if matches!(failure.kind, TurnFailureKind::RateLimited { .. }) {
             self.quotas
-                .mark_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
+                .mark_rate_limited(
+                    &self.projections,
+                    ctx.instance_id,
+                    ctx.driver_kind,
+                    reset_at_ms,
+                )
                 .await;
         }
         if matches!(failure.kind, TurnFailureKind::Unauthorized { .. }) {
@@ -2514,7 +2531,12 @@ impl DaemonRuntime {
         let (code, reset_at_ms) = classify_driver_error_code(&driver_err);
         if matches!(driver_err, DriverError::RateLimited { .. }) {
             self.quotas
-                .mark_rate_limited(ctx.instance_id, ctx.driver_kind, reset_at_ms)
+                .mark_rate_limited(
+                    &self.projections,
+                    ctx.instance_id,
+                    ctx.driver_kind,
+                    reset_at_ms,
+                )
                 .await;
         }
         if matches!(
@@ -2834,11 +2856,10 @@ fn build_session_start_spec(
         shared_mcp_servers,
         ..
     } = context;
-    let model_id = (!thread.model_id.trim().is_empty()).then(|| thread.model_id.clone());
     SessionStartSpec {
         thread_id: thread.id.clone(),
         workspace_path: PathBuf::from(&workspace.path),
-        model_id,
+        model_id: thread.model_id.clone(),
         permission_mode: thread.permission_mode.clone(),
         isolated_home_dir: provider.isolated_home_dir.as_deref().map(PathBuf::from),
         system_prompt_append: provider.system_prompt_append.clone(),
@@ -2989,7 +3010,10 @@ pub(crate) fn workspace_to_dto(record: WorkspaceRecord) -> Workspace {
     }
 }
 
-fn provider_to_dto(record: ProviderInstanceRecord) -> ProviderInstance {
+fn provider_to_dto(
+    record: ProviderInstanceRecord,
+    quota_availability: QuotaAvailability,
+) -> ProviderInstance {
     let quota_snapshot = parse_optional_quota(record.quota_snapshot_json.as_deref());
     ProviderInstance {
         id: record.id,
@@ -2998,6 +3022,7 @@ fn provider_to_dto(record: ProviderInstanceRecord) -> ProviderInstance {
         isolated_home_dir: record.isolated_home_dir,
         system_prompt_append: record.system_prompt_append,
         quota_snapshot,
+        quota_availability,
         quota_updated_at_ms: record.quota_updated_at_ms,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
@@ -3554,7 +3579,6 @@ mod tests {
                             supports_system_prompt_append: None,
                             quota_support:
                                 harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                            supports_per_model_effort_probe: false,
                             tier: None,
                             auth: AuthStatus::Unknown,
                             models: Vec::new(),

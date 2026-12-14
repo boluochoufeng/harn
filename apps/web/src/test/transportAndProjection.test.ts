@@ -38,7 +38,8 @@ import {
   type Workspace,
 } from "@/generated/protocol";
 import { orderProjectWorkspaces } from "@/components/sidebar/SpatialSidebar";
-import { isQuotaSnapshotRateLimited } from "@/lib/quota";
+import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
+import { applyQuotaUpdated, createInitialCatalogState } from "@/state/catalogReducer";
 import { HarnRpcError, MockTransport, type RpcNotificationEvent } from "@/rpc";
 import { truncateCodePoints } from "@/lib/format";
 import {
@@ -727,72 +728,29 @@ describe("orderProjectWorkspaces multi-level tree traversal", () => {
   });
 });
 
-describe("isQuotaSnapshotRateLimited parity with harn-ledger", () => {
-  const now = 1_700_000_000_000;
+describe("daemon quota availability", () => {
+  it("expires known resets at the boundary and keeps limits without a reset", () => {
+    const limited = { state: "rate_limited" as const, earliest_reset_at_ms: 100 };
+    expect(isQuotaAvailabilityRateLimited(limited, 99)).toBe(true);
+    expect(isQuotaAvailabilityRateLimited(limited, 100)).toBe(false);
+    expect(isQuotaAvailabilityRateLimited({ state: "rate_limited" })).toBe(true);
+    expect(isQuotaAvailabilityRateLimited({ state: "available" })).toBe(false);
+    expect(isQuotaAvailabilityRateLimited({ state: "unknown" })).toBe(false);
+  });
 
-  it("handles secondary windows, non-first buckets, expired resets, and spendable credits", () => {
-    // Secondary (7d) exhausted with future reset -> rate limited
-    expect(
-      isQuotaSnapshotRateLimited(
-        {
-          buckets: [
-            {
-              limit_id: "codex",
-              primary: { used_percent: 20, resets_at_ms: now + 60_000 },
-              secondary: { used_percent: 100, resets_at_ms: now + 3600_000 },
-            },
-          ],
-        },
-        now,
-      ),
-    ).toBe(true);
-
-    // Exhausted window whose reset has already passed -> NOT rate limited
-    expect(
-      isQuotaSnapshotRateLimited(
-        {
-          ordinary_usage_allowed: false,
-          buckets: [
-            {
-              limit_id: "codex",
-              rate_limit_reached_type: "rate_limit_reached",
-              primary: { used_percent: 100, resets_at_ms: now - 1000 },
-            },
-          ],
-        },
-        now,
-      ),
-    ).toBe(false);
-
-    // Exhausted window backed by spendable credits -> NOT rate limited
-    expect(
-      isQuotaSnapshotRateLimited(
-        {
-          ordinary_usage_allowed: false,
-          buckets: [
-            {
-              limit_id: "codex",
-              primary: { used_percent: 100, resets_at_ms: now + 60_000 },
-              credits: { has_credits: true, unlimited: false, balance: "50.00" },
-            },
-          ],
-        },
-        now,
-      ),
-    ).toBe(false);
-
-    // Second model bucket exhausted -> rate limited
-    expect(
-      isQuotaSnapshotRateLimited(
-        {
-          buckets: [
-            { limit_id: "codex", primary: { used_percent: 10, resets_at_ms: now + 60_000 } },
-            { limit_id: "o4-mini", primary: { used_percent: 100, resets_at_ms: now + 60_000 } },
-          ],
-        },
-        now,
-      ),
-    ).toBe(true);
+  it("applies runtime limits without replacing the last quota snapshot or timestamp", () => {
+    const state = createInitialCatalogState();
+    const provider = {
+      id: "p", label: "Work", driver_kind: "codex" as const,
+      created_at_ms: 1, updated_at_ms: 2,
+      quota_availability: { state: "available" as const },
+      quota_snapshot: { buckets: [], ordinary_usage_allowed: true },
+      quota_updated_at_ms: 2,
+    };
+    state.providerInstances.push(provider);
+    const quota_availability = { state: "rate_limited" as const };
+    const updated = applyQuotaUpdated(state, { provider_instance_id: provider.id, quota_availability });
+    expect(updated.providerInstances).toEqual([{ ...provider, quota_availability }]);
   });
 });
 
@@ -1084,6 +1042,13 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
     expect(outOfOrder.map((e) => e.seq)).toEqual([0, 1, 2, 3, 4, 5]);
   });
 
+  it("keeps unanchored diff headers as quotes", () => {
+    const parsed = parsePromptAttachments("[Context: Diff · src/lib.rs (L2)]\n```\ncheck\n```");
+    expect(parsed.attachments).toEqual([
+      { id: "att_0", kind: "quote", label: "Diff · src/lib.rs (L2)", payload: "check" },
+    ]);
+  });
+
   it("round-trips structured prompt attachments safely across backticks and blank lines, and sanitizes Markdown URLs", () => {
     const raw = serializeComposerPrompt("Check this fix", [
       {
@@ -1091,7 +1056,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         kind: "file",
         label: "crates/harn-daemon/src/rpc.rs",
         payload: "crates/harn-daemon/src/rpc.rs",
-        filePath: "crates/harn-daemon/src/rpc.rs",
+        file_path: "crates/harn-daemon/src/rpc.rs",
       },
       {
         id: "c2",
@@ -1107,7 +1072,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
     expect(parsed.attachments[0]).toMatchObject({
       kind: "file",
       label: "crates/harn-daemon/src/rpc.rs",
-      filePath: "crates/harn-daemon/src/rpc.rs",
+      file_path: "crates/harn-daemon/src/rpc.rs",
     });
     expect(parsed.attachments[1]).toMatchObject({
       kind: "paste",
@@ -1122,7 +1087,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         kind: "file",
         label: "src/routes/[id].tsx",
         payload: "src/routes/[id].tsx",
-        filePath: "src/routes/[id].tsx",
+        file_path: "src/routes/[id].tsx",
       },
       {
         id: "c4",

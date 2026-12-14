@@ -414,13 +414,14 @@ export class MockTransport implements RpcTransport {
           params: this.computeFocusCounts(),
         });
         for (const inst of this.providerInstances) {
-          if (inst.quota_snapshot) {
+          if (inst.quota_snapshot || inst.quota_availability.state !== "unknown") {
             this.emit({
               method: NOTIF_QUOTA_UPDATED,
               params: {
                 provider_instance_id: inst.id,
+                quota_availability: inst.quota_availability,
                 quota_snapshot: inst.quota_snapshot,
-                updated_at_ms: inst.quota_updated_at_ms ?? Date.now(),
+                updated_at_ms: inst.quota_updated_at_ms ?? undefined,
               },
             });
           }
@@ -1128,6 +1129,7 @@ export class MockTransport implements RpcTransport {
           driver_kind: p.driver_kind,
           label: p.label.trim(),
           isolated_home_dir: isolatedHome,
+          quota_availability: { state: p.driver_kind === "codex" ? "available" : "unknown" },
           quota_snapshot:
             p.driver_kind === "codex"
               ? {
@@ -1156,7 +1158,6 @@ export class MockTransport implements RpcTransport {
           state: "healthy",
           quota_support: p.driver_kind === "codex" ? "included_in_health_probe" : agy ? "independent" : "none",
           supports_system_prompt_append: agy ? true : undefined,
-          supports_per_model_effort_probe: agy,
           cli_version: p.driver_kind === "codex" ? "codex-cli 0.173.0" : `${p.driver_kind} 1.4.0`,
           auth: {
             state: "unauthenticated",
@@ -1172,8 +1173,11 @@ export class MockTransport implements RpcTransport {
                     id: "gpt-5.4",
                     display_name: "GPT-5.4",
                     is_default: true,
-                    supported_reasoning_efforts: ["low", "medium", "high"],
-                    default_reasoning_effort: "high",
+                    reasoning_efforts: {
+                      state: "supported",
+                      options: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+                      default: "high",
+                    },
                   },
                 ]
               : [
@@ -1181,6 +1185,7 @@ export class MockTransport implements RpcTransport {
                     id: "default",
                     display_name: `${driverDisplayName(p.driver_kind)} Default`,
                     is_default: true,
+                    reasoning_efforts: { state: "unsupported" },
                   },
                 ],
           allowed_permission_modes:
@@ -1252,6 +1257,7 @@ export class MockTransport implements RpcTransport {
               method: NOTIF_QUOTA_UPDATED,
               params: {
                 provider_instance_id: inst.id,
+                quota_availability: inst.quota_availability,
                 quota_snapshot: inst.quota_snapshot,
                 updated_at_ms: now,
               },
@@ -1260,6 +1266,7 @@ export class MockTransport implements RpcTransport {
           return {
             instance_id: inst.id,
             driver_kind: inst.driver_kind,
+            quota_availability: inst.quota_availability,
             quota_snapshot: inst.quota_snapshot ?? null,
             updated_at_ms: inst.quota_updated_at_ms ?? null,
           };
@@ -1292,8 +1299,8 @@ export class MockTransport implements RpcTransport {
           workspace_id: ws.id,
           parent_thread_id: null,
           provider_instance_id: inst.id,
-          model_id: p.model_id ?? "",
-          permission_mode: p.permission_mode ?? this.defaultPermissionMode(inst.id),
+          model_id: p.model_id?.trim() || undefined,
+          permission_mode: p.permission_mode?.trim() || this.defaultPermissionMode(inst.id),
           provider_session_id: null,
           title: p.title?.trim() || `${driverDisplayName(inst.driver_kind)} session`,
           status: { state: "idle" },
@@ -1978,9 +1985,9 @@ export class MockTransport implements RpcTransport {
     return ws;
   }
 
-  private defaultPermissionMode(id: ProviderInstanceId): string {
+  private defaultPermissionMode(id: ProviderInstanceId): string | undefined {
     const health = this.providerHealth.get(id);
-    return health?.state === "healthy" ? health.default_permission_mode ?? "" : "";
+    return health?.state === "healthy" ? health.default_permission_mode ?? undefined : undefined;
   }
 
   private requireThread(threadId: ThreadId): Thread {
@@ -2228,7 +2235,7 @@ export class MockTransport implements RpcTransport {
         const health = this.providerHealth.get(targetProvider.id);
         const defaultModel = health?.state === "healthy" ? health.models.find((m) => m.is_default) : undefined;
         const downgradedFrom =
-          src.permission_mode !== effectivePermissionMode ? src.permission_mode : undefined;
+          src.permission_mode !== effectivePermissionMode ? src.permission_mode ?? undefined : undefined;
 
         const now = Date.now();
         const handoffId = this.genId("ho");
@@ -2238,7 +2245,7 @@ export class MockTransport implements RpcTransport {
           workspace_id: targetWs.id,
           parent_thread_id: src.id,
           provider_instance_id: targetProvider.id,
-          model_id: req.targetModelId ?? defaultModel?.id ?? "",
+          model_id: req.targetModelId ?? defaultModel?.id,
           permission_mode: effectivePermissionMode,
           provider_session_id: null,
           title: `Hand Off · ${src.title}`,

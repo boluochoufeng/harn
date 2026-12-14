@@ -775,7 +775,7 @@ export type DiffLineKind = "context" | "added" | "deleted";
 export type DiffNoteAttachmentOrigin = "manual" | "batch";
 
 /**
- * Snapshot anchor stored on a [`PromptAttachmentKind::DiffNote`] entry for exact diff
+ * Snapshot anchor stored on a [`PromptAttachment::DiffNote`] entry for exact diff
  * navigation and staleness checks independent of subsequent annotation or file edits.
  */
 export type DiffNoteAttachmentRef = {
@@ -1186,17 +1186,9 @@ display_name: string,
  */
 is_default: boolean,
 /**
- * Supported reasoning effort levels (for example, `["low", "medium", "high"]`), if advertised.
+ * Known reasoning effort support for this model.
  */
-supported_reasoning_efforts?: Array<string>,
-/**
- * Provider display labels keyed by the effort IDs above, when available.
- */
-reasoning_effort_labels?: { [key in string]: string },
-/**
- * Initial reasoning effort or the current selection for a live session.
- */
-default_reasoning_effort?: string | null, };
+reasoning_efforts: ReasoningEffortCatalog, };
 
 /**
  * Quotas shared by a named subset of the provider's models.
@@ -1400,44 +1392,91 @@ removed_workspace_ids: Array<WorkspaceId>, };
 /**
  * Original composer attachment retained for history and replay.
  */
-export type PromptAttachment = {
+export type PromptAttachment = { "kind": "dom",
 /**
  * Identifies the attachment within the prompt.
  */
 id: string,
 /**
- * Selects the attachment presentation and navigation behavior.
+ * Preserves the original chip label.
  */
-kind: PromptAttachmentKind,
+label: string,
+/**
+ * Contains the text included in the prompt.
+ */
+payload: string,
+/**
+ * Locates the source in the workspace.
+ */
+file_path?: string, } | { "kind": "diff_note",
+/**
+ * Identifies the attachment within the prompt.
+ */
+id: string,
 /**
  * Preserves the original chip label.
  */
 label: string,
 /**
- * Contains the quote, text block, or file reference.
+ * Contains the text included in the prompt.
  */
 payload: string,
 /**
- * Locates the source in the workspace when available.
+ * Locates the source in the workspace.
  */
-file_path?: string,
+file_path: string,
 /**
- * Identifies the conversation that supplied a quote.
+ * Records the anchor for navigation and staleness checks.
+ */
+diff_note: DiffNoteAttachmentRef, } | { "kind": "file",
+/**
+ * Identifies the attachment within the prompt.
+ */
+id: string,
+/**
+ * Preserves the original chip label.
+ */
+label: string,
+/**
+ * Contains the text included in the prompt.
+ */
+payload: string,
+/**
+ * Locates the source in the workspace.
+ */
+file_path: string, } | { "kind": "quote",
+/**
+ * Identifies the attachment within the prompt.
+ */
+id: string,
+/**
+ * Preserves the original chip label.
+ */
+label: string,
+/**
+ * Contains the text included in the prompt.
+ */
+payload: string,
+/**
+ * Identifies the conversation that supplied the quote.
  */
 source_thread_id?: ThreadId,
 /**
- * Identifies the turn that supplied a quote.
+ * Identifies the turn that supplied the quote.
  */
-source_turn_id?: TurnId,
+source_turn_id?: TurnId, } | { "kind": "paste",
 /**
- * Structured diff-note snapshot for [`PromptAttachmentKind::DiffNote`] entries.
+ * Identifies the attachment within the prompt.
  */
-diff_note?: DiffNoteAttachmentRef, };
-
+id: string,
 /**
- * Source of a prompt attachment.
+ * Preserves the original chip label.
  */
-export type PromptAttachmentKind = "dom" | "diff_note" | "file" | "quote" | "paste";
+label: string,
+/**
+ * Contains the text included in the prompt.
+ */
+payload: string, };
 
 /**
  * Structured parts of a user message before text serialization.
@@ -1495,10 +1534,6 @@ supports_system_prompt_append?: boolean | null,
  */
 quota_support: ProviderQuotaSupport,
 /**
- * Indicates whether selecting a model can reveal more reasoning efforts.
- */
-supports_per_model_effort_probe: boolean,
-/**
  * Subscription reported by the session handshake, when available.
  */
 tier?: SubscriptionTier | null,
@@ -1547,6 +1582,10 @@ isolated_home_dir?: string | null,
  * Supplies additional instructions when opening a supported session.
  */
 system_prompt_append?: string | null,
+/**
+ * Reports account availability evaluated by the daemon.
+ */
+quota_availability: QuotaAvailability,
 /**
  * Latest persisted quota snapshot, if available.
  */
@@ -1641,6 +1680,10 @@ instance_id: ProviderInstanceId,
  * Driver backend kind.
  */
 driver_kind: DriverKind,
+/**
+ * Reports account availability evaluated by the daemon.
+ */
+quota_availability: QuotaAvailability,
 /**
  * Latest quota snapshot, if the driver reported quota data.
  */
@@ -1817,6 +1860,16 @@ context?: PromptContext,
 reasoning_effort?: string, };
 
 /**
+ * Current quota availability status of a registered provider account at a given timestamp.
+ */
+export type QuotaAvailability = { "state": "unknown" } | { "state": "available" } | { "state": "rate_limited",
+/**
+ * Earliest known future reset timestamp in Unix epoch milliseconds among the actively
+ * limiting windows or runtime marks, or `None` when the blocking limit has no known reset.
+ */
+earliest_reset_at_ms?: number, };
+
+/**
  * Single named quota bucket (for example, `"codex"` or a model-specific bucket).
  */
 export type QuotaBucket = {
@@ -1896,17 +1949,21 @@ buckets: Array<QuotaBucket>, };
  */
 export type QuotaUpdatedNotification = {
 /**
- * Provider account instance whose quota snapshot changed.
+ * Provider account instance whose quota state changed.
  */
 provider_instance_id: ProviderInstanceId,
 /**
- * Latest merged quota snapshot.
+ * Reports account availability evaluated by the daemon.
  */
-quota_snapshot: QuotaSnapshot,
+quota_availability: QuotaAvailability,
+/**
+ * Latest merged quota snapshot, if observed.
+ */
+quota_snapshot?: QuotaSnapshot | null,
 /**
  * Snapshot timestamp in Unix epoch milliseconds.
  */
-updated_at_ms: number, };
+updated_at_ms?: number | null, };
 
 /**
  * Sliding-window quota utilization snapshot.
@@ -1924,6 +1981,32 @@ window_duration_mins?: number | null,
  * Unix epoch timestamp in milliseconds when this quota window resets.
  */
 resets_at_ms?: number | null, };
+
+/**
+ * Reasoning effort capabilities known for a [`ModelInfo`].
+ */
+export type ReasoningEffortCatalog = { "state": "requires_model_probe" } | { "state": "unsupported" } | { "state": "supported",
+/**
+ * Ordered effort options advertised by the driver.
+ */
+options: Array<ReasoningEffortOption>,
+/**
+ * Initial or currently active effort identifier, if advertised.
+ */
+default?: string, };
+
+/**
+ * Single reasoning effort level advertised by a model.
+ */
+export type ReasoningEffortOption = {
+/**
+ * Wire identifier passed in `thread.send_message.reasoning_effort`.
+ */
+id: string,
+/**
+ * Display label supplied by the driver.
+ */
+label?: string, };
 
 /**
  * Model reasoning summary payload: either an incremental chunk or completed summary parts.
@@ -2170,13 +2253,13 @@ parent_thread_id?: ThreadId | null,
  */
 provider_instance_id: ProviderInstanceId,
 /**
- * Selected model identifier (empty string inherits provider default).
+ * Selected model identifier, omitted to inherit the provider default.
  */
-model_id: string,
+model_id?: string | null,
 /**
- * Driver-native permission mode identifier.
+ * Driver-native permission mode, omitted when the driver exposes no modes.
  */
-permission_mode: string,
+permission_mode?: string | null,
 /**
  * Optional provider-native session or thread identifier for cross-restart resume.
  */

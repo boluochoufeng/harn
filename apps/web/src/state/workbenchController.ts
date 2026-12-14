@@ -43,6 +43,7 @@ import {
   type FsListDirResult,
   type HomeIsolation,
   type ModelInfo,
+  type PromptAttachment,
   type ProbeFreshness,
   type Project,
   type ProjectId,
@@ -102,7 +103,7 @@ import {
 } from "./threadStreamStore";
 import type {
   ActiveModal,
-  ComposerChip,
+  PromptAttachmentDraft,
   ConnectionState,
   CreateDiffAnnotationInput,
   DiffReviewOrigin,
@@ -184,7 +185,7 @@ export interface WorkbenchSnapshot {
 
   activeDraftKey: string | null;
   composerDraft: string;
-  composerChips: ComposerChip[];
+  composerChips: PromptAttachment[];
   pendingSend: PendingTurnSend | null;
   activeQueue: ThreadQueue | undefined;
   visualTurnKeys: Record<string, string>;
@@ -431,7 +432,7 @@ export class WorkbenchController {
 
   readonly startNewThreadDraftWith = (prefill: {
     text?: string;
-    chips?: Omit<ComposerChip, "id">[];
+    chips?: PromptAttachmentDraft[];
   }): void => {
     this.batch(() => {
       this.diffStore.clearForNewThreadDraft();
@@ -637,7 +638,7 @@ export class WorkbenchController {
     this.threadStream.setDraftText(key, value);
   };
 
-  readonly addComposerChip = (chip: Omit<ComposerChip, "id">, targetKey?: string): void => {
+  readonly addComposerChip = (chip: PromptAttachmentDraft, targetKey?: string): void => {
     const key = targetKey ?? this.getActiveDraftKey();
     if (!key) return;
     this.threadStream.addChip(key, chip);
@@ -1201,14 +1202,7 @@ export class WorkbenchController {
       const entry = this.providerHealthById[instanceId];
       if (entry?.health.state !== "healthy" || !entry.health.models.includes(model)) return;
       const models = entry.health.models.map((item) =>
-        item === model
-          ? {
-              ...selected,
-              is_default: item.is_default,
-              // An empty list marks a completed probe for a model without effort controls.
-              supported_reasoning_efforts: selected.supported_reasoning_efforts ?? [],
-            }
-          : item,
+        item === model ? { ...selected, is_default: item.is_default } : item,
       );
       this.providerHealthById = {
         ...this.providerHealthById,
@@ -1318,7 +1312,7 @@ export class WorkbenchController {
     }
     const outcome = await this.transport.extensions.handOffThread(req);
     this.selectThread(outcome.workspace.id, outcome.thread.id);
-    this.notify(`Hand Off ready (mode reset to ${outcome.effectivePermissionMode})`);
+    this.notify(`Hand Off ready (mode reset to ${outcome.effectivePermissionMode ?? "default"})`);
   };
 
   readonly adjustMemoryLimit = async (

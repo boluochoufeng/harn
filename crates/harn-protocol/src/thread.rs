@@ -49,10 +49,12 @@ pub struct Thread {
     pub parent_thread_id: Option<ThreadId>,
     /// Provider account instance backing this thread.
     pub provider_instance_id: ProviderInstanceId,
-    /// Selected model identifier (empty string inherits provider default).
-    pub model_id: String,
-    /// Driver-native permission mode identifier.
-    pub permission_mode: String,
+    /// Selected model identifier, omitted to inherit the provider default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Driver-native permission mode, omitted when the driver exposes no modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     /// Optional provider-native session or thread identifier for cross-restart resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_session_id: Option<String>,
@@ -110,23 +112,6 @@ pub struct ThreadCreateResult {
     pub thread: Thread,
 }
 
-/// Source of a prompt attachment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum PromptAttachmentKind {
-    /// Browser element selection.
-    Dom,
-    /// Review note on a changed file.
-    DiffNote,
-    /// Workspace file reference.
-    File,
-    /// Quoted conversation text.
-    Quote,
-    /// Folded clipboard text.
-    Paste,
-}
-
 /// How a diff-review note attachment entered a user prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -139,7 +124,7 @@ pub enum DiffNoteAttachmentOrigin {
     Batch,
 }
 
-/// Snapshot anchor stored on a [`PromptAttachmentKind::DiffNote`] entry for exact diff
+/// Snapshot anchor stored on a [`PromptAttachment::DiffNote`] entry for exact diff
 /// navigation and staleness checks independent of subsequent annotation or file edits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DiffNoteAttachmentRef {
@@ -166,31 +151,72 @@ pub struct DiffNoteAttachmentRef {
 
 /// Original composer attachment retained for history and replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct PromptAttachment {
-    /// Identifies the attachment within the prompt.
-    pub id: String,
-    /// Selects the attachment presentation and navigation behavior.
-    pub kind: PromptAttachmentKind,
-    /// Preserves the original chip label.
-    pub label: String,
-    /// Contains the quote, text block, or file reference.
-    pub payload: String,
-    /// Locates the source in the workspace when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub file_path: Option<String>,
-    /// Identifies the conversation that supplied a quote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub source_thread_id: Option<ThreadId>,
-    /// Identifies the turn that supplied a quote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub source_turn_id: Option<TurnId>,
-    /// Structured diff-note snapshot for [`PromptAttachmentKind::DiffNote`] entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub diff_note: Option<DiffNoteAttachmentRef>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PromptAttachment {
+    /// Captures a browser element selection.
+    Dom {
+        /// Identifies the attachment within the prompt.
+        id: String,
+        /// Preserves the original chip label.
+        label: String,
+        /// Contains the text included in the prompt.
+        payload: String,
+        /// Locates the source in the workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        file_path: Option<String>,
+    },
+    /// Preserves a review note on a changed file.
+    DiffNote {
+        /// Identifies the attachment within the prompt.
+        id: String,
+        /// Preserves the original chip label.
+        label: String,
+        /// Contains the text included in the prompt.
+        payload: String,
+        /// Locates the source in the workspace.
+        file_path: String,
+        /// Records the anchor for navigation and staleness checks.
+        diff_note: DiffNoteAttachmentRef,
+    },
+    /// References a workspace file.
+    File {
+        /// Identifies the attachment within the prompt.
+        id: String,
+        /// Preserves the original chip label.
+        label: String,
+        /// Contains the text included in the prompt.
+        payload: String,
+        /// Locates the source in the workspace.
+        file_path: String,
+    },
+    /// Quotes conversation text.
+    Quote {
+        /// Identifies the attachment within the prompt.
+        id: String,
+        /// Preserves the original chip label.
+        label: String,
+        /// Contains the text included in the prompt.
+        payload: String,
+        /// Identifies the conversation that supplied the quote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source_thread_id: Option<ThreadId>,
+        /// Identifies the turn that supplied the quote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source_turn_id: Option<TurnId>,
+    },
+    /// Preserves folded clipboard text.
+    Paste {
+        /// Identifies the attachment within the prompt.
+        id: String,
+        /// Preserves the original chip label.
+        label: String,
+        /// Contains the text included in the prompt.
+        payload: String,
+    },
 }
 
 /// Structured parts of a user message before text serialization.

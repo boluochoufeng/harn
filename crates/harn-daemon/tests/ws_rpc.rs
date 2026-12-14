@@ -411,8 +411,8 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             workspace_id: workspace_id.clone(),
             parent_thread_id: None,
             provider_instance_id: provider_id.clone(),
-            model_id: "gpt-5.4".to_owned(),
-            permission_mode: "ask".to_owned(),
+            model_id: Some("gpt-5.4".to_owned()),
+            permission_mode: Some("ask".to_owned()),
             provider_session_id: None,
             title: "Seeded Ready Thread".to_owned(),
             created_at_ms: 1_300,
@@ -649,7 +649,6 @@ impl AgentDriver for BlockingProbeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),

@@ -1,6 +1,5 @@
 //! End-to-end integration tests for the `harn` CLI binary against a live `DaemonServer`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -136,8 +135,8 @@ async fn seed_focus_state(store: &dyn Store) {
         workspace_id: workspace_id.clone(),
         parent_thread_id: None,
         provider_instance_id: provider_id.clone(),
-        model_id: "gpt-5-codex".to_owned(),
-        permission_mode: "ask".to_owned(),
+        model_id: Some("gpt-5-codex".to_owned()),
+        permission_mode: Some("ask".to_owned()),
         provider_session_id: None,
         title: format!("Thread {id}"),
         created_at_ms: 1_300,
@@ -410,7 +409,6 @@ impl AgentDriver for CliFakeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Codex".to_owned()),
@@ -423,9 +421,7 @@ impl AgentDriver for CliFakeDriver {
                     id: "gpt-5-codex".to_owned(),
                     display_name: "GPT-5 Codex".to_owned(),
                     is_default: true,
-                    supported_reasoning_efforts: Vec::new(),
-                    reasoning_effort_labels: BTreeMap::default(),
-                    default_reasoning_effort: None,
+                    reasoning_efforts: harn_protocol::ReasoningEffortCatalog::Unsupported,
                 }],
                 allowed_permission_modes: vec![PermissionModeOption {
                     id: "ask".to_owned(),

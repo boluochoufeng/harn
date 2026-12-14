@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use harn_agent::acp::{AcpAgent, AcpDriver};
 use harn_agent::{AgentDriver, AuthStatus, DriverError, DriverEvent, TurnFailureKind, TurnRequest};
 use harn_protocol::{
-    ApprovalDecision, ApprovalOptionKind, EnvVar, HttpHeader, McpServerSpec, ToolAutoReview,
+    ApprovalDecision, ApprovalOptionKind, EnvVar, HttpHeader, McpServerSpec,
+    ReasoningEffortCatalog, ToolAutoReview,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -48,7 +49,12 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
         health.quota_support,
         harn_protocol::ProviderQuotaSupport::None
     );
-    assert!(!health.supports_per_model_effort_probe);
+    assert!(
+        health
+            .models
+            .iter()
+            .all(|m| m.reasoning_efforts == ReasoningEffortCatalog::Unsupported)
+    );
     assert!(health.models[0].is_default);
     assert_eq!(health.allowed_permission_modes[1].id, "interactive");
     assert_eq!(
@@ -173,12 +179,20 @@ async fn model_probe_preserves_default_and_scopes_effort_to_the_requested_model(
     let mut spec = probe_spec(root.path());
     spec.model_id = Some("model-b".into());
     let health = driver.probe_health(spec).await.unwrap();
-    assert!(health.supports_per_model_effort_probe);
     let models = health.models;
     assert!(models[0].is_default);
-    assert!(models[0].supported_reasoning_efforts.is_empty());
+    assert_eq!(
+        models[0].reasoning_efforts,
+        ReasoningEffortCatalog::RequiresModelProbe
+    );
     assert!(!models[1].is_default);
-    assert_eq!(models[1].supported_reasoning_efforts, ["low", "high"]);
+    let ReasoningEffortCatalog::Supported { options, .. } = &models[1].reasoning_efforts else {
+        panic!("selected model advertises efforts")
+    };
+    assert_eq!(
+        options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ["low", "high"]
+    );
 }
 
 #[tokio::test]
@@ -206,15 +220,10 @@ async fn resumed_session_applies_each_effort_before_prompt_and_tracks_config_upd
             collect(&mut stream).await.last(),
             Some(DriverEvent::TurnCompleted { .. })
         ));
-        assert_eq!(
-            updates
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .default_reasoning_effort
-                .as_deref(),
-            Some(expected)
-        );
+        assert!(matches!(
+            &updates.borrow().as_ref().unwrap().reasoning_efforts,
+            ReasoningEffortCatalog::Supported { default: Some(active), .. } if active == expected
+        ));
     }
     let mismatch =
         TurnRequest::new(turn_id(5), "must not be sent").with_reasoning_effort(Some("high".into()));
@@ -376,11 +385,16 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
     assert!(!debug.contains("secret-value"));
     assert!(!debug.contains("Bearer secret"));
 
-    spec.permission_mode = "ask".to_owned();
+    spec.permission_mode = None;
+    assert!(matches!(
+        driver.start_session(spec.clone()).await,
+        Err(DriverError::UnsupportedPermissionMode { .. })
+    ));
+    spec.permission_mode = Some("ask".to_owned());
     assert!(
         matches!(driver.start_session(spec.clone()).await, Err(DriverError::UnsupportedPermissionMode { mode, .. }) if mode == "ask")
     );
-    spec.permission_mode = "interactive".to_owned();
+    spec.permission_mode = Some("interactive".to_owned());
     spec.model_id = Some("unknown-model".to_owned());
     assert!(matches!(
         driver.start_session(spec.clone()).await,
@@ -394,6 +408,26 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
             Err(DriverError::UnsupportedPermissionMode { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn agent_without_modes_skips_selection_and_rejects_explicit_modes() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "no-modes");
+    let mut spec = session_spec(root.path(), "interactive");
+    assert!(matches!(
+        driver.start_session(spec.clone()).await,
+        Err(DriverError::UnsupportedPermissionMode { .. })
+    ));
+    spec.permission_mode = None;
+    driver
+        .start_session(spec)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    assert_eq!(recorded(&record)["inbound"][2]["method"], "session/close");
 }
 
 #[tokio::test]
@@ -470,7 +504,14 @@ async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
     let (driver, record) = mock(root.path(), AcpAgent::Agy, "append");
     let health = driver.probe_health(probe_spec(root.path())).await.unwrap();
     assert_eq!(health.supports_system_prompt_append, Some(true));
-    assert!(health.supports_per_model_effort_probe);
+    assert_eq!(
+        health.models[0].reasoning_efforts,
+        ReasoningEffortCatalog::Unsupported
+    );
+    assert_eq!(
+        health.models[1].reasoning_efforts,
+        ReasoningEffortCatalog::RequiresModelProbe
+    );
     assert_eq!(
         health.quota_support,
         harn_protocol::ProviderQuotaSupport::Independent

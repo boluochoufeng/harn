@@ -2,13 +2,14 @@ import {
   METHOD_THREAD_EVENTS,
   type EventAppendedNotification,
   type EventSeq,
+  type PromptAttachment,
   type Thread,
   type ThreadEvent,
   type ThreadId,
   type WorkspaceId,
 } from "@/generated/protocol";
 import type { RpcTransport } from "@/rpc";
-import type { ComposerChip, PendingTurnSend, ThreadDraftState } from "./types";
+import type { PendingTurnSend, PromptAttachmentDraft, ThreadDraftState } from "./types";
 
 export const EMPTY_THREAD_EVENTS: readonly ThreadEvent[] = [];
 export const EMPTY_DRAFT: ThreadDraftState = { text: "", chips: [] };
@@ -461,8 +462,8 @@ export class ThreadStreamStore {
     });
   }
 
-  addChip(key: string, chip: Omit<ComposerChip, "id">): void {
-    const newChip: ComposerChip = {
+  addChip(key: string, chip: PromptAttachmentDraft): void {
+    const newChip: PromptAttachment = {
       ...chip,
       id: `chip_${Date.now()}_${Math.random()}`,
     };
@@ -472,7 +473,7 @@ export class ThreadStreamStore {
     }));
   }
 
-  prefillDraft(key: string, prefill: { text?: string; chips?: Omit<ComposerChip, "id">[] }): void {
+  prefillDraft(key: string, prefill: { text?: string; chips?: PromptAttachmentDraft[] }): void {
     this.updateDraft(key, (prev) => ({
       text: prefill.text !== undefined ? prefill.text : prev.text,
       chips: prefill.chips

@@ -14,7 +14,7 @@ use harn_agent::{
 };
 use harn_protocol::{
     ApprovalAction, ApprovalDecision, AssistantMessagePhase, DriverKind, EnvVar, HttpHeader,
-    McpServerSpec, ThreadId, TurnId, UsageScope,
+    McpServerSpec, ReasoningEffortCatalog, ThreadId, TurnId, UsageScope,
 };
 use serde_json::Value;
 
@@ -73,7 +73,7 @@ fn base_spec(sandbox: &Path, permission_mode: &str) -> SessionStartSpec {
         thread_id: ThreadId::try_new("thr_live_1").expect("valid test thread id"),
         workspace_path: sandbox.to_path_buf(),
         model_id: Some("gpt-6.2-sol".to_owned()),
-        permission_mode: permission_mode.to_owned(),
+        permission_mode: Some(permission_mode.to_owned()),
         isolated_home_dir: Some(sandbox.join("isolated-home")),
         system_prompt_append: None,
         existing_session_id: None,
@@ -193,7 +193,10 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
         health.quota_support,
         harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe
     );
-    assert!(!health.supports_per_model_effort_probe);
+    assert!(health.models.iter().all(|m| matches!(
+        m.reasoning_efforts,
+        ReasoningEffortCatalog::Supported { .. }
+    )));
     assert_eq!(
         health.auth,
         AuthStatus::Authenticated {

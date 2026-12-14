@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, CornerLeftUp, FolderPlus, KeyRound, RefreshCw } from "lucide-react";
-import type { ModelInfo, PermissionModeOption, ProbeFreshness } from "@/generated/protocol";
-import { driverDisplayName, usesSessionScopedEffort } from "@/lib/driver";
+import type { ModelInfo, PermissionModeOption, ProbeFreshness, ReasoningEffortOption } from "@/generated/protocol";
+import { driverDisplayName, isQuotaAvailabilityRateLimited, usesSessionScopedEffort } from "@/lib/driver";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import {
@@ -24,7 +24,7 @@ const REATTACH_BOTTOM_THRESHOLD_PX = 24;
 
 const EMPTY_MODES: PermissionModeOption[] = [];
 const EMPTY_MODELS: ModelInfo[] = [];
-const EMPTY_EFFORTS: string[] = [];
+const EMPTY_EFFORTS: ReasoningEffortOption[] = [];
 
 const EMPTY_PROJECTION: ProjectedTimeline = {
   preambleItems: [],
@@ -152,19 +152,13 @@ export function WorkspaceStage() {
   const defaultModel = nativeModels.find((m) => m.is_default) ?? nativeModels[0];
   const effectiveModelId = isComposingNew
     ? newDraftModelId || defaultModel?.id || ""
-    : activeThread?.model_id || defaultModel?.id || "";
+    : activeThread?.model_id ?? defaultModel?.id ?? "";
   const catalogModel =
     nativeModels.find((m) => m.id === effectiveModelId) ??
     (isComposingNew || !activeThread?.model_id ? defaultModel : undefined);
   const sessionModel = activeThreadId ? wb.sessionModels[activeThreadId] : null;
   const effectiveModelInfo = sessionModel ?? catalogModel;
-  const needsProbe =
-    !sessionModel &&
-    effectiveHealth?.state === "healthy" &&
-    effectiveHealth.supports_per_model_effort_probe &&
-    catalogModel !== undefined &&
-    !catalogModel.is_default &&
-    catalogModel.supported_reasoning_efforts === undefined;
+  const needsProbe = !sessionModel && catalogModel?.reasoning_efforts.state === "requires_model_probe";
   const [probeFailure, setProbeFailure] = useState<{ model: ModelInfo; message: string } | null>(null);
   const [retryProbeModel, setRetryProbeModel] = useState<ModelInfo | null>(null);
   const probeError = needsProbe && probeFailure?.model === catalogModel ? probeFailure.message : null;
@@ -194,12 +188,14 @@ export function WorkspaceStage() {
     return () => { cancelled = true; };
   }, [probeModel, needsProbe, effectiveProviderId, catalogModel, probeError, retryProbeModel]);
 
-  const reasoningEfforts = effectiveModelInfo?.supported_reasoning_efforts ?? EMPTY_EFFORTS;
+  const catalog = effectiveModelInfo?.reasoning_efforts;
+  const reasoningEfforts = catalog?.state === "supported" ? catalog.options : EMPTY_EFFORTS;
+  const defaultEffort = catalog?.state === "supported" ? catalog.default : undefined;
   const sessionScopedEffort = Boolean(
     effectiveProvider && usesSessionScopedEffort(effectiveProvider.driver_kind),
   );
   useEffect(() => {
-    if (effortChoice && !reasoningEfforts.includes(effortChoice.value)) setEffortChoice(null);
+    if (effortChoice && !reasoningEfforts.some((option) => option.id === effortChoice.value)) setEffortChoice(null);
   }, [reasoningEfforts, effortChoice]);
   useEffect(() => {
     if (sessionScopedEffort) setEffortChoice(null);
@@ -207,14 +203,9 @@ export function WorkspaceStage() {
   // A new thread can appear while its first message is still in flight.
   const selectedEffort = effortChoice?.value ?? (sessionScopedEffort ? wb.pendingSend?.reasoningEffort : undefined) ?? "";
   const effectiveEffort =
-    reasoningEfforts.length === 0
-      ? undefined
-      : reasoningEfforts.includes(selectedEffort)
-        ? selectedEffort
-        : effectiveModelInfo?.default_reasoning_effort &&
-            reasoningEfforts.includes(effectiveModelInfo.default_reasoning_effort)
-          ? effectiveModelInfo.default_reasoning_effort
-          : reasoningEfforts[0];
+    reasoningEfforts.find((option) => option.id === selectedEffort)?.id ??
+    reasoningEfforts.find((option) => option.id === defaultEffort)?.id ??
+    reasoningEfforts[0]?.id;
   const queueForTurn = activeThread?.status.state === "running" ? activeThread.status.turn_id : undefined;
   // Queued turns keep the displayed choice. Direct turns can inherit effort from the live session.
   const effortOverride =
@@ -333,7 +324,7 @@ export function WorkspaceStage() {
       effectiveProvider &&
       inst.driver_kind === effectiveProvider.driver_kind &&
       inst.id !== effectiveProvider.id &&
-      inst.quota_snapshot?.ordinary_usage_allowed !== false,
+      !isQuotaAvailabilityRateLimited(inst.quota_availability),
   );
 
   const ctxUsed = projection.latestUsage?.context_used_tokens ?? null;
@@ -870,8 +861,8 @@ export function WorkspaceStage() {
         kind: "quote",
         label: summarizeSelectionLabel(payload),
         payload,
-        sourceThreadId: activeThreadId ?? undefined,
-        sourceTurnId,
+        source_thread_id: activeThreadId ?? undefined,
+        source_turn_id: sourceTurnId ?? undefined,
       });
       textareaRef.current?.focus();
     },
@@ -887,8 +878,8 @@ export function WorkspaceStage() {
             kind: "quote",
             label: `From ${activeThreadTitle}`,
             payload,
-            sourceThreadId: activeThreadId ?? undefined,
-            sourceTurnId,
+            source_thread_id: activeThreadId ?? undefined,
+            source_turn_id: sourceTurnId ?? undefined,
           },
         ],
       });
@@ -929,7 +920,7 @@ export function WorkspaceStage() {
         kind: "quote",
         label: summarizeSelectionLabel(questionText),
         payload: questionText,
-        sourceThreadId: activeThreadId ?? undefined,
+        source_thread_id: activeThreadId ?? undefined,
       });
       textareaRef.current?.focus();
     },

@@ -364,7 +364,6 @@ impl AgentDriver for HoldingFakeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Fake Codex".to_owned()),

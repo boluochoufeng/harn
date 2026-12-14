@@ -275,7 +275,7 @@ export interface HandOffOutcome {
   thread: Thread;
   workspace: Workspace;
   snapshotPath: string;
-  effectivePermissionMode: string;
+  effectivePermissionMode?: string;
   downgradedFrom?: string;
 }
 

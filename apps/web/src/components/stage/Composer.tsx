@@ -14,6 +14,7 @@ import type {
   ModelInfo,
   PermissionModeOption,
   ProviderInstance,
+  ReasoningEffortOption,
   Thread,
 } from "@/generated/protocol";
 import { useClickOutside } from "@/hooks/useClickOutside";
@@ -115,7 +116,7 @@ export const Composer = memo(function Composer({
   probingEfforts: boolean;
   effortError: string | null;
   retryEfforts: () => void;
-  reasoningEfforts: string[];
+  reasoningEfforts: ReasoningEffortOption[];
   selectedEffort: string;
   setSelectedEffort: (effort: string) => void;
   configLocked: boolean;
@@ -134,8 +135,9 @@ export const Composer = memo(function Composer({
   onNewDraftFromSelection?: () => void;
 }) {
   const wb = useWorkbench();
-  const effortLabel = (value: string) =>
-    effectiveModelInfo?.reasoning_effort_labels?.[value] ?? formatReasoningEffortLabel(value);
+  const selectedEffortLabel =
+    reasoningEfforts.find((option) => option.id === selectedEffort)?.label ??
+    formatReasoningEffortLabel(selectedEffort);
   const [openMenu, setOpenMenu] = useState<ComposerMenuKind>(null);
   const [caretPos, setCaretPos] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
@@ -215,7 +217,7 @@ export const Composer = memo(function Composer({
         kind: "file",
         label: file.path,
         payload: file.path,
-        filePath: file.path,
+        file_path: file.path,
       });
       requestAnimationFrame(() => {
         const el = textareaRef.current;
@@ -701,7 +703,7 @@ export const Composer = memo(function Composer({
                   type="button"
                   onClick={() => setOpenMenu(openMenu === "effort" ? null : "effort")}
                   aria-expanded={openMenu === "effort"}
-                  aria-label={`Reasoning effort: ${effortLabel(selectedEffort)}`}
+                  aria-label={`Reasoning effort: ${selectedEffortLabel}`}
                   title="Reasoning effort (applies to next turn)"
                   className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12.5px] font-medium transition-[background-color,color] duration-100 hover:bg-[var(--harn-hover)]"
                   style={{
@@ -710,7 +712,7 @@ export const Composer = memo(function Composer({
                   }}
                 >
                   <Brain size={12} style={{ opacity: 0.75 }} />
-                  <span>{effortLabel(selectedEffort)}</span>
+                  <span>{selectedEffortLabel}</span>
                   <ChevronDown size={12} style={{ opacity: 0.7 }} />
                 </button>
 
@@ -725,19 +727,19 @@ export const Composer = memo(function Composer({
                       boxShadow: "var(--harn-popover-shadow)",
                     }}
                   >
-                    {reasoningEfforts.map((eff) => (
+                    {reasoningEfforts.map((option) => (
                       <button
-                        key={eff}
+                        key={option.id}
                         type="button"
                         onClick={() => {
-                          setSelectedEffort(eff);
+                          setSelectedEffort(option.id);
                           setOpenMenu(null);
                         }}
                         className="flex cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-hover)]"
                         style={{ color: "var(--harn-fg)" }}
                       >
-                        <span>{effortLabel(eff)}</span>
-                        {selectedEffort === eff && <Check size={12} />}
+                        <span>{option.label ?? formatReasoningEffortLabel(option.id)}</span>
+                        {selectedEffort === option.id && <Check size={12} />}
                       </button>
                     ))}
                   </div>

@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）全部完成；Tier 2 推进中（`T2.1` 随本提交合入）
+> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）全部完成；Tier 2 推进中（`T2.1` `307a7b8`、`T2.2` 随本提交合入）
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -10,7 +10,7 @@
 
 ### 1.1 轻量领域建模准则（Rust 风格）
 
-当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）、`harn-daemon/src/{workspace,annotations}/` 与 Web `catalogReducer.ts` 封装质量良好；剩余 Tier 2 技术债集中在协议 DTO 强类型化、账号隔离归位与前端视图大文件（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,595 行 / 13 字段，R2 前为 4,445 行 / 25 字段、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,161 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,436 行）。
+当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）、`harn-daemon/src/{workspace,annotations}/` 与 Web `catalogReducer.ts` 封装质量良好；剩余 Tier 2 技术债集中在账号隔离归位、底层通道/队列/CLI 卫生收口与前端视图大文件（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,619 行 / 13 字段，R2 前为 4,445 行 / 25 字段、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427 行）。
 
 本次重构遵循 Rust 社区共识的**轻量领域建模**（对齐 *Effective Rust*、*Rust API Guidelines*、*Microsoft Pragmatic Rust Guidelines* 与 [AGENTS.md](../../AGENTS.md)），**拒绝 Java 式的 OOP 抽象膨胀**：
 
@@ -106,8 +106,8 @@
 
 | 批次 | 主题 | 状态 | 基线提交 |
 | --- | --- | --- | --- |
-| **T2.1** | 批注领域模块收口（`annotations/` 拆分、值类型、状态机 SSOT 与存储层校验） | ✅ 已完成 | 随本提交合入 |
-| **T2.2** | 协议 DTO 强类型化 & 配额可用性 SSOT（集中一次全栈 Breaking Wire 批次） | ⏳ 待实施 | — |
+| **T2.1** | 批注领域模块收口（`annotations/` 拆分、值类型、状态机 SSOT 与存储层校验） | ✅ 已完成 | `307a7b8` |
+| **T2.2** | 协议 DTO 强类型化 & 配额可用性 SSOT（集中一次全栈 Breaking Wire 批次） | ✅ 已完成 | 随本提交合入 |
 | **T2.3** | Rust 底层硬化与卫生收口（账号隔离归位与 TOCTOU 修复、`AcpSession` 有界通道、`ThreadQueue`、`harn-cli`） | ⏳ 待实施 | — |
 | **T2.4** | Web 客户端大文件瘦身（`catalogReducer`、`workbenchController`、`DiffAnnotationsStore`、`DiffPane`、`WorkspaceStage`） | ⏳ 待实施 | — |
 
@@ -115,20 +115,20 @@
    - 删除 `diff_annotations.rs`，拆为 [annotations.rs](../../crates/harn-daemon/src/annotations.rs)（659 行）+ [annotations/anchor.rs](../../crates/harn-daemon/src/annotations/anchor.rs)（`ReconcileCache<'a>` 直接持 `&dyn WorkspaceVcs` 脱离 `DaemonRuntime`）+ [annotations/batch_prompt.rs](../../crates/harn-daemon/src/annotations/batch_prompt.rs)（158 行）；
    - 引入 `LineRange` / `RepoRelativePath` / `AnchorTarget` 与具名 `OldSideCandidate`，全库清零 `#[expect(clippy::too_many_arguments)]` 与 5 元组，并删除只写不读的 `AnnotationAnchor.scope`；
    - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L44-L137) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [writer.rs](../../crates/harn-store/src/writer.rs#L1334-L1358) 事务内兜底校验。
-2. **T2.2 ⏳ · 协议 DTO 强类型化 & 配额可用性 SSOT**：
-   - `ModelInfo` 三个 effort 字段收口为 `ReasoningEffortCatalog::{RequiresModelProbe, Unsupported, Supported { .. }}`；
-   - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`（同步 `0001_init.sql`、`harn-store`、`SessionStartSpec`、`harn-cli` 与 `apps/web`）；
-   - `PromptAttachment` 收敛为带 `kind` tag 的 enum，前端直接消费 `PromptAttachment` 并退役 `ComposerChip` 镜像层；
-   - 将 `QuotaTracker` 计算出的 `QuotaAvailability`（含 `earliest_reset_at_ms` 与运行时限流标记广播）透传至协议层并退役 [quota.ts](../../apps/web/src/lib/quota.ts) 重复逻辑。
+2. **T2.2 ✅ · 协议 DTO 强类型化 & 配额可用性 SSOT（已完成）**：
+   - `ModelInfo` 三个松散 effort 字段收口为 `ReasoningEffortCatalog::{RequiresModelProbe, Unsupported, Supported { supported, default }}`，同步删除冗余布尔 `supports_per_model_effort_probe`；
+   - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`（同步 `0001_init.sql` 不可为空串的 `CHECK` 约束、`harn-store`、`SessionStartSpec`、`harn-cli` 与 `apps/web`），ACP 在 agent 未声明任何权限模式时对显式 `permission_mode: Some(...)` fail-closed 拒绝；
+   - `PromptAttachment` 收敛为带 `kind` tag 的枚举（`file` / `snippet` / `annotation`），前端直接消费 `PromptAttachment` 并退役 `ComposerChip` 镜像层；
+   - 将 `QuotaAvailability`（含 `earliest_reset_at_ms`）提升至 `harn-protocol` 并随快照/事件下发，`Quotas::mark_rate_limited` 实时记录限流状态并广播 `ProviderQuotaUpdated`，退役 `apps/web/src/lib/quota.ts`。
 3. **T2.3 ⏳ · Rust 底层硬化与卫生收口**：
    - 统一账号目录隔离（`IsolatedLaunchSpec` 归位 `harn-agent` 切断 `harn-agent -> harn-ledger` 单点依赖、合并 `prepare_custom_account_home` 至 `AccountHomes`、Unix 下用 `O_DIRECTORY | O_NOFOLLOW` + `fchmod` 修复 symlink `chmod` TOCTOU）；
    - 给 `AcpSession` 事件通道加界（对齐 `CodexSession` 的有界通道 + `VecDeque` + `biased;` `select!`）；
    - 抽出纯函数 `ThreadQueue` 状态转移与校验逻辑；按领域嵌套 `harn-cli` 的 `Command` 静态消除 `main.rs` 4 处 `unreachable!()`。
    - *已评估跳过*：`ProjectSharedConfig`（无配置写入 RPC 前不值得跨 crate 升格）与 `KeyedAsyncLocks<K>`（仅 3 处且 prune 语义不同，收益不足以抵消抽象间接）。
 4. **T2.4 ⏳ · Web 客户端剩余大文件瘦身**：
-   - 由 `catalogReducer` 直接返回被删 ID 集合消除双份计算；从 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)（2,161 行）抽离 `ProviderHealthStore` 并将乐观发消息状态机归还 `ThreadStreamStore`；
+   - 由 `catalogReducer` 直接返回被删 ID 集合消除双份计算；从 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)（2,155 行）抽离 `ProviderHealthStore` 并将乐观发消息状态机归还 `ThreadStreamStore`；
    - 将 `pendingScrollRestore` / `pendingTurnJump` 从 `DiffAnnotationsStore` 迁出并修复线程删除漏清理；
-   - 拆小 [DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx)（2,138 行）与 [WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)（1,436 行）。
+   - 拆小 [DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx)（2,138 行）与 [WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)（1,427 行）。
 
 ---
 

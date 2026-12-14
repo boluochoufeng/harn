@@ -4,29 +4,7 @@ use std::collections::BTreeMap;
 
 use harn_protocol::{DriverKind, ProviderInstanceId, QuotaBucket, QuotaSnapshot};
 
-/// Current quota availability status of a registered provider account at a given timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum QuotaAvailability {
-    /// No quota snapshot or rate-limit signal has been observed for this account yet.
-    Unknown,
-    /// Account is not currently rate-limited.
-    Available,
-    /// Account has exhausted its quota window, reached a spend cap, or reported a rate-limit error.
-    RateLimited {
-        /// Earliest known future reset timestamp in Unix epoch milliseconds among the actively
-        /// limiting windows or runtime marks, or `None` when the blocking limit has no known reset.
-        earliest_reset_at_ms: Option<i64>,
-    },
-}
-
-impl QuotaAvailability {
-    /// Returns `true` when this status represents an actively rate-limited account.
-    #[must_use]
-    pub const fn is_rate_limited(&self) -> bool {
-        matches!(self, Self::RateLimited { .. })
-    }
-}
+pub use harn_protocol::QuotaAvailability;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum RuntimeRateLimitMark {

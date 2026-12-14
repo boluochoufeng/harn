@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use agent_client_protocol::v1::schema as acp;
 use harn_agent::acp::AcpAgent;
 use harn_agent::{AgentDriver, DriverEvent, ToolCallKind, ToolCallStatus, TurnRequest};
-use harn_protocol::{ApprovalDecision, ApprovalOptionKind, UsageScope};
+use harn_protocol::{ApprovalDecision, ApprovalOptionKind, ReasoningEffortCatalog, UsageScope};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -190,18 +190,24 @@ impl Transcript {
                 .iter()
                 .find(|model| model.is_default)
                 .expect("Agy fixture selects a default model");
+            let ReasoningEffortCatalog::Supported { options, default } =
+                &selected.reasoning_efforts
+            else {
+                panic!("Agy fixture advertises efforts")
+            };
             assert_eq!(
-                selected.supported_reasoning_efforts,
+                options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
                 ["low", "medium", "high", "xhigh"]
             );
-            assert_eq!(selected.reasoning_effort_labels["xhigh"], "Extra");
-            assert_eq!(selected.default_reasoning_effort.as_deref(), Some("high"));
+            assert_eq!(options[3].label.as_deref(), Some("Extra"));
+            assert_eq!(default.as_deref(), Some("high"));
             assert!(
                 health
                     .models
                     .iter()
                     .filter(|model| !model.is_default)
-                    .all(|model| model.supported_reasoning_efforts.is_empty())
+                    .all(|model| model.reasoning_efforts
+                        == ReasoningEffortCatalog::RequiresModelProbe)
             );
         }
         if agent == AcpAgent::Cursor {

@@ -40,6 +40,34 @@ pub enum HomeIsolation {
     HostDefault,
 }
 
+/// Current quota availability status of a registered provider account at a given timestamp.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QuotaAvailability {
+    /// No quota snapshot or rate-limit signal has been observed for this account yet.
+    #[default]
+    Unknown,
+    /// Account is not currently rate-limited.
+    Available,
+    /// Account has exhausted its quota window, reached a spend cap, or reported a rate-limit error.
+    RateLimited {
+        /// Earliest known future reset timestamp in Unix epoch milliseconds among the actively
+        /// limiting windows or runtime marks, or `None` when the blocking limit has no known reset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        earliest_reset_at_ms: Option<i64>,
+    },
+}
+
+impl QuotaAvailability {
+    /// Returns `true` when this status represents an actively rate-limited account.
+    #[must_use]
+    pub const fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RateLimited { .. })
+    }
+}
+
 /// Persisted provider account instance metadata returned over RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderInstance {
@@ -55,6 +83,9 @@ pub struct ProviderInstance {
     /// Supplies additional instructions when opening a supported session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_append: Option<String>,
+    /// Reports account availability evaluated by the daemon.
+    #[serde(default)]
+    pub quota_availability: QuotaAvailability,
     /// Latest persisted quota snapshot, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_snapshot: Option<QuotaSnapshot>,
@@ -167,9 +198,6 @@ pub enum ProviderHealthStatus {
         /// Identifies how to refresh quota for this account.
         #[serde(default)]
         quota_support: ProviderQuotaSupport,
-        /// Indicates whether selecting a model can reveal more reasoning efforts.
-        #[serde(default)]
-        supports_per_model_effort_probe: bool,
         /// Subscription reported by the session handshake, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tier: Option<SubscriptionTier>,
@@ -230,6 +258,9 @@ pub struct ProviderQuotaEntry {
     pub instance_id: ProviderInstanceId,
     /// Driver backend kind.
     pub driver_kind: DriverKind,
+    /// Reports account availability evaluated by the daemon.
+    #[serde(default)]
+    pub quota_availability: QuotaAvailability,
     /// Latest quota snapshot, if the driver reported quota data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_snapshot: Option<QuotaSnapshot>,

@@ -11,10 +11,10 @@ import {
 } from "lucide-react";
 import { InlineCodeText } from "@/components/ui/InlineCodeText";
 import { formatDiffLineRange, formatDiffScopeLabel } from "@/lib/diffTarget";
-import type { ComposerChip } from "@/state/types";
+import type { PromptAttachment } from "@/generated/protocol";
 import type { StageDiffJumpInput } from "./ReportedEdits";
 
-function AttachmentIcon({ kind }: { kind: ComposerChip["kind"] }) {
+function AttachmentIcon({ kind }: { kind: PromptAttachment["kind"] }) {
   switch (kind) {
     case "file":
       return <FileCode2 size={11.5} className="shrink-0" />;
@@ -30,7 +30,7 @@ function AttachmentIcon({ kind }: { kind: ComposerChip["kind"] }) {
 }
 
 export interface PromptAttachmentsProps {
-  items: readonly ComposerChip[];
+  items: readonly PromptAttachment[];
   /** Maximum visible capsules before collapsing overflow into `+N more` (spec §4.1: default 2). */
   maxVisible?: number;
   matchedIndex?: number;
@@ -64,10 +64,10 @@ export function PromptAttachments({
   const hiddenCount = Math.max(0, items.length - visibleItems.length);
   const expandedItem = match ?? items.find((it) => it.id === expandedId);
 
-  const handleOpenDiff = (item: ComposerChip) => {
+  const handleOpenDiff = (item: Extract<PromptAttachment, { kind: "diff_note" | "file" }>) => {
     if (!onJumpToDiff) return;
-    if (item.kind === "diff_note" && item.diffNote && item.filePath) {
-      const ref = item.diffNote;
+    if (item.kind === "diff_note") {
+      const ref = item.diff_note;
       const evidence =
         ref.anchor && ref.anchor.target_lines?.length
           ? {
@@ -79,14 +79,14 @@ export function PromptAttachments({
       onJumpToDiff({
         lineTarget: {
           scope: ref.scope,
-          filePath: item.filePath,
+          filePath: item.file_path,
           side: ref.side,
           startLine: ref.start_line,
           endLine: ref.end_line,
           hunkFingerprint: ref.hunk_fingerprint,
           evidence,
           annotationId: ref.annotation_id,
-          sourceLabel: `${item.filePath} ${formatDiffLineRange(ref.side, ref.start_line, ref.end_line)}`,
+          sourceLabel: `${item.file_path} ${formatDiffLineRange(ref.side, ref.start_line, ref.end_line)}`,
           historicalNote: item.payload,
         },
         switchScope: true,
@@ -98,14 +98,14 @@ export function PromptAttachments({
     }
 
     onJumpToDiff({
-      target: item.filePath,
+      target: item.file_path,
       turnKey,
       turnIndex,
-      sourceLabel: item.filePath ?? item.label,
+      sourceLabel: item.file_path,
     });
   };
 
-  const expandedDiffNote = expandedItem?.kind === "diff_note" ? expandedItem.diffNote : undefined;
+  const expandedDiffNote = expandedItem?.kind === "diff_note" ? expandedItem.diff_note : undefined;
   const expandedExcerptLines = expandedDiffNote?.anchor?.target_lines ?? [];
 
   return (
@@ -127,7 +127,7 @@ export function PromptAttachments({
                 type="button"
                 onClick={() => setExpandedId((cur) => (cur === item.id ? null : item.id))}
                 aria-expanded={isExpanded}
-                title={item.filePath ? `${item.filePath} · ${item.label}` : `Inspect ${item.label}`}
+                title={"file_path" in item && item.file_path ? `${item.file_path} · ${item.label}` : `Inspect ${item.label}`}
                 className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left"
               >
                 <AttachmentIcon kind={item.kind} />
@@ -192,7 +192,7 @@ export function PromptAttachments({
           <div className="flex items-center justify-between gap-2">
             <div className="harn-mono flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px]">
               <span className="truncate font-medium" style={{ color: "var(--harn-fg)" }}>
-                {expandedDiffNote && expandedItem.filePath ? expandedItem.filePath : expandedItem.label}
+                {expandedItem.kind === "diff_note" ? expandedItem.file_path : expandedItem.label}
               </span>
               {expandedDiffNote && (
                 <>
@@ -228,8 +228,7 @@ export function PromptAttachments({
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {(expandedItem.kind === "file" || expandedItem.kind === "diff_note") &&
-                onJumpToDiff &&
-                expandedItem.filePath && (
+                onJumpToDiff && (
                   <button
                     type="button"
                     onClick={() => handleOpenDiff(expandedItem)}

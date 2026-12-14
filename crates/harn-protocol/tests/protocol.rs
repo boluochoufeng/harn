@@ -27,19 +27,19 @@ use harn_protocol::{
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION,
     PermissionModeOption, PlanStep, PlanStepStatus, PlanUpdatedEvent, ProbeFreshness, Project,
     ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
-    ProjectRemoveParams, ProjectRemoveResult, PromptAttachment, PromptAttachmentKind,
-    PromptContext, ProtocolError, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth, ProviderInstanceId,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderQuotaEntry, ProviderRefreshQuotaParams, ProviderRefreshQuotaResult,
-    QuestionAnsweredEvent, QuestionAskedEvent, QuestionItem, QuestionOption, QuotaBucket,
-    QuotaCredits, QuotaSnapshot, QuotaUpdatedNotification, QuotaWindow,
-    RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM,
-    RPC_CODE_DIRTY_WORKSPACE, RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR,
-    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION,
-    RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED,
-    RPC_CODE_SSH_BOOTSTRAP_FAILED, ReasoningEvent, RemoveMode, RequestId, RpcErrorData,
-    RpcErrorKind, RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
+    ProjectRemoveParams, ProjectRemoveResult, PromptAttachment, PromptContext, ProtocolError,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
+    ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuestionAnsweredEvent,
+    QuestionAskedEvent, QuestionItem, QuestionOption, QuotaAvailability, QuotaBucket, QuotaCredits,
+    QuotaSnapshot, QuotaUpdatedNotification, QuotaWindow, RPC_CODE_ANNOTATION_DETACHED,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
+    RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
+    RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
+    ReasoningEffortCatalog, ReasoningEffortOption, ReasoningEvent, RemoveMode, RequestId,
+    RpcErrorData, RpcErrorKind, RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
     SubAgentActivityKind, SystemHelloParams, SystemHelloResult, SystemStatusResult,
     SystemSubscribeEventsParams, SystemSubscribeEventsResult, Thread, ThreadAnswerQuestionParams,
     ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams,
@@ -1269,6 +1269,7 @@ fn provider_dtos_round_trip() {
         driver_kind: DriverKind::Codex,
         label: "Work Account".to_owned(),
         isolated_home_dir: Some("/home/u/.harn/accounts/prv_1".to_owned()),
+        quota_availability: QuotaAvailability::Available,
         quota_snapshot: Some(quota.clone()),
         quota_updated_at_ms: Some(1_200),
         created_at_ms: 1_200,
@@ -1316,7 +1317,6 @@ fn provider_dtos_round_trip() {
                 health: ProviderHealthStatus::Healthy {
                     supports_system_prompt_append: None,
                     quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                    supports_per_model_effort_probe: false,
                     tier: None,
                     cli_version: Some("0.174.0".to_owned()),
                     auth: AuthStatus::Authenticated {
@@ -1327,9 +1327,13 @@ fn provider_dtos_round_trip() {
                         id: "gpt-5-codex".to_owned(),
                         display_name: "GPT-5 Codex".to_owned(),
                         is_default: true,
-                        supported_reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
-                        reasoning_effort_labels: BTreeMap::default(),
-                        default_reasoning_effort: Some("medium".to_owned()),
+                        reasoning_efforts: ReasoningEffortCatalog::Supported {
+                            options: vec![ReasoningEffortOption {
+                                id: "high".to_owned(),
+                                label: None,
+                            }],
+                            default: Some("high".to_owned()),
+                        },
                     }],
                     allowed_permission_modes: vec![PermissionModeOption {
                         id: "ask".to_owned(),
@@ -1363,10 +1367,22 @@ fn provider_dtos_round_trip() {
             refresh_error: None,
             instance_id,
             driver_kind: DriverKind::Codex,
+            quota_availability: QuotaAvailability::Available,
             quota_snapshot: Some(quota),
             updated_at_ms: Some(1_250),
         }],
     });
+}
+
+#[test]
+fn prompt_attachments_require_variant_specific_fields() {
+    for invalid in [
+        json!({"kind":"file","id":"a","label":"file","payload":"text"}),
+        json!({"kind":"diff_note","id":"a","label":"diff","payload":"text"}),
+        json!({"kind":"diff_note","id":"a","label":"diff","payload":"text","file_path":"lib.rs"}),
+    ] {
+        assert!(serde_json::from_value::<PromptAttachment>(invalid).is_err());
+    }
 }
 
 #[test]
@@ -1382,8 +1398,8 @@ fn thread_dtos_round_trip() {
         workspace_id: workspace_id.clone(),
         parent_thread_id: None,
         provider_instance_id: instance_id.clone(),
-        model_id: "gpt-5-codex".to_owned(),
-        permission_mode: "ask".to_owned(),
+        model_id: Some("gpt-5-codex".to_owned()),
+        permission_mode: Some("ask".to_owned()),
         provider_session_id: Some("codex_thr_1".to_owned()),
         title: "Build A1.3".to_owned(),
         status: ThreadStatus::NeedsDecision {
@@ -1538,8 +1554,9 @@ fn notification_dtos_round_trip() {
     assert_json_round_trip(&focus_notif);
     assert_json_round_trip(&QuotaUpdatedNotification {
         provider_instance_id: instance_id,
-        quota_snapshot: quota,
-        updated_at_ms: 1_500,
+        quota_availability: QuotaAvailability::Available,
+        quota_snapshot: Some(quota),
+        updated_at_ms: Some(1_500),
     });
 }
 
@@ -1952,15 +1969,12 @@ fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
     };
     assert_json_round_trip(&PromptContext {
         body_text: "Address this note".to_owned(),
-        attachments: vec![PromptAttachment {
+        attachments: vec![PromptAttachment::DiffNote {
             id: "ann:ann_diff_1".to_owned(),
-            kind: PromptAttachmentKind::DiffNote,
             label: "lib.rs:L40-L42 (old)".to_owned(),
             payload: "Restore null check".to_owned(),
-            file_path: Some("src/lib.rs".to_owned()),
-            source_thread_id: None,
-            source_turn_id: None,
-            diff_note: Some(DiffNoteAttachmentRef {
+            file_path: "src/lib.rs".to_owned(),
+            diff_note: DiffNoteAttachmentRef {
                 annotation_id: ann_id.clone(),
                 scope: DiffScope::AgainstBase,
                 side: DiffSide::Old,
@@ -1969,7 +1983,7 @@ fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
                 hunk_fingerprint: "v1:0123456789abcdef0123456789abcdef".to_owned(),
                 origin: DiffNoteAttachmentOrigin::Batch,
                 anchor: annotation.anchor.clone(),
-            }),
+            },
         }],
     });
     assert_json_round_trip(&AnnotationCreateResult {

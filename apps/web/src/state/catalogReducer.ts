@@ -203,10 +203,12 @@ export function applyQuotaUpdated(
   const idx = state.providerInstances.findIndex((i) => i.id === notif.provider_instance_id);
   if (idx < 0) return state;
   const providerInstances = state.providerInstances.slice();
+  const previous = providerInstances[idx]!;
   providerInstances[idx] = {
-    ...providerInstances[idx]!,
-    quota_snapshot: notif.quota_snapshot,
-    quota_updated_at_ms: notif.updated_at_ms,
+    ...previous,
+    quota_availability: notif.quota_availability,
+    quota_snapshot: notif.quota_snapshot ?? previous.quota_snapshot,
+    quota_updated_at_ms: notif.updated_at_ms ?? previous.quota_updated_at_ms,
   };
   return { ...state, providerInstances };
 }

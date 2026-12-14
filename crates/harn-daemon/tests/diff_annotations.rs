@@ -31,14 +31,14 @@ use harn_protocol::{
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_SYSTEM_HELLO, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS,
     METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF,
     METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
-    ProjectAddResult, PromptAttachment, PromptAttachmentKind, PromptContext,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, RPC_CODE_ANNOTATION_DETACHED,
-    RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION,
-    RPC_CODE_NOT_FOUND, RemoveMode, RequestId, RpcErrorKind, RpcErrorObject, RpcFrame, RpcRequest,
-    RpcResponse, SystemHelloParams, SystemHelloResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadEventsParams, ThreadEventsResult, ThreadSendMessageParams, ThreadSendMessageResult,
-    TurnId, WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams,
-    WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceRegisterLocalParams,
+    ProjectAddResult, PromptAttachment, PromptContext, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_INTERNAL_ERROR,
+    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_NOT_FOUND, RemoveMode,
+    RequestId, RpcErrorKind, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse, SystemHelloParams,
+    SystemHelloResult, ThreadCreateParams, ThreadCreateResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadSendMessageParams, ThreadSendMessageResult, TurnId,
+    WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
+    WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceRegisterLocalParams,
     WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame,
     encode_ndjson_line,
 };
@@ -289,7 +289,6 @@ impl AgentDriver for CapturingFakeDriver {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
                 quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                supports_per_model_effort_probe: false,
                 tier: None,
                 kind: DriverKind::Codex,
                 agent_name: Some("Capturing Fake Codex".to_owned()),
@@ -2412,15 +2411,12 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 reasoning_effort: None,
                 context: Some(PromptContext {
                     body_text: "Check this manually".to_owned(),
-                    attachments: vec![PromptAttachment {
+                    attachments: vec![PromptAttachment::DiffNote {
                         id: "att_manual_1".to_owned(),
-                        kind: PromptAttachmentKind::DiffNote,
                         label: "src.rs:L3-L4 (old)".to_owned(),
                         payload: old_ann.annotation.body_md.clone(),
-                        file_path: Some("src.rs".to_owned()),
-                        source_thread_id: None,
-                        source_turn_id: None,
-                        diff_note: Some(DiffNoteAttachmentRef {
+                        file_path: "src.rs".to_owned(),
+                        diff_note: DiffNoteAttachmentRef {
                             annotation_id: old_ann.annotation.id.clone(),
                             scope: DiffScope::WorkingTree,
                             side: DiffSide::Old,
@@ -2429,7 +2425,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                             hunk_fingerprint: old_ann.annotation.hunk_fingerprint.clone(),
                             origin: DiffNoteAttachmentOrigin::Manual,
                             anchor: old_ann.annotation.anchor.clone(),
-                        }),
+                        },
                     }],
                 }),
             }),
@@ -2574,14 +2570,17 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
     let batch1_ctx = batch1_msg.context.as_ref().expect("batch1 context");
     assert_eq!(batch1_ctx.body_text, "Please apply carefully.");
     assert_eq!(batch1_ctx.attachments.len(), 1);
-    let batch1_att = &batch1_ctx.attachments[0];
-    assert_eq!(batch1_att.kind, PromptAttachmentKind::DiffNote);
-    assert_eq!(batch1_att.file_path.as_deref(), Some("src.rs"));
-    assert_eq!(batch1_att.payload, "Restore deleted validation check.");
-    let diff_note = batch1_att
-        .diff_note
-        .as_ref()
-        .expect("batch attachment should carry diff_note");
+    let PromptAttachment::DiffNote {
+        file_path,
+        payload,
+        diff_note,
+        ..
+    } = &batch1_ctx.attachments[0]
+    else {
+        panic!("batch produces a diff note")
+    };
+    assert_eq!(file_path, "src.rs");
+    assert_eq!(payload, "Restore deleted validation check.");
     assert_eq!(diff_note.origin, DiffNoteAttachmentOrigin::Batch);
     assert_eq!(diff_note.annotation_id, old_ann.annotation.id);
     assert_eq!(diff_note.side, DiffSide::Old);
