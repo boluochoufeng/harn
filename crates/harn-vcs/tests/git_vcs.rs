@@ -68,6 +68,32 @@ fn init_temp_repo(initial_branch: &str) -> (TempDir, PathBuf) {
 }
 
 #[tokio::test]
+async fn workspace_root_requires_a_main_or_linked_checkout_root() {
+    let (temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+    git_cmd(&repo, &["worktree", "add", "--detach", "../linked"]);
+    git_cmd(temp.path(), &["init", "--bare", "bare.git"]);
+    let nested = repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+
+    vcs.ensure_workspace_root(&repo).await.unwrap();
+    vcs.ensure_workspace_root(&temp.path().join("linked"))
+        .await
+        .unwrap();
+    for dir in [nested.as_path(), temp.path()] {
+        assert!(matches!(
+            vcs.ensure_workspace_root(dir).await,
+            Err(VcsError::NotARepository { path }) if path == dir
+        ));
+    }
+    assert!(matches!(
+        vcs.ensure_workspace_root(&temp.path().join("bare.git"))
+            .await,
+        Err(VcsError::BareRepository { .. })
+    ));
+}
+
+#[tokio::test]
 async fn creates_new_worktree_on_new_branch_and_lists_worktrees() {
     let (temp, repo) = init_temp_repo("main");
     let vcs: Arc<dyn WorkspaceVcs> = Arc::new(GitVcs::new());

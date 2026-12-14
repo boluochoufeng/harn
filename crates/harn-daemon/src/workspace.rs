@@ -1,40 +1,130 @@
-//! Project and workspace VCS lifecycle handlers, sibling worktree path allocation, and
-//! structured [`VcsError`] to JSON-RPC error mapping.
+//! Coordinates project and workspace lifecycle operations, checkout diffs, and catalog changes.
+
+pub(crate) mod fs;
+mod guards;
+mod paths;
+mod removal;
 
 use std::collections::HashSet;
-use std::fs::DirBuilder;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harn_protocol::{
     CatalogChangedNotification, EnvironmentId, ProjectAddParams, ProjectAddResult, ProjectId,
     ProjectListParams, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, RemoveMode,
-    RpcErrorKind, RpcErrorObject, ThreadId, VcsKind, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
+    RpcErrorKind, RpcErrorObject, ThreadId, VcsKind, Workspace, WorkspaceCreateMode,
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult,
+    WorkspaceId, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
     WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use harn_store::{NewProject, NewWorkspace, ProjectRecord, Store, WorkspaceRecord};
-use harn_vcs::{ChildWorktreeSpec, VcsError, WorkspaceCreateSpec, WorktreeBranch, WorktreeInfo};
+use harn_vcs::{
+    ChildWorktreeSpec, CreatedWorkspace, VcsError, WorkspaceCreateSpec, WorktreeBranch,
+    WorktreeInfo,
+};
 
 use crate::ids::{next_project_id, next_workspace_id, now_unix_ms};
 use crate::runtime::{
-    DaemonRuntime, default_dir_name, map_create_error, map_store_error, path_to_utf8,
-    project_to_dto, resolve_optional_label, validate_existing_directory, workspace_to_dto,
+    DaemonRuntime, map_create_error, map_store_error, path_to_utf8, project_to_dto,
+    resolve_optional_label, validate_existing_directory, workspace_to_dto,
 };
+use fs::WorkspaceFs;
+use guards::{ProjectLockGuard, WorkspaceGuards};
+use paths::WorktreePaths;
+use removal::WorkspaceRemovalPlan;
+
+/// Groups workspace paths and lifecycle synchronization for one daemon.
+pub(crate) struct Workspaces {
+    paths: WorktreePaths,
+    /// Serializes annotation changes and tracks workspace teardown.
+    pub(crate) guards: WorkspaceGuards,
+}
+
+impl Workspaces {
+    /// Initializes lifecycle state for the configured worktree root.
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
+            paths: WorktreePaths::new(root),
+            guards: WorkspaceGuards::default(),
+        }
+    }
+}
+
+/// Describes a child checkout relative to an existing workspace.
+pub(crate) struct ChildWorktreeProvisionRequest {
+    /// Identifies the workspace from which to derive the checkout.
+    pub(crate) parent_workspace_id: WorkspaceId,
+    /// Names the new branch.
+    pub(crate) branch_name: String,
+    /// Overrides the branch name used as the display label.
+    pub(crate) name: Option<String>,
+    /// Pins the child to a specific revision instead of the parent's current head.
+    pub(crate) base_ref_override: Option<String>,
+}
 
 /// Fallback default base reference used when a project directory is not a Git repository or is an
 /// unborn repository without a symbolic branch or commit.
 const FALLBACK_DEFAULT_BASE_REF: &str = "main";
 
-/// Maximum ASCII byte length of the sanitized branch slug prefix in managed worktree directories.
-const MAX_BRANCH_SLUG_BYTES: usize = 48;
+fn default_dir_name(path: &Path, fallback: &'static str) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| fallback.to_owned(), str::to_owned)
+}
 
 impl DaemonRuntime {
-    // -------------------------------------------------------------------------
-    // project.* handlers
-    // -------------------------------------------------------------------------
+    /// Returns the registered checkout's diff and summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lookup or VCS error if the checkout cannot be diffed.
+    pub(crate) async fn workspace_diff(
+        &self,
+        params: WorkspaceDiffParams,
+    ) -> Result<WorkspaceDiffResult, RpcErrorObject> {
+        let workspace = self.load_workspace(&params.workspace_id).await?;
+        let diff =
+            WorkspaceFs::diff(self.vcs.as_ref(), &workspace, params.scope, params.detail).await?;
 
+        Ok(WorkspaceDiffResult {
+            workspace_id: workspace.id,
+            scope: params.scope,
+            detail: params.detail,
+            base_ref: workspace.base_ref,
+            files: diff.files,
+            total_additions: diff.total_additions,
+            total_deletions: diff.total_deletions,
+            is_truncated: diff.is_truncated,
+        })
+    }
+
+    /// Loads a workspace or reports its missing catalog entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error or [`RpcErrorKind::NotFound`] for an unknown workspace.
+    pub(crate) async fn load_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<WorkspaceRecord, RpcErrorObject> {
+        self.store
+            .get_workspace(workspace_id)
+            .await
+            .map_err(|err| map_store_error(&err))?
+            .ok_or_else(|| {
+                RpcErrorObject::from_kind(
+                    RpcErrorKind::NotFound,
+                    format!("workspace not found: {workspace_id}"),
+                )
+            })
+    }
+
+    /// Lists projects in the requested environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if the project catalog cannot be read.
     pub(crate) async fn project_list(
         &self,
         params: ProjectListParams,
@@ -49,6 +139,11 @@ impl DaemonRuntime {
         })
     }
 
+    /// Registers a local project and publishes its catalog entry.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid paths, VCS failures, or catalog conflicts.
     pub(crate) async fn project_add(
         self: &Arc<Self>,
         params: ProjectAddParams,
@@ -91,6 +186,11 @@ impl DaemonRuntime {
         .await
     }
 
+    /// Removes the project and its managed checkouts after session teardown.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failed safety check, checkout removal, or catalog change.
     pub(crate) async fn project_remove(
         self: &Arc<Self>,
         params: ProjectRemoveParams,
@@ -103,19 +203,13 @@ impl DaemonRuntime {
         &self,
         params: ProjectRemoveParams,
     ) -> Result<ProjectRemoveResult, RpcErrorObject> {
-        let project_guard = self.lock_project(&params.project_id).await;
+        let project_guard = self
+            .workspaces
+            .guards
+            .lock_project(&params.project_id)
+            .await;
 
-        let project = self
-            .store
-            .get_project(&params.project_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("project not found: {}", params.project_id),
-                )
-            })?;
+        let project = self.load_project(&params.project_id).await?;
 
         let workspaces = self
             .store
@@ -123,14 +217,13 @@ impl DaemonRuntime {
             .await
             .map_err(|err| map_store_error(&err))?;
 
+        let plan = WorkspaceRemovalPlan::for_project(workspaces);
+
         // Atomic preflight: check every linked worktree before closing sessions or mutating disk.
         if params.remove_mode == RemoveMode::Safe {
             let mut total_dirty: u32 = 0;
             let mut dirty_workspace_ids = Vec::new();
-            for ws in &workspaces {
-                if ws.vcs_kind != VcsKind::GitWorktree {
-                    continue;
-                }
+            for ws in plan.managed_worktrees_leaf_first() {
                 let dirty_files = self
                     .inspect_linked_worktree_dirty(Path::new(&ws.path))
                     .await?;
@@ -153,29 +246,14 @@ impl DaemonRuntime {
             }
         }
 
-        let removed_workspace_ids: Vec<WorkspaceId> =
-            workspaces.iter().map(|ws| ws.id.clone()).collect();
-        let _removing_guard = self.guard_removing_workspaces(removed_workspace_ids.clone());
-
+        let removed_workspace_ids = plan.removed_workspace_ids().to_vec();
+        let removing_guard = self
+            .workspaces
+            .guards
+            .guard_removing(&project_guard, removed_workspace_ids.clone());
         let thread_ids = self
-            .collect_threads_for_workspaces(&removed_workspace_ids)
+            .teardown_workspaces(&project, &plan, params.remove_mode)
             .await?;
-        self.threads
-            .teardown_sessions_for_threads(&thread_ids)
-            .await;
-
-        // Remove linked worktrees on disk; never delete primary `GitBranch` checkouts or `root_path`.
-        for ws in &workspaces {
-            if ws.vcs_kind == VcsKind::GitWorktree {
-                self.remove_linked_worktree_on_disk(&project, ws, params.remove_mode)
-                    .await?;
-            }
-        }
-
-        // Best-effort cleanup of `<harn_home>/worktrees/<project_id>` once empty.
-        if let Ok(project_wt_dir) = self.project_worktrees_dir(&project.id) {
-            let _ = tokio::fs::remove_dir(project_wt_dir).await;
-        }
 
         let catalog = self.lock_catalog_mutation().await;
         self.store
@@ -190,8 +268,15 @@ impl DaemonRuntime {
         drop(catalog);
 
         self.threads.prune_thread_locks(&thread_ids).await;
-        self.prune_annotation_locks(&removed_workspace_ids).await;
-        self.prune_project_lock(&project.id, project_guard).await;
+        self.workspaces
+            .guards
+            .prune_annotation_locks(&removed_workspace_ids)
+            .await;
+        drop(removing_guard);
+        self.workspaces
+            .guards
+            .prune_project_lock(project_guard)
+            .await;
 
         Ok(ProjectRemoveResult {
             project_id: project.id,
@@ -199,10 +284,11 @@ impl DaemonRuntime {
         })
     }
 
-    // -------------------------------------------------------------------------
-    // workspace.* handlers
-    // -------------------------------------------------------------------------
-
+    /// Lists workspaces in catalog order, optionally scoped to a project.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if the workspace catalog cannot be read.
     pub(crate) async fn workspace_list(
         &self,
         params: WorkspaceListParams,
@@ -217,6 +303,11 @@ impl DaemonRuntime {
         })
     }
 
+    /// Registers an existing directory without taking ownership of its contents.
+    ///
+    /// # Errors
+    ///
+    /// Reports an unknown project, invalid directory, or catalog conflict.
     pub(crate) async fn workspace_register_local(
         self: &Arc<Self>,
         params: WorkspaceRegisterLocalParams,
@@ -231,19 +322,13 @@ impl DaemonRuntime {
         &self,
         params: WorkspaceRegisterLocalParams,
     ) -> Result<WorkspaceRegisterLocalResult, RpcErrorObject> {
-        let _project_guard = self.lock_project(&params.project_id).await;
+        let _project_guard = self
+            .workspaces
+            .guards
+            .lock_project(&params.project_id)
+            .await;
 
-        let project = self
-            .store
-            .get_project(&params.project_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("project not found: {}", params.project_id),
-                )
-            })?;
+        let project = self.load_project(&params.project_id).await?;
 
         let canonical_path = validate_existing_directory(&params.path, "path")?;
         let path_str = path_to_utf8(&canonical_path, "path")?;
@@ -281,6 +366,11 @@ impl DaemonRuntime {
         Ok(WorkspaceRegisterLocalResult { workspace })
     }
 
+    /// Creates a linked worktree or registers an existing branch in place.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid parameters, VCS failures, or catalog conflicts.
     pub(crate) async fn workspace_create(
         self: &Arc<Self>,
         params: WorkspaceCreateParams,
@@ -293,119 +383,77 @@ impl DaemonRuntime {
         &self,
         params: WorkspaceCreateParams,
     ) -> Result<WorkspaceCreateResult, RpcErrorObject> {
-        let _project_guard = self.lock_project(&params.project_id).await;
-
-        let project = self
-            .store
-            .get_project(&params.project_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("project not found: {}", params.project_id),
-                )
-            })?;
-
-        let existing_workspaces = self
-            .store
-            .list_workspaces(Some(&params.project_id))
-            .await
-            .map_err(|err| map_store_error(&err))?;
-        let sort_order = next_workspace_sort_order(&existing_workspaces);
-        let workspace_id = next_workspace_id();
-        let repo_root = Path::new(&project.root_path);
-
-        let (created, parent_workspace_id) = match params.mode {
+        let guard = self
+            .workspaces
+            .guards
+            .lock_project(&params.project_id)
+            .await;
+        let project = self.load_project(&params.project_id).await?;
+        let workspace = match params.mode {
             WorkspaceCreateMode::NewWorktree {
                 branch_name,
                 base_ref,
-                parent_workspace_id,
+                parent_workspace_id: Some(parent_workspace_id),
             } => {
-                let explicit_base = non_empty_optional_ref(base_ref);
-                let parent = if let Some(parent_id) = parent_workspace_id.as_ref() {
-                    let parent = self
-                        .store
-                        .get_workspace(parent_id)
-                        .await
-                        .map_err(|err| map_store_error(&err))?
-                        .ok_or_else(|| {
-                            RpcErrorObject::from_kind(
-                                RpcErrorKind::NotFound,
-                                format!("parent workspace not found: {parent_id}"),
-                            )
-                        })?;
-                    if parent.project_id != project.id {
-                        return Err(RpcErrorObject::invalid_params(format!(
-                            "parent workspace `{parent_id}` belongs to project `{}`, expected `{}`",
-                            parent.project_id, project.id
-                        )));
-                    }
-                    Some(parent)
-                } else {
-                    None
-                };
-
-                let target_dir =
-                    self.prepare_worktree_target_dir(&project.id, &workspace_id, &branch_name)?;
-
-                let created = if let Some(parent) = parent {
-                    self.vcs
-                        .create_child_workspace(
-                            repo_root,
-                            ChildWorktreeSpec {
-                                parent_workspace_path: PathBuf::from(&parent.path),
-                                branch_name,
-                                target_dir,
-                                base_ref_override: explicit_base,
-                            },
-                        )
-                        .await
-                        .map_err(|err| map_vcs_error(&err))?
-                } else {
-                    let effective_base_ref =
-                        explicit_base.unwrap_or_else(|| project.default_base_ref.clone());
-                    self.vcs
-                        .create_workspace(
-                            repo_root,
-                            WorkspaceCreateSpec::NewWorktree {
-                                target_dir,
-                                branch: WorktreeBranch::NewBranch {
-                                    branch_name,
-                                    base_ref: effective_base_ref,
-                                },
-                            },
-                        )
-                        .await
-                        .map_err(|err| map_vcs_error(&err))?
-                };
-
-                (created, parent_workspace_id)
+                self.provision_child_worktree_locked(
+                    &guard,
+                    &project,
+                    ChildWorktreeProvisionRequest {
+                        parent_workspace_id,
+                        branch_name,
+                        name: params.name,
+                        base_ref_override: non_empty_optional_ref(base_ref),
+                    },
+                )
+                .await?
+            }
+            WorkspaceCreateMode::NewWorktree {
+                branch_name,
+                base_ref,
+                parent_workspace_id: None,
+            } => {
+                self.create_worktree(
+                    &project,
+                    None,
+                    branch_name,
+                    params.name,
+                    non_empty_optional_ref(base_ref),
+                )
+                .await?
             }
             WorkspaceCreateMode::ExistingBranch {
                 branch_name,
                 base_ref,
             } => {
-                // Preflight `UNIQUE(project_id, path)` BEFORE invoking `ExistingBranch` so a
-                // duplicate registration never runs `git switch` on an already-registered checkout.
-                self.preflight_in_place_branch_registration(&project, &existing_workspaces)
+                let existing = self
+                    .store
+                    .list_workspaces(Some(&project.id))
+                    .await
+                    .map_err(|err| map_store_error(&err))?;
+                // Switching branches must not mutate a checkout that is already registered.
+                self.preflight_in_place_branch_registration(&project, &existing)
                     .await?;
-
-                let effective_base_ref = non_empty_optional_ref(base_ref)
-                    .or_else(|| Some(project.default_base_ref.clone()));
                 let created = self
                     .vcs
                     .create_workspace(
-                        repo_root,
+                        Path::new(&project.root_path),
                         WorkspaceCreateSpec::ExistingBranch {
                             branch_name,
-                            base_ref: effective_base_ref,
+                            base_ref: non_empty_optional_ref(base_ref)
+                                .or_else(|| Some(project.default_base_ref.clone())),
                         },
                     )
                     .await
                     .map_err(|err| map_vcs_error(&err))?;
-
-                (created, None)
+                self.persist_created_workspace(
+                    &project,
+                    next_workspace_id(),
+                    None,
+                    params.name,
+                    next_workspace_sort_order(&existing),
+                    created,
+                )
+                .await?
             }
             _ => {
                 return Err(RpcErrorObject::invalid_params(
@@ -413,28 +461,147 @@ impl DaemonRuntime {
                 ));
             }
         };
+        Ok(WorkspaceCreateResult { workspace })
+    }
 
-        let created_path = match path_to_utf8(&created.path, "workspace.path") {
-            Ok(path) => path,
-            Err(err) => {
-                if created.vcs_kind == VcsKind::GitWorktree {
-                    self.rollback_created_worktree(repo_root, &created.path)
-                        .await;
-                }
-                return Err(err);
+    /// Provisions and publishes a child checkout within the caller's runtime-owned operation.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future during checkout creation or persistence can leave a partial checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lookup, VCS, or persistence error if provisioning fails.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Worker Dispatch will call this entry point without an existing project lock"
+        )
+    )]
+    pub(crate) async fn provision_child_worktree(
+        &self,
+        req: ChildWorktreeProvisionRequest,
+    ) -> Result<Workspace, RpcErrorObject> {
+        let parent = self.load_workspace(&req.parent_workspace_id).await?;
+        let guard = self
+            .workspaces
+            .guards
+            .lock_project(&parent.project_id)
+            .await;
+        let project = self.load_project(&parent.project_id).await?;
+        self.provision_child_worktree_locked(&guard, &project, req)
+            .await
+    }
+
+    async fn provision_child_worktree_locked(
+        &self,
+        _guard: &ProjectLockGuard,
+        project: &ProjectRecord,
+        req: ChildWorktreeProvisionRequest,
+    ) -> Result<Workspace, RpcErrorObject> {
+        let parent = self.load_workspace(&req.parent_workspace_id).await?;
+        if parent.project_id != project.id {
+            return Err(RpcErrorObject::invalid_params(format!(
+                "parent workspace `{}` belongs to project `{}`, expected `{}`",
+                parent.id, parent.project_id, project.id
+            )));
+        }
+        self.create_worktree(
+            project,
+            Some(parent),
+            req.branch_name,
+            req.name,
+            req.base_ref_override,
+        )
+        .await
+    }
+
+    async fn create_worktree(
+        &self,
+        project: &ProjectRecord,
+        parent: Option<WorkspaceRecord>,
+        branch_name: String,
+        name: Option<String>,
+        base_ref: Option<String>,
+    ) -> Result<Workspace, RpcErrorObject> {
+        let existing = self
+            .store
+            .list_workspaces(Some(&project.id))
+            .await
+            .map_err(|err| map_store_error(&err))?;
+        let sort_order = next_workspace_sort_order(&existing);
+        let workspace_id = next_workspace_id();
+        let repo_root = Path::new(&project.root_path);
+        let paths = &self.workspaces.paths;
+        let result = async {
+            let target_dir = paths.prepare_target_dir(&project.id, &workspace_id, &branch_name)?;
+            let created = if let Some(parent) = &parent {
+                self.vcs
+                    .create_child_workspace(
+                        repo_root,
+                        ChildWorktreeSpec {
+                            parent_workspace_path: PathBuf::from(&parent.path),
+                            branch_name,
+                            target_dir,
+                            base_ref_override: base_ref,
+                        },
+                    )
+                    .await
+            } else {
+                self.vcs
+                    .create_workspace(
+                        repo_root,
+                        WorkspaceCreateSpec::NewWorktree {
+                            target_dir,
+                            branch: WorktreeBranch::NewBranch {
+                                branch_name,
+                                base_ref: base_ref
+                                    .unwrap_or_else(|| project.default_base_ref.clone()),
+                            },
+                        },
+                    )
+                    .await
             }
-        };
-        let name = resolve_optional_label(params.name.as_deref())
-            .unwrap_or_else(|| created.branch_or_change.clone());
+            .map_err(|err| map_vcs_error(&err))?;
+            self.persist_created_workspace(
+                project,
+                workspace_id,
+                parent.map(|ws| ws.id),
+                name,
+                sort_order,
+                created,
+            )
+            .await
+        }
+        .await;
+        if result.is_err() {
+            paths.remove_project_dir_if_empty(&project.id).await;
+        }
+        result
+    }
 
-        let workspace = match self
-            .insert_workspace(NewWorkspace {
-                id: workspace_id,
-                project_id: project.id,
+    async fn persist_created_workspace(
+        &self,
+        project: &ProjectRecord,
+        id: WorkspaceId,
+        parent_workspace_id: Option<WorkspaceId>,
+        name: Option<String>,
+        sort_order: i64,
+        created: CreatedWorkspace,
+    ) -> Result<Workspace, RpcErrorObject> {
+        let result = async {
+            let path = path_to_utf8(&created.path, "workspace.path")?;
+            let name = resolve_optional_label(name.as_deref())
+                .unwrap_or_else(|| created.branch_or_change.clone());
+            self.insert_workspace(NewWorkspace {
+                id,
+                project_id: project.id.clone(),
                 parent_workspace_id,
                 name,
                 vcs_kind: created.vcs_kind,
-                path: created_path,
+                path,
                 branch_or_change: created.branch_or_change,
                 base_ref: created.base_ref,
                 preview_port: None,
@@ -443,20 +610,20 @@ impl DaemonRuntime {
                 created_at_ms: now_unix_ms(),
             })
             .await
-        {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                if created.vcs_kind == VcsKind::GitWorktree {
-                    self.rollback_created_worktree(repo_root, &created.path)
-                        .await;
-                }
-                return Err(err);
-            }
-        };
-
-        Ok(WorkspaceCreateResult { workspace })
+        }
+        .await;
+        if result.is_err() && created.vcs_kind.is_managed_worktree() {
+            self.rollback_created_worktree(Path::new(&project.root_path), &created.path)
+                .await;
+        }
+        result
     }
 
+    /// Removes a workspace and applies the requested policy to its children.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failed safety check, checkout removal, or catalog change.
     pub(crate) async fn workspace_remove(
         self: &Arc<Self>,
         params: WorkspaceRemoveParams,
@@ -469,143 +636,66 @@ impl DaemonRuntime {
         &self,
         params: WorkspaceRemoveParams,
     ) -> Result<WorkspaceRemoveResult, RpcErrorObject> {
-        let initial = self
-            .store
-            .get_workspace(&params.workspace_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("workspace not found: {}", params.workspace_id),
-                )
-            })?;
+        let initial = self.load_workspace(&params.workspace_id).await?;
+        let project_guard = self
+            .workspaces
+            .guards
+            .lock_project(&initial.project_id)
+            .await;
 
-        let _project_guard = self.lock_project(&initial.project_id).await;
-
-        // Re-read under the project lifecycle lock in case a concurrent removal already succeeded.
-        let target = self
-            .store
-            .get_workspace(&params.workspace_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("workspace not found: {}", params.workspace_id),
-                )
-            })?;
-
-        let project = self
-            .store
-            .get_project(&target.project_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("project not found: {}", target.project_id),
-                )
-            })?;
+        // A concurrent removal may have completed while waiting for the project lock.
+        let target = self.load_workspace(&params.workspace_id).await?;
+        let project = self.load_project(&target.project_id).await?;
 
         let descendants = self
             .store
             .list_descendant_workspaces(&target.id)
             .await
             .map_err(|err| map_store_error(&err))?;
-        let descendant_ids: Vec<WorkspaceId> = descendants.iter().map(|ws| ws.id.clone()).collect();
-        let direct_child_ids: Vec<WorkspaceId> = descendants
-            .iter()
-            .filter(|ws| ws.parent_workspace_id.as_ref() == Some(&target.id))
-            .map(|ws| ws.id.clone())
-            .collect();
-
-        let target_id = target.id.clone();
         let target_name = target.name.clone();
-        let (to_remove_leaves_first, removed_workspace_ids, detached_child_ids) =
-            match params.child_policy {
-                WorkspaceChildPolicy::KeepChildren => {
-                    (vec![target], vec![target_id.clone()], direct_child_ids)
-                }
-                WorkspaceChildPolicy::RemoveChildren => {
-                    let mut result_ids = Vec::with_capacity(1 + descendant_ids.len());
-                    result_ids.push(target_id.clone());
-                    result_ids.extend(descendant_ids.iter().cloned());
+        let plan = WorkspaceRemovalPlan::for_workspace(target, descendants, params.child_policy)?;
 
-                    // Order leaves before parents so child checkouts and DB rows tear down bottom-up.
-                    let mut leaves_first = descendants;
-                    leaves_first.reverse();
-                    leaves_first.push(target);
-                    (leaves_first, result_ids, Vec::new())
-                }
-                _ => {
-                    return Err(RpcErrorObject::invalid_params(
-                        "unsupported workspace child policy",
-                    ));
-                }
-            };
-
-        // Atomic preflight BEFORE closing sessions or mutating directories on disk.
         if params.remove_mode == RemoveMode::Safe {
             let mut total_dirty: u32 = 0;
-            for ws in &to_remove_leaves_first {
-                if ws.vcs_kind != VcsKind::GitWorktree {
-                    continue;
-                }
+            for ws in plan.managed_worktrees_leaf_first() {
                 let dirty_files = self
                     .inspect_linked_worktree_dirty(Path::new(&ws.path))
                     .await?;
                 total_dirty = total_dirty.saturating_add(dirty_files);
             }
+            let descendant_ids = plan.descendant_ids();
             if total_dirty > 0 || !descendant_ids.is_empty() {
                 let child_count = descendant_ids.len();
                 return Err(RpcErrorObject::from_kind(
                     RpcErrorKind::DirtyWorkspace {
                         dirty_files: total_dirty,
-                        child_workspaces: descendant_ids,
+                        child_workspaces: descendant_ids.to_vec(),
                     },
                     format_dirty_workspace_message(&target_name, total_dirty, child_count),
                 ));
             }
         }
 
-        let _removing_guard = self.guard_removing_workspaces(removed_workspace_ids.clone());
-
+        let detached_child_ids = plan.detached_child_ids().to_vec();
+        let removed_workspace_ids = plan.removed_workspace_ids().to_vec();
+        let _removing_guard = self
+            .workspaces
+            .guards
+            .guard_removing(&project_guard, removed_workspace_ids.clone());
         let thread_ids = self
-            .collect_threads_for_workspaces(&removed_workspace_ids)
+            .teardown_workspaces(&project, &plan, params.remove_mode)
             .await?;
-        self.threads
-            .teardown_sessions_for_threads(&thread_ids)
-            .await;
 
-        for ws in &to_remove_leaves_first {
-            if ws.vcs_kind == VcsKind::GitWorktree {
-                self.remove_linked_worktree_on_disk(&project, ws, params.remove_mode)
-                    .await?;
-            }
-        }
-
+        let delete_ids: Vec<_> = plan
+            .removal_order()
+            .iter()
+            .map(|ws| ws.id.clone())
+            .collect();
         let catalog = self.lock_catalog_mutation().await;
-        match params.child_policy {
-            WorkspaceChildPolicy::KeepChildren => {
-                self.store
-                    .delete_workspace(&target_id)
-                    .await
-                    .map_err(|err| map_store_error(&err))?;
-            }
-            WorkspaceChildPolicy::RemoveChildren => {
-                let delete_ids: Vec<WorkspaceId> = to_remove_leaves_first
-                    .iter()
-                    .map(|ws| ws.id.clone())
-                    .collect();
-                self.store
-                    .delete_workspaces(&delete_ids)
-                    .await
-                    .map_err(|err| map_store_error(&err))?;
-            }
-            _ => {}
-        }
-
+        self.store
+            .delete_workspaces(&delete_ids)
+            .await
+            .map_err(|err| map_store_error(&err))?;
         catalog.publish_catalog_changed(CatalogChangedNotification::WorkspacesRemoved {
             removed_workspace_ids: removed_workspace_ids.clone(),
             detached_child_ids: detached_child_ids.clone(),
@@ -614,7 +704,10 @@ impl DaemonRuntime {
         drop(catalog);
 
         self.threads.prune_thread_locks(&thread_ids).await;
-        self.prune_annotation_locks(&removed_workspace_ids).await;
+        self.workspaces
+            .guards
+            .prune_annotation_locks(&removed_workspace_ids)
+            .await;
 
         Ok(WorkspaceRemoveResult {
             removed_workspace_ids,
@@ -622,9 +715,41 @@ impl DaemonRuntime {
         })
     }
 
-    // -------------------------------------------------------------------------
-    // Internal lifecycle helpers
-    // -------------------------------------------------------------------------
+    async fn load_project(&self, id: &ProjectId) -> Result<ProjectRecord, RpcErrorObject> {
+        self.store
+            .get_project(id)
+            .await
+            .map_err(|err| map_store_error(&err))?
+            .ok_or_else(|| {
+                RpcErrorObject::from_kind(
+                    RpcErrorKind::NotFound,
+                    format!("project not found: {id}"),
+                )
+            })
+    }
+
+    async fn teardown_workspaces(
+        &self,
+        project: &ProjectRecord,
+        plan: &WorkspaceRemovalPlan,
+        mode: RemoveMode,
+    ) -> Result<Vec<ThreadId>, RpcErrorObject> {
+        let thread_ids = self
+            .collect_threads_for_workspaces(plan.removed_workspace_ids())
+            .await?;
+        self.threads
+            .teardown_sessions_for_threads(&thread_ids)
+            .await;
+        for ws in plan.managed_worktrees_leaf_first() {
+            self.remove_linked_worktree_on_disk(project, ws, mode)
+                .await?;
+        }
+        self.workspaces
+            .paths
+            .remove_project_dir_if_empty(&project.id)
+            .await;
+        Ok(thread_ids)
+    }
 
     async fn insert_workspace(&self, new: NewWorkspace) -> Result<Workspace, RpcErrorObject> {
         let catalog = self.lock_catalog_mutation().await;
@@ -774,24 +899,6 @@ impl DaemonRuntime {
         }
         Ok(thread_ids)
     }
-
-    fn project_worktrees_dir(&self, project_id: &ProjectId) -> Result<PathBuf, RpcErrorObject> {
-        validate_safe_path_segment(project_id.as_str(), "project_id")?;
-        Ok(self.worktrees_dir.join(project_id.as_str()))
-    }
-
-    fn prepare_worktree_target_dir(
-        &self,
-        project_id: &ProjectId,
-        workspace_id: &WorkspaceId,
-        branch_name: &str,
-    ) -> Result<PathBuf, RpcErrorObject> {
-        let project_dir = self.project_worktrees_dir(project_id)?;
-        validate_safe_path_segment(workspace_id.as_str(), "workspace_id")?;
-        create_private_dir_recursive(&project_dir)?;
-        let slug = sanitize_branch_slug(branch_name);
-        Ok(project_dir.join(format!("{slug}-{workspace_id}")))
-    }
 }
 
 /// Maps a [`VcsError`] into a §4.4 structured JSON-RPC error object without parsing stderr text.
@@ -848,60 +955,6 @@ fn resolve_in_place_checkout_path(repo_root: &Path, worktrees: &[WorktreeInfo]) 
         .map_or_else(|| repo_root.to_path_buf(), |wt| wt.path.clone())
 }
 
-fn sanitize_branch_slug(branch_name: &str) -> String {
-    let mut slug = String::with_capacity(branch_name.len().min(MAX_BRANCH_SLUG_BYTES));
-    let mut prev_dash = false;
-    for ch in branch_name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-        if slug.len() >= MAX_BRANCH_SLUG_BYTES {
-            break;
-        }
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    if slug.is_empty() {
-        "wt".to_owned()
-    } else {
-        slug
-    }
-}
-
-fn validate_safe_path_segment(segment: &str, field: &'static str) -> Result<(), RpcErrorObject> {
-    if segment.is_empty()
-        || segment == "."
-        || segment == ".."
-        || segment.contains(['/', '\\', '\0'])
-    {
-        return Err(RpcErrorObject::internal_error(format!(
-            "{field} `{segment}` is not a safe directory segment"
-        )));
-    }
-    Ok(())
-}
-
-fn create_private_dir_recursive(path: &Path) -> Result<(), RpcErrorObject> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(path).map_err(|err| {
-        RpcErrorObject::internal_error(format!(
-            "failed to create managed worktrees directory `{}`: {err}",
-            path.display()
-        ))
-    })
-}
-
 fn format_dirty_workspace_message(name: &str, dirty_files: u32, child_count: usize) -> String {
     match (dirty_files > 0, child_count > 0) {
         (true, true) => format!(
@@ -926,17 +979,110 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn sanitize_branch_slug_normalizes_slashes_unicode_and_length() {
-        assert_eq!(sanitize_branch_slug("feat/auth-flow"), "feat-auth-flow");
-        assert_eq!(
-            sanitize_branch_slug("Fix/Token__Refresh!!"),
-            "fix-token-refresh"
+    #[tokio::test]
+    async fn provision_child_uses_pinned_commit_and_publishes_persisted_workspace() {
+        use crate::drivers::DriverRegistry;
+        use crate::events::BroadcastMessage;
+        use harn_ledger::AccountHomes;
+        use harn_store::TursoStore;
+        use harn_vcs::GitVcs;
+
+        let root = std::env::temp_dir().join(format!("harn-child-{}", next_project_id()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .args(["-c", "user.name=Harn", "-c", "user.email=harn@test.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+        let pinned = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "advance"]);
+
+        let store = Arc::new(TursoStore::open(root.join("store.sqlite")).await.unwrap());
+        store.migrate().await.unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let runtime = DaemonRuntime::initialize(
+            Arc::clone(&store),
+            DriverRegistry::empty(),
+            Arc::new(GitVcs::new()),
+            AccountHomes::new(root.join("accounts")),
+            root.join("worktrees"),
+            rx,
+            false,
+        )
+        .await
+        .unwrap();
+        let path = repo.to_str().unwrap().to_owned();
+        let project = runtime
+            .project_add(ProjectAddParams {
+                root_path: path.clone(),
+                name: None,
+                default_base_ref: None,
+            })
+            .await
+            .unwrap()
+            .project;
+        let parent = runtime
+            .workspace_register_local(WorkspaceRegisterLocalParams {
+                project_id: project.id.clone(),
+                name: None,
+                path,
+                branch_or_change: None,
+                base_ref: None,
+            })
+            .await
+            .unwrap()
+            .workspace;
+        let mut events = runtime.subscribe_broadcast();
+        let request = |base: &str| ChildWorktreeProvisionRequest {
+            parent_workspace_id: parent.id.clone(),
+            branch_name: "child".to_owned(),
+            name: Some("Pinned child".to_owned()),
+            base_ref_override: Some(base.to_owned()),
+        };
+        assert!(
+            runtime
+                .provision_child_worktree(request("missing-base"))
+                .await
+                .is_err()
         );
-        assert_eq!(sanitize_branch_slug("///..."), "wt");
-        assert_eq!(sanitize_branch_slug("分支"), "wt");
-        let long = "a".repeat(80);
-        assert_eq!(sanitize_branch_slug(&long).len(), MAX_BRANCH_SLUG_BYTES);
+        assert!(!root.join("worktrees").join(project.id.as_str()).exists());
+        let child = runtime
+            .provision_child_worktree(request(&pinned))
+            .await
+            .unwrap();
+        assert_eq!(child.parent_workspace_id, Some(parent.id));
+        assert_eq!(child.name, "Pinned child");
+        assert_eq!(child.base_ref, pinned);
+        assert_eq!(git(Path::new(&child.path), &["rev-parse", "HEAD"]), pinned);
+        assert_eq!(
+            workspace_to_dto(runtime.load_workspace(&child.id).await.unwrap()),
+            child
+        );
+        assert!(matches!(events.try_recv().unwrap().message.as_ref(),
+            BroadcastMessage::CatalogChanged(CatalogChangedNotification::WorkspaceUpserted { workspace }) if workspace == &child));
+
+        runtime.shutdown().await.unwrap();
+        drop(runtime);
+        Arc::try_unwrap(store).unwrap().close().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

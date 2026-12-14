@@ -1,10 +1,9 @@
-//! Gate 2b `workspace.diff` and `annotation.*` handlers, Exception #6 re-anchoring (`Old`/`New`),
-//! and `annotation.send_batch` Markdown prompt assembly.
+//! Handles annotation RPCs, anchor reconciliation, and batch prompt assembly.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harn_protocol::{
@@ -15,25 +14,20 @@ use harn_protocol::{
     DiffAnnotation, DiffDetail, DiffHunk, DiffLine, DiffLineKind, DiffNoteAttachmentOrigin,
     DiffNoteAttachmentRef, DiffScope, DiffSide, FileDiff, PromptAttachment, PromptAttachmentKind,
     PromptContext, RPC_CODE_INVALID_PARAMS, RpcErrorKind, RpcErrorObject, ThreadSendMessageParams,
-    ThreadStatus, WorkspaceDiffParams, WorkspaceDiffResult,
+    ThreadStatus,
 };
 use harn_store::{AnnotationPatch, AnnotationRecord, NewAnnotation, Store, WorkspaceRecord};
-use harn_vcs::{BINARY_SNIFF_BYTES, VcsDiffScope, WorkspaceDiff, compute_hunk_fingerprint};
+use harn_vcs::{WorkspaceDiff, compute_hunk_fingerprint};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tokio::io::AsyncReadExt as _;
 
 use crate::ids::{next_annotation_id, now_unix_ms};
 use crate::runtime::{DaemonRuntime, map_create_error, map_store_error};
-use crate::workspace_lifecycle::map_vcs_error;
+use crate::workspace::fs::{MAX_WORKSPACE_TEXT_FILE_BYTES, WorkspaceFileContent, WorkspaceFs};
 
 /// Maximum inclusive line span permitted for a single diff annotation so anchor payloads and
 /// batch-sent prompts remain bounded.
 const MAX_ANNOTATION_LINE_SPAN: u32 = 200;
-
-/// Maximum working-tree file byte size read into memory when anchoring or reconciling `new`-side
-/// annotations (avoids loading multi-hundred-megabyte artifacts during `annotation.list`).
-const MAX_ANNOTATION_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length permitted for a single annotation Markdown review comment.
 const MAX_ANNOTATION_BODY_BYTES: usize = 64 * 1024;
@@ -88,13 +82,6 @@ enum OldPathMatchMode {
     BaselineOnly,
 }
 
-/// Result of reading a workspace-contained file for `new`-side anchoring or reconciliation.
-enum WorkspaceFileContent {
-    Text(Vec<String>),
-    MissingOrBinary,
-    TooLarge,
-}
-
 /// Outcome of reconciling a single `open` annotation against live workspace state.
 enum ReconcileOutcome {
     Unchanged,
@@ -104,7 +91,7 @@ enum ReconcileOutcome {
         hunk_fingerprint: String,
     },
     Detached,
-    /// Anchor could not be verified because the file exceeded [`MAX_ANNOTATION_FILE_BYTES`] or
+    /// Anchor could not be verified because the file exceeded [`MAX_WORKSPACE_TEXT_FILE_BYTES`] or
     /// the diff was truncated; `annotation.list` preserves `Open` status while `send_batch` rejects.
     Unverified,
 }
@@ -166,7 +153,7 @@ impl<'a> ReconcileCache<'a> {
             .canonical_root
             .as_ref()
             .expect("canonical root initialized above");
-        match read_workspace_text_lines_contained(root, rel_path).await {
+        match WorkspaceFs::read_text_lines_contained(root, rel_path).await {
             Ok(content) => Ok(content),
             // A symlink replaced to escape the workspace root or point into `.git` is no longer a
             // valid annotation target.
@@ -179,15 +166,13 @@ impl<'a> ReconcileCache<'a> {
 
     async fn diff_for_scope(&mut self, scope: DiffScope) -> Result<&WorkspaceDiff, RpcErrorObject> {
         if !self.diffs.contains_key(&scope) {
-            let ws_path = Path::new(&self.workspace.path);
-            ensure_workspace_is_git_root(ws_path).await?;
-            let vcs_scope = vcs_diff_scope(self.workspace, scope);
-            let diff = self
-                .runtime
-                .vcs
-                .diff(ws_path, vcs_scope, DiffDetail::Full)
-                .await
-                .map_err(|err| map_vcs_error(&err))?;
+            let diff = WorkspaceFs::diff(
+                self.runtime.vcs.as_ref(),
+                self.workspace,
+                scope,
+                DiffDetail::Full,
+            )
+            .await?;
             self.diffs.insert(scope, diff);
         }
         Ok(self
@@ -198,40 +183,6 @@ impl<'a> ReconcileCache<'a> {
 }
 
 impl DaemonRuntime {
-    // -------------------------------------------------------------------------
-    // workspace.diff handler
-    // -------------------------------------------------------------------------
-
-    pub(crate) async fn workspace_diff(
-        &self,
-        params: WorkspaceDiffParams,
-    ) -> Result<WorkspaceDiffResult, RpcErrorObject> {
-        let workspace = self.load_workspace(&params.workspace_id).await?;
-        let ws_path = Path::new(&workspace.path);
-        ensure_workspace_is_git_root(ws_path).await?;
-        let vcs_scope = vcs_diff_scope(&workspace, params.scope);
-        let diff = self
-            .vcs
-            .diff(ws_path, vcs_scope, params.detail)
-            .await
-            .map_err(|err| map_vcs_error(&err))?;
-
-        Ok(WorkspaceDiffResult {
-            workspace_id: workspace.id,
-            scope: params.scope,
-            detail: params.detail,
-            base_ref: workspace.base_ref,
-            files: diff.files,
-            total_additions: diff.total_additions,
-            total_deletions: diff.total_deletions,
-            is_truncated: diff.is_truncated,
-        })
-    }
-
-    // -------------------------------------------------------------------------
-    // annotation.* handlers
-    // -------------------------------------------------------------------------
-
     pub(crate) async fn annotation_list(
         self: &Arc<Self>,
         params: AnnotationListParams,
@@ -266,7 +217,11 @@ impl DaemonRuntime {
         params: AnnotationListParams,
         file_filter: Option<String>,
     ) -> Result<AnnotationListResult, RpcErrorObject> {
-        let _ann_guard = self.lock_workspace_annotations(&params.workspace_id).await;
+        let _ann_guard = self
+            .workspaces
+            .guards
+            .lock_annotations_if_active(&params.workspace_id)
+            .await?;
         let workspace = self.load_workspace(&params.workspace_id).await?;
 
         // Reconcile `open` annotations first whenever the caller might observe `open` or newly
@@ -317,13 +272,11 @@ impl DaemonRuntime {
         validate_line_range(params.start_line, params.end_line)?;
         validate_annotation_body(&params.body_md)?;
 
-        let _ann_guard = self.lock_workspace_annotations(&params.workspace_id).await;
-        if self.is_workspace_removing(&params.workspace_id) {
-            return Err(RpcErrorObject::from_kind(
-                RpcErrorKind::InvalidStateTransition,
-                format!("workspace {} is being removed", params.workspace_id),
-            ));
-        }
+        let _ann_guard = self
+            .workspaces
+            .guards
+            .lock_annotations_if_active(&params.workspace_id)
+            .await?;
 
         let workspace = self.load_workspace(&params.workspace_id).await?;
         let captured = self
@@ -379,7 +332,11 @@ impl DaemonRuntime {
         }
 
         let initial = self.load_annotation(&params.annotation_id).await?;
-        let _ann_guard = self.lock_workspace_annotations(&initial.workspace_id).await;
+        let _ann_guard = self
+            .workspaces
+            .guards
+            .lock_annotations_if_active(&initial.workspace_id)
+            .await?;
         // Reload under the workspace annotation lock so concurrent sends/deletes cannot interleave.
         let existing = self.load_annotation(&params.annotation_id).await?;
 
@@ -469,8 +426,10 @@ impl DaemonRuntime {
     ) -> Result<AnnotationDeleteResult, RpcErrorObject> {
         let existing = self.load_annotation(&params.annotation_id).await?;
         let _ann_guard = self
-            .lock_workspace_annotations(&existing.workspace_id)
-            .await;
+            .workspaces
+            .guards
+            .lock_annotations_if_active(&existing.workspace_id)
+            .await?;
         self.store
             .delete_annotation(&params.annotation_id)
             .await
@@ -494,7 +453,11 @@ impl DaemonRuntime {
     ) -> Result<AnnotationSendBatchResult, RpcErrorObject> {
         validate_batch_id_list(&params.annotation_ids)?;
 
-        let _ann_guard = self.lock_workspace_annotations(&params.workspace_id).await;
+        let _ann_guard = self
+            .workspaces
+            .guards
+            .lock_annotations_if_active(&params.workspace_id)
+            .await?;
         let (workspace, mut records) = self.load_and_validate_batch_targets(&params).await?;
 
         // Reconcile every `open` annotation in the batch BEFORE rendering excerpts or starting a turn.
@@ -550,13 +513,6 @@ impl DaemonRuntime {
         &self,
         params: &AnnotationSendBatchParams,
     ) -> Result<(WorkspaceRecord, Vec<AnnotationRecord>), RpcErrorObject> {
-        if self.is_workspace_removing(&params.workspace_id) {
-            return Err(RpcErrorObject::from_kind(
-                RpcErrorKind::InvalidStateTransition,
-                format!("workspace {} is being removed", params.workspace_id),
-            ));
-        }
-
         let workspace = self.load_workspace(&params.workspace_id).await?;
         let target_thread = self
             .store
@@ -610,22 +566,6 @@ impl DaemonRuntime {
     // -------------------------------------------------------------------------
     // Internal anchor capture & Exception #6 re-anchoring helpers
     // -------------------------------------------------------------------------
-
-    async fn load_workspace(
-        &self,
-        workspace_id: &harn_protocol::WorkspaceId,
-    ) -> Result<WorkspaceRecord, RpcErrorObject> {
-        self.store
-            .get_workspace(workspace_id)
-            .await
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| {
-                RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!("workspace not found: {workspace_id}"),
-                )
-            })
-    }
 
     async fn load_annotation(
         &self,
@@ -718,13 +658,7 @@ impl DaemonRuntime {
         explicit_fingerprint: Option<&str>,
         match_mode: OldPathMatchMode,
     ) -> Result<(String, AnnotationAnchor, String), RpcErrorObject> {
-        let ws_path = Path::new(&workspace.path);
-        ensure_workspace_is_git_root(ws_path).await?;
-        let diff = self
-            .vcs
-            .diff(ws_path, vcs_diff_scope(workspace, scope), DiffDetail::Full)
-            .await
-            .map_err(|err| map_vcs_error(&err))?;
+        let diff = WorkspaceFs::diff(self.vcs.as_ref(), workspace, scope, DiffDetail::Full).await?;
         let matching: Vec<&FileDiff> = matching_file_diffs(&diff.files, file_path, match_mode);
         if matching.is_empty() {
             return Err(RpcErrorObject::invalid_params(format!(
@@ -775,7 +709,7 @@ impl DaemonRuntime {
     /// shifted coordinates or [`AnnotationStatus::Detached`] transitions in Turso.
     ///
     /// Returns the identifiers of any `Open` annotations that could not be verified because their
-    /// target file exceeded [`MAX_ANNOTATION_FILE_BYTES`] or their diff was truncated.
+    /// target file exceeded [`MAX_WORKSPACE_TEXT_FILE_BYTES`] or their diff was truncated.
     async fn reconcile_open_annotations(
         &self,
         workspace: &WorkspaceRecord,
@@ -875,27 +809,6 @@ impl DaemonRuntime {
 // Pure validation, anchoring, reconciliation, and prompt formatting helpers
 // -----------------------------------------------------------------------------
 
-async fn ensure_workspace_is_git_root(workspace_path: &Path) -> Result<(), RpcErrorObject> {
-    let git_marker = workspace_path.join(".git");
-    match fs::metadata(&git_marker).await {
-        Ok(meta) if meta.is_dir() || meta.is_file() => Ok(()),
-        Ok(_) => Err(RpcErrorObject::invalid_params(format!(
-            "workspace `{}` is not a Git repository or worktree root",
-            workspace_path.display()
-        ))),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            Err(RpcErrorObject::invalid_params(format!(
-                "workspace `{}` is not a Git repository or worktree root",
-                workspace_path.display()
-            )))
-        }
-        Err(err) => Err(RpcErrorObject::internal_error(format!(
-            "failed to inspect `{}`: {err}",
-            git_marker.display()
-        ))),
-    }
-}
-
 async fn capture_new_side_anchor(
     workspace: &WorkspaceRecord,
     file_path: &str,
@@ -912,7 +825,7 @@ async fn capture_new_side_anchor(
                 workspace.path
             ))
         })?;
-    let lines = match read_workspace_text_lines_contained(&canonical_root, file_path).await? {
+    let lines = match WorkspaceFs::read_text_lines_contained(&canonical_root, file_path).await? {
         WorkspaceFileContent::Text(lines) => lines,
         WorkspaceFileContent::MissingOrBinary => {
             return Err(RpcErrorObject::invalid_params(format!(
@@ -921,7 +834,7 @@ async fn capture_new_side_anchor(
         }
         WorkspaceFileContent::TooLarge => {
             return Err(RpcErrorObject::invalid_params(format!(
-                "file `{file_path}` exceeds maximum readable size ({MAX_ANNOTATION_FILE_BYTES} bytes)"
+                "file `{file_path}` exceeds maximum readable size ({MAX_WORKSPACE_TEXT_FILE_BYTES} bytes)"
             )));
         }
     };
@@ -992,15 +905,6 @@ fn annotation_to_dto(record: AnnotationRecord) -> DiffAnnotation {
         anchor,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
-    }
-}
-
-fn vcs_diff_scope(workspace: &WorkspaceRecord, scope: DiffScope) -> VcsDiffScope {
-    match scope {
-        DiffScope::WorkingTree => VcsDiffScope::WorkingTree,
-        DiffScope::AgainstBase | _ => VcsDiffScope::AgainstBase {
-            base_ref: workspace.base_ref.clone(),
-        },
     }
 }
 
@@ -1174,118 +1078,6 @@ fn ensure_batch_annotations_ready(
     }
 
     Ok(())
-}
-
-async fn read_workspace_text_lines_contained(
-    canonical_root: &Path,
-    rel_path: &str,
-) -> Result<WorkspaceFileContent, RpcErrorObject> {
-    let candidate = canonical_root.join(rel_path);
-    let canonical_file = match fs::canonicalize(&candidate).await {
-        Ok(path) => path,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(WorkspaceFileContent::MissingOrBinary);
-        }
-        Err(err) => {
-            return Err(RpcErrorObject::internal_error(format!(
-                "failed to resolve `{rel_path}`: {err}"
-            )));
-        }
-    };
-
-    if !canonical_file.starts_with(canonical_root) || canonical_file == canonical_root {
-        return Err(RpcErrorObject::invalid_params(format!(
-            "file_path `{rel_path}` escapes the workspace root"
-        )));
-    }
-    let rel_canonical = canonical_file
-        .strip_prefix(canonical_root)
-        .expect("canonical_file confirmed to start with canonical_root");
-    if rel_canonical
-        .components()
-        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
-    {
-        return Err(RpcErrorObject::invalid_params(format!(
-            "file_path `{rel_path}` resolves into `.git` internals"
-        )));
-    }
-
-    // Reject non-regular files (such as FIFOs or directories) BEFORE calling `File::open`, because
-    // opening a FIFO without `O_NONBLOCK` can block indefinitely while holding the workspace lock.
-    let pre_meta = match fs::metadata(&canonical_file).await {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(WorkspaceFileContent::MissingOrBinary);
-        }
-        Err(err) => {
-            return Err(RpcErrorObject::internal_error(format!(
-                "failed to stat `{rel_path}`: {err}"
-            )));
-        }
-    };
-    if !pre_meta.is_file() {
-        return Ok(WorkspaceFileContent::MissingOrBinary);
-    }
-    if pre_meta.len() > MAX_ANNOTATION_FILE_BYTES {
-        return Ok(WorkspaceFileContent::TooLarge);
-    }
-
-    let file = match fs::File::open(&canonical_file).await {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(WorkspaceFileContent::MissingOrBinary);
-        }
-        Err(err) => {
-            return Err(RpcErrorObject::internal_error(format!(
-                "failed to open `{rel_path}`: {err}"
-            )));
-        }
-    };
-    let meta = file.metadata().await.map_err(|err| {
-        RpcErrorObject::internal_error(format!("failed to stat `{rel_path}`: {err}"))
-    })?;
-    if !meta.is_file() {
-        return Ok(WorkspaceFileContent::MissingOrBinary);
-    }
-    if meta.len() > MAX_ANNOTATION_FILE_BYTES {
-        return Ok(WorkspaceFileContent::TooLarge);
-    }
-
-    // Read strictly bounded via `take(limit + 1)` so concurrent file growth after `metadata()`
-    // cannot trigger an unbounded allocation.
-    let mut bytes = Vec::new();
-    file.take(MAX_ANNOTATION_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|err| {
-            RpcErrorObject::internal_error(format!("failed to read `{rel_path}`: {err}"))
-        })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ANNOTATION_FILE_BYTES {
-        return Ok(WorkspaceFileContent::TooLarge);
-    }
-
-    let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
-    if bytes[..sniff_len].contains(&0) {
-        return Ok(WorkspaceFileContent::MissingOrBinary);
-    }
-
-    Ok(WorkspaceFileContent::Text(split_text_lines(&bytes)))
-}
-
-/// Splits raw file bytes into UTF-8-lossy lines using the exact same newline convention as
-/// `harn-vcs` (stripping trailing `\n` and optional `\r`).
-fn split_text_lines(bytes: &[u8]) -> Vec<String> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    trimmed
-        .split(|&byte| byte == b'\n')
-        .map(|line| {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            String::from_utf8_lossy(line).into_owned()
-        })
-        .collect()
 }
 
 fn parse_anchor(raw: &str) -> Option<AnnotationAnchor> {

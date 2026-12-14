@@ -6,7 +6,7 @@ mod queue;
 mod quotas;
 mod thread_runtime;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
 use std::future::Future;
 use std::io::ErrorKind;
@@ -24,7 +24,7 @@ use harn_protocol::{
     AgentActivityEvent, ApprovalId, ApprovalRequestedEvent, ApprovalResolution,
     ApprovalResolvedEvent, AssistantMessageEvent, AuthStatus, CatalogChangedNotification,
     DriverKind, ErrorEvent, EventAppendedNotification, EventKind, EventPayload, EventSeq,
-    HomeIsolation, McpServerSpec, PlanUpdatedEvent, ProbeFreshness, Project, ProjectId,
+    HomeIsolation, McpServerSpec, PlanUpdatedEvent, ProbeFreshness, Project,
     ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
     ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
     ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
@@ -45,7 +45,7 @@ use harn_store::{
 };
 use harn_vcs::WorkspaceVcs;
 use serde::Deserialize;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time;
 
@@ -53,6 +53,7 @@ use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
 use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::ids::{next_provider_instance_id, next_thread_id, next_turn_id, now_unix_ms};
+use crate::workspace::Workspaces;
 use health_cache::{HealthProbeCache, ProbeCacheKey};
 use projection_hub::{CatalogOrder, ProjectionHub, Publication};
 use quotas::{QuotaCommitOrder, Quotas};
@@ -107,30 +108,14 @@ struct PendingDecisionItem {
     event_payload: EventPayload,
 }
 
-/// Non-blocking RAII guard marking a set of workspaces as actively undergoing teardown so
-/// concurrent `thread.create` / `thread.send_message` calls cannot spawn new agent sessions inside
-/// directories about to be removed.
-pub(crate) struct RemovingWorkspacesGuard<'a> {
-    set: &'a Mutex<HashSet<WorkspaceId>>,
-    ids: Vec<WorkspaceId>,
-}
-
-impl Drop for RemovingWorkspacesGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.set.lock().expect("removing workspaces mutex poisoned");
-        for id in &self.ids {
-            guard.remove(id);
-        }
-    }
-}
-
 /// Shared runtime state owned by a running [`crate::DaemonServer`].
 pub(crate) struct DaemonRuntime {
     pub(crate) store: Arc<TursoStore>,
     drivers: DriverRegistry,
     pub(crate) vcs: Arc<dyn WorkspaceVcs>,
     account_homes: AccountHomes,
-    pub(crate) worktrees_dir: PathBuf,
+    /// Coordinates the disk layout and lifecycle locks for workspaces.
+    pub(crate) workspaces: Workspaces,
     quotas: Quotas,
     /// In-memory TTL cache and singleflight coordinator for `provider.probe_health`.
     health_cache: HealthProbeCache,
@@ -138,18 +123,8 @@ pub(crate) struct DaemonRuntime {
     /// daemon shutdown before closing sessions and reclaiming the store.
     owned_ops: Mutex<OwnedOpsState>,
     usage_ledger: Mutex<UsageLedger>,
-    /// Per-project async mutexes serializing project/workspace VCS mutations and DB writes so
-    /// concurrent `workspace.create`, `workspace.remove`, and `project.remove` calls cannot
-    /// interleave Git state and store rows.
-    project_locks: AsyncMutex<HashMap<ProjectId, Arc<AsyncMutex<()>>>>,
-    /// Workspaces currently tearing down sessions and directories; prevents concurrent launches.
-    removing_workspaces: Mutex<HashSet<WorkspaceId>>,
     /// Owns live turns and session teardown across workspace and daemon shutdown.
     pub(crate) threads: ThreadRuntime,
-    /// Per-workspace async mutexes serializing `annotation.*` read-validate-mutate and
-    /// dispatch-then-mark flows without blocking unrelated workspaces or `project_locks`.
-    /// Lock ordering: always acquired before `thread_locks`, never while holding `thread_locks`.
-    annotation_locks: AsyncMutex<HashMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
     projections: Arc<ProjectionHub>,
     shutdown_rx: watch::Receiver<bool>,
     cgroup_available: bool,
@@ -186,15 +161,12 @@ impl DaemonRuntime {
             drivers,
             vcs,
             account_homes,
-            worktrees_dir,
+            workspaces: Workspaces::new(worktrees_dir),
             quotas: Quotas::hydrate(instances),
             health_cache: HealthProbeCache::new(),
             owned_ops: Mutex::new(OwnedOpsState::new()),
             usage_ledger: Mutex::new(UsageLedger::new()),
-            project_locks: AsyncMutex::new(HashMap::new()),
-            removing_workspaces: Mutex::new(HashSet::new()),
             threads: ThreadRuntime::new(),
-            annotation_locks: AsyncMutex::new(HashMap::new()),
             projections: Arc::new(ProjectionHub::new()),
             shutdown_rx,
             cgroup_available,
@@ -239,88 +211,6 @@ impl DaemonRuntime {
     /// Serializes catalog writes through publication and excludes snapshots during that interval.
     pub(crate) async fn lock_catalog_mutation(&self) -> Publication<'_, CatalogOrder<'_>> {
         self.projections.catalog().await
-    }
-
-    pub(crate) async fn lock_project(&self, project_id: &ProjectId) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut map = self.project_locks.lock().await;
-            Arc::clone(
-                map.entry(project_id.clone())
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-            )
-        };
-        lock.lock_owned().await
-    }
-
-    pub(crate) async fn prune_project_lock(
-        &self,
-        project_id: &ProjectId,
-        guard: OwnedMutexGuard<()>,
-    ) {
-        let mut map = self.project_locks.lock().await;
-        // Count == 2 means only `map` and `guard` hold references; no waiter can observe removal.
-        if map
-            .get(project_id)
-            .is_some_and(|arc| Arc::strong_count(arc) == 2)
-        {
-            map.remove(project_id);
-        }
-        drop(guard);
-    }
-
-    pub(crate) fn guard_removing_workspaces(
-        &self,
-        ids: Vec<WorkspaceId>,
-    ) -> RemovingWorkspacesGuard<'_> {
-        {
-            let mut guard = self
-                .removing_workspaces
-                .lock()
-                .expect("removing workspaces mutex poisoned");
-            for id in &ids {
-                guard.insert(id.clone());
-            }
-        }
-        RemovingWorkspacesGuard {
-            set: &self.removing_workspaces,
-            ids,
-        }
-    }
-
-    pub(crate) fn is_workspace_removing(&self, workspace_id: &WorkspaceId) -> bool {
-        self.removing_workspaces
-            .lock()
-            .expect("removing workspaces mutex poisoned")
-            .contains(workspace_id)
-    }
-
-    pub(crate) async fn lock_workspace_annotations(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut map = self.annotation_locks.lock().await;
-            Arc::clone(
-                map.entry(workspace_id.clone())
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-            )
-        };
-        lock.lock_owned().await
-    }
-
-    pub(crate) async fn prune_annotation_locks(&self, workspace_ids: &[WorkspaceId]) {
-        if workspace_ids.is_empty() {
-            return;
-        }
-        let mut map = self.annotation_locks.lock().await;
-        for workspace_id in workspace_ids {
-            if map
-                .get(workspace_id)
-                .is_some_and(|arc| Arc::strong_count(arc) == 1)
-            {
-                map.remove(workspace_id);
-            }
-        }
     }
 
     /// Spawns a side-effecting operation on the daemon runtime so it survives client disconnects
@@ -827,12 +717,9 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: ThreadCreateParams,
     ) -> Result<ThreadCreateResult, RpcErrorObject> {
-        if self.is_workspace_removing(&params.workspace_id) {
-            return Err(RpcErrorObject::from_kind(
-                RpcErrorKind::InvalidStateTransition,
-                format!("workspace {} is being removed", params.workspace_id),
-            ));
-        }
+        self.workspaces
+            .guards
+            .ensure_not_removing(&params.workspace_id)?;
         if self
             .store
             .get_workspace(&params.workspace_id)
@@ -1106,15 +993,9 @@ impl DaemonRuntime {
         message: QueuedMessage,
         queue: Option<ThreadQueue>,
     ) -> Result<ClaimedTurn, RpcErrorObject> {
-        if self.is_workspace_removing(&current.workspace_id) {
-            return Err(RpcErrorObject::from_kind(
-                RpcErrorKind::InvalidStateTransition,
-                format!(
-                    "cannot send message while workspace {} is being removed",
-                    current.workspace_id
-                ),
-            ));
-        }
+        self.workspaces
+            .guards
+            .ensure_not_removing(&current.workspace_id)?;
         if !current.status.is_launchable() {
             return Err(RpcErrorObject::from_kind(
                 RpcErrorKind::InvalidStateTransition,
@@ -1182,7 +1063,7 @@ impl DaemonRuntime {
         slot: &SessionSlot,
     ) -> bool {
         let _thread_guard = self.threads.lock_thread(&thread.id).await;
-        let workspace_removing = self.is_workspace_removing(&thread.workspace_id);
+        let workspace_removing = self.workspaces.guards.is_removing(&thread.workspace_id);
         let cancel_requested = self
             .threads
             .cancel_requested(&thread.id, Some(turn_id))
@@ -1949,7 +1830,7 @@ impl DaemonRuntime {
                     }
                     return Err(DriverError::SessionClosed);
                 }
-                let cancel_requested = self.is_workspace_removing(&thread.workspace_id)
+                let cancel_requested = self.workspaces.guards.is_removing(&thread.workspace_id)
                     || self
                         .threads
                         .cancel_requested(&thread.id, Some(&request.turn_id))
@@ -3074,13 +2955,6 @@ pub(crate) fn resolve_optional_label(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn default_dir_name(path: &Path, fallback: &'static str) -> String {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .map_or_else(|| fallback.to_owned(), str::to_owned)
-}
-
 fn parse_optional_quota(raw: Option<&str>) -> Option<QuotaSnapshot> {
     raw.and_then(|json_str| serde_json::from_str::<QuotaSnapshot>(json_str).ok())
 }
@@ -3505,7 +3379,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_shared_configuration_skips_project_mcp_servers() {
         let (env, runtime, _) = runtime_with_provider("malformed-config").await;
-        let id = ProjectId::try_new("prj_malformed").unwrap();
+        let id = harn_protocol::ProjectId::try_new("prj_malformed").unwrap();
         runtime
             .store
             .create_project(harn_store::NewProject {

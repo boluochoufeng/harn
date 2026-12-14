@@ -1447,6 +1447,24 @@ impl GitVcs {
 }
 
 impl WorkspaceVcs for GitVcs {
+    fn ensure_workspace_root<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> BoxFuture<'a, Result<(), VcsError>> {
+        Box::pin(async move {
+            let abs_dir = canonicalize_existing_dir(workspace_path).await?;
+            let toplevel = self
+                .resolve_toplevel_for_abs_dir(workspace_path, &abs_dir)
+                .await?;
+            if toplevel != abs_dir {
+                return Err(VcsError::NotARepository {
+                    path: workspace_path.to_path_buf(),
+                });
+            }
+            Ok(())
+        })
+    }
+
     fn list_worktrees<'a>(
         &'a self,
         repo_root: &'a Path,

@@ -188,7 +188,7 @@ pub(crate) enum TurnInput {
 
 **锁顺序铁律（结构上杜绝死锁）**：
 - 任意代码路径**永不同时持有两把 `lock_thread`**；
-- **绝不在持有 `lock_catalog_mutation()` 时获取 `lock_thread()`**（`workspace_lifecycle.rs` 等目录删除路径必须先处理线程/run，再获取 `lock_catalog_mutation()` 提交删除并广播）。
+- **绝不在持有 `lock_catalog_mutation()` 时获取 `lock_thread()`**（`workspace.rs` 等目录删除路径必须先处理线程/run，再获取 `lock_catalog_mutation()` 提交删除并广播）。
 
 **仲裁优先级（确定性规则）**：
 1. 若线程状态不在 `{Idle, Ready}`，或 `thread.hold_auto_wake == true`（除非本次是显式 `wake_now` / 人工发送清除挂起），直接返回 `None`；
@@ -208,7 +208,7 @@ pub(crate) enum TurnInput {
 ### 4.4 拒审空输出、取消、删除与重启恢复
 - **拒审空输出识别（[Spike 4 §3.4](../spikes/spike4-worker-dispatch.md#34-spike-4--write-protection-reality-check)）**：在 `ActiveTurnState` 记录 `denied_tool_count: u32`。若 `WorkerBrief` 回合正常结束但 `final_text` 为空且 `denied_tool_count > 0`（如 `agy` 拒审后 0 字结束），在 `outcome_json` 写入 `empty_after_denial: true`，并在 `WorkerWake` 摘要中显式告知父线程 *“Worker ended without output after a tool permission was denied”*，绝不误报为评审通过。
 - **回合间 `worker.stop_all`**：在 `lock_thread(parent)` 下置 `hold_auto_wake = 1`（先立围栏阻止新唤醒），取消父线程活跃回合（若有），收集其全部 `running` 子 run 后释放父锁，逐个取消对应子线程（含阻塞在 `NeedsDecision` 的回合），并将子 run 落为 `cancelled`。下次用户主动发消息或点 `Wake now` 时自动清除 `hold_auto_wake`。
-- **删除工作区/线程清理（对齐 [workspace_lifecycle.rs](../../crates/harn-daemon/src/workspace_lifecycle.rs#L573-L618)）**：在 `teardown_sessions_for_threads(&thread_ids)` 之后、`lock_catalog_mutation()` 之前执行 Worker 清理：
+- **删除工作区/线程清理（对齐 [workspace.rs](../../crates/harn-daemon/src/workspace.rs#L680-L716)）**：在 `teardown_sessions_for_threads(&thread_ids)` 之后、`lock_catalog_mutation()` 之前执行 Worker 清理：
   - 若被删线程包含活跃子 Worker：先将其 `running` run 置为 `cancelled (worker_removed)`，释放后唤醒父线程 join，避免父 batch 永久挂死；
   - 若被删线程包含父线程（含 `KeepChildren` 场景）：先置 `hold_auto_wake = 1` 并取消其活跃子 run，再由 SQLite 删除与 `ON DELETE SET NULL` 解除关联。
 - **Daemon 重启恢复**：启动恢复阶段扫描 `worker_runs WHERE state = 'running'`，统一标记为 `failed (daemon_restarted)`；对所有存在未投递结果或中断 run 的父线程置 `hold_auto_wake = 1`，保留全部已完成的结果在数据库与 UI 卡片中，由用户决定是否点 `Wake now` 继续汇总，绝不静默重跑带副作用的操作。

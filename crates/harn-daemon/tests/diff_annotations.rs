@@ -30,15 +30,16 @@ use harn_protocol::{
     METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_SYSTEM_HELLO, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS,
     METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF,
-    METHOD_WORKSPACE_REGISTER_LOCAL, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
-    PromptAttachment, PromptAttachmentKind, PromptContext, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_INTERNAL_ERROR,
-    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_NOT_FOUND, RemoveMode,
-    RequestId, RpcErrorKind, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse, SystemHelloParams,
-    SystemHelloResult, ThreadCreateParams, ThreadCreateResult, ThreadEventsParams,
-    ThreadEventsResult, ThreadSendMessageParams, ThreadSendMessageResult, TurnId,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
-    WorkspaceDiffResult, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult, decode_frame,
+    METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
+    ProjectAddResult, PromptAttachment, PromptAttachmentKind, PromptContext,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, RPC_CODE_ANNOTATION_DETACHED,
+    RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION,
+    RPC_CODE_NOT_FOUND, RemoveMode, RequestId, RpcErrorKind, RpcErrorObject, RpcFrame, RpcRequest,
+    RpcResponse, SystemHelloParams, SystemHelloResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadEventsParams, ThreadEventsResult, ThreadSendMessageParams, ThreadSendMessageResult,
+    TurnId, WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams,
+    WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceRegisterLocalParams,
+    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame,
     encode_ndjson_line,
 };
 use harn_vcs::{
@@ -432,6 +433,7 @@ enum DiffFaultMode {
 struct FaultInjectableGitVcs {
     inner: GitVcs,
     fault_mode: Arc<Mutex<DiffFaultMode>>,
+    removal_pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl FaultInjectableGitVcs {
@@ -439,11 +441,19 @@ impl FaultInjectableGitVcs {
         Self {
             inner: GitVcs::new(),
             fault_mode,
+            removal_pause: None,
         }
     }
 }
 
 impl WorkspaceVcs for FaultInjectableGitVcs {
+    fn ensure_workspace_root<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> VcsBoxFuture<'a, Result<(), VcsError>> {
+        self.inner.ensure_workspace_root(workspace_path)
+    }
+
     fn detect_default_base_ref<'a>(
         &'a self,
         repo_root: &'a Path,
@@ -487,7 +497,15 @@ impl WorkspaceVcs for FaultInjectableGitVcs {
         workspace_path: &'a Path,
         mode: RemoveMode,
     ) -> VcsBoxFuture<'a, Result<(), VcsError>> {
-        self.inner.remove_workspace(repo_root, workspace_path, mode)
+        Box::pin(async move {
+            if let Some((entered, resume)) = &self.removal_pause {
+                entered.notify_one();
+                resume.notified().await;
+            }
+            self.inner
+                .remove_workspace(repo_root, workspace_path, mode)
+                .await
+        })
     }
 
     fn diff<'a>(
@@ -751,6 +769,110 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
     assert_eq!(nested_new.annotation.file_path, "local.rs");
 
     server.shutdown().await.expect("daemon should shut down");
+}
+
+#[tokio::test]
+async fn removal_blocks_annotation_updates_deletes_and_live_reconciliation() {
+    let dir = ShortTempDir::new("removing");
+    let repo = init_git_repo(&dir.path("repo"), "main");
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let mut vcs = FaultInjectableGitVcs::new(Arc::default());
+    vcs.removal_pause = Some((Arc::clone(&entered), Arc::clone(&resume)));
+    let (server, mut client) = start_daemon(&dir, Arc::default(), Arc::new(vcs)).await;
+    let added: ProjectAddResult = client
+        .call(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: repo.to_str().unwrap().to_owned(),
+                name: None,
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    let created: WorkspaceCreateResult = client
+        .call(
+            METHOD_WORKSPACE_CREATE,
+            Some(WorkspaceCreateParams {
+                project_id: added.project.id,
+                name: None,
+                mode: WorkspaceCreateMode::NewWorktree {
+                    branch_name: "remove-me".to_owned(),
+                    base_ref: None,
+                    parent_workspace_id: None,
+                },
+            }),
+        )
+        .await;
+    let workspace_id = created.workspace.id;
+    let annotation: AnnotationCreateResult = client
+        .call(
+            METHOD_ANNOTATION_CREATE,
+            Some(AnnotationCreateParams {
+                workspace_id: workspace_id.clone(),
+                file_path: "src.rs".to_owned(),
+                side: DiffSide::New,
+                scope: DiffScope::WorkingTree,
+                start_line: 1,
+                end_line: 1,
+                hunk_fingerprint: None,
+                body_md: "Check this".to_owned(),
+            }),
+        )
+        .await;
+    let annotation_id = annotation.annotation.id;
+    let mut remover = RpcClient::connect(server.socket_path()).await;
+    let params = WorkspaceRemoveParams {
+        workspace_id: workspace_id.clone(),
+        remove_mode: RemoveMode::Force,
+        child_policy: WorkspaceChildPolicy::RemoveChildren,
+    };
+    let removal = tokio::spawn(async move {
+        remover
+            .call::<_, WorkspaceRemoveResult>(METHOD_WORKSPACE_REMOVE, Some(params))
+            .await
+    });
+    time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+
+    let update = client
+        .call_err(
+            METHOD_ANNOTATION_UPDATE,
+            Some(AnnotationUpdateParams {
+                annotation_id: annotation_id.clone(),
+                body_md: Some("Edited".to_owned()),
+                status: None,
+                start_line: None,
+                end_line: None,
+                hunk_fingerprint: None,
+            }),
+        )
+        .await;
+    let delete = client
+        .call_err(
+            METHOD_ANNOTATION_DELETE,
+            Some(AnnotationDeleteParams { annotation_id }),
+        )
+        .await;
+    let list = client
+        .call_err(
+            METHOD_ANNOTATION_LIST,
+            Some(AnnotationListParams {
+                workspace_id: workspace_id.clone(),
+                status: None,
+                file_path: None,
+                reconcile: AnnotationReconcileMode::Live,
+            }),
+        )
+        .await;
+    resume.notify_one();
+    assert_eq!(removal.await.unwrap().removed_workspace_ids, [workspace_id]);
+    for error in [update, delete, list] {
+        assert_eq!(error.kind(), Some(&RpcErrorKind::InvalidStateTransition));
+        assert_eq!(error.message, "workspace is currently being removed");
+    }
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

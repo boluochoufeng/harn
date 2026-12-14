@@ -71,6 +71,15 @@ pub enum VcsKind {
 }
 
 impl VcsKind {
+    /// Returns `true` when Harn owns and manages this workspace's checkout directory on disk.
+    #[must_use]
+    pub const fn is_managed_worktree(self) -> bool {
+        match self {
+            Self::GitWorktree => true,
+            Self::GitBranch | Self::JjWorkspace => false,
+        }
+    }
+
     /// Returns the canonical `snake_case` identifier persisted in storage and wire frames.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

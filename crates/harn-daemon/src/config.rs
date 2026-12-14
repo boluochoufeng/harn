@@ -217,7 +217,12 @@ pub(crate) fn prepare_daemon_dirs(config: &DaemonConfig) -> Result<(), DaemonErr
     Ok(())
 }
 
-fn create_private_dir(path: &Path) -> Result<(), DaemonError> {
+/// Creates missing daemon directory components with owner-only access on Unix.
+///
+/// # Errors
+///
+/// Returns the underlying directory creation error.
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), DaemonError> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -230,8 +235,13 @@ fn create_private_dir(path: &Path) -> Result<(), DaemonError> {
         .map_err(|err| DaemonError::io("create daemon directory", Some(path.to_path_buf()), err))
 }
 
+/// Restricts an existing daemon-owned directory to its owner.
+///
+/// # Errors
+///
+/// Returns the underlying permission update error.
 #[cfg(unix)]
-fn harden_dir_permissions(path: &Path) -> Result<(), DaemonError> {
+pub(crate) fn harden_dir_permissions(path: &Path) -> Result<(), DaemonError> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
         DaemonError::io(

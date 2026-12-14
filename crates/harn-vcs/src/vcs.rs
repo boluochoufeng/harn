@@ -235,6 +235,21 @@ pub struct WorkspaceDiff {
 /// [`Self::remove_workspace`]) are **not cancel-safe**: dropping their future mid-flight may leave
 /// a Git subprocess's filesystem mutation partially applied.
 pub trait WorkspaceVcs: Send + Sync {
+    /// Verifies that `workspace_path` is a repository or linked worktree root.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs strictly read-only repository metadata queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VcsError::NotARepository`] if `workspace_path` is not a working tree root,
+    /// [`VcsError::BareRepository`] for a bare repository, or a subprocess or I/O error.
+    fn ensure_workspace_root<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> BoxFuture<'a, Result<(), VcsError>>;
+
     /// Lists all registered worktrees (main worktree first, followed by linked worktrees).
     ///
     /// # Errors

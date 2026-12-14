@@ -118,6 +118,13 @@ macro_rules! assert_id_behavior {
 }
 
 #[test]
+fn only_git_worktrees_have_managed_checkout_directories() {
+    assert!(VcsKind::GitWorktree.is_managed_worktree());
+    assert!(!VcsKind::GitBranch.is_managed_worktree());
+    assert!(!VcsKind::JjWorkspace.is_managed_worktree());
+}
+
+#[test]
 fn semantic_ids_validate_and_round_trip() {
     assert_id_behavior!(EnvironmentId, "EnvironmentId", "env_local");
     assert_id_behavior!(ProjectId, "ProjectId", "prj_01J");

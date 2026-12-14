@@ -524,6 +524,13 @@ impl InstrumentedGitVcs {
 }
 
 impl WorkspaceVcs for InstrumentedGitVcs {
+    fn ensure_workspace_root<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> VcsBoxFuture<'a, Result<(), VcsError>> {
+        self.inner.ensure_workspace_root(workspace_path)
+    }
+
     fn list_worktrees<'a>(
         &'a self,
         repo_root: &'a Path,
@@ -1087,6 +1094,69 @@ async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_plac
 }
 
 #[tokio::test]
+async fn project_remove_deletes_worktrees_leaf_first_and_reports_catalog_order() {
+    let temp = ShortTempDir::new("forest");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let telemetry = Arc::new(TeardownTelemetry::default());
+    let vcs = Arc::new(InstrumentedGitVcs::new(
+        Arc::clone(&telemetry),
+        Duration::ZERO,
+    ));
+    let server = DaemonServer::start_with_drivers_and_vcs(&config, DriverRegistry::empty(), vcs)
+        .await
+        .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let added: ProjectAddResult = client
+        .call(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: repo.to_str().unwrap().to_owned(),
+                name: None,
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    let project_id = added.project.id;
+    let project_dir = config.worktrees_dir().join(project_id.as_str());
+
+    let mut ids = Vec::new();
+    let mut expected = Vec::new();
+    for branch in ["parent", "child", "grandchild"] {
+        let created: WorkspaceCreateResult = client
+            .call(
+                METHOD_WORKSPACE_CREATE,
+                Some(WorkspaceCreateParams {
+                    project_id: project_id.clone(),
+                    name: None,
+                    mode: WorkspaceCreateMode::NewWorktree {
+                        branch_name: branch.to_owned(),
+                        base_ref: None,
+                        parent_workspace_id: ids.last().cloned(),
+                    },
+                }),
+            )
+            .await;
+        ids.push(created.workspace.id);
+        expected.push(format!("vcs_remove:{}", created.workspace.path));
+    }
+    let removed: ProjectRemoveResult = client
+        .call(
+            METHOD_PROJECT_REMOVE,
+            Some(ProjectRemoveParams {
+                project_id,
+                remove_mode: RemoveMode::Force,
+            }),
+        )
+        .await;
+    assert_eq!(removed.removed_workspace_ids, ids);
+    expected.reverse();
+    assert_eq!(*telemetry.events.lock().unwrap(), expected);
+    assert!(!project_dir.exists());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight() {
     let temp = ShortTempDir::new("wsremove");
     let repo = init_git_repo(&temp.path("repo"), "main");
@@ -1184,6 +1254,8 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
         .await;
     assert_eq!(rm_leaf.removed_workspace_ids, vec![leaf.id]);
     assert!(!Path::new(&leaf.path).exists());
+    let project_dir = config.worktrees_dir().join(project.id.as_str());
+    assert!(project_dir.is_dir());
 
     // 2. Make grandchild dirty (2 untracked files) while parent & child remain clean.
     fs::write(Path::new(&grandchild.path).join("wip1.txt"), "a").unwrap();
@@ -1287,6 +1359,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
     assert!(force_subtree.detached_child_ids.is_empty());
     assert!(!Path::new(&child.path).exists());
     assert!(!Path::new(&grandchild.path).exists());
+    assert!(!project_dir.exists());
 
     let after_all = client
         .call::<_, WorkspaceListResult>(
@@ -1925,6 +1998,23 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
         )
         .await;
     assert_eq!(missing_parent_err.code, RPC_CODE_NOT_FOUND);
+
+    let failed = client
+        .call_err(
+            METHOD_WORKSPACE_CREATE,
+            Some(WorkspaceCreateParams {
+                project_id: proj_b.id.clone(),
+                name: None,
+                mode: WorkspaceCreateMode::NewWorktree {
+                    branch_name: "feat/unavailable-base".to_owned(),
+                    base_ref: Some("nonexistent-base".to_owned()),
+                    parent_workspace_id: None,
+                },
+            }),
+        )
+        .await;
+    assert_eq!(failed.code, RPC_CODE_INVALID_PARAMS);
+    assert!(!config.worktrees_dir().join(proj_b.id.as_str()).exists());
 
     // 3. Externally deleted linked worktree removes cleanly under Safe (prunes git metadata).
     let ws_externally_deleted = client
