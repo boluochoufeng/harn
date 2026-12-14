@@ -19,6 +19,8 @@ import {
   METHOD_THREAD_SEND_MESSAGE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
+  NOTIF_CATALOG_CHANGED,
+  NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_THREAD_STATUS_CHANGED,
   RPC_CODE_INTERNAL_ERROR,
@@ -215,8 +217,21 @@ class Phase1TestTransport implements RpcTransport {
           memory_rss_bytes: 16 * 1024 * 1024,
           cgroup_available: true,
         } as RpcMethodMap[M]["result"];
-      case METHOD_SYSTEM_SUBSCRIBE_EVENTS:
+      case METHOD_SYSTEM_SUBSCRIBE_EVENTS: {
+        const p = params as RpcMethodMap[typeof METHOD_SYSTEM_SUBSCRIBE_EVENTS]["params"];
+        if (!p.workspace_id) {
+          this.emit({
+            method: NOTIF_CATALOG_SNAPSHOT,
+            params: {
+              projects: this.projects.map((pr) => ({ ...pr })),
+              workspaces: this.workspaces.map((w) => ({ ...w })),
+              threads: this.threads.map((t) => ({ ...t })),
+              provider_instances: this.instances.map((i) => ({ ...i })),
+            },
+          });
+        }
         return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
+      }
       case METHOD_PROJECT_LIST:
         return { projects: [...this.projects] } as RpcMethodMap[M]["result"];
       case METHOD_WORKSPACE_LIST:
@@ -337,6 +352,10 @@ class Phase1TestTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.threads.push(thread);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "thread_upserted", thread: { ...thread } },
+        });
         return { thread } as RpcMethodMap[M]["result"];
       }
       case METHOD_THREAD_SEND_MESSAGE: {

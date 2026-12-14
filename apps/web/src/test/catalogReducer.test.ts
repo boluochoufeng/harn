@@ -1,0 +1,363 @@
+import { describe, expect, it } from "vitest";
+import type {
+  ModelInfo,
+  Project,
+  ProviderInstance,
+  QuotaSnapshot,
+  Thread,
+  ThreadQueue,
+  Workspace,
+} from "@/generated/protocol";
+import {
+  applyCatalogChanged,
+  applyCatalogSnapshot,
+  applyFocusCountsChanged,
+  applyLocalThreadConfig,
+  applyQuotaUpdated,
+  applyThreadModelChanged,
+  applyThreadQueueChanged,
+  applyThreadStatusChanged,
+  createInitialCatalogState,
+} from "@/state/catalogReducer";
+
+const NOW = 1_700_000_000_000;
+
+function makeProject(id: string, name = id): Project {
+  return {
+    id,
+    environment_id: "local",
+    name,
+    root_path: `/repos/${id}`,
+    default_base_ref: "main",
+    created_at_ms: NOW,
+    updated_at_ms: NOW,
+  };
+}
+
+function makeWorkspace(
+  id: string,
+  projectId: string,
+  parentId: string | null = null,
+): Workspace {
+  return {
+    id,
+    project_id: projectId,
+    parent_workspace_id: parentId,
+    name: id,
+    vcs_kind: parentId ? "git_worktree" : "git_branch",
+    path: `/repos/${projectId}/${id}`,
+    branch_or_change: id,
+    base_ref: "main",
+    preview_port: null,
+    memory_limit_mb: null,
+    sort_order: 0,
+    created_at_ms: NOW,
+    updated_at_ms: NOW,
+  };
+}
+
+function makeThread(
+  id: string,
+  workspaceId: string,
+  status: Thread["status"] = { state: "idle" },
+): Thread {
+  return {
+    id,
+    workspace_id: workspaceId,
+    parent_thread_id: null,
+    provider_instance_id: "prv_1",
+    model_id: "gpt-5.4",
+    permission_mode: "ask",
+    provider_session_id: null,
+    title: id,
+    status,
+    total_input_tokens: 0,
+    total_output_tokens: 0,
+    created_at_ms: NOW,
+    updated_at_ms: NOW,
+  };
+}
+
+function makeProvider(
+  id: string,
+  overrides: Partial<ProviderInstance> = {},
+): ProviderInstance {
+  return {
+    id,
+    driver_kind: "acp",
+    acp_registry_id: "agy",
+    label: id,
+    isolated_home_dir: null,
+    system_prompt_append: null,
+    quota_snapshot: null,
+    quota_updated_at_ms: null,
+    created_at_ms: NOW,
+    updated_at_ms: NOW,
+    ...overrides,
+  };
+}
+
+function makeQuota(usedPercent: number): QuotaSnapshot {
+  return {
+    plan_type: "pro",
+    ordinary_usage_allowed: usedPercent < 100,
+    buckets: [
+      {
+        limit_id: "primary",
+        limit_name: "Primary",
+        primary: { used_percent: usedPercent, window_duration_mins: 300, resets_at_ms: null },
+      },
+    ],
+  };
+}
+
+describe("catalogReducer", () => {
+  it("replaces catalog arrays, recomputes focusCounts, and resets sessionModels/queues on snapshot", () => {
+    const model: ModelInfo = { id: "gpt-5.4", display_name: "GPT-5.4", is_default: true };
+    const queue: ThreadQueue = { revision: 3, paused: false, items: [] };
+
+    let state = createInitialCatalogState();
+    state = applyThreadModelChanged(state, {
+      thread_id: "thr_stale",
+      workspace_id: "ws_stale",
+      model,
+    });
+    state = applyThreadQueueChanged(state, { thread_id: "thr_stale", queue });
+
+    const p1 = makeProject("prj_1");
+    const w1 = makeWorkspace("ws_1", "prj_1");
+    const t1 = makeThread("thr_1", "ws_1", {
+      state: "needs_decision",
+      turn_id: "trn_1",
+      approval_id: "apr_1",
+    });
+    const t2 = makeThread("thr_2", "ws_1", { state: "ready" });
+    const t3 = makeThread("thr_3", "ws_1", {
+      state: "error",
+      code: "rate_limited",
+      message: "limit",
+    });
+    const prov1 = makeProvider("prv_1");
+
+    const next = applyCatalogSnapshot(state, {
+      projects: [p1],
+      workspaces: [w1],
+      threads: [t1, t2, t3],
+      provider_instances: [prov1],
+    });
+
+    expect(next.projects).toEqual([p1]);
+    expect(next.workspaces).toEqual([w1]);
+    expect(next.threads).toEqual([t1, t2, t3]);
+    expect(next.providerInstances).toEqual([prov1]);
+    expect(next.focusCounts).toEqual({ needs_decision: 1, ready: 1, error: 1 });
+    expect(next.sessionModels).toEqual({});
+    expect(next.queues).toEqual({});
+  });
+
+  it("handles all 7 catalog.changed variants deterministically", () => {
+    const p1 = makeProject("prj_1", "Alpha");
+    const p2 = makeProject("prj_2", "Beta");
+    const w1 = makeWorkspace("ws_1", "prj_1");
+    const w2 = makeWorkspace("ws_2", "prj_1", "ws_1");
+    const w3 = makeWorkspace("ws_3", "prj_2");
+    const t1 = makeThread("thr_1", "ws_1");
+    const t2 = makeThread("thr_2", "ws_2");
+    const t3 = makeThread("thr_3", "ws_3");
+    const prov1 = makeProvider("prv_1");
+
+    let state = applyCatalogSnapshot(createInitialCatalogState(), {
+      projects: [p1],
+      workspaces: [w1, w2],
+      threads: [t1, t2],
+      provider_instances: [prov1],
+    });
+
+    const model: ModelInfo = { id: "neon", display_name: "Neon", is_default: true };
+    state = applyThreadModelChanged(state, {
+      thread_id: "thr_1",
+      workspace_id: "ws_1",
+      model,
+    });
+    state = applyThreadQueueChanged(state, {
+      thread_id: "thr_1",
+      queue: { revision: 1, paused: false, items: [] },
+    });
+    state = applyThreadModelChanged(state, {
+      thread_id: "thr_3",
+      workspace_id: "ws_3",
+      model,
+    });
+
+    // 1. project_upserted (insert + update in place)
+    state = applyCatalogChanged(state, { kind: "project_upserted", project: p2 });
+    expect(state.projects.map((p) => p.id)).toEqual(["prj_1", "prj_2"]);
+    state = applyCatalogChanged(state, {
+      kind: "project_upserted",
+      project: { ...p2, name: "Beta Renamed" },
+    });
+    expect(state.projects.find((p) => p.id === "prj_2")?.name).toBe("Beta Renamed");
+
+    // 2. workspace_upserted (insert + update in place)
+    state = applyCatalogChanged(state, { kind: "workspace_upserted", workspace: w3 });
+    expect(state.workspaces.map((w) => w.id)).toEqual(["ws_1", "ws_2", "ws_3"]);
+    state = applyCatalogChanged(state, {
+      kind: "workspace_upserted",
+      workspace: { ...w3, memory_limit_mb: 8192 },
+    });
+    expect(state.workspaces.find((w) => w.id === "ws_3")?.memory_limit_mb).toBe(8192);
+
+    // 3. thread_upserted (insert + update in place)
+    state = applyCatalogChanged(state, { kind: "thread_upserted", thread: t3 });
+    expect(state.threads.map((t) => t.id)).toEqual(["thr_1", "thr_2", "thr_3"]);
+    state = applyCatalogChanged(state, {
+      kind: "thread_upserted",
+      thread: { ...t3, title: "Updated Title" },
+    });
+    expect(state.threads.find((t) => t.id === "thr_3")?.title).toBe("Updated Title");
+
+    // 4. provider_instance_upserted (insert + update in place)
+    const prov2 = makeProvider("prv_2", { label: "Codex" });
+    state = applyCatalogChanged(state, { kind: "provider_instance_upserted", instance: prov2 });
+    expect(state.providerInstances.map((i) => i.id)).toEqual(["prv_1", "prv_2"]);
+    state = applyCatalogChanged(state, {
+      kind: "provider_instance_upserted",
+      instance: { ...prov2, label: "Codex Renamed" },
+    });
+    expect(state.providerInstances.find((i) => i.id === "prv_2")?.label).toBe("Codex Renamed");
+
+    // 5. provider_system_prompt_updated
+    state = applyCatalogChanged(state, {
+      kind: "provider_system_prompt_updated",
+      instance_id: "prv_1",
+      system_prompt_append: "Be concise.",
+      updated_at_ms: NOW + 100,
+    });
+    expect(state.providerInstances.find((i) => i.id === "prv_1")).toMatchObject({
+      system_prompt_append: "Be concise.",
+      updated_at_ms: NOW + 100,
+    });
+
+    // 6. workspaces_removed (removes ws_1, detaches child ws_2, removes thr_1 + its model/queue)
+    state = applyCatalogChanged(state, {
+      kind: "workspaces_removed",
+      removed_workspace_ids: ["ws_1"],
+      detached_child_ids: ["ws_2"],
+    });
+    expect(state.workspaces.map((w) => w.id)).toEqual(["ws_2", "ws_3"]);
+    expect(state.workspaces.find((w) => w.id === "ws_2")?.parent_workspace_id).toBeNull();
+    expect(state.threads.map((t) => t.id)).toEqual(["thr_2", "thr_3"]);
+    expect(state.sessionModels["thr_1"]).toBeUndefined();
+    expect(state.queues["thr_1"]).toBeUndefined();
+
+    // 7. project_removed (removes prj_2, ws_3, thr_3 + its sessionModel)
+    state = applyCatalogChanged(state, {
+      kind: "project_removed",
+      project_id: "prj_2",
+      removed_workspace_ids: ["ws_3"],
+    });
+    expect(state.projects.map((p) => p.id)).toEqual(["prj_1"]);
+    expect(state.workspaces.map((w) => w.id)).toEqual(["ws_2"]);
+    expect(state.threads.map((t) => t.id)).toEqual(["thr_2"]);
+    expect(state.sessionModels["thr_3"]).toBeUndefined();
+  });
+
+  it("keeps provider_system_prompt_updated and quota.updated strictly disjoint in both orders", () => {
+    const prov = makeProvider("prv_agy");
+    let state = applyCatalogSnapshot(createInitialCatalogState(), {
+      projects: [],
+      workspaces: [],
+      threads: [],
+      provider_instances: [prov],
+    });
+
+    // Order A: prompt update -> quota update -> prompt clear
+    state = applyCatalogChanged(state, {
+      kind: "provider_system_prompt_updated",
+      instance_id: prov.id,
+      system_prompt_append: "Always cite files.",
+      updated_at_ms: NOW + 10,
+    });
+    state = applyQuotaUpdated(state, {
+      provider_instance_id: prov.id,
+      quota_snapshot: makeQuota(40),
+      updated_at_ms: NOW + 20,
+    });
+    expect(state.providerInstances[0]).toMatchObject({
+      system_prompt_append: "Always cite files.",
+      quota_updated_at_ms: NOW + 20,
+    });
+    expect(state.providerInstances[0]?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(40);
+
+    // Order B: equal-ms quota update followed by prompt update keeps both fields intact
+    state = applyQuotaUpdated(state, {
+      provider_instance_id: prov.id,
+      quota_snapshot: makeQuota(95),
+      updated_at_ms: NOW + 20,
+    });
+    state = applyCatalogChanged(state, {
+      kind: "provider_system_prompt_updated",
+      instance_id: prov.id,
+      system_prompt_append: null,
+      updated_at_ms: NOW + 30,
+    });
+    expect(state.providerInstances[0]).toMatchObject({
+      system_prompt_append: null,
+      updated_at_ms: NOW + 30,
+      quota_updated_at_ms: NOW + 20,
+    });
+    expect(state.providerInstances[0]?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(95);
+  });
+
+  it("applies status, focus counts, model, queue revision guards, and local thread config", () => {
+    const t1 = makeThread("thr_1", "ws_1");
+    let state = applyCatalogSnapshot(createInitialCatalogState(), {
+      projects: [makeProject("prj_1")],
+      workspaces: [makeWorkspace("ws_1", "prj_1")],
+      threads: [t1],
+      provider_instances: [],
+    });
+
+    state = applyThreadStatusChanged(state, {
+      thread_id: "thr_1",
+      workspace_id: "ws_1",
+      status: { state: "ready" },
+    });
+    expect(state.threads[0]?.status).toEqual({ state: "ready" });
+
+    // Unknown thread returns identical reference
+    expect(
+      applyThreadStatusChanged(state, {
+        thread_id: "thr_missing",
+        workspace_id: "ws_1",
+        status: { state: "idle" },
+      }),
+    ).toBe(state);
+
+    state = applyFocusCountsChanged(state, { needs_decision: 2, ready: 3, error: 1 });
+    expect(state.focusCounts).toEqual({ needs_decision: 2, ready: 3, error: 1 });
+
+    const model: ModelInfo = { id: "carbon", display_name: "Carbon", is_default: false };
+    state = applyThreadModelChanged(state, {
+      thread_id: "thr_1",
+      workspace_id: "ws_1",
+      model,
+    });
+    expect(state.sessionModels["thr_1"]).toEqual(model);
+
+    const q2: ThreadQueue = { revision: 2, paused: false, items: [] };
+    state = applyThreadQueueChanged(state, { thread_id: "thr_1", queue: q2 });
+    expect(state.queues["thr_1"]).toEqual(q2);
+
+    // Stale or equal revision is ignored
+    const q1: ThreadQueue = { revision: 1, paused: true, items: [] };
+    expect(applyThreadQueueChanged(state, { thread_id: "thr_1", queue: q1 })).toBe(state);
+    expect(applyThreadQueueChanged(state, { thread_id: "thr_1", queue: q2 })).toBe(state);
+
+    state = applyLocalThreadConfig(state, "thr_1", {
+      model_id: "o3",
+      permission_mode: "auto",
+    });
+    expect(state.threads[0]).toMatchObject({ model_id: "o3", permission_mode: "auto" });
+  });
+});

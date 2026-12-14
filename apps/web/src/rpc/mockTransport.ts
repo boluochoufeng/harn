@@ -30,6 +30,8 @@ import {
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
+  NOTIF_CATALOG_CHANGED,
+  NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_QUOTA_UPDATED,
@@ -386,6 +388,17 @@ export class MockTransport implements RpcTransport {
         }
 
         // Linearized projection snapshot right after replay
+        if (!wsFilter) {
+          this.emit({
+            method: NOTIF_CATALOG_SNAPSHOT,
+            params: {
+              projects: this.projects.map((pr) => ({ ...pr })),
+              workspaces: this.workspaces.map((w) => ({ ...w })),
+              threads: this.threads.map((t) => ({ ...t })),
+              provider_instances: this.providerInstances.map((i) => ({ ...i })),
+            },
+          });
+        }
         for (const t of this.threads) {
           if (wsFilter && t.workspace_id !== wsFilter) continue;
           const queue = this.queues.get(t.id);
@@ -483,6 +496,14 @@ export class MockTransport implements RpcTransport {
         const projIdx = this.projects.findIndex((pr) => pr.id === project.id);
         if (projIdx >= 0) this.projects.splice(projIdx, 1);
 
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "project_removed",
+            project_id: project.id,
+            removed_workspace_ids: removedWorkspaceIds,
+          },
+        });
         this.emit({
           method: NOTIF_FOCUS_COUNTS_CHANGED,
           params: this.computeFocusCounts(),
@@ -591,6 +612,10 @@ export class MockTransport implements RpcTransport {
         };
         this.workspaces.push(ws);
         this.dirtyFilesByWs.set(ws.id, 0);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "workspace_upserted", workspace: { ...ws } },
+        });
         return { workspace: ws } as RpcMethodMap[M]["result"];
       }
 
@@ -645,6 +670,10 @@ export class MockTransport implements RpcTransport {
         };
         this.workspaces.push(ws);
         this.dirtyFilesByWs.set(ws.id, 0);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "workspace_upserted", workspace: { ...ws } },
+        });
         return { workspace: ws } as RpcMethodMap[M]["result"];
       }
 
@@ -721,6 +750,14 @@ export class MockTransport implements RpcTransport {
         }
 
         this.purgeRemovedWorkspaces(removedWorkspaceIds);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "workspaces_removed",
+            removed_workspace_ids: removedWorkspaceIds,
+            detached_child_ids: detachedChildIds,
+          },
+        });
         this.emit({
           method: NOTIF_FOCUS_COUNTS_CHANGED,
           params: this.computeFocusCounts(),
@@ -1150,6 +1187,10 @@ export class MockTransport implements RpcTransport {
             p.driver_kind === "codex" ? CODEX_PERMISSION_MODES : ACP_PERMISSION_MODES,
           default_permission_mode: p.driver_kind === "codex" ? "own" : "default",
         });
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "provider_instance_upserted", instance: { ...inst } },
+        });
         return { instance: inst } as RpcMethodMap[M]["result"];
       }
 
@@ -1169,6 +1210,15 @@ export class MockTransport implements RpcTransport {
           updated_at_ms: Date.now(),
         };
         this.providerInstances[index] = updated;
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "provider_system_prompt_updated",
+            instance_id: updated.id,
+            system_prompt_append: updated.system_prompt_append ?? null,
+            updated_at_ms: updated.updated_at_ms,
+          },
+        });
         return updated as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_PROBE_HEALTH: {
@@ -1259,6 +1309,10 @@ export class MockTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.threads.push(thread);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "thread_upserted", thread: { ...thread } },
+        });
         this.emit({
           method: NOTIF_THREAD_STATUS_CHANGED,
           params: {
@@ -1524,9 +1578,10 @@ export class MockTransport implements RpcTransport {
     this.workspaces.push(ws);
     this.dirtyFilesByWs.set(ws.id, 0);
 
+    let defaultThread: Thread | null = null;
     const defaultProvider = this.providerInstances[0];
     if (defaultProvider) {
-      const thr: Thread = {
+      defaultThread = {
         id: this.genId("thr"),
         workspace_id: ws.id,
         parent_thread_id: null,
@@ -1541,7 +1596,21 @@ export class MockTransport implements RpcTransport {
         created_at_ms: now,
         updated_at_ms: now,
       };
-      this.threads.push(thr);
+      this.threads.push(defaultThread);
+    }
+    this.emit({
+      method: NOTIF_CATALOG_CHANGED,
+      params: { kind: "project_upserted", project: { ...project } },
+    });
+    this.emit({
+      method: NOTIF_CATALOG_CHANGED,
+      params: { kind: "workspace_upserted", workspace: { ...ws } },
+    });
+    if (defaultThread) {
+      this.emit({
+        method: NOTIF_CATALOG_CHANGED,
+        params: { kind: "thread_upserted", thread: { ...defaultThread } },
+      });
     }
     return { project };
   }
@@ -2034,6 +2103,18 @@ export class MockTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.threads.push(thr);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "project_upserted", project: { ...proj } },
+        });
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "workspace_upserted", workspace: { ...ws } },
+        });
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "thread_upserted", thread: { ...thr } },
+        });
         return env;
       },
 
@@ -2107,6 +2188,10 @@ export class MockTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.threads.push(newThread);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "thread_upserted", thread: { ...newThread } },
+        });
         this.appendEvent(newThread, null, "handoff_in", {
           source_thread_title: src.title,
           snapshot_path: snapshotPath,
@@ -2136,6 +2221,10 @@ export class MockTransport implements RpcTransport {
           });
         }
         ws.memory_limit_mb = limitMb;
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "workspace_upserted", workspace: { ...ws } },
+        });
         return { ...ws };
       },
 

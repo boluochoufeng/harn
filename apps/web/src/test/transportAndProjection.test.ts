@@ -22,6 +22,8 @@ import {
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
+  NOTIF_CATALOG_CHANGED,
+  NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
@@ -73,8 +75,12 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const sub = await transport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, { after_seq: 0 });
     expect(sub.subscribed).toBe(true);
     expect(pushed.some((e) => e.method === NOTIF_EVENT_APPENDED)).toBe(true);
-    expect(pushed.some((e) => e.method === NOTIF_THREAD_STATUS_CHANGED)).toBe(true);
-    expect(pushed.some((e) => e.method === NOTIF_FOCUS_COUNTS_CHANGED)).toBe(true);
+    const snapshotIdx = pushed.findIndex((e) => e.method === NOTIF_CATALOG_SNAPSHOT);
+    const firstStatusIdx = pushed.findIndex((e) => e.method === NOTIF_THREAD_STATUS_CHANGED);
+    const focusIdx = pushed.findIndex((e) => e.method === NOTIF_FOCUS_COUNTS_CHANGED);
+    expect(snapshotIdx).toBeGreaterThanOrEqual(0);
+    expect(firstStatusIdx).toBeGreaterThan(snapshotIdx);
+    expect(focusIdx).toBeGreaterThan(snapshotIdx);
 
     transport.close();
   });
@@ -353,6 +359,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       "ws_fix_token",
     );
     expect(notifications.some((n) => n.method === NOTIF_FOCUS_COUNTS_CHANGED)).toBe(true);
+    expect(
+      notifications.some(
+        (n) =>
+          n.method === NOTIF_CATALOG_CHANGED &&
+          n.params.kind === "workspaces_removed" &&
+          n.params.removed_workspace_ids.includes("ws_feat_auth"),
+      ),
+    ).toBe(true);
 
     // 4. Force remove_children cascades across ws_fix_token and its grandchild.
     const cascadeResult = await transport.call(METHOD_WORKSPACE_REMOVE, {

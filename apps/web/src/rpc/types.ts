@@ -9,6 +9,8 @@ import type {
   AnnotationSendBatchResult,
   AnnotationUpdateParams,
   AnnotationUpdateResult,
+  CatalogChangedNotification,
+  CatalogSnapshotNotification,
   EnvironmentId,
   EventAppendedNotification,
   FocusCountsChangedNotification,
@@ -45,6 +47,8 @@ import type {
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
+  NOTIF_CATALOG_CHANGED,
+  NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_QUOTA_UPDATED,
@@ -185,6 +189,8 @@ export interface RpcMethodMap {
 export type RpcMethodName = keyof RpcMethodMap;
 
 export type RpcNotificationEvent =
+  | { method: typeof NOTIF_CATALOG_SNAPSHOT; params: CatalogSnapshotNotification }
+  | { method: typeof NOTIF_CATALOG_CHANGED; params: CatalogChangedNotification }
   | { method: typeof NOTIF_EVENT_APPENDED; params: EventAppendedNotification }
   | { method: typeof NOTIF_THREAD_MODEL_CHANGED; params: ThreadModelChangedNotification }
   | { method: typeof NOTIF_THREAD_QUEUE_CHANGED; params: ThreadQueueChangedNotification }

@@ -1,5 +1,7 @@
 import {
   JSONRPC_VERSION,
+  NOTIF_CATALOG_CHANGED,
+  NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_QUOTA_UPDATED,
@@ -7,6 +9,8 @@ import {
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
   RPC_CODE_INTERNAL_ERROR,
+  type CatalogChangedNotification,
+  type CatalogSnapshotNotification,
   type EventAppendedNotification,
   type FocusCountsChangedNotification,
   type JsonValue,
@@ -273,7 +277,11 @@ export class WebSocketRpcTransport implements RpcTransport {
 
   private dispatchNotification(method: string, params: unknown): void {
     let event: RpcNotificationEvent | null = null;
-    if (method === NOTIF_EVENT_APPENDED) {
+    if (method === NOTIF_CATALOG_SNAPSHOT) {
+      event = { method, params: params as CatalogSnapshotNotification };
+    } else if (method === NOTIF_CATALOG_CHANGED) {
+      event = { method, params: params as CatalogChangedNotification };
+    } else if (method === NOTIF_EVENT_APPENDED) {
       event = { method, params: params as EventAppendedNotification };
     } else if (method === NOTIF_THREAD_MODEL_CHANGED) {
       event = { method, params: params as ThreadModelChangedNotification };

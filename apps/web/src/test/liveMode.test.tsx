@@ -31,6 +31,8 @@ import {
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
+  NOTIF_CATALOG_CHANGED,
+  NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_QUOTA_UPDATED,
@@ -49,6 +51,8 @@ import {
   type AnnotationListParams,
   type AnnotationSendBatchParams,
   type AnnotationUpdateParams,
+  type CatalogChangedNotification,
+  type CatalogSnapshotNotification,
   type DiffAnnotation,
   type DiffScope,
   type FsDirEntry,
@@ -121,16 +125,19 @@ class FakeGate1LiveTransport implements RpcTransport {
   private failNextSendMessage = false;
   private nextWorkspaceRemoveError: HarnRpcError | null = null;
   private nextProjectRemoveError: HarnRpcError | null = null;
-  private nextWorkspaceListError: HarnRpcError | null = null;
   private nextAnnotationUpdateError: HarnRpcError | null = null;
   private deferredSendGate: Promise<void> | null = null;
-  private deferredWorkspaceListGate: Promise<void> | null = null;
   private deferredCreateWorkspaceGate: Promise<void> | null = null;
+  private deferredRegisterLocalGate: Promise<void> | null = null;
   private deferredRemoveWorkspaceGate: Promise<void> | null = null;
   private deferredRemoveProjectGate: Promise<void> | null = null;
   private deferredProbeGate: Promise<void> | null = null;
   private deferredProbeByKey = new Map<string, Promise<void>>();
   private probeErrorOnceByKey = new Map<string, ProviderHealthStatus>();
+  private quotaOnProbeById = new Map<
+    string,
+    { quota_snapshot: QuotaSnapshot; updated_at_ms: number }
+  >();
   private maxEventsPerPage: number;
   private detectedDefaultBaseRef: string;
   private externalBranchConflicts: Record<string, string>;
@@ -143,7 +150,6 @@ class FakeGate1LiveTransport implements RpcTransport {
   private deferredAnnListGates = new Map<string, Promise<void>>();
   private deferredAnnCreateGate: Promise<void> | null = null;
   private deferredAnnSendBatchGate: Promise<void> | null = null;
-  private deferredProviderListGate: Promise<void> | null = null;
   private deferredRefreshQuotaGate: Promise<void> | null = null;
   private deferredThreadCreateGate: Promise<void> | null = null;
   private nextRefreshQuotaResult: ProviderRefreshQuotaResult | null = null;
@@ -220,12 +226,12 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.deferredSendGate = gate;
   }
 
-  deferNextWorkspaceList(gate: Promise<void>): void {
-    this.deferredWorkspaceListGate = gate;
-  }
-
   deferNextWorkspaceCreate(gate: Promise<void>): void {
     this.deferredCreateWorkspaceGate = gate;
+  }
+
+  deferNextRegisterLocal(gate: Promise<void>): void {
+    this.deferredRegisterLocalGate = gate;
   }
 
   deferNextWorkspaceRemove(gate: Promise<void>): void {
@@ -244,10 +250,6 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.nextProjectRemoveError = err;
   }
 
-  failNextWorkspaceList(err: HarnRpcError): void {
-    this.nextWorkspaceListError = err;
-  }
-
   setDirtyFiles(workspaceId: string, count: number): void {
     this.dirtyFilesByWs[workspaceId] = count;
   }
@@ -262,6 +264,14 @@ class FakeGate1LiveTransport implements RpcTransport {
 
   failNextProbeFor(key: string, status: ProviderHealthStatus): void {
     this.probeErrorOnceByKey.set(key, status);
+  }
+
+  setQuotaOnNextProbe(
+    instanceId: string,
+    quota_snapshot: QuotaSnapshot,
+    updated_at_ms: number,
+  ): void {
+    this.quotaOnProbeById.set(instanceId, { quota_snapshot, updated_at_ms });
   }
 
   deferThreadEvents(threadId: string, gate: Promise<void>): void {
@@ -284,10 +294,6 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.deferredAnnSendBatchGate = gate;
   }
 
-  deferNextProviderList(gate: Promise<void>): void {
-    this.deferredProviderListGate = gate;
-  }
-
   deferNextRefreshQuota(gate: Promise<void>, result?: ProviderRefreshQuotaResult): void {
     this.deferredRefreshQuotaGate = gate;
     this.nextRefreshQuotaResult = result ?? null;
@@ -295,6 +301,65 @@ class FakeGate1LiveTransport implements RpcTransport {
 
   deferNextThreadCreate(gate: Promise<void>): void {
     this.deferredThreadCreateGate = gate;
+  }
+
+  pushCatalogSnapshot(snapshot?: CatalogSnapshotNotification): void {
+    if (snapshot) {
+      this.projects = snapshot.projects.map((p) => ({ ...p }));
+      this.workspaces = snapshot.workspaces.map((w) => ({ ...w }));
+      this.threads = snapshot.threads.map((t) => ({ ...t }));
+      this.instances = snapshot.provider_instances.map((i) => ({ ...i }));
+    }
+    this.emit({
+      method: NOTIF_CATALOG_SNAPSHOT,
+      params: {
+        projects: this.projects.map((p) => ({ ...p })),
+        workspaces: this.workspaces.map((w) => ({ ...w })),
+        threads: this.threads.map((t) => ({ ...t })),
+        provider_instances: this.instances.map((i) => ({ ...i })),
+      },
+    });
+  }
+
+  pushCatalogChanged(change: CatalogChangedNotification): void {
+    if (change.kind === "project_upserted") {
+      const idx = this.projects.findIndex((p) => p.id === change.project.id);
+      if (idx >= 0) this.projects[idx] = { ...change.project };
+      else this.projects.push({ ...change.project });
+    } else if (change.kind === "project_removed") {
+      const removedSet = new Set(change.removed_workspace_ids);
+      this.projects = this.projects.filter((p) => p.id !== change.project_id);
+      this.workspaces = this.workspaces.filter(
+        (w) => !removedSet.has(w.id) && w.project_id !== change.project_id,
+      );
+      this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
+    } else if (change.kind === "workspace_upserted") {
+      const idx = this.workspaces.findIndex((w) => w.id === change.workspace.id);
+      if (idx >= 0) this.workspaces[idx] = { ...change.workspace };
+      else this.workspaces.push({ ...change.workspace });
+    } else if (change.kind === "workspaces_removed") {
+      const removedSet = new Set(change.removed_workspace_ids);
+      const detachedSet = new Set(change.detached_child_ids);
+      this.workspaces = this.workspaces
+        .filter((w) => !removedSet.has(w.id))
+        .map((w) => (detachedSet.has(w.id) ? { ...w, parent_workspace_id: null } : w));
+      this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
+    } else if (change.kind === "thread_upserted") {
+      const idx = this.threads.findIndex((t) => t.id === change.thread.id);
+      if (idx >= 0) this.threads[idx] = { ...change.thread };
+      else this.threads.push({ ...change.thread });
+    } else if (change.kind === "provider_instance_upserted") {
+      const idx = this.instances.findIndex((i) => i.id === change.instance.id);
+      if (idx >= 0) this.instances[idx] = { ...change.instance };
+      else this.instances.push({ ...change.instance });
+    } else if (change.kind === "provider_system_prompt_updated") {
+      const inst = this.instances.find((i) => i.id === change.instance_id);
+      if (inst) {
+        inst.system_prompt_append = change.system_prompt_append;
+        inst.updated_at_ms = change.updated_at_ms;
+      }
+    }
+    this.emit({ method: NOTIF_CATALOG_CHANGED, params: change });
   }
 
   setInstanceQuota(
@@ -434,8 +499,21 @@ class FakeGate1LiveTransport implements RpcTransport {
           memory_rss_bytes: 24 * 1024 * 1024,
           cgroup_available: true,
         } as RpcMethodMap[M]["result"];
-      case METHOD_SYSTEM_SUBSCRIBE_EVENTS:
+      case METHOD_SYSTEM_SUBSCRIBE_EVENTS: {
+        const p = params as RpcMethodMap[typeof METHOD_SYSTEM_SUBSCRIBE_EVENTS]["params"];
+        if (!p.workspace_id) {
+          this.emit({
+            method: NOTIF_CATALOG_SNAPSHOT,
+            params: {
+              projects: this.projects.map((pr) => ({ ...pr })),
+              workspaces: this.workspaces.map((w) => ({ ...w })),
+              threads: this.threads.map((t) => ({ ...t })),
+              provider_instances: this.instances.map((i) => ({ ...i })),
+            },
+          });
+        }
         return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
+      }
       case METHOD_FS_LIST_DIR: {
         const p = params as RpcMethodMap[typeof METHOD_FS_LIST_DIR]["params"];
         const norm = (raw: string) => {
@@ -486,6 +564,10 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.projects.push(project);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "project_upserted", project: { ...project } },
+        });
         return { project } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROJECT_REMOVE: {
@@ -539,6 +621,14 @@ class FakeGate1LiveTransport implements RpcTransport {
         this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
         this.projects = this.projects.filter((pr) => pr.id !== project.id);
         this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "project_removed",
+            project_id: project.id,
+            removed_workspace_ids: removedIds,
+          },
+        });
+        this.emit({
           method: NOTIF_FOCUS_COUNTS_CHANGED,
           params: {
             needs_decision: this.threads.filter((t) => t.status.state === "needs_decision").length,
@@ -551,20 +641,8 @@ class FakeGate1LiveTransport implements RpcTransport {
           removed_workspace_ids: removedIds,
         } as RpcMethodMap[M]["result"];
       }
-      case METHOD_WORKSPACE_LIST: {
-        const snapshot = this.workspaces.map((w) => ({ ...w }));
-        if (this.deferredWorkspaceListGate) {
-          const gate = this.deferredWorkspaceListGate;
-          this.deferredWorkspaceListGate = null;
-          await gate;
-        }
-        if (this.nextWorkspaceListError) {
-          const err = this.nextWorkspaceListError;
-          this.nextWorkspaceListError = null;
-          throw err;
-        }
-        return { workspaces: snapshot } as RpcMethodMap[M]["result"];
-      }
+      case METHOD_WORKSPACE_LIST:
+        return { workspaces: this.workspaces.map((w) => ({ ...w })) } as RpcMethodMap[M]["result"];
       case METHOD_WORKSPACE_CREATE: {
         if (this.deferredCreateWorkspaceGate) {
           const gate = this.deferredCreateWorkspaceGate;
@@ -657,6 +735,10 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.workspaces.push(workspace);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "workspace_upserted", workspace: { ...workspace } },
+        });
         return { workspace } as RpcMethodMap[M]["result"];
       }
       case METHOD_WORKSPACE_REGISTER_LOCAL: {
@@ -677,6 +759,15 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.workspaces.push(workspace);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "workspace_upserted", workspace: { ...workspace } },
+        });
+        if (this.deferredRegisterLocalGate) {
+          const gate = this.deferredRegisterLocalGate;
+          this.deferredRegisterLocalGate = null;
+          await gate;
+        }
         return { workspace } as RpcMethodMap[M]["result"];
       }
       case METHOD_WORKSPACE_REMOVE: {
@@ -740,6 +831,14 @@ class FakeGate1LiveTransport implements RpcTransport {
         const removedSet = new Set(removedIds);
         this.workspaces = this.workspaces.filter((w) => !removedSet.has(w.id));
         this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "workspaces_removed",
+            removed_workspace_ids: removedIds,
+            detached_child_ids: detachedIds,
+          },
+        });
         this.emit({
           method: NOTIF_FOCUS_COUNTS_CHANGED,
           params: {
@@ -1013,15 +1112,8 @@ class FakeGate1LiveTransport implements RpcTransport {
           annotations: batch.map((r) => ({ ...r })),
         } as RpcMethodMap[M]["result"];
       }
-      case METHOD_PROVIDER_LIST_INSTANCES: {
-        const snapshot = this.instances.map((i) => ({ ...i }));
-        if (this.deferredProviderListGate) {
-          const gate = this.deferredProviderListGate;
-          this.deferredProviderListGate = null;
-          await gate;
-        }
-        return { instances: snapshot } as RpcMethodMap[M]["result"];
-      }
+      case METHOD_PROVIDER_LIST_INSTANCES:
+        return { instances: this.instances.map((i) => ({ ...i })) } as RpcMethodMap[M]["result"];
       case METHOD_PROVIDER_ADD_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
         this.providerAddParams.push(p);
@@ -1044,6 +1136,10 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.instances.push(instance);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "provider_instance_upserted", instance: { ...instance } },
+        });
         return { instance: { ...instance } } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
@@ -1062,6 +1158,15 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: Date.now(),
         };
         this.instances[index] = updated;
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "provider_system_prompt_updated",
+            instance_id: updated.id,
+            system_prompt_append: updated.system_prompt_append ?? null,
+            updated_at_ms: updated.updated_at_ms,
+          },
+        });
         return updated as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_PROBE_HEALTH: {
@@ -1081,6 +1186,22 @@ class FakeGate1LiveTransport implements RpcTransport {
         const targets = p.instance_id
           ? this.instances.filter((i) => i.id === p.instance_id)
           : this.instances;
+        for (const inst of targets) {
+          const probeQuota = this.quotaOnProbeById.get(inst.id);
+          if (probeQuota) {
+            this.quotaOnProbeById.delete(inst.id);
+            inst.quota_snapshot = probeQuota.quota_snapshot;
+            inst.quota_updated_at_ms = probeQuota.updated_at_ms;
+            this.emit({
+              method: NOTIF_QUOTA_UPDATED,
+              params: {
+                provider_instance_id: inst.id,
+                quota_snapshot: probeQuota.quota_snapshot,
+                updated_at_ms: probeQuota.updated_at_ms,
+              },
+            });
+          }
+        }
         return {
           instances: targets.map((inst) => {
             const lookupKey = p.model_id ? `${inst.id}/${p.model_id}` : inst.id;
@@ -1128,6 +1249,23 @@ class FakeGate1LiveTransport implements RpcTransport {
         if (this.nextRefreshQuotaResult) {
           const result = this.nextRefreshQuotaResult;
           this.nextRefreshQuotaResult = null;
+          for (const q of result.quotas) {
+            if (q.quota_snapshot && q.updated_at_ms != null) {
+              const inst = this.instances.find((i) => i.id === q.instance_id);
+              if (inst) {
+                inst.quota_snapshot = q.quota_snapshot;
+                inst.quota_updated_at_ms = q.updated_at_ms;
+              }
+              this.emit({
+                method: NOTIF_QUOTA_UPDATED,
+                params: {
+                  provider_instance_id: q.instance_id,
+                  quota_snapshot: q.quota_snapshot,
+                  updated_at_ms: q.updated_at_ms,
+                },
+              });
+            }
+          }
           return result as RpcMethodMap[M]["result"];
         }
         return { quotas: [] } as RpcMethodMap[M]["result"];
@@ -1165,6 +1303,10 @@ class FakeGate1LiveTransport implements RpcTransport {
           updated_at_ms: now,
         };
         this.threads.push(thread);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "thread_upserted", thread: { ...thread } },
+        });
         return { thread: { ...thread } } as RpcMethodMap[M]["result"];
       }
       case METHOD_THREAD_SEND_MESSAGE: {
@@ -1337,6 +1479,12 @@ class ControllableWebSocket {
     }
     if (req.method === METHOD_SYSTEM_SUBSCRIBE_EVENTS) {
       this.respondOk(req.id, { subscribed: true, latest_event_seq: 0 });
+      this.pushNotification(NOTIF_CATALOG_SNAPSHOT, {
+        projects: [],
+        workspaces: [],
+        threads: [],
+        provider_instances: [],
+      });
       return;
     }
     if (req.method === METHOD_PROJECT_LIST) {
@@ -1379,6 +1527,15 @@ class ControllableWebSocket {
       if (this.readyState !== ControllableWebSocket.OPEN) return;
       this.dispatch("message", {
         data: JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }),
+      });
+    });
+  }
+
+  private pushNotification(method: string, params: unknown): void {
+    queueMicrotask(() => {
+      if (this.readyState !== ControllableWebSocket.OPEN) return;
+      this.dispatch("message", {
+        data: JSON.stringify({ jsonrpc: JSONRPC_VERSION, method, params }),
       });
     });
   }
@@ -1798,6 +1955,15 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(ControllableWebSocket.instances).toHaveLength(1);
     const firstSocket = ControllableWebSocket.instances[0]!;
     expect(firstSocket.helloCount).toBe(1);
+    expect(
+      firstSocket.sentFrames.filter(
+        (f) =>
+          f.method === METHOD_PROJECT_LIST ||
+          f.method === METHOD_WORKSPACE_LIST ||
+          f.method === METHOD_THREAD_LIST ||
+          f.method === METHOD_PROVIDER_LIST_INSTANCES,
+      ),
+    ).toEqual([]);
 
     // 3. Mid-session drop surfaces error banner; Retry opens a brand-new socket and reconnects
     act(() => {
@@ -2860,25 +3026,28 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       { project_id: "prj_2", remove_mode: "force" },
     ]);
 
-    // 6. Remove empty project `harn` cleanly in safe mode; even if post-delete refresh fails, modal closes and state reconciles
-    transport.failNextWorkspaceList(
-      new HarnRpcError({
-        code: RPC_CODE_INTERNAL_ERROR,
-        message: "transient list failure",
-      }),
-    );
+    // 6. Remove empty project `harn` cleanly in safe mode via pushed `catalog.changed` (zero list polling)
     fireEvent.click(screen.getByRole("button", { name: "Remove project harn" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove project" }));
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Remove project harn" })).not.toBeInTheDocument();
-      expect(screen.getByText(/but failed to refresh lists: transient list failure/i)).toBeInTheDocument();
+      expect(screen.getByText(/Removed project harn/i)).toBeInTheDocument();
     });
+    expect(
+      transport.calls.filter(
+        (m) =>
+          m === METHOD_PROJECT_LIST ||
+          m === METHOD_WORKSPACE_LIST ||
+          m === METHOD_THREAD_LIST ||
+          m === METHOD_PROVIDER_LIST_INSTANCES,
+      ),
+    ).toEqual([]);
     // Empty workspace fallback renders onboarding state instead of crashing
     expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
   });
 
-  it("clears invalidated modals without breaking shortcuts, blocks overlapping in-flight removals, and reconciles non-empty thread/jump state when refresh fails", async () => {
+  it("clears invalidated modals without breaking shortcuts, blocks overlapping in-flight removals, and reconciles non-empty thread/jump state via catalog.changed", async () => {
     const { now, project, workspace, instance } = makeBaseSeed();
     const wsParent: Workspace = {
       id: "ws_parent",
@@ -3014,28 +3183,23 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.getByText("Child prompt")).toBeInTheDocument();
     });
 
-    // Remove ws_parent with keep_children while follow-up workspace.list FAILS -> local reconciliation must still
-    // remove ws_parent, detach ws_child to depth 0, keep ws_child active, and clear stale prevJumpOrigin.
+    // Remove ws_parent with keep_children -> pushed `catalog.changed (workspaces_removed)` removes
+    // ws_parent, detaches ws_child to depth 0, keeps ws_child active, and clears stale prevJumpOrigin.
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Force remove" })).toBeDisabled();
     });
-    transport.failNextWorkspaceList(
-      new HarnRpcError({
-        code: RPC_CODE_INTERNAL_ERROR,
-        message: "list refresh offline",
-      }),
-    );
     fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
 
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       expect(screen.getByText("Child prompt")).toBeInTheDocument();
-      expect(screen.getByText(/but failed to refresh lists: list refresh offline/i)).toBeInTheDocument();
+      expect(screen.getByText(/Removed workspace feat\/parent \(detached 1 child workspace\(s\)\)/i)).toBeInTheDocument();
     });
+    expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST)).toEqual([]);
     // Mod+[ must NOT jump back to the deleted ws_parent origin
     fireEvent.keyDown(window, { key: "[", ctrlKey: true });
     expect(screen.getByText("Child prompt")).toBeInTheDocument();
@@ -5719,7 +5883,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(carbonProbes[1]?.freshness).toBe("force_refresh");
   });
 
-  it("preserves unsaved note edits across hidden Diff summary refresh, protects approvals/quota during concurrent list refreshes, and keeps committed annotations over skipped reads", async () => {
+  it("preserves unsaved note edits across hidden Diff summary refresh, keeps approvals/quota intact across push-driven mutations, and keeps committed annotations over skipped reads", async () => {
     const { now, project, workspace, instance } = makeBaseSeed();
     const thr: Thread = {
       id: "thr_round2_ui",
@@ -5803,6 +5967,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     //    `running -> ready`, then restore Diff panel: unsaved edit text must survive intact.
     const diffToggle = await screen.findByRole("button", { name: "Toggle Changes" });
     fireEvent.click(diffToggle);
+    await screen.findByText("@@ -40,1 +40,3 @@");
     const editBtn = await screen.findByRole("button", { name: /Edit note src\/lib\.rs/ });
     fireEvent.click(editBtn);
     const editBox = await screen.findByLabelText(/Edit note body src\/lib\.rs/);
@@ -5916,9 +6081,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       releaseReopenAnnList();
     });
 
-    // 3. P1 #4: Concurrent `refreshCoreLists` (triggered by adding a provider account while
-    //    `workspace.list` is delayed) must NOT roll back a `needs_decision` status or newer
-    //    `quota.updated`!
+    // 3. Push-driven mutations: refreshing health, adding a provider account, and adding a project
+    //    never issue legacy list RPCs and keep live `quota.updated` and `needs_decision` intact.
     await act(async () => {
       transport.emit({
         method: NOTIF_THREAD_STATUS_CHANGED,
@@ -5930,10 +6094,16 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       });
     });
 
-    // Trigger Providers Settings Refresh and verify it does NOT invoke unrelated `thread.list`.
-    const threadListCallsBeforeHealthRefresh = transport.calls.filter(
-      (m) => m === METHOD_THREAD_LIST,
-    ).length;
+    const listCalls = () =>
+      transport.calls.filter(
+        (m) =>
+          m === METHOD_PROJECT_LIST ||
+          m === METHOD_WORKSPACE_LIST ||
+          m === METHOD_THREAD_LIST ||
+          m === METHOD_PROVIDER_LIST_INSTANCES,
+      );
+    expect(listCalls()).toEqual([]);
+
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     const refreshProvidersBtn = await screen.findByRole("button", { name: /^Refresh$/ });
     fireEvent.click(refreshProvidersBtn);
@@ -5942,28 +6112,13 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         transport.probeHealthParams.some((p) => p.freshness === "force_refresh"),
       ).toBe(true),
     );
-    expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBe(
-      threadListCallsBeforeHealthRefresh,
-    );
+    expect(listCalls()).toEqual([]);
 
-    // Adding a provider account also refreshes only `provider.list_instances` (never `thread.list`)
-    // and preserves a newer live `quota.updated` arriving while the provider list is in flight.
-    let releaseProviderList!: () => void;
-    transport.deferNextProviderList(
-      new Promise<void>((resolve) => {
-        releaseProviderList = resolve;
-      }),
-    );
-    const providerListBeforeAdd = transport.calls.filter(
-      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
-    ).length;
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Extra Account" } });
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
     await waitFor(() =>
-      expect(
-        transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length,
-      ).toBeGreaterThan(providerListBeforeAdd),
+      expect(screen.getByRole("region", { name: "Provider Extra Account" })).toBeInTheDocument(),
     );
     await act(async () => {
       transport.pushQuotaUpdated(
@@ -5983,49 +6138,21 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         now + 50_000,
       );
     });
-    await act(async () => {
-      releaseProviderList();
-    });
-    await waitFor(() =>
-      expect(screen.getByRole("region", { name: "Provider Extra Account" })).toBeInTheDocument(),
-    );
-    expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBe(
-      threadListCallsBeforeHealthRefresh,
-    );
     expect(
       within(screen.getByRole("region", { name: `Provider ${instance.label}` })).getByText(/88%/),
     ).toBeInTheDocument();
+    expect(listCalls()).toEqual([]);
 
-    // Close Settings and trigger an actual `refreshCoreLists` (via Add Project) paused on
-    // `workspace.list` AFTER `thread.list` returned a cloned stale `running` snapshot.
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument(),
     );
 
-    let releaseWsList!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releaseWsList = resolve;
-      }),
-    );
-    const wsListBefore = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
-    const threadListBefore = transport.calls.filter((m) => m === METHOD_THREAD_LIST).length;
     fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
     fireEvent.change(screen.getByPlaceholderText("/absolute/path/to/repository"), {
       target: { value: "/home/demo/Code/Rust/picked-repo" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-    await waitFor(() => {
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBefore,
-      );
-      expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBeGreaterThan(
-        threadListBefore,
-      );
-    });
-
-    // Live `needs_decision` arrives AFTER `thread.list` captured the cloned `running` row.
     await act(async () => {
       transport.pushThreadStatus(thr.id, {
         state: "needs_decision",
@@ -6033,14 +6160,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         approval_id: "apr_live_1",
       });
     });
-
-    await act(async () => {
-      releaseWsList();
-    });
     await waitFor(() =>
       expect(screen.getByText(/Added project picked-repo/i)).toBeInTheDocument(),
     );
-    // Switch back to the original workspace and verify `needs_decision` survived the stale snapshot.
+    expect(listCalls()).toEqual([]);
+
     fireEvent.click(
       within(screen.getByLabelText("Spatial Sidebar")).getByRole("button", {
         name: /Round 2 UI Thread/i,
@@ -6051,7 +6175,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     ).toBeDisabled();
   });
 
-  it("preserves newly created approval threads across stale refreshCoreLists and breaks equal-millisecond quota ties cleanly", async () => {
+  it("boots with zero list RPCs, applies live external catalog.changed pushes, resyncs on lag snapshot, guards concurrent removal selection, and keeps Agy prompt/quota disjoint", async () => {
     const now = Date.now();
     const sharedTs = now + 50_000;
     const makeQuota = (usedPercent: number, ordinaryUsageAllowed: boolean): QuotaSnapshot => ({
@@ -6067,16 +6191,16 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       ],
     });
     const project: Project = {
-      id: "prj_r3",
+      id: "prj_sync",
       environment_id: "local",
-      name: "r3-repo",
-      root_path: "/home/demo/Code/Rust/r3",
+      name: "sync-repo",
+      root_path: "/home/demo/Code/Rust/sync",
       default_base_ref: "main",
       created_at_ms: now,
       updated_at_ms: now,
     };
     const workspace: Workspace = {
-      id: "ws_r3",
+      id: "ws_sync",
       project_id: project.id,
       parent_workspace_id: null,
       name: "main",
@@ -6091,12 +6215,24 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       updated_at_ms: now,
     };
     const instance: ProviderInstance = {
-      id: "prv_r3",
+      id: "prv_sync_codex",
       driver_kind: "codex",
       acp_registry_id: null,
-      label: "Codex R3",
+      label: "Codex Sync",
       isolated_home_dir: null,
       quota_snapshot: makeQuota(25, true),
+      quota_updated_at_ms: sharedTs,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const agyInstance: ProviderInstance = {
+      id: "prv_sync_agy",
+      driver_kind: "acp",
+      acp_registry_id: "agy",
+      label: "Agy Sync",
+      isolated_home_dir: null,
+      system_prompt_append: null,
+      quota_snapshot: makeQuota(10, true),
       quota_updated_at_ms: sharedTs,
       created_at_ms: now,
       updated_at_ms: now,
@@ -6104,9 +6240,18 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const transport = new FakeGate1LiveTransport({
       projects: [project],
       workspaces: [workspace],
-      instances: [instance],
+      instances: [instance, agyInstance],
       threads: [],
     });
+
+    const listRpcCalls = () =>
+      transport.calls.filter(
+        (m) =>
+          m === METHOD_PROJECT_LIST ||
+          m === METHOD_WORKSPACE_LIST ||
+          m === METHOD_THREAD_LIST ||
+          m === METHOD_PROVIDER_LIST_INSTANCES,
+      );
 
     const { result } = renderHook(() => useWorkbench(), {
       wrapper: ({ children }) => (
@@ -6115,428 +6260,196 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     await waitFor(() => expect(result.current.booted).toBe(true));
 
-    // 1. P1: `refreshCoreLists` starts before `thread.create` and observes `threads: []`,
-    //    then pauses on `workspace.list`. Meanwhile `startThreadAndSend` creates a new thread
-    //    and receives live `needs_decision`. When `workspace.list` resolves, the new thread
-    //    and its pending approval MUST remain in state.
-    let releaseWsList!: () => void;
-    let releaseThreadCreate!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releaseWsList = resolve;
-      }),
-    );
-    transport.deferNextThreadCreate(
-      new Promise<void>((resolve) => {
-        releaseThreadCreate = resolve;
-      }),
+    // 1. Boot succeeds with 0 list RPCs (`project.list`, `workspace.list`, `thread.list`, `provider.list_instances`).
+    expect(listRpcCalls()).toEqual([]);
+    expect(result.current.projects.map((p) => p.id)).toEqual(["prj_sync"]);
+    expect(result.current.workspaces.map((w) => w.id)).toEqual(["ws_sync"]);
+    expect(result.current.providerInstances.map((p) => p.id)).toEqual([
+      "prv_sync_codex",
+      "prv_sync_agy",
+    ]);
+    expect(result.current.activeWorkspaceId).toBe("ws_sync");
+
+    // 2. External CLI / sibling-client `catalog.changed` pushes update UI live with 0 client polls:
+    //    - Remote project + workspace add
+    //    - Remote thread add + `needs_decision`
+    //    - Remote workspace removal cleans up open RemoveWorkspaceModal & falls back active selection
+    const cliProject: Project = {
+      id: "prj_cli",
+      environment_id: "local",
+      name: "cli-added",
+      root_path: "/home/demo/Code/Rust/cli-added",
+      default_base_ref: "main",
+      created_at_ms: now + 1,
+      updated_at_ms: now + 1,
+    };
+    const cliWorkspace: Workspace = {
+      id: "ws_cli",
+      project_id: cliProject.id,
+      parent_workspace_id: null,
+      name: "feat/cli",
+      vcs_kind: "git_worktree",
+      path: "/tmp/harn-home/worktrees/prj_cli/feat-cli",
+      branch_or_change: "feat/cli",
+      base_ref: "main",
+      preview_port: null,
+      memory_limit_mb: null,
+      sort_order: 0,
+      created_at_ms: now + 1,
+      updated_at_ms: now + 1,
+    };
+    const cliThread: Thread = {
+      id: "thr_cli",
+      workspace_id: cliWorkspace.id,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "ask",
+      provider_session_id: null,
+      title: "CLI Thread",
+      status: { state: "needs_decision", turn_id: "trn_cli_1", approval_id: "apr_cli_1" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now + 2,
+      updated_at_ms: now + 2,
+    };
+
+    act(() => {
+      transport.pushCatalogChanged({ kind: "project_upserted", project: cliProject });
+      transport.pushCatalogChanged({ kind: "workspace_upserted", workspace: cliWorkspace });
+      transport.pushCatalogChanged({ kind: "thread_upserted", thread: cliThread });
+    });
+    expect(result.current.projects.some((p) => p.id === "prj_cli")).toBe(true);
+    expect(result.current.workspaces.some((w) => w.id === "ws_cli")).toBe(true);
+    expect(result.current.threads.find((t) => t.id === "thr_cli")?.status.state).toBe(
+      "needs_decision",
     );
 
-    const threadListBefore = transport.calls.filter((m) => m === METHOD_THREAD_LIST).length;
-    const wsListBefore = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
+    // Select `ws_cli` and open a remove modal targeting `ws_cli`, then remove `ws_cli` remotely.
+    act(() => {
+      result.current.selectWorkspace("ws_cli");
+      result.current.setActiveModal({ kind: "remove_workspace", workspaceId: "ws_cli" });
+    });
+    expect(result.current.activeWorkspaceId).toBe("ws_cli");
+    expect(result.current.activeModal).toEqual({ kind: "remove_workspace", workspaceId: "ws_cli" });
+
+    act(() => {
+      transport.pushCatalogChanged({
+        kind: "workspaces_removed",
+        removed_workspace_ids: ["ws_cli"],
+        detached_child_ids: [],
+      });
+    });
+    expect(result.current.workspaces.some((w) => w.id === "ws_cli")).toBe(false);
+    expect(result.current.threads.some((t) => t.id === "thr_cli")).toBe(false);
+    expect(result.current.activeModal).toBeNull();
+    expect(result.current.activeWorkspaceId).toBe("ws_sync");
+
+    // 3. Lag resync (`NOTIF_CATALOG_SNAPSHOT` mid-session) cleanly replaces stale catalog state
+    //    and cleans up invalidated modals/selection.
+    const resyncWs: Workspace = {
+      ...workspace,
+      id: "ws_resynced",
+      name: "resynced",
+      branch_or_change: "resynced",
+    };
+    act(() => {
+      result.current.setActiveModal({ kind: "remove_project", projectId: "prj_cli" });
+    });
+    act(() => {
+      transport.pushCatalogSnapshot({
+        projects: [project],
+        workspaces: [resyncWs],
+        threads: [],
+        provider_instances: [instance, agyInstance],
+      });
+    });
+    expect(result.current.projects.map((p) => p.id)).toEqual(["prj_sync"]);
+    expect(result.current.workspaces.map((w) => w.id)).toEqual(["ws_resynced"]);
+    expect(result.current.activeWorkspaceId).toBe("ws_resynced");
+    expect(result.current.activeModal).toBeNull();
+
+    // 4. Deleted workspace is NEVER selected when a concurrent `addProject` resolves after removal.
+    let releaseRegisterLocal!: () => void;
+    transport.deferNextRegisterLocal(
+      new Promise<void>((resolve) => {
+        releaseRegisterLocal = resolve;
+      }),
+    );
     let addProjPromise!: Promise<void>;
     act(() => {
       addProjPromise = result.current.addProject(
-        "local",
-        "/home/demo/Code/Rust/picked-repo",
-        "Picked",
-      );
-    });
-    await waitFor(() => {
-      expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBeGreaterThan(
-        threadListBefore,
-      );
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBefore,
-      );
-    });
-
-    let sendPromise!: Promise<boolean>;
-    act(() => {
-      sendPromise = result.current.startThreadAndSend({
-        workspaceId: workspace.id,
-        providerInstanceId: instance.id,
-        text: "Trigger approval during concurrent refresh",
-      });
-    });
-    await act(async () => {
-      releaseThreadCreate();
-      await sendPromise;
-    });
-    const createdThread = result.current.threads.find((t) => t.workspace_id === workspace.id);
-    expect(createdThread).toBeDefined();
-
-    await act(async () => {
-      transport.pushThreadStatus(createdThread!.id, {
-        state: "needs_decision",
-        turn_id: "trn_new_1",
-        approval_id: "apr_new_1",
-      });
-    });
-    await act(async () => {
-      releaseWsList();
-      await addProjPromise;
-    });
-
-    const survived = result.current.threads.find((t) => t.id === createdThread!.id);
-    expect(survived).toBeDefined();
-    expect(survived?.status).toEqual({
-      state: "needs_decision",
-      turn_id: "trn_new_1",
-      approval_id: "apr_new_1",
-    });
-
-    // 2a. P2 (equal-ms tie across `provider.list_instances`): delayed post-probe list returning
-    //     `sharedTs` (`ordinary_usage_allowed: true`, 25%) MUST NOT overwrite a live push at the
-    //     EXACT SAME millisecond `sharedTs` (`ordinary_usage_allowed: false`, 88%).
-    let releaseProvList!: () => void;
-    transport.deferNextProviderList(
-      new Promise<void>((resolve) => {
-        releaseProvList = resolve;
-      }),
-    );
-    const provListBefore = transport.calls.filter(
-      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
-    ).length;
-    let probePromise!: Promise<void>;
-    act(() => {
-      probePromise = result.current.probeProviderHealth(instance.id);
-    });
-    await waitFor(() =>
-      expect(
-        transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length,
-      ).toBeGreaterThan(provListBefore),
-    );
-    await act(async () => {
-      transport.pushQuotaUpdated(instance.id, makeQuota(88, false), sharedTs);
-    });
-    await act(async () => {
-      releaseProvList();
-      await probePromise;
-    });
-    const afterListTie = result.current.providerInstances.find((p) => p.id === instance.id);
-    expect(afterListTie?.quota_snapshot?.ordinary_usage_allowed).toBe(false);
-    expect(afterListTie?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(88);
-
-    // 2b. P2 (equal-ms tie across `provider.refresh_quota`): delayed manual refresh returning the
-    //     same `sharedTs` (`ordinary_usage_allowed: true`, 30%) MUST NOT overwrite a newer live
-    //     push at `sharedTs` (`ordinary_usage_allowed: false`, 95%).
-    let releaseRefreshQuota!: () => void;
-    transport.deferNextRefreshQuota(
-      new Promise<void>((resolve) => {
-        releaseRefreshQuota = resolve;
-      }),
-      {
-        quotas: [
-          {
-            instance_id: instance.id,
-            driver_kind: "codex",
-            quota_snapshot: makeQuota(30, true),
-            updated_at_ms: sharedTs,
-            refresh_error: null,
-          },
-        ],
-      },
-    );
-    const refreshCallsBefore = transport.calls.filter(
-      (m) => m === METHOD_PROVIDER_REFRESH_QUOTA,
-    ).length;
-    let refreshPromise!: Promise<string | null>;
-    act(() => {
-      refreshPromise = result.current.refreshQuotas(instance.id);
-    });
-    await waitFor(() =>
-      expect(
-        transport.calls.filter((m) => m === METHOD_PROVIDER_REFRESH_QUOTA).length,
-      ).toBeGreaterThan(refreshCallsBefore),
-    );
-    await act(async () => {
-      transport.pushQuotaUpdated(instance.id, makeQuota(95, false), sharedTs);
-    });
-    await act(async () => {
-      releaseRefreshQuota();
-      await refreshPromise;
-    });
-    const afterRefreshTie = result.current.providerInstances.find((p) => p.id === instance.id);
-    expect(afterRefreshTie?.quota_snapshot?.ordinary_usage_allowed).toBe(false);
-    expect(afterRefreshTie?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(95);
-
-    // 2c. Authoritative read started AFTER the live push still wins on an equal timestamp.
-    transport.setInstanceQuota(instance.id, makeQuota(42, true), sharedTs);
-    await act(async () => {
-      await result.current.probeProviderHealth(instance.id);
-    });
-    const afterAuthoritative = result.current.providerInstances.find((p) => p.id === instance.id);
-    expect(afterAuthoritative?.quota_snapshot?.ordinary_usage_allowed).toBe(true);
-    expect(afterAuthoritative?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(42);
-
-    // 3. Round 4 P1 (overlapping `refreshCoreLists` A vs newer B after local thread creation):
-    //    A captures threads BEFORE `thr_overlap` exists and pauses on `workspace.list`.
-    //    `startThreadAndSend` creates `thr_overlap` + emits `needs_decision`.
-    //    B finishes FIRST, sees `thr_overlap`, and retires the local creation entry.
-    //    When stale A finally resolves, it MUST be rejected before clobbering `thr_overlap`.
-    let releaseOverlapA!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releaseOverlapA = resolve;
-      }),
-    );
-    const wsListBeforeOverlap = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
-    const thrListBeforeOverlap = transport.calls.filter((m) => m === METHOD_THREAD_LIST).length;
-    let overlapAPromise!: Promise<void>;
-    act(() => {
-      overlapAPromise = result.current.addProject(
-        "local",
-        "/home/demo/Code/Rust/overlap-a",
-        "Overlap A",
-      );
-    });
-    await waitFor(() => {
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBeforeOverlap,
-      );
-      expect(transport.calls.filter((m) => m === METHOD_THREAD_LIST).length).toBeGreaterThan(
-        thrListBeforeOverlap,
-      );
-    });
-
-    await act(async () => {
-      await result.current.startThreadAndSend({
-        workspaceId: workspace.id,
-        providerInstanceId: instance.id,
-        text: "Second thread during overlap A",
-      });
-    });
-    const overlapThread = result.current.threads.find(
-      (t) => t.workspace_id === workspace.id && t.id !== createdThread!.id,
-    );
-    expect(overlapThread).toBeDefined();
-    await act(async () => {
-      transport.pushThreadStatus(overlapThread!.id, {
-        state: "needs_decision",
-        turn_id: "trn_overlap_1",
-        approval_id: "apr_overlap_1",
-      });
-    });
-
-    // B runs and completes while A is still paused.
-    await act(async () => {
-      await result.current.addProject("local", "/home/demo/Code/Rust/overlap-b", "Overlap B");
-    });
-    expect(result.current.threads.some((t) => t.id === overlapThread!.id)).toBe(true);
-
-    // Releasing stale A MUST NOT drop `overlapThread` or its `needs_decision` approval.
-    await act(async () => {
-      releaseOverlapA();
-      await overlapAPromise;
-    });
-    const survivedOverlap = result.current.threads.find((t) => t.id === overlapThread!.id);
-    expect(survivedOverlap).toBeDefined();
-    expect(survivedOverlap?.status).toEqual({
-      state: "needs_decision",
-      turn_id: "trn_overlap_1",
-      approval_id: "apr_overlap_1",
-    });
-
-    // 4. Domain isolation (`addProject` only refreshes core lists, never `provider.list_instances`):
-    //    Adding a provider account concurrently with a slow `addProject` keeps both providers and
-    //    both updates intact without cross-domain interference.
-    let releaseProviderRace!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releaseProviderRace = resolve;
-      }),
-    );
-    const wsListBeforeProvRace = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
-    const provListBeforeProvRace = transport.calls.filter(
-      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
-    ).length;
-    let provRacePromise!: Promise<void>;
-    act(() => {
-      provRacePromise = result.current.addProject(
-        "local",
-        "/home/demo/Code/Rust/prov-race",
-        "Prov Race",
-      );
-    });
-    await waitFor(() =>
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBeforeProvRace,
-      ),
-    );
-    expect(transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length).toBe(
-      provListBeforeProvRace,
-    );
-
-    await act(async () => {
-      await result.current.addProviderAccount({
-        driverKind: "acp",
-        acpRegistryId: "agy",
-        label: "Agy Account",
-        isolation: { mode: "host_default" },
-      });
-    });
-    expect(result.current.providerInstances).toHaveLength(2);
-
-    await act(async () => {
-      releaseProviderRace();
-      await provRacePromise;
-    });
-    expect(result.current.providerInstances).toHaveLength(2);
-    expect(result.current.providerInstances.some((p) => p.label === "Agy Account")).toBe(true);
-    expect(result.current.projects.some((p) => p.name === "Prov Race")).toBe(true);
-
-    // 5. Captured deletion vs late core refresh (normal removal, failed-refresh fallback, and
-    //    deleted-workspace selection guard):
-    //    5a. Normal removal supersedes an earlier core refresh paused on `workspace.list`.
-    let releasePreDeleteList!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releasePreDeleteList = resolve;
-      }),
-    );
-    const wsListBeforeDelete = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
-    let preDeletePromise!: Promise<void>;
-    act(() => {
-      preDeletePromise = result.current.addProject(
-        "local",
-        "/home/demo/Code/Rust/pre-del",
-        "Pre Delete",
-      );
-    });
-    await waitFor(() =>
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBeforeDelete,
-      ),
-    );
-
-    await act(async () => {
-      await result.current.removeWorkspace(workspace.id, "force", "keep_children");
-    });
-    expect(result.current.workspaces.some((w) => w.id === workspace.id)).toBe(false);
-    expect(result.current.threads.some((t) => t.workspace_id === workspace.id)).toBe(false);
-
-    await act(async () => {
-      releasePreDeleteList();
-      await preDeletePromise;
-    });
-    expect(result.current.workspaces.some((w) => w.id === workspace.id)).toBe(false);
-    expect(result.current.threads.some((t) => t.workspace_id === workspace.id)).toBe(false);
-
-    //    5b. Failed removal refresh fallback keeps the deleted workspace removed AND converges
-    //        the unrelated committed `Pre Fallback` project/workspace when its read settles.
-    const fallbackTargetWs = result.current.workspaces.find((w) => w.name === "Picked");
-    expect(fallbackTargetWs).toBeDefined();
-    let releasePreFallbackDelete!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releasePreFallbackDelete = resolve;
-      }),
-    );
-    const wsListBeforeFallback = transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length;
-    let preFallbackPromise!: Promise<void>;
-    act(() => {
-      preFallbackPromise = result.current.addProject(
-        "local",
-        "/home/demo/Code/Rust/pre-fallback",
-        "Pre Fallback",
-      );
-    });
-    await waitFor(() =>
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBeforeFallback,
-      ),
-    );
-
-    transport.failNextWorkspaceList(
-      new HarnRpcError({ code: RPC_CODE_INTERNAL_ERROR, message: "simulated list failure" }),
-    );
-    await act(async () => {
-      await result.current.removeWorkspace(fallbackTargetWs!.id, "force", "keep_children");
-    });
-    expect(result.current.workspaces.some((w) => w.id === fallbackTargetWs!.id)).toBe(false);
-
-    await act(async () => {
-      releasePreFallbackDelete();
-      await preFallbackPromise;
-    });
-    expect(result.current.workspaces.some((w) => w.id === fallbackTargetWs!.id)).toBe(false);
-    expect(result.current.projects.some((p) => p.name === "Pre Fallback")).toBe(true);
-    expect(result.current.workspaces.some((w) => w.name === "Pre Fallback")).toBe(true);
-
-    //    5c. Superseded `addProject` whose registered workspace was already removed MUST NOT
-    //        select the deleted workspace ID.
-    let releaseDeletedAdd!: () => void;
-    transport.deferNextWorkspaceList(
-      new Promise<void>((resolve) => {
-        releaseDeletedAdd = resolve;
-      }),
-    );
-    const wsListBeforeDeletedAdd = transport.calls.filter(
-      (m) => m === METHOD_WORKSPACE_LIST,
-    ).length;
-    let deletedAddPromise!: Promise<void>;
-    act(() => {
-      deletedAddPromise = result.current.addProject(
         "local",
         "/home/demo/Code/Rust/ephemeral",
         "Ephemeral",
       );
     });
     await waitFor(() =>
-      expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_LIST).length).toBeGreaterThan(
-        wsListBeforeDeletedAdd,
-      ),
+      expect(result.current.workspaces.some((w) => w.name === "Ephemeral")).toBe(true),
     );
-    // Another add brings Ephemeral into view, then Ephemeral is removed before its own refresh ends.
-    await act(async () => {
-      await result.current.addProject("local", "/home/demo/Code/Rust/survivor", "Survivor");
+    const ephemeralWs = result.current.workspaces.find((w) => w.name === "Ephemeral")!;
+
+    // Remote client removes the ephemeral workspace BEFORE `addProject`'s `register_local` resolves.
+    act(() => {
+      transport.pushCatalogChanged({
+        kind: "workspaces_removed",
+        removed_workspace_ids: [ephemeralWs.id],
+        detached_child_ids: [],
+      });
     });
-    const ephemeralWs = result.current.workspaces.find((w) => w.name === "Ephemeral");
-    expect(ephemeralWs).toBeDefined();
     await act(async () => {
-      await result.current.removeWorkspace(ephemeralWs!.id, "force", "keep_children");
+      releaseRegisterLocal();
+      await addProjPromise;
     });
-    await act(async () => {
-      releaseDeletedAdd();
-      await deletedAddPromise;
-    });
-    expect(result.current.activeWorkspaceId).not.toBe(ephemeralWs!.id);
+    expect(result.current.activeWorkspaceId).not.toBe(ephemeralWs.id);
     expect(
       result.current.workspaces.some((w) => w.id === result.current.activeWorkspaceId),
     ).toBe(true);
 
-    // 6. Saving Agy `system_prompt_append` while an older `provider.list_instances` is in flight
-    //    preserves the saved instructions instead of rolling them back to null.
-    const agyInst = result.current.providerInstances.find((p) => p.label === "Agy Account");
-    expect(agyInst).toBeDefined();
-    let releasePromptRaceList!: () => void;
-    transport.deferNextProviderList(
-      new Promise<void>((resolve) => {
-        releasePromptRaceList = resolve;
-      }),
-    );
-    const provListBeforePrompt = transport.calls.filter(
-      (m) => m === METHOD_PROVIDER_LIST_INSTANCES,
-    ).length;
-    let promptRaceProbe!: Promise<void>;
+    // 5. Agy `system_prompt_append` and `quota.updated` (including equal-ms ties) never clobber each other.
+    await act(async () => {
+      await result.current.setProviderSystemPrompt(agyInstance.id, "Use short sentences.");
+    });
     act(() => {
-      promptRaceProbe = result.current.probeProviderHealth(agyInst!.id);
+      transport.pushQuotaUpdated(agyInstance.id, makeQuota(88, false), sharedTs);
     });
-    await waitFor(() =>
-      expect(
-        transport.calls.filter((m) => m === METHOD_PROVIDER_LIST_INSTANCES).length,
-      ).toBeGreaterThan(provListBeforePrompt),
-    );
-    await act(async () => {
-      await result.current.setProviderSystemPrompt(agyInst!.id, "Use short sentences.");
-    });
-    await act(async () => {
-      releasePromptRaceList();
-      await promptRaceProbe;
+    expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
+      system_prompt_append: "Use short sentences.",
+      quota_updated_at_ms: sharedTs,
     });
     expect(
-      result.current.providerInstances.find((p) => p.id === agyInst!.id)?.system_prompt_append,
-    ).toBe("Use short sentences.");
+      result.current.providerInstances.find((p) => p.id === agyInstance.id)?.quota_snapshot
+        ?.buckets[0]?.primary?.used_percent,
+    ).toBe(88);
+
+    // Subsequent equal-ms quota update via `provider.probe_health` preserves `system_prompt_append`.
+    transport.setQuotaOnNextProbe(agyInstance.id, makeQuota(42, true), sharedTs);
+    await act(async () => {
+      await result.current.probeProviderHealth(agyInstance.id);
+    });
+    expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
+      system_prompt_append: "Use short sentences.",
+      quota_updated_at_ms: sharedTs,
+    });
+    expect(
+      result.current.providerInstances.find((p) => p.id === agyInstance.id)?.quota_snapshot
+        ?.buckets[0]?.primary?.used_percent,
+    ).toBe(42);
+
+    // Subsequent `provider.set_system_prompt` preserves the latest quota snapshot.
+    await act(async () => {
+      await result.current.setProviderSystemPrompt(agyInstance.id, "Stay terse.");
+    });
+    expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
+      system_prompt_append: "Stay terse.",
+      quota_updated_at_ms: sharedTs,
+    });
+    expect(
+      result.current.providerInstances.find((p) => p.id === agyInstance.id)?.quota_snapshot
+        ?.buckets[0]?.primary?.used_percent,
+    ).toBe(42);
+
+    // Entire session executed with ZERO legacy list polling RPCs.
+    expect(listRpcCalls()).toEqual([]);
   });
 });
