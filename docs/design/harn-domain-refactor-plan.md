@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-14 · **代码基线**：`9bf70d0`（`R1` 合入 `a0466ee`，命名与 `clippy::pedantic` 清理合入 `6abe9e7`，`R2` 合入 `94ed6c5`，`R3` 合入 `9bf70d0`）
+> **更新日期**：2026-12-14 · **代码基线**：`ab2a09f`（`R1` `a0466ee`、`6abe9e7`；`R2` `94ed6c5`；`R3` `9bf70d0`；`R3.5` `ab2a09f`）
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -10,7 +10,7 @@
 
 ### 1.1 轻量领域建模准则（Rust 风格）
 
-当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）与 Web `catalogReducer.ts` 封装质量良好；剩余技术债集中在**应用编排层**的大文件与裸状态（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,728 行 / 16 字段，R2 前为 4,445 行 / 25 字段、[diff_annotations.rs](../../crates/harn-daemon/src/diff_annotations.rs) 2,240 行、[workspace_lifecycle.rs](../../crates/harn-daemon/src/workspace_lifecycle.rs) 1,034 行、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,163 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行）与 Workspace 领域职责分散。
+当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent` 核心边界）与 Web `catalogReducer.ts` 封装质量良好；剩余技术债集中在**应用编排层**的大文件与裸状态（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 3,721 行 / 16 字段，R2 前为 4,445 行 / 25 字段、[diff_annotations.rs](../../crates/harn-daemon/src/diff_annotations.rs) 2,240 行、[workspace_lifecycle.rs](../../crates/harn-daemon/src/workspace_lifecycle.rs) 1,034 行、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,161 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138 行）与 Workspace 领域职责分散。
 
 本次重构遵循 Rust 社区共识的**轻量领域建模**（对齐 *Effective Rust*、*Rust API Guidelines*、*Microsoft Pragmatic Rust Guidelines* 与 [AGENTS.md](../../AGENTS.md)），**拒绝 Java 式的 OOP 抽象膨胀**：
 
@@ -46,13 +46,14 @@
 
 ---
 
-## 2. Tier 1：Worker Dispatch 前置地基重构（4 个独立可验证批次）
+## 2. Tier 1：Worker Dispatch 前置地基重构（5 个独立可验证批次）
 
 | 批次 | 主题 | 状态 | 基线提交 |
 | --- | --- | --- | --- |
 | **R1** | 规范事件载荷强类型化 & 共享 `BoundedLineReader` | ✅ 已完成 | `a0466ee`（另 `6abe9e7` 完成去里程碑测试命名与 pedantic 清理） |
 | **R2** | `DaemonRuntime` 核心状态拆解 & `harn-store` 写路径硬化 | ✅ 已完成 | `94ed6c5` |
 | **R3** | 厂商能力单一真相、5 个线上 Bug 修复与底层安全硬化 | ✅ 已完成 | `9bf70d0` |
+| **R3.5** | 一等 `DriverKind::{Codex, Agy, Qwen, Cursor}` 枚举收口（移除 `Custom ACP` 与 `acp_registry_id`） | ✅ 已完成 | `ab2a09f` |
 | **R4** | `Workspace` 领域模块收口（路径、删除计划、并发守卫、Diff/FS 与可复用创建原语） | ⏳ 待实施 | — |
 
 ### 批次 R1 ✅ · 规范事件载荷强类型化 & 跨 Crate 帧读取收口（已完成）
@@ -83,6 +84,12 @@
   - 将 `CodexTranslator` 9 个单回合字段归组为 `TurnTranslationState`（随 `turn/completed` 重置，保留会话级 `synthetic_compaction_seq`）；
   - 新增统一前置校验 [crates/harn-agent/src/mcp.rs](../../crates/harn-agent/src/mcp.rs)，Codex stdio MCP 密钥改由子进程 `.env(...)` + `env_vars=[...]` 传递（无条件保留 `CODEX_HOME` 禁止覆盖），`load_project_mcp_servers` 对损坏的 `projects.shared_config_json` 记录脱敏 warning（仅记 `classify()`/行列号）。
 
+### 批次 R3.5 ✅ · 一等 `DriverKind::{Codex, Agy, Qwen, Cursor}` 枚举收口（已完成）
+- **产品决策**：取消通用 `Custom ACP` 逃生舱与未实测的 `OpenCode` 预设，对每个受支持 Agent 做显式一等适配；ACP 下沉为 `harn-agent` 内部共享传输与状态机底座。
+- **`harn-protocol` / `harn-store` / `harn-ledger`**：`DriverKind` 升级为 `{ Codex, Agy, Qwen, Cursor }`，彻底删除 `DriverKind::Acp` 与 `acp_registry_id` 字段/数据库列，收紧 `provider_instances.driver_kind` CHECK 约束，并将 `Agy | Qwen | Cursor` 显式接入 `HOME`/`XDG_*` 账号隔离与跨驱动配额隔离。
+- **`harn-agent` / `harn-daemon` / `harn-cli`**：新增 ACP 专用枚举 `AcpAgent::{Agy, Qwen, Cursor}` 让非法 `AcpDriver` 不可构造；`AcpVendorPreset::for_agent` 改为穷尽 `const fn`，移除 `shell-words` 直接依赖与 CLI `--acp-id` 参数；`DriverRegistry::default_live` 显式挂载 4 个一等驱动。
+- **`apps/web`**：新增 [driver.ts](../../apps/web/src/lib/driver.ts) 统一展示名与协议特性，清理 [AddProviderView.tsx](../../apps/web/src/components/modals/settings/AddProviderView.tsx) 中的 `Custom ACP`/`OpenCode` 及命令输入框，保留 `Agy`/`Qwen`/`Cursor` 的 XDG 登录前缀与会话级 effort 继承。
+
 ### 批次 R4 ⏳ · `Workspace` 领域模块收口（`harn-daemon/src/workspace/`）
 **解决痛点**：Workspace 缺乏领域收口，规则与状态散落在 3 个文件——[workspace_lifecycle.rs](../../crates/harn-daemon/src/workspace_lifecycle.rs)（1,034 行，`project_remove` 未按叶子优先删 worktree、`workspace_remove` 漏清理空项目目录、`0o700` 目录创建在全库复制了 5 份，且子 worktree 创建被锁死在 RPC handler 内无法被 Worker Dispatch Slice 2 复用）、[runtime.rs:133-152](../../crates/harn-daemon/src/runtime.rs#L133-L152)（`worktrees_dir`、`project_locks`、`removing_workspaces`、`annotation_locks` 4 个裸字段平铺，导致调用方手工漏检 `is_workspace_removing`）、[diff_annotations.rs](../../crates/harn-daemon/src/diff_annotations.rs)（`workspace.diff`、`.git` 根校验与受限文本读取寄生在批注文件里）。
 
@@ -108,14 +115,14 @@
    - 引入 `LineRange` / `RepoRelativePath` / `AnchorTarget` / 具名 `OldSideCandidate` 结构体，消除 2 处 `#[expect(clippy::too_many_arguments)]` 与 5 元组；
    - 删除只写不读的 `AnnotationAnchor.scope`；把 `AnnotationStatus` 跃迁校验移入 `harn-store`。
 2. **Web 客户端剩余大文件瘦身**：
-   - 从 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)（2,163 行）抽离 `ProviderHealthStore` 与乐观发消息状态机（归还 `ThreadStreamStore`），由 `catalogReducer` 直接返回被删 ID 集合消除双份计算；
-   - 将 `pendingScrollRestore` / `pendingTurnJump` 从 `DiffAnnotationsStore` 挪出；拆小 [DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx)（2,138 行）与 [WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)（1,437 行）；
+   - 从 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)（2,161 行）抽离 `ProviderHealthStore` 与乐观发消息状态机（归还 `ThreadStreamStore`），由 `catalogReducer` 直接返回被删 ID 集合消除双份计算；
+   - 将 `pendingScrollRestore` / `pendingTurnJump` 从 `DiffAnnotationsStore` 挪出；拆小 [DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx)（2,138 行）与 [WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)（1,436 行）；
    - 去掉 `ComposerChip` 这层纯 camelCase 镜像（直接消费 `PromptAttachment`），并在 Gate 3c Design Mode 启动前将 `PromptAttachment` 收敛为带类型的 tagged enum。
 3. **协议 DTO、隔离归位与卫生项**：
    - `ModelInfo` 三个 effort 字段改为 `ReasoningEffortCatalog::{RequiresModelProbe, Unsupported, Supported { .. }}`；
    - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`；
    - 统一账号目录隔离（合并 `runtime.rs` 的 `prepare_custom_account_home` 到 `AccountHomes::prepare_isolation`，补齐 symlink TOCTOU 检查、清理 Codex 重复隔离常量，并顺手将 `IsolatedLaunchSpec` 归位以消除 `harn-agent -> harn-ledger` 单点依赖）；
-   - 抽出纯函数 `ThreadQueue` 编辑/校验逻辑、统一 `KeyedAsyncLocks<K>`、校验 `provider.add_instance` 的 `driver_kind`↔`acp_registry_id` 合法性、强类型化 `ProjectSharedConfig`、将 `QuotaTracker` 限流计算结果直接透传给前端（退役 `apps/web/src/lib/quota.ts` 重复逻辑）、给 `AcpSession` 事件通道加界、按 `{ socket, format, action }` 整理 `harn-cli` 消除 4 处 `unreachable!()`。
+   - 抽出纯函数 `ThreadQueue` 编辑/校验逻辑、统一 `KeyedAsyncLocks<K>`、强类型化 `ProjectSharedConfig`、将 `QuotaTracker` 限流计算结果直接透传给前端（退役 `apps/web/src/lib/quota.ts` 重复逻辑）、给 `AcpSession` 事件通道加界、按 `{ socket, format, action }` 整理 `harn-cli` 消除 4 处 `unreachable!()`。
 
 ---
 
@@ -125,11 +132,11 @@
 - `crates/harn-protocol/{event.rs, framing.rs}`（强类型 `EventPayload` 与 opt-in `tokio/io-util` cancel-safe `BoundedLineReader`）
 - `crates/harn-vcs`（`WorkspaceVcs` / `GitVcs` / `porcelain.rs` / `diff.rs`）
 - `crates/harn-ledger`（`QuotaTracker` / `UsageLedger` / `AccountHomes` 路径 containment）
-- `crates/harn-agent` 核心边界（object-safe `AgentDriver` / `AgentSession`、`AcpVendorPreset`、`DriverInstanceProfile`、共享 `ProcessGroupChild` 与 `validate_mcp_servers`、`CodexPermissionMode` / `CodexExpectedPermissions`、`TurnTranslationState`、`ToolAutoReview`、`ApprovalOption`、`SecretRedactor`、`StderrDrainer`、`watch::Receiver` 模型推送）
+- `crates/harn-agent` 核心边界（object-safe `AgentDriver` / `AgentSession`、`AcpAgent` / `AcpVendorPreset`、`DriverInstanceProfile`、共享 `ProcessGroupChild` 与 `validate_mcp_servers`、`CodexPermissionMode` / `CodexExpectedPermissions`、`TurnTranslationState`、`ToolAutoReview`、`ApprovalOption`、`SecretRedactor`、`StderrDrainer`、`watch::Receiver` 模型推送）
 - `crates/harn-daemon` 现有小结构体（`ThreadRuntime`、`ProjectionHub`、`Quotas`、`HealthProbeCache` + `ProbeFlightToken`、`DriverRegistry`、`EventBus`、`ConnectionSubscription`、`ConnectionPhase`、`DaemonConfig`、`fs_browse.rs`）
 - `crates/harn-store`（SQL 派生 `FocusCounts`、5 态 `ThreadStatus` 与 5 列编解码、`New*`/`*Record` 与 DTO 分离）
 - `crates/harn-cli`（具体 `DaemonClient`、超时分层、clap newtype 参数、强类型 `format.rs`）
-- `apps/web`（`catalogReducer.ts`、`threadAttention.ts`、`approval.ts`、`useSidePanes.ts`、`wsTransport.ts`、`TimelineProjectionCache` CoW、`toolSummary.ts`、`workTrace.ts`、`capturedPatch.ts`、`diffTarget.ts`、`ToolReviewNote.tsx`、`LiveStatusBar.tsx`）
+- `apps/web`（`catalogReducer.ts`、`driver.ts`、`threadAttention.ts`、`approval.ts`、`useSidePanes.ts`、`wsTransport.ts`、`TimelineProjectionCache` CoW、`toolSummary.ts`、`workTrace.ts`、`capturedPatch.ts`、`diffTarget.ts`、`ToolReviewNote.tsx`、`LiveStatusBar.tsx`）
 
 ### 4.2 设计反模式（原则上不引入）
 - 不单拆 `harn-workspace` crate，也不造 `WorkspaceManager` / `WorkspaceService` / `ProjectService` / `ReconcileStrategy` / `DaemonClient` 等单实现虚 Trait（除非未来真正出现第二个实现）；
@@ -147,7 +154,7 @@
 
 ## 5. 执行顺序与验收门禁
 
-**推荐实施顺序**：`R1` ✅ → `R2` ✅ → `R3` ✅ → `R4` → [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) → `Worker Dispatch Slice 2`（R4 收口 `workspace/` 后，`workspace.remove` / `project.remove` 顺序 Bug、批注漏检 `is_workspace_removing` 以及 Slice 2 子 worktree 复用可一并到位）。
+**推荐实施顺序**：`R1` ✅ → `R2` ✅ → `R3` ✅ → `R3.5` ✅ → `R4` → [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) → `Worker Dispatch Slice 2`（R4 收口 `workspace/` 后，`workspace.remove` / `project.remove` 顺序 Bug、批注漏检 `is_workspace_removing` 以及 Slice 2 子 worktree 复用可一并到位）。
 
 每完成一个批次，必须全量通过 [AGENTS.md](../../AGENTS.md) 校验门禁（若修改 `harn-protocol` 先运行 `HARN_UPDATE_TS=1 cargo test -p harn-protocol`）：
 
