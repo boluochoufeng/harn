@@ -14,7 +14,7 @@ use harn_protocol::{
     ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, QuotaSnapshot, RpcErrorKind,
     RpcErrorObject,
 };
-use harn_store::{NewProviderInstance, ProviderInstanceRecord, Store};
+use harn_store::{NewProviderInstance, ProviderInstanceRecord};
 
 use super::DaemonRuntime;
 use super::health_cache::ProbeCacheKey;

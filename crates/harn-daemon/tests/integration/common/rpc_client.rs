@@ -162,20 +162,32 @@ impl RpcClient {
     }
 
     pub(crate) async fn recv_frame(&mut self) -> RpcFrame {
+        self.recv_frame_or_eof()
+            .await
+            .expect("unexpected EOF while waiting for frame")
+    }
+
+    async fn recv_frame_or_eof(&mut self) -> Option<RpcFrame> {
         let line = time::timeout(Duration::from_secs(5), self.reader.next_line())
             .await
             .expect("reading frame timed out")
-            .expect("frame read failed")
-            .expect("unexpected EOF while waiting for frame");
-        decode_frame(&line).expect("server frame must be valid JSON-RPC")
+            .expect("frame read failed")?;
+        Some(decode_frame(&line).expect("server frame must be valid JSON-RPC"))
     }
 
     pub(crate) async fn next_notification(&mut self) -> RpcNotification {
+        self.next_notification_or_eof()
+            .await
+            .expect("unexpected EOF while waiting for notification")
+    }
+
+    /// Drains buffered and live notifications through the server's orderly disconnect.
+    pub(crate) async fn next_notification_or_eof(&mut self) -> Option<RpcNotification> {
         if !self.buffered_notifications.is_empty() {
-            return self.buffered_notifications.remove(0);
+            return Some(self.buffered_notifications.remove(0));
         }
-        match self.recv_frame().await {
-            RpcFrame::Notification(notif) => notif,
+        match self.recv_frame_or_eof().await? {
+            RpcFrame::Notification(notif) => Some(notif),
             other => panic!("expected notification, got {other:?}"),
         }
     }

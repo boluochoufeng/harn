@@ -22,7 +22,7 @@ use harn_protocol::{
     ApprovalId, EventPayload, ProviderInstanceId, RpcErrorObject, ThreadStreamSnapshotNotification,
     WorkspaceId,
 };
-use harn_store::{Store, StoreError, TursoStore};
+use harn_store::{Store, StoreError};
 use harn_vcs::WorkspaceVcs;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinSet;
@@ -74,7 +74,6 @@ impl OwnedOpsState {
     }
 }
 
-#[derive(Debug, Clone)]
 struct PendingDecisionItem {
     approval_id: ApprovalId,
     secret_ids: HashSet<String>,
@@ -83,7 +82,8 @@ struct PendingDecisionItem {
 
 /// Shared runtime state owned by a running [`crate::DaemonServer`].
 pub(crate) struct DaemonRuntime {
-    pub(crate) store: Arc<TursoStore>,
+    /// Provides the single writer shared by runtime operations and projections.
+    pub(crate) store: Arc<dyn Store>,
     drivers: DriverRegistry,
     pub(crate) vcs: Arc<dyn WorkspaceVcs>,
     account_homes: AccountHomes,
@@ -101,7 +101,8 @@ pub(crate) struct DaemonRuntime {
     projections: Arc<ProjectionHub>,
     /// Holds live turn content outside the durable event log.
     pub(crate) streams: StreamHub,
-    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    fatal_store_error: Mutex<Option<StoreError>>,
     cgroup_available: bool,
 }
 
@@ -109,12 +110,12 @@ impl DaemonRuntime {
     /// Initializes runtime state, reconciles interrupted threads from prior crashes, and hydrates
     /// [`harn_ledger::QuotaTracker`] from persisted provider account instances.
     pub(crate) async fn initialize(
-        store: Arc<TursoStore>,
+        store: Arc<dyn Store>,
         drivers: DriverRegistry,
         vcs: Arc<dyn WorkspaceVcs>,
         account_homes: AccountHomes,
         worktrees_dir: PathBuf,
-        shutdown_rx: watch::Receiver<bool>,
+        shutdown_tx: watch::Sender<bool>,
         cgroup_available: bool,
     ) -> Result<Arc<Self>, DaemonError> {
         let reconciled = store
@@ -144,7 +145,8 @@ impl DaemonRuntime {
             threads: ThreadRuntime::new(),
             projections: Arc::new(ProjectionHub::new()),
             streams: StreamHub::new(),
-            shutdown_rx,
+            shutdown_tx,
+            fatal_store_error: Mutex::new(None),
             cgroup_available,
         }))
     }
@@ -235,7 +237,7 @@ impl DaemonRuntime {
                 .owned_ops
                 .lock()
                 .expect("owned operations mutex poisoned");
-            if state.shutting_down || *self.shutdown_rx.borrow() {
+            if state.shutting_down || *self.shutdown_tx.borrow() {
                 return Err(RpcErrorObject::internal_error("daemon is shutting down"));
             }
             while state.tasks.try_join_next().is_some() {}
@@ -253,6 +255,17 @@ impl DaemonRuntime {
         }
     }
 
+    fn shutdown_on_store_error(&self, error: StoreError) {
+        let mut fatal = self
+            .fatal_store_error
+            .lock()
+            .expect("fatal shutdown cause must remain available");
+        if !*self.shutdown_tx.borrow() {
+            *fatal = Some(error);
+            self.shutdown_tx.send_replace(true);
+        }
+    }
+
     /// Aborts expendable health probes, drains accepted runtime-owned operations, closes every
     /// active [`AgentSession`] concurrently, and drains background turn consumer tasks so the
     /// store can be uniquely reclaimed and flushed.
@@ -260,7 +273,8 @@ impl DaemonRuntime {
     /// # Errors
     ///
     /// Returns [`DaemonError::OwnedOperationsDrainTimeout`] if runtime-owned operations did not
-    /// finish within [`OWNED_OPS_SHUTDOWN_DRAIN_TIMEOUT`] and had to be aborted.
+    /// finish within [`OWNED_OPS_SHUTDOWN_DRAIN_TIMEOUT`], or [`DaemonError::Store`] if a terminal
+    /// write failure initiated shutdown.
     pub(crate) async fn shutdown(&self) -> Result<(), DaemonError> {
         self.health_cache.shutdown().await;
 
@@ -305,7 +319,16 @@ impl DaemonRuntime {
         };
 
         self.threads.shutdown().await;
-        drain_outcome
+        drain_outcome?;
+        match self
+            .fatal_store_error
+            .lock()
+            .expect("fatal shutdown cause must remain available")
+            .take()
+        {
+            Some(error) => Err(DaemonError::Store(error)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -313,6 +336,10 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<DaemonRuntime>();
 };
+
+#[cfg(test)]
+#[path = "../tests/integration/runtime/persistence/fault_store.rs"]
+mod fault_store;
 
 #[cfg(test)]
 mod tests {
@@ -333,13 +360,7 @@ mod tests {
 
     struct TestEnvironment {
         root: PathBuf,
-        _shutdown_tx: watch::Sender<bool>,
-    }
-
-    impl Drop for TestEnvironment {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
+        store: Arc<harn_store::TursoStore>,
     }
 
     async fn runtime_with_provider(
@@ -351,16 +372,15 @@ mod tests {
             now_unix_ms()
         ));
         fs::create_dir_all(&root).unwrap();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let env = TestEnvironment {
-            root,
-            _shutdown_tx: shutdown_tx,
-        };
         let store = Arc::new(
-            TursoStore::open(env.root.join("runtime.sqlite"))
+            harn_store::TursoStore::open(root.join("runtime.sqlite"))
                 .await
                 .unwrap(),
         );
+        let env = TestEnvironment {
+            root,
+            store: Arc::clone(&store),
+        };
         store.migrate().await.unwrap();
         let runtime = DaemonRuntime::initialize(
             store,
@@ -368,7 +388,7 @@ mod tests {
             Arc::new(harn_vcs::GitVcs::new()),
             AccountHomes::new(env.root.join("accounts")),
             env.root.join("worktrees"),
-            shutdown_rx,
+            watch::channel(false).0,
             false,
         )
         .await
@@ -404,19 +424,24 @@ mod tests {
             .await
             .unwrap();
         assert!(runtime.load_project_mcp_servers(&id).await.is_empty());
-        close_runtime(runtime).await;
+        close_runtime(env, runtime).await.unwrap();
     }
 
-    async fn close_runtime(runtime: Arc<DaemonRuntime>) {
-        runtime.shutdown().await.unwrap();
-        let store = Arc::clone(&runtime.store);
+    async fn close_runtime(
+        env: TestEnvironment,
+        runtime: Arc<DaemonRuntime>,
+    ) -> Result<(), DaemonError> {
+        let result = runtime.shutdown().await;
         drop(runtime);
-        Arc::try_unwrap(store).unwrap().close().await.unwrap();
+        Arc::try_unwrap(env.store).unwrap().close().await.unwrap();
+        fs::remove_dir_all(env.root).unwrap();
+        result
     }
 
-    #[tokio::test]
-    async fn running_to_idle_only_pauses_the_queue_when_requested() {
-        let (env, runtime, provider) = runtime_with_provider("queue").await;
+    async fn runtime_with_thread(
+        tag: &str,
+    ) -> (TestEnvironment, Arc<DaemonRuntime>, harn_protocol::Thread) {
+        let (env, runtime, provider) = runtime_with_provider(tag).await;
         let path = env.root.to_str().unwrap().to_owned();
         let project = runtime
             .project_add(harn_protocol::ProjectAddParams {
@@ -449,6 +474,52 @@ mod tests {
             .await
             .unwrap()
             .thread;
+        (env, runtime, thread)
+    }
+
+    #[tokio::test]
+    async fn orphan_cancel_reports_a_failed_terminal_commit() {
+        let (env, mut runtime, thread) = runtime_with_thread("cancel").await;
+        let running = ThreadStatus::Running {
+            turn_id: next_turn_id(),
+        };
+        env.store
+            .transition_thread_status(&thread.id, &thread.status, running.clone())
+            .await
+            .unwrap();
+        Arc::get_mut(&mut runtime).unwrap().store = Arc::new(fault_store::FaultInjectingStore {
+            inner: Arc::clone(&env.store),
+            fault: fault_store::Fault::Outage,
+        });
+
+        let err = runtime
+            .thread_cancel_turn(harn_protocol::ThreadCancelTurnParams {
+                thread_id: thread.id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            map_store_error(&StoreError::Database("injected terminal failure".into()))
+        );
+        assert_eq!(
+            env.store
+                .get_thread(&thread.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            running
+        );
+        assert!(*runtime.shutdown_tx.borrow());
+        assert!(
+            matches!(close_runtime(env, runtime).await, Err(DaemonError::Store(StoreError::Database(message))) if message == "injected terminal failure")
+        );
+    }
+
+    #[tokio::test]
+    async fn running_to_idle_only_pauses_the_queue_when_requested() {
+        let (env, runtime, thread) = runtime_with_thread("queue").await;
         let queue = ThreadQueue {
             revision: 1,
             paused: false,
@@ -486,6 +557,7 @@ mod tests {
                         }),
                         queue: mutation,
                     },
+                    async {},
                 )
                 .await
                 .unwrap();
@@ -499,12 +571,12 @@ mod tests {
                 }
             );
         }
-        close_runtime(runtime).await;
+        close_runtime(env, runtime).await.unwrap();
     }
 
     #[tokio::test]
     async fn invalidated_probe_blocked_on_projection_barrier_cannot_persist_quota() {
-        let (_env, runtime, inst) = runtime_with_provider("barrier").await;
+        let (env, runtime, inst) = runtime_with_provider("barrier").await;
         let key = ProbeCacheKey {
             instance_id: inst.id.clone(),
             model_id: None,
@@ -599,6 +671,6 @@ mod tests {
             "invalidated probe must not populate QuotaTracker"
         );
 
-        close_runtime(runtime).await;
+        close_runtime(env, runtime).await.unwrap();
     }
 }

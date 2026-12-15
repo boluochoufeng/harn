@@ -8,7 +8,7 @@ use harn_protocol::{
     ThreadEventsResult, ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams,
     ThreadMarkReadResult, ThreadStatus,
 };
-use harn_store::{NewThread, ProviderInstanceRecord, Store, ThreadRecord};
+use harn_store::{NewThread, ProviderInstanceRecord, ThreadRecord};
 use serde::Deserialize;
 
 use super::DaemonRuntime;

@@ -17,7 +17,7 @@ use harn_protocol::{
     WorkspaceId, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
     WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
-use harn_store::{NewProject, NewWorkspace, ProjectRecord, Store, WorkspaceRecord};
+use harn_store::{NewProject, NewWorkspace, ProjectRecord, WorkspaceRecord};
 use harn_vcs::{
     ChildWorktreeSpec, CreatedWorkspace, VcsError, WorkspaceCreateSpec, WorktreeBranch,
     WorktreeInfo,
@@ -1001,7 +1001,7 @@ mod tests {
         use crate::drivers::DriverRegistry;
         use crate::events::BroadcastMessage;
         use harn_ledger::AccountHomes;
-        use harn_store::TursoStore;
+        use harn_store::{Store, TursoStore};
         use harn_vcs::GitVcs;
 
         let root = std::env::temp_dir().join(format!("harn-child-{}", next_project_id()));
@@ -1034,14 +1034,14 @@ mod tests {
 
         let store = Arc::new(TursoStore::open(root.join("store.sqlite")).await.unwrap());
         store.migrate().await.unwrap();
-        let (_tx, rx) = tokio::sync::watch::channel(false);
+
         let runtime = DaemonRuntime::initialize(
-            Arc::clone(&store),
+            store.clone(),
             DriverRegistry::empty(),
             Arc::new(GitVcs::new()),
             AccountHomes::new(root.join("accounts")),
             root.join("worktrees"),
-            rx,
+            tokio::sync::watch::channel(false).0,
             false,
         )
         .await

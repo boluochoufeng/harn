@@ -8,14 +8,14 @@ use harn_protocol::{
     ApprovalId, ApprovalResolution, ApprovalResolvedEvent, EventKind, EventPayload,
     QuestionAnsweredEvent, RpcErrorKind, RpcErrorObject, ThreadAnswerQuestionParams,
     ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadId,
-    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadStatus, TurnId,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadStatus, TurnId, WorkspaceId,
 };
-use harn_store::ThreadRecord;
+use harn_store::{StoreError, ThreadRecord};
 
-use super::{QueueMutation, TurnTransition};
-use crate::runtime::DaemonRuntime;
+use super::{QueueMutation, TurnEnd, TurnTransition};
 use crate::runtime::mapping::{map_driver_error, map_store_error};
 use crate::runtime::thread_runtime::{CancelOwner, SessionSlot, close_session_bounded};
+use crate::runtime::{DaemonRuntime, PendingDecisionItem};
 
 impl DaemonRuntime {
     pub(crate) async fn thread_resolve_approval(
@@ -23,7 +23,7 @@ impl DaemonRuntime {
         params: ThreadResolveApprovalParams,
     ) -> Result<ThreadResolveApprovalResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
-            let _thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
+            let thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let (thread, turn_id, slot, _) = runtime
                 .validate_pending_decision_locked(
                     &params.thread_id,
@@ -32,7 +32,7 @@ impl DaemonRuntime {
                 )
                 .await?;
 
-            {
+            let generation = {
                 let guard = slot.read().await;
                 let record = guard.as_ref().ok_or_else(|| {
                     RpcErrorObject::from_kind(
@@ -45,11 +45,13 @@ impl DaemonRuntime {
                     .resolve_approval(&params.approval_id, params.decision.clone())
                     .await
                     .map_err(|err| map_driver_error(&err))?;
-            }
+                record.generation
+            };
 
-            runtime
+            if let Err(error) = runtime
                 .complete_decision_resolution_locked(
-                    &thread,
+                    &thread.id,
+                    &thread.workspace_id,
                     &turn_id,
                     &params.approval_id,
                     EventPayload::ApprovalResolved(ApprovalResolvedEvent {
@@ -59,7 +61,20 @@ impl DaemonRuntime {
                         },
                     }),
                 )
-                .await?;
+                .await
+            {
+                runtime
+                    .abort_stream_locked(
+                        &thread.id,
+                        &thread.workspace_id,
+                        &turn_id,
+                        &slot,
+                        generation,
+                        thread_guard,
+                    )
+                    .await;
+                return Err(map_store_error(&error));
+            }
 
             Ok(ThreadResolveApprovalResult { ok: true })
         })
@@ -71,7 +86,7 @@ impl DaemonRuntime {
         params: ThreadAnswerQuestionParams,
     ) -> Result<ThreadAnswerQuestionResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
-            let _thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
+            let thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let (thread, turn_id, slot, secret_ids) = runtime
                 .validate_pending_decision_locked(
                     &params.thread_id,
@@ -80,7 +95,7 @@ impl DaemonRuntime {
                 )
                 .await?;
 
-            {
+            let generation = {
                 let guard = slot.read().await;
                 let record = guard.as_ref().ok_or_else(|| {
                     RpcErrorObject::from_kind(
@@ -93,7 +108,8 @@ impl DaemonRuntime {
                     .answer_question(&params.approval_id, params.answers.clone())
                     .await
                     .map_err(|err| map_driver_error(&err))?;
-            }
+                record.generation
+            };
 
             // Only the provider receives secret values. Storage and subscribers share this payload.
             let mut answers = params.answers;
@@ -102,9 +118,10 @@ impl DaemonRuntime {
                     *values = vec!["[REDACTED]".to_owned()];
                 }
             }
-            runtime
+            if let Err(error) = runtime
                 .complete_decision_resolution_locked(
-                    &thread,
+                    &thread.id,
+                    &thread.workspace_id,
                     &turn_id,
                     &params.approval_id,
                     EventPayload::QuestionAnswered(QuestionAnsweredEvent {
@@ -112,7 +129,20 @@ impl DaemonRuntime {
                         answers,
                     }),
                 )
-                .await?;
+                .await
+            {
+                runtime
+                    .abort_stream_locked(
+                        &thread.id,
+                        &thread.workspace_id,
+                        &turn_id,
+                        &slot,
+                        generation,
+                        thread_guard,
+                    )
+                    .await;
+                return Err(map_store_error(&error));
+            }
 
             Ok(ThreadAnswerQuestionResult { ok: true })
         })
@@ -169,58 +199,78 @@ impl DaemonRuntime {
         Ok((thread, turn_id, slot, secret_ids))
     }
 
-    /// Commits `NeedsDecision -> Running` (and promotes the next queued decision if another
-    /// simultaneous server request is waiting), publishes status/focus, and appends the canonical
-    /// resolution event before releasing the per-thread lock so reply chronology strictly precedes
-    /// any subsequent provider output.
-    async fn complete_decision_resolution_locked(
+    /// Commits a blocking request before making its metadata available to RPC handlers.
+    pub(super) async fn present_decision_locked(
         &self,
-        thread: &ThreadRecord,
+        thread_id: &ThreadId,
+        workspace_id: &WorkspaceId,
+        turn_id: &TurnId,
+        item: PendingDecisionItem,
+    ) -> Result<(), StoreError> {
+        let kind = item.event_payload.kind();
+        self.transition_status_with_event_and_broadcast(
+            thread_id,
+            workspace_id,
+            TurnTransition {
+                expected: &ThreadStatus::Running {
+                    turn_id: turn_id.clone(),
+                },
+                next: ThreadStatus::NeedsDecision {
+                    turn_id: turn_id.clone(),
+                    approval_id: item.approval_id.clone(),
+                },
+                turn_id: turn_id.clone(),
+                payload: item.event_payload,
+                queue: QueueMutation::Unchanged,
+            },
+            self.threads
+                .show_decision(thread_id, turn_id, item.approval_id, kind, item.secret_ids),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Records either resolution source before presenting the next deferred request.
+    pub(super) async fn complete_decision_resolution_locked(
+        &self,
+        thread_id: &ThreadId,
+        workspace_id: &WorkspaceId,
         turn_id: &TurnId,
         approval_id: &ApprovalId,
         resolved_payload: EventPayload,
-    ) -> Result<(), RpcErrorObject> {
-        let next_queued = self
-            .threads
-            .resolve_user(&thread.id, turn_id, approval_id)
-            .await;
-        let running = ThreadStatus::Running {
-            turn_id: turn_id.clone(),
+    ) -> Result<(), StoreError> {
+        let expected_echo = match &resolved_payload {
+            EventPayload::ApprovalResolved(event)
+                if event.resolution == ApprovalResolution::Provider =>
+            {
+                None
+            }
+            _ => Some(approval_id),
         };
-        self.transition_status_with_event_and_broadcast(
-            &thread.id,
-            &thread.workspace_id,
-            TurnTransition {
-                expected: &thread.status,
-                next: running.clone(),
-                turn_id: turn_id.clone(),
-                payload: resolved_payload,
-                queue: QueueMutation::Unchanged,
-            },
-        )
-        .await
-        .map_err(|err| map_store_error(&err))?;
-
-        if let Some(next_item) = next_queued {
-            let next_status = ThreadStatus::NeedsDecision {
-                turn_id: turn_id.clone(),
-                approval_id: next_item.approval_id.clone(),
-            };
-            self.transition_status_with_event_and_broadcast(
-                &thread.id,
-                &thread.workspace_id,
+        let (_, next) = self
+            .transition_status_with_event_and_broadcast(
+                thread_id,
+                workspace_id,
                 TurnTransition {
-                    expected: &running,
-                    next: next_status,
+                    expected: &ThreadStatus::NeedsDecision {
+                        turn_id: turn_id.clone(),
+                        approval_id: approval_id.clone(),
+                    },
+                    next: ThreadStatus::Running {
+                        turn_id: turn_id.clone(),
+                    },
                     turn_id: turn_id.clone(),
-                    payload: next_item.event_payload,
+                    payload: resolved_payload,
                     queue: QueueMutation::Unchanged,
                 },
+                self.threads
+                    .retire_decision(thread_id, turn_id, expected_echo),
             )
-            .await
-            .map_err(|err| map_store_error(&err))?;
+            .await?;
+        if let Some(item) = next {
+            self.present_decision_locked(thread_id, workspace_id, turn_id, item)
+                .await?;
         }
-
         Ok(())
     }
 
@@ -265,44 +315,38 @@ impl DaemonRuntime {
                 None
             };
 
-            match cancel_outcome {
-                Some((_, Ok(()))) => Ok(ThreadCancelTurnResult { ok: true }),
-                Some((_, Err(DriverError::UnknownTurn { .. }))) => {
-                    // `UnknownTurn` means the provider already finished or queued a terminal event;
-                    // preserve the healthy session and let the active consumer stream converge.
-                    Ok(ThreadCancelTurnResult { ok: true })
-                }
-                None | Some((_, Err(DriverError::SessionClosed))) => {
-                    // When a Streaming consumer owns this turn, it exclusively owns session close and
-                    // terminal convergence so `Idle` is never exposed while the broken process is
-                    // still closing or still draining buffered events.
-                    if owner == CancelOwner::Consumer {
-                        return Ok(ThreadCancelTurnResult { ok: true });
-                    }
-                    let evicted = if let Some((generation, _)) = cancel_outcome {
-                        runtime
-                            .threads
-                            .take_session_if_generation(&thread.id, generation)
-                            .await
-                    } else {
-                        None
-                    };
-                    runtime
-                        .converge_turn_cancelled_locked(
-                            &thread.id,
-                            &thread.workspace_id,
-                            turn_id,
-                            None,
-                        )
-                        .await?;
+            let closed_generation = match cancel_outcome {
+                None | Some((_, Ok(()) | Err(DriverError::UnknownTurn { .. }))) => None,
+                Some((generation, Err(DriverError::SessionClosed))) => Some(generation),
+                Some((_, Err(err))) => return Err(map_driver_error(&err)),
+            };
+            // A live consumer owns buffered terminal events, including after UnknownTurn.
+            if owner == CancelOwner::Caller {
+                let result = runtime
+                    .converge_turn_locked(
+                        &thread.id,
+                        &thread.workspace_id,
+                        turn_id,
+                        TurnEnd::Cancelled(None),
+                    )
+                    .await
+                    .map_err(|error| {
+                        let rpc_error = map_store_error(&error);
+                        runtime.shutdown_on_store_error(error);
+                        rpc_error
+                    });
+                if let Some(generation) = closed_generation
+                    && let Some(session) = runtime
+                        .threads
+                        .take_session_if_generation(&thread.id, generation)
+                        .await
+                {
                     drop(thread_guard);
-                    if let Some(old_session) = evicted {
-                        close_session_bounded(&thread.id, old_session).await;
-                    }
-                    Ok(ThreadCancelTurnResult { ok: true })
+                    close_session_bounded(&thread.id, session).await;
                 }
-                Some((_, Err(err))) => Err(map_driver_error(&err)),
+                result?;
             }
+            Ok(ThreadCancelTurnResult { ok: true })
         })
         .await
     }

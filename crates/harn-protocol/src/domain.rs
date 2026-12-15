@@ -304,9 +304,11 @@ impl ThreadStatus {
     pub fn validate_transition(&self, next: &Self) -> Result<(), ThreadTransitionError> {
         match (self, next) {
             (_, Self::Running { .. }) if self.is_launchable() => Ok(()),
-            (Self::Ready | Self::Error { .. } | Self::NeedsDecision { .. }, Self::Idle)
-            | (Self::NeedsDecision { .. }, Self::Error { .. })
-            | (Self::Running { .. }, Self::Ready | Self::Idle | Self::Error { .. }) => Ok(()),
+            (Self::Ready | Self::Error { .. }, Self::Idle)
+            | (
+                Self::Running { .. } | Self::NeedsDecision { .. },
+                Self::Ready | Self::Idle | Self::Error { .. },
+            ) => Ok(()),
             (Self::Running { turn_id: current }, Self::NeedsDecision { turn_id, .. })
             | (
                 Self::NeedsDecision {
@@ -403,6 +405,7 @@ mod tests {
 
         assert!(running_t1.validate_transition(&needs_t1).is_ok());
         assert!(needs_t1.validate_transition(&running_t1).is_ok());
+        assert!(needs_t1.validate_transition(&ThreadStatus::Ready).is_ok());
         assert!(matches!(
             running_t1.validate_transition(&needs_t2),
             Err(ThreadTransitionError::TurnMismatch { .. })

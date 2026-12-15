@@ -735,12 +735,12 @@ mod tests {
         let store = Arc::new(harn_store::TursoStore::open(":memory:").await.unwrap());
         store.migrate().await.unwrap();
         let runtime = DaemonRuntime::initialize(
-            Arc::clone(&store),
+            store.clone(),
             DriverRegistry::empty(),
             Arc::new(harn_vcs::GitVcs::new()),
             harn_ledger::AccountHomes::new(std::env::temp_dir()),
             std::env::temp_dir(),
-            watch::channel(false).1,
+            watch::channel(false).0,
             false,
         )
         .await

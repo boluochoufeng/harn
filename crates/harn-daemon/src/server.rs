@@ -310,7 +310,12 @@ impl Drop for AcceptLoopGuard {
     }
 }
 
-/// Running `harnd` Unix socket RPC server backed by [`TursoStore`] and pluggable agent drivers.
+enum ServerStore {
+    Owned(TursoStore),
+    Shared(Arc<dyn Store>),
+}
+
+/// Running `harnd` Unix socket RPC server with pluggable storage and agent drivers.
 ///
 /// Dropping [`DaemonServer`] signals shutdown, aborts the accept loop, and releases the advisory
 /// socket lock without blocking or performing filesystem I/O. Call [`DaemonServer::shutdown`] or
@@ -320,7 +325,7 @@ pub struct DaemonServer {
     // Field drop order is significant: stop accept loop first, release runtime & store next, unlock last.
     accept_loop: AcceptLoopGuard,
     runtime: Arc<DaemonRuntime>,
-    store: Arc<TursoStore>,
+    store: Option<Arc<TursoStore>>,
     owned_socket: OwnedSocket,
     ws_local_addr: Option<SocketAddr>,
     cgroup_available: bool,
@@ -406,7 +411,7 @@ impl DaemonServer {
             listener,
             owned_socket,
             ws_bound,
-            store,
+            ServerStore::Owned(store),
             drivers,
             vcs,
         )
@@ -455,6 +460,34 @@ impl DaemonServer {
         drivers: DriverRegistry,
         vcs: Arc<dyn WorkspaceVcs>,
     ) -> Result<Self, DaemonError> {
+        Self::start_with_backend(config, ServerStore::Owned(store), drivers, vcs).await
+    }
+
+    /// Starts with a migrated shared store whose caller retains responsibility for closing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns socket, directory, or boot reconciliation errors from startup.
+    pub async fn start_with_shared_store(
+        config: &DaemonConfig,
+        store: Arc<dyn Store>,
+        drivers: DriverRegistry,
+    ) -> Result<Self, DaemonError> {
+        Self::start_with_backend(
+            config,
+            ServerStore::Shared(store),
+            drivers,
+            Arc::new(GitVcs::new()),
+        )
+        .await
+    }
+
+    async fn start_with_backend(
+        config: &DaemonConfig,
+        store: ServerStore,
+        drivers: DriverRegistry,
+        vcs: Arc<dyn WorkspaceVcs>,
+    ) -> Result<Self, DaemonError> {
         prepare_daemon_dirs(config)?;
         let (listener, owned_socket) = bind_daemon_socket(config.socket_path()).await?;
         let ws_bound = match bind_ws_listener(config.ws_listen()).await {
@@ -482,7 +515,7 @@ impl DaemonServer {
         listener: UnixListener,
         owned_socket: OwnedSocket,
         ws_bound: Option<(TcpListener, SocketAddr)>,
-        store: TursoStore,
+        store: ServerStore,
         drivers: DriverRegistry,
         vcs: Arc<dyn WorkspaceVcs>,
     ) -> Result<Self, DaemonError> {
@@ -491,18 +524,24 @@ impl DaemonServer {
             None => (None, None),
         };
         let cgroup_available = system_probe::probe_cgroup_v2_available();
-        let store = Arc::new(store);
+        let (backend, store): (Arc<dyn Store>, _) = match store {
+            ServerStore::Owned(store) => {
+                let store = Arc::new(store);
+                (store.clone(), Some(store))
+            }
+            ServerStore::Shared(store) => (store, None),
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let account_homes = AccountHomes::from_data_dir(config.data_dir());
         let worktrees_dir = config.worktrees_dir();
 
         let runtime = match DaemonRuntime::initialize(
-            Arc::clone(&store),
+            backend,
             drivers,
             vcs,
             account_homes,
             worktrees_dir,
-            shutdown_rx.clone(),
+            shutdown_tx.clone(),
             cgroup_available,
         )
         .await
@@ -510,7 +549,9 @@ impl DaemonServer {
             Ok(runtime) => runtime,
             Err(err) => {
                 drop(ws_listener);
-                if let Ok(unwrapped) = Arc::try_unwrap(store) {
+                if let Some(store) = store
+                    && let Ok(unwrapped) = Arc::try_unwrap(store)
+                {
                     let _ = unwrapped.close().await;
                 }
                 let _ = owned_socket.cleanup_async().await;
@@ -557,7 +598,7 @@ impl DaemonServer {
     /// Borrows the underlying [`Store`] handle while the daemon is running.
     #[must_use]
     pub fn store(&self) -> &dyn Store {
-        self.store.as_ref()
+        self.runtime.store()
     }
 
     /// Evaluates current [`QuotaAvailability`] tracked for `instance_id`.
@@ -566,13 +607,13 @@ impl DaemonServer {
         self.runtime.quota_availability(instance_id)
     }
 
-    /// Runs until `shutdown_signal` completes, then drains connections, closes active agent
-    /// sessions, flushes and closes the store, and unlinks the bound Unix socket.
+    /// Runs until the signal completes or the runtime requests shutdown, then drains connections,
+    /// closes active sessions and any owned store, and unlinks the bound Unix socket.
     ///
     /// # Errors
     ///
-    /// Returns [`DaemonError`] if the accept loop fails unexpectedly, closing the store fails,
-    /// or cleaning up the socket file fails.
+    /// Returns [`DaemonError::Store`] if persistence forced shutdown. Also reports failures
+    /// while joining the accept loop, draining the runtime, closing the store or removing the socket.
     pub async fn run_until<F>(self, shutdown_signal: F) -> Result<(), DaemonError>
     where
         F: Future<Output = ()>,
@@ -603,12 +644,11 @@ impl DaemonServer {
     }
 
     /// Stops accepting new clients, drains active connections, closes active agent sessions,
-    /// flushes and closes [`TursoStore`], and removes the owned Unix socket file.
+    /// flushes and closes any owned [`TursoStore`], and removes the owned Unix socket file.
     ///
     /// # Errors
     ///
-    /// Returns [`DaemonError`] if joining the accept loop, flushing the store, or removing the
-    /// socket fails.
+    /// Reports the same fatal storage and teardown errors as [`Self::run_until`].
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         let Self {
             mut accept_loop,
@@ -637,7 +677,7 @@ async fn open_and_migrate_store(db_path: &Path) -> Result<TursoStore, DaemonErro
 async fn finish_shutdown(
     accept_res: Result<Result<UnixListener, DaemonError>, tokio::task::JoinError>,
     runtime: Arc<DaemonRuntime>,
-    store: Arc<TursoStore>,
+    store: Option<Arc<TursoStore>>,
     owned_socket: OwnedSocket,
 ) -> Result<(), DaemonError> {
     let (listener, accept_outcome) = match accept_res {
@@ -651,9 +691,10 @@ async fn finish_shutdown(
     let runtime_res = runtime.shutdown().await;
     drop(runtime);
 
-    let store_res = match Arc::try_unwrap(store) {
-        Ok(store) => store.close().await.map_err(DaemonError::from),
-        Err(still_shared) => Err(DaemonError::StoreShutdownPending {
+    let store_res = match store.map(Arc::try_unwrap) {
+        None => Ok(()),
+        Some(Ok(store)) => store.close().await.map_err(DaemonError::from),
+        Some(Err(still_shared)) => Err(DaemonError::StoreShutdownPending {
             active_refs: Arc::strong_count(&still_shared),
         }),
     };
