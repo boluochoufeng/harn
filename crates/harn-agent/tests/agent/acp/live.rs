@@ -1,7 +1,9 @@
 //! Exercises ACP session lifecycles, agent capabilities and account isolation.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use harn_agent::acp::{AcpAgent, AcpDriver};
 use harn_agent::{AgentDriver, AuthStatus, DriverError, DriverEvent, TurnFailureKind, TurnRequest};

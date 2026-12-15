@@ -378,6 +378,7 @@ async fn start_session_injects_mcp_and_codex_home_streams_turns_and_rejects_over
         Some(DriverEvent::TurnCompleted { turn_id, .. }) if turn_id == &turn_2
     ));
 
+    #[cfg(target_os = "linux")]
     let child_pid: u32 = fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
@@ -714,6 +715,7 @@ async fn close_gracefully_sends_eof_escalates_on_timeout_and_drop_is_non_blockin
         .start_session(base_spec(sandbox.path(), "ask"))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
     let coop_pid: u32 = fs::read_to_string(&pid_coop)
         .unwrap()
         .trim()
@@ -734,6 +736,7 @@ async fn close_gracefully_sends_eof_escalates_on_timeout_and_drop_is_non_blockin
         .start_session(base_spec(sandbox.path(), "ask"))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
     let close_pid: u32 = fs::read_to_string(&pid_close)
         .unwrap()
         .trim()
@@ -756,6 +759,7 @@ async fn close_gracefully_sends_eof_escalates_on_timeout_and_drop_is_non_blockin
         .start_session(base_spec(sandbox.path(), "ask"))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
     let drop_pid: u32 = fs::read_to_string(&pid_drop)
         .unwrap()
         .trim()
@@ -1152,6 +1156,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
         .start_session(base_spec(sandbox.path(), "ask"))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
     let wedge_pid: u32 = fs::read_to_string(&pid_wedge)
         .unwrap()
         .trim()
