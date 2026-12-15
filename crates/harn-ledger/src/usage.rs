@@ -211,6 +211,21 @@ impl UsageLedger {
         Self::default()
     }
 
+    /// Computes the incremental counts for persistence without advancing the cumulative baseline.
+    #[must_use]
+    pub fn usage_delta(&self, thread_id: &ThreadId, report: &UsageReport) -> UsageTotals {
+        if report.scope == UsageScope::Cumulative {
+            let previous = self
+                .threads
+                .get(thread_id)
+                .map(|thread| thread.last_cumulative)
+                .unwrap_or_default();
+            merge_cumulative_high_water(previous, report).saturating_sub(previous)
+        } else {
+            UsageTotals::from_report(report)
+        }
+    }
+
     /// Records a [`UsageReport`] emitted for `thread_id` under `instance_id` and optional
     /// `model_id`, returning the incremental [`UsageTotals`] delta applied to the ledger.
     ///
@@ -230,6 +245,7 @@ impl UsageLedger {
             return UsageTotals::default();
         }
 
+        let delta = self.usage_delta(thread_id, report);
         let thread_entry = self.threads.entry(thread_id.clone()).or_default();
         if report.context_used_tokens.is_some() {
             thread_entry.context_used_tokens = report.context_used_tokens;
@@ -238,23 +254,15 @@ impl UsageLedger {
             thread_entry.context_window_tokens = report.context_window_tokens;
         }
 
-        let delta = match report.scope {
-            UsageScope::Cumulative => {
-                let prev = thread_entry.last_cumulative;
-                let next = merge_cumulative_high_water(prev, report);
-                thread_entry.last_cumulative = next;
-                next.saturating_sub(prev)
-            }
-            UsageScope::Incremental => UsageTotals::from_report(report),
-            _ => {
-                tracing::warn!(
-                    scope = ?report.scope,
-                    thread_id = %thread_id,
-                    "unrecognized UsageScope variant; treating report as incremental"
-                );
-                UsageTotals::from_report(report)
-            }
-        };
+        match report.scope {
+            UsageScope::Cumulative => thread_entry.last_cumulative.add_assign(delta),
+            UsageScope::Incremental => {}
+            _ => tracing::warn!(
+                scope = ?report.scope,
+                thread_id = %thread_id,
+                "unrecognized UsageScope variant; treating report as incremental"
+            ),
+        }
 
         if delta.is_zero() {
             return delta;

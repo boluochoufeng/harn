@@ -232,22 +232,19 @@ impl StreamHub {
         self.clear_item(thread_id, turn_id, ItemKey::Tool(tool_call_id));
     }
 
-    /// Takes unfinished text in first-seen order, discarding uncommitted tool output.
-    pub(crate) fn take_partial_milestones(
+    /// Snapshots unfinished text in first-seen order until each append commits.
+    pub(crate) fn partial_milestones(
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Vec<EventPayload> {
-        let Some(turn) = self
-            .lock()
-            .turns
-            .remove(&(thread_id.clone(), turn_id.clone()))
-        else {
+        let state = self.lock();
+        let Some(turn) = state.turns.get(&(thread_id.clone(), turn_id.clone())) else {
             return Vec::new();
         };
         turn.items
-            .into_iter()
-            .filter_map(|item| match item.snapshot {
+            .iter()
+            .filter_map(|item| match &item.snapshot {
                 StreamSnapshotItem::AssistantMessage {
                     item_id,
                     text,
@@ -255,21 +252,22 @@ impl StreamHub {
                     ..
                 } if !text.is_empty() => {
                     Some(EventPayload::AssistantMessage(AssistantMessageEvent {
-                        item_id,
-                        text,
-                        phase,
+                        item_id: item_id.clone(),
+                        text: text.clone(),
+                        phase: *phase,
                         incomplete: true,
                     }))
                 }
                 StreamSnapshotItem::Reasoning {
                     item_id,
-                    mut summary_parts,
+                    summary_parts,
                     ..
                 } => {
+                    let mut summary_parts = summary_parts.clone();
                     summary_parts.retain(|part| !part.is_empty());
                     (!summary_parts.is_empty()).then(|| {
                         EventPayload::Reasoning(ReasoningEvent {
-                            item_id,
+                            item_id: item_id.clone(),
                             summary_parts,
                             duration_ms: Some(elapsed_ms(item.started_at)),
                         })
@@ -280,7 +278,7 @@ impl StreamHub {
             .collect()
     }
 
-    /// Clears any live items left over at normal completion on all subscribers.
+    /// Clears any live items left over at a terminal boundary on all subscribers.
     pub(crate) fn clear_turn(&self, thread_id: &ThreadId, turn_id: &TurnId) {
         let mut state = self.lock();
         if let Some(turn) = state.turns.remove(&(thread_id.clone(), turn_id.clone())) {
@@ -474,7 +472,7 @@ mod tests {
         }));
         hub.push_delta(reasoning(0, "first"));
         hub.push_delta(reasoning(0, "!"));
-        let partials = hub.take_partial_milestones(&first.thread_id, &first.turn_id);
+        let partials = hub.partial_milestones(&first.thread_id, &first.turn_id);
         assert!(matches!(partials.as_slice(),
             [EventPayload::Reasoning(reason), EventPayload::AssistantMessage(message)]
                 if reason.summary_parts == ["first!", "last"]
@@ -482,7 +480,7 @@ mod tests {
                     && message.incomplete
                     && message.text == "draft"
         ));
-        assert_eq!(hub.snapshot_for_workspace(None), (5, vec![]));
+        assert_eq!(hub.snapshot_for_workspace(None).1[0].items.len(), 3);
     }
 
     #[test]

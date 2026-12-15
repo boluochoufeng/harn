@@ -198,7 +198,7 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
         Err(StoreError::InvalidStateTransition { .. })
     ));
 
-    // Reject needs_decision -> ready directly.
+    // Both active states can complete, but the CAS must still match the pending decision.
     let needs_1 = ThreadStatus::NeedsDecision {
         turn_id: turn_1,
         approval_id: approval_1,
@@ -209,10 +209,14 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
         .unwrap();
     assert!(matches!(
         store
-            .transition_thread_status(tid, &needs_1, ThreadStatus::Ready)
+            .transition_thread_status(tid, &running_1, ThreadStatus::Ready)
             .await,
         Err(StoreError::InvalidStateTransition { .. })
     ));
+    store
+        .transition_thread_status(tid, &needs_1, ThreadStatus::Ready)
+        .await
+        .unwrap();
 
     store.close().await.unwrap();
 }

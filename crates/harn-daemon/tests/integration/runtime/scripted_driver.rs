@@ -339,6 +339,10 @@ impl AgentSession for ScriptedFakeSession {
             .lock()
             .expect("cancelled_turns mutex poisoned")
             .push(turn_id.clone());
+        if turn_id.as_str() == "trn_orphan_unknown" {
+            let turn_id = turn_id.clone();
+            return Box::pin(async move { Err(DriverError::UnknownTurn { turn_id }) });
+        }
         self.cancel_notify.notify_one();
         Box::pin(async { Ok(()) })
     }
@@ -440,6 +444,25 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                 duration_ms: None,
             }));
         }
+        "wait_question" => {
+            signals.finish.notified().await;
+            let _ = tx.send(Ok(DriverEvent::QuestionAsked {
+                turn_id: turn_id.clone(),
+                approval_id: ApprovalId::try_new("apr_optional")
+                    .expect("script uses a valid approval ID"),
+                tool_call_id: None,
+                is_blocking: false,
+                questions: vec![QuestionItem {
+                    id: "question".into(),
+                    header: None,
+                    question: "private question".into(),
+                    options: Vec::new(),
+                    allow_other: true,
+                    is_secret: false,
+                }],
+            }));
+            script_echo(&tx, turn_id, &prompt);
+        }
         "wait_complete" => {
             signals.finish.notified().await;
             script_echo(&tx, turn_id, &prompt);
@@ -457,7 +480,7 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                 duration_ms: Some(20),
             }));
         }
-        "wait_cancel_in_approval" => {
+        "wait_cancel_in_approval" | "complete_in_approval" => {
             let _ = tx.send(Ok(DriverEvent::ApprovalRequested {
                 auto_review: None,
                 turn_id: turn_id.clone(),
@@ -471,6 +494,13 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                 },
                 options: Vec::new(),
             }));
+            if prompt == "complete_in_approval" {
+                let _ = tx.send(Ok(DriverEvent::TurnCompleted {
+                    turn_id,
+                    duration_ms: None,
+                }));
+                return;
+            }
             signals.cancel.notified().await;
             let _ = tx.send(Ok(DriverEvent::TurnInterrupted {
                 turn_id,

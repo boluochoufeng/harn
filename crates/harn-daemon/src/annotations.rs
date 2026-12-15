@@ -14,7 +14,7 @@ use harn_protocol::{
     AnnotationUpdateResult, DiffAnnotation, DiffSide, RpcErrorKind, RpcErrorObject,
     ThreadSendMessageParams, ThreadStatus,
 };
-use harn_store::{AnnotationPatch, AnnotationRecord, NewAnnotation, Store, WorkspaceRecord};
+use harn_store::{AnnotationPatch, AnnotationRecord, NewAnnotation, WorkspaceRecord};
 
 use crate::ids::{next_annotation_id, now_unix_ms};
 use crate::runtime::{DaemonRuntime, map_create_error, map_store_error};

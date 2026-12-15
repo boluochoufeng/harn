@@ -54,10 +54,17 @@ enum ActiveTurnPhase {
     Streaming { decisions: PendingDecisionQueue },
 }
 
+struct VisibleDecision {
+    approval_id: ApprovalId,
+    kind: EventKind,
+    secret_ids: HashSet<String>,
+}
+
 #[derive(Default)]
 struct PendingDecisionQueue {
-    // Only the front is mirrored in the persisted NeedsDecision status.
-    pending: VecDeque<PendingDecisionItem>,
+    // Only the visible request is mirrored in the persisted NeedsDecision status.
+    visible: Option<VisibleDecision>,
+    waiting: VecDeque<PendingDecisionItem>,
     resolved_approvals: HashSet<ApprovalId>,
 }
 
@@ -379,7 +386,7 @@ impl ThreadRuntime {
         let front = active
             .get(thread_id)
             .and_then(|state| state.decisions(turn_id))
-            .and_then(|queue| queue.pending.front())
+            .and_then(|queue| queue.visible.as_ref())
             .filter(|item| item.approval_id == *approval_id)
             .ok_or_else(|| {
                 RpcErrorObject::from_kind(
@@ -387,8 +394,8 @@ impl ThreadRuntime {
                     "missing pending decision metadata",
                 )
             })?;
-        if front.event_payload.kind() != expected_kind {
-            let message = if front.event_payload.kind() == EventKind::QuestionAsked {
+        if front.kind != expected_kind {
+            let message = if front.kind == EventKind::QuestionAsked {
                 "pending decision is a user question; use thread.answer_question"
             } else {
                 "pending decision is an approval request; use thread.resolve_approval"
@@ -401,12 +408,67 @@ impl ThreadRuntime {
         Ok(front.secret_ids.clone())
     }
 
-    /// Queues a blocking request and returns whether it became the visible decision.
-    pub(super) async fn enqueue(
+    /// Keeps concurrent requests private until the current decision is resolved.
+    pub(super) async fn defer_if_busy(
         &self,
         thread: &ThreadId,
         turn: &TurnId,
-        item: &PendingDecisionItem,
+        item: PendingDecisionItem,
+    ) -> Option<PendingDecisionItem> {
+        let mut active = self.active_turns.lock().await;
+        let queue = active.get_mut(thread)?.decisions_mut(turn)?;
+        if queue.visible.is_some() {
+            queue.waiting.push_back(item);
+            None
+        } else {
+            Some(item)
+        }
+    }
+
+    /// Exposes the committed request to decision RPCs.
+    pub(super) async fn show_decision(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+        approval_id: ApprovalId,
+        kind: EventKind,
+        secret_ids: HashSet<String>,
+    ) {
+        let mut active = self.active_turns.lock().await;
+        if let Some(queue) = active
+            .get_mut(thread)
+            .and_then(|state| state.decisions_mut(turn))
+        {
+            queue.visible = Some(VisibleDecision {
+                approval_id,
+                kind,
+                secret_ids,
+            });
+        }
+    }
+
+    /// Retires the committed decision and returns the next request for promotion.
+    pub(super) async fn retire_decision(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+        expected_echo: Option<&ApprovalId>,
+    ) -> Option<PendingDecisionItem> {
+        let mut active = self.active_turns.lock().await;
+        let queue = active.get_mut(thread)?.decisions_mut(turn)?;
+        queue.visible = None;
+        if let Some(id) = expected_echo {
+            queue.resolved_approvals.insert(id.clone());
+        }
+        queue.waiting.pop_front()
+    }
+
+    /// Consumes echoes and hidden requests, leaving visible resolutions for the database commit.
+    pub(super) async fn provider_resolves_visible(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+        id: &ApprovalId,
     ) -> bool {
         let mut active = self.active_turns.lock().await;
         let Some(queue) = active
@@ -415,54 +477,18 @@ impl ThreadRuntime {
         else {
             return false;
         };
-        queue.pending.push_back(item.clone());
-        queue.pending.len() == 1
-    }
-
-    /// Advances the visible decision and remembers its ID to suppress provider echoes.
-    pub(super) async fn resolve_user(
-        &self,
-        thread: &ThreadId,
-        turn: &TurnId,
-        id: &ApprovalId,
-    ) -> Option<PendingDecisionItem> {
-        let mut active = self.active_turns.lock().await;
-        let queue = active.get_mut(thread)?.decisions_mut(turn)?;
-        queue.resolved_approvals.insert(id.clone());
-        queue.pending.pop_front();
-        queue.pending.front().cloned()
-    }
-
-    /// Returns whether the provider resolved the visible decision and which one follows it.
-    pub(super) async fn resolve_provider(
-        &self,
-        thread: &ThreadId,
-        turn: &TurnId,
-        id: &ApprovalId,
-    ) -> (bool, Option<PendingDecisionItem>) {
-        let mut active = self.active_turns.lock().await;
-        let Some(queue) = active
-            .get_mut(thread)
-            .and_then(|state| state.decisions_mut(turn))
-        else {
-            return (false, None);
-        };
         if queue.resolved_approvals.remove(id) {
-            return (false, None);
+            return false;
         }
-        let Some(index) = queue
-            .pending
-            .iter()
-            .position(|item| item.approval_id == *id)
-        else {
-            return (false, None);
-        };
-        queue.pending.remove(index);
-        if index == 0 {
-            (true, queue.pending.front().cloned())
-        } else {
-            (false, None)
+        if queue
+            .visible
+            .as_ref()
+            .is_some_and(|item| item.approval_id == *id)
+        {
+            return true;
         }
+        queue.waiting.retain(|item| item.approval_id != *id);
+        false
     }
 
     /// Cancels launching/streaming turns, closes all live [`AgentSession`] instances, and drains

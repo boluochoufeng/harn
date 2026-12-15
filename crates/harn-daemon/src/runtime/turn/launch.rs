@@ -8,13 +8,13 @@ use harn_agent::{
 };
 use harn_ledger::UsageTotals;
 use harn_protocol::{
-    ErrorEvent, EventPayload, EventSeq, McpServerSpec, QueuedMessage, RpcErrorKind, RpcErrorObject,
-    ThreadId, ThreadQueue, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId,
+    EventPayload, EventSeq, McpServerSpec, QueuedMessage, RpcErrorKind, RpcErrorObject, ThreadId,
+    ThreadQueue, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId,
     TurnStartedEvent, UsageReport, UsageScope,
 };
-use harn_store::{ProviderInstanceRecord, Store, ThreadRecord, WorkspaceRecord};
+use harn_store::{ProviderInstanceRecord, StoreError, ThreadRecord, WorkspaceRecord};
 
-use super::{QueueMutation, TurnStream, TurnTransition};
+use super::{QueueMutation, TurnEnd, TurnStream, TurnTransition, terminal_error};
 use crate::ids::next_turn_id;
 use crate::runtime::mapping::{
     classify_driver_error_code, map_driver_error, map_store_error, user_message_payload,
@@ -31,7 +31,6 @@ const USAGE_BASELINE_SCAN_BATCH: usize = 256;
 pub(in crate::runtime) struct ClaimedTurn {
     thread: ThreadRecord,
     pub(super) turn_id: TurnId,
-    running_status: ThreadStatus,
     turn_guard: ActiveTurnCountGuard,
     context: SendContext,
     message: QueuedMessage,
@@ -124,7 +123,6 @@ impl DaemonRuntime {
             let ClaimedTurn {
                 thread,
                 turn_id,
-                running_status,
                 turn_guard,
                 context,
                 message,
@@ -136,13 +134,7 @@ impl DaemonRuntime {
                 Ok(info) => info,
                 Err(driver_err) => {
                     let err = self
-                        .fail_turn_startup(
-                            &thread,
-                            provider,
-                            &turn_id,
-                            &running_status,
-                            &driver_err,
-                        )
+                        .fail_turn_startup(&thread, provider, &turn_id, &driver_err)
                         .await;
                     drop(turn_guard);
                     return Err(err);
@@ -161,13 +153,20 @@ impl DaemonRuntime {
             }
 
             let user_event_seq = match self
-                .persist_turn_start_events(&thread, &turn_id, &running_status, &message, user_seq)
+                .persist_turn_start_events(&thread, &turn_id, &message, user_seq)
                 .await
             {
                 Ok(seq) => seq,
-                Err(rpc_err) => {
-                    drop(turn_guard);
-                    return Err(rpc_err);
+                Err(error) => {
+                    let _guard = self.threads.lock_thread(&thread.id).await;
+                    self.finish_turn_locked(
+                        &thread.id,
+                        &thread.workspace_id,
+                        &turn_id,
+                        TurnEnd::StoreError,
+                    )
+                    .await;
+                    return Err(map_store_error(&error));
                 }
             };
 
@@ -220,13 +219,7 @@ impl DaemonRuntime {
                 }
                 Err(driver_err) => {
                     let err = self
-                        .fail_turn_startup(
-                            &thread,
-                            provider,
-                            &turn_id,
-                            &running_status,
-                            &driver_err,
-                        )
+                        .fail_turn_startup(&thread, provider, &turn_id, &driver_err)
                         .await;
                     drop(turn_guard);
                     Err(err)
@@ -259,44 +252,44 @@ impl DaemonRuntime {
         let running_status = ThreadStatus::Running {
             turn_id: turn_id.clone(),
         };
-        let user_seq = if let Some(queue) = queue {
+        let (user_seq, turn_guard) = if let Some(queue) = queue {
             // Dequeue and record the prompt together so a restart cannot replay a claimed item.
-            Some(
-                self.transition_status_with_event_and_broadcast(
+            let (seq, guard) = self
+                .transition_status_with_event_and_broadcast(
                     &current.id,
                     &current.workspace_id,
                     TurnTransition {
                         expected: &current.status,
-                        next: running_status.clone(),
+                        next: running_status,
                         turn_id: turn_id.clone(),
                         payload: user_message_payload(&message),
                         queue: QueueMutation::Replace(queue),
                     },
+                    self.threads.claim(&current.id, &turn_id),
                 )
                 .await
-                .map_err(|err| map_store_error(&err))?,
-            )
+                .map_err(|err| map_store_error(&err))?;
+            (Some(seq), guard)
         } else {
             let publication = self.projections.mutation().await;
             self.store
                 .transition_thread_status(&current.id, &current.status, running_status.clone())
                 .await
                 .map_err(|err| map_store_error(&err))?;
+            let guard = self.threads.claim(&current.id, &turn_id).await;
             publication
                 .publish_status_and_focus(
                     self.store(),
                     &current.id,
                     &current.workspace_id,
-                    running_status.clone(),
+                    running_status,
                 )
                 .await;
-            None
+            (None, guard)
         };
-        let turn_guard = self.threads.claim(&current.id, &turn_id).await;
         Ok(ClaimedTurn {
             thread: current,
             turn_id,
-            running_status,
             turn_guard,
             context,
             message,
@@ -310,7 +303,7 @@ impl DaemonRuntime {
         turn_id: &TurnId,
         slot: &SessionSlot,
     ) -> bool {
-        let _thread_guard = self.threads.lock_thread(&thread.id).await;
+        let mut thread_guard = self.threads.lock_thread(&thread.id).await;
         let workspace_removing = self.workspaces.guards.is_removing(&thread.workspace_id);
         let cancel_requested = self
             .threads
@@ -324,13 +317,20 @@ impl DaemonRuntime {
                 let mut guard = slot.write().await;
                 guard.take().map(|record| record.session)
             };
+            drop(thread_guard);
             if let Some(session) = evicted {
                 close_session_bounded(&thread.id, session).await;
             }
+            thread_guard = self.threads.lock_thread(&thread.id).await;
         }
-        let _ = self
-            .converge_turn_cancelled_locked(&thread.id, &thread.workspace_id, turn_id, None)
-            .await;
+        self.finish_turn_locked(
+            &thread.id,
+            &thread.workspace_id,
+            turn_id,
+            TurnEnd::Cancelled(None),
+        )
+        .await;
+        drop(thread_guard);
         true
     }
 
@@ -463,65 +463,30 @@ impl DaemonRuntime {
         &self,
         thread: &ThreadRecord,
         turn_id: &TurnId,
-        running_status: &ThreadStatus,
         message: &QueuedMessage,
         user_seq: Option<EventSeq>,
-    ) -> Result<EventSeq, RpcErrorObject> {
-        let user_seq = if let Some(seq) = user_seq {
-            seq
-        } else {
-            match self
-                .append_and_broadcast_event(
+    ) -> Result<EventSeq, StoreError> {
+        let user_seq = match user_seq {
+            Some(seq) => seq,
+            None => {
+                self.append_and_broadcast_event(
                     &thread.id,
                     &thread.workspace_id,
                     turn_id,
                     user_message_payload(message),
                 )
-                .await
-            {
-                Ok(seq) => seq,
-                Err(store_err) => {
-                    let _thread_guard = self.threads.lock_thread(&thread.id).await;
-                    self.threads.cleanup_active_turn(&thread.id, turn_id).await;
-                    let _ = self
-                        .transition_to_error_and_broadcast(
-                            &thread.id,
-                            &thread.workspace_id,
-                            running_status,
-                            "store_error",
-                            &store_err.to_string(),
-                        )
-                        .await;
-                    return Err(map_store_error(&store_err));
-                }
+                .await?
             }
         };
-
-        if let Err(store_err) = self
-            .append_and_broadcast_event(
-                &thread.id,
-                &thread.workspace_id,
-                turn_id,
-                EventPayload::TurnStarted(TurnStartedEvent {
-                    turn_id: turn_id.clone(),
-                }),
-            )
-            .await
-        {
-            let _thread_guard = self.threads.lock_thread(&thread.id).await;
-            self.threads.cleanup_active_turn(&thread.id, turn_id).await;
-            let _ = self
-                .transition_to_error_and_broadcast(
-                    &thread.id,
-                    &thread.workspace_id,
-                    running_status,
-                    "store_error",
-                    &store_err.to_string(),
-                )
-                .await;
-            return Err(map_store_error(&store_err));
-        }
-
+        self.append_and_broadcast_event(
+            &thread.id,
+            &thread.workspace_id,
+            turn_id,
+            EventPayload::TurnStarted(TurnStartedEvent {
+                turn_id: turn_id.clone(),
+            }),
+        )
+        .await?;
         Ok(user_seq)
     }
 
@@ -559,7 +524,7 @@ impl DaemonRuntime {
         )
         .await;
 
-        if *self.shutdown_rx.borrow() {
+        if *self.shutdown_tx.borrow() {
             close_session_bounded(&thread.id, session).await;
             return Err(DriverError::SessionClosed);
         }
@@ -582,7 +547,7 @@ impl DaemonRuntime {
         driver: &dyn harn_agent::AgentDriver,
         spec: SessionStartSpec,
     ) -> Result<Box<dyn AgentSession>, DriverError> {
-        let mut shutdown_rx = self.shutdown_rx.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         if *shutdown_rx.borrow() {
             return Err(DriverError::SessionClosed);
         }
@@ -600,7 +565,7 @@ impl DaemonRuntime {
         expected_generation: u64,
         request: TurnRequest,
     ) -> Result<EventStream, DriverError> {
-        let mut shutdown_rx = self.shutdown_rx.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         if *shutdown_rx.borrow() {
             return Err(DriverError::SessionClosed);
         }
@@ -641,7 +606,7 @@ impl DaemonRuntime {
                 provider_session_id: launched.provider_session_id,
             }),
             Err(DriverError::SessionClosed)
-                if launched.reused_existing && !*self.shutdown_rx.borrow() =>
+                if launched.reused_existing && !*self.shutdown_tx.borrow() =>
             {
                 // Idle cached session exited between turns; start a fresh session resuming the
                 // persisted provider session ID and retry once.
@@ -661,7 +626,7 @@ impl DaemonRuntime {
                     fresh_sid.as_deref(),
                 )
                 .await;
-                if *self.shutdown_rx.borrow() {
+                if *self.shutdown_tx.borrow() {
                     close_session_bounded(&thread.id, fresh_session).await;
                     return Err(DriverError::SessionClosed);
                 }
@@ -672,7 +637,7 @@ impl DaemonRuntime {
 
                 // If shutdown, cancel, or workspace removal arrived while replacing the stale
                 // session, avoid submitting the prompt to the new session.
-                if *self.shutdown_rx.borrow() {
+                if *self.shutdown_tx.borrow() {
                     if let Some(old) = take_slot_if_generation(slot, fresh_generation).await {
                         close_session_bounded(&thread.id, old).await;
                     }
@@ -727,13 +692,6 @@ impl DaemonRuntime {
             return;
         };
         if previous_sid != Some(sid) {
-            if previous_sid.is_some() {
-                let mut ledger = self
-                    .usage_ledger
-                    .lock()
-                    .expect("usage ledger mutex poisoned");
-                ledger.reset_thread_cumulative_baseline(thread_id);
-            }
             if let Err(err) = self
                 .store
                 .update_thread_provider_session(thread_id, sid)
@@ -745,6 +703,13 @@ impl DaemonRuntime {
                     "failed to persist provider_session_id"
                 );
             }
+            // The live provider reset its counters even if saving the new ID failed.
+            if previous_sid.is_some() {
+                self.usage_ledger
+                    .lock()
+                    .expect("usage ledger mutex poisoned")
+                    .reset_thread_cumulative_baseline(thread_id);
+            }
         }
     }
 
@@ -753,7 +718,6 @@ impl DaemonRuntime {
         thread: &ThreadRecord,
         provider: &ProviderInstanceRecord,
         turn_id: &TurnId,
-        running_status: &ThreadStatus,
         driver_err: &DriverError,
     ) -> RpcErrorObject {
         let _thread_guard = self.threads.lock_thread(&thread.id).await;
@@ -779,32 +743,16 @@ impl DaemonRuntime {
             DriverError::Unauthenticated { login_hint, .. } => login_hint.clone(),
             _ => None,
         };
-        let message = driver_err.to_string();
-        self.threads.cleanup_active_turn(&thread.id, turn_id).await;
-        let _ = self
-            .transition_status_with_event_and_broadcast(
-                &thread.id,
-                &thread.workspace_id,
-                TurnTransition {
-                    expected: running_status,
-                    next: ThreadStatus::Error {
-                        code: error_code.to_owned(),
-                        message: message.clone(),
-                    },
-                    turn_id: turn_id.clone(),
-                    payload: EventPayload::Error(ErrorEvent {
-                        code: error_code.to_owned(),
-                        message,
-                        transient: false,
-                        additional_details: None,
-                        reset_at_ms,
-                        limit_mb: None,
-                        install_hint,
-                    }),
-                    queue: QueueMutation::Pause,
-                },
-            )
-            .await;
+        let mut error = terminal_error(error_code, driver_err.to_string());
+        error.reset_at_ms = reset_at_ms;
+        error.install_hint = install_hint;
+        self.finish_turn_locked(
+            &thread.id,
+            &thread.workspace_id,
+            turn_id,
+            TurnEnd::Failed(error),
+        )
+        .await;
         map_driver_error(driver_err)
     }
 }

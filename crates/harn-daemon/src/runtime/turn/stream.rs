@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use harn_agent::{DriverError, DriverEvent, EventStream, TurnFailureKind};
 use harn_protocol::{
-    ApprovalId, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent, DriverKind,
+    ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent, DriverKind,
     EventAppendedNotification, EventPayload, ProviderInstanceId, QuestionAskedEvent, ThreadId,
-    ThreadStatus, ThreadStreamDeltaNotification, TurnCompletedEvent, TurnId, UsageReportedEvent,
-    WorkspaceId,
+    ThreadStreamDeltaNotification, TurnId, UsageReportedEvent, WorkspaceId,
 };
-use harn_store::{NewEvent, Store};
+use harn_store::{NewEvent, StoreError};
 
-use super::{QueueMutation, TurnEventContext, TurnTransition};
+use super::{TurnEnd, TurnEventContext, TurnStep, terminal_error};
 use crate::ids::now_unix_ms;
 use crate::runtime::mapping::{
     classify_driver_error_code, classify_turn_failure, map_durable_content_driver_event,
@@ -62,79 +61,62 @@ impl DaemonRuntime {
             provider_session_id: provider_session_id.as_deref(),
             turn_id: &turn_id,
         };
-        let mut shutdown_rx = self.shutdown_rx.clone();
-        let mut terminal_reached = false;
-        let mut next_launch = None;
-
-        loop {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let next_launch = loop {
             if *shutdown_rx.borrow() {
-                break;
+                let _guard = self.threads.lock_thread(&thread_id).await;
+                self.flush_partial_in_flight_locked(&thread_id, &workspace_id, &turn_id)
+                    .await;
+                self.clear_turn_locked(&thread_id, &turn_id).await;
+                break None;
             }
-
-            let next_item = tokio::select! {
+            let item = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => continue,
                 item = next_stream_item(&mut stream) => item,
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
+            };
+            let event = match item {
+                Some(Ok(event)) => event,
+                error => {
+                    self.handle_stream_error(
+                        &ctx,
+                        &slot,
+                        session_generation,
+                        error.transpose().err(),
+                    )
+                    .await;
+                    break None;
                 }
             };
-
-            match next_item {
-                Some(Ok(event)) => {
-                    let _thread_guard = self.threads.lock_thread(&thread_id).await;
-                    let completed = matches!(&event, DriverEvent::TurnCompleted { .. });
-                    if self.handle_driver_event_locked(&ctx, event).await {
-                        if completed && !*shutdown_rx.borrow() {
-                            next_launch = self
-                                .claim_after_success_locked(&thread_id, &workspace_id)
-                                .await;
-                        }
-                        terminal_reached = true;
-                        break;
-                    }
-                }
-                Some(Err(driver_err)) => {
-                    terminal_reached = true;
-                    self.handle_stream_error(&ctx, &slot, session_generation, driver_err)
+            let guard = self.threads.lock_thread(&thread_id).await;
+            match self.handle_driver_event_locked(&ctx, event).await {
+                Ok(TurnStep::Continue) => {}
+                Ok(TurnStep::CompletedCommitted) if !*shutdown_rx.borrow() => {
+                    break self
+                        .claim_after_success_locked(&thread_id, &workspace_id)
                         .await;
-                    break;
                 }
-                None => break,
-            }
-        }
-
-        if !terminal_reached && *shutdown_rx.borrow() {
-            let _thread_guard = self.threads.lock_thread(&thread_id).await;
-            self.flush_partial_in_flight_locked(&thread_id, &workspace_id, &turn_id)
-                .await;
-        } else if !terminal_reached {
-            // Unexpected premature EOF without terminal event: evict and close the broken session
-            // BEFORE exposing `Error` / `Idle` so retries start a clean resumed session.
-            if let Some(old_session) = take_slot_if_generation(&slot, session_generation).await {
-                close_session_bounded(&thread_id, old_session).await;
-            }
-            let _thread_guard = self.threads.lock_thread(&thread_id).await;
-            let cancel_requested = self
-                .threads
-                .cancel_requested(&thread_id, Some(&turn_id))
-                .await;
-            if cancel_requested {
-                let _ = self
-                    .converge_turn_cancelled_locked(&thread_id, &workspace_id, &turn_id, None)
+                Ok(TurnStep::CompletedCommitted | TurnStep::Stopped) => break None,
+                Err(_) => {
+                    // Keep the durable turn active until its provider session is safe to resume.
+                    let session = take_slot_if_generation(&slot, session_generation).await;
+                    drop(guard);
+                    drop(stream);
+                    if let Some(session) = session {
+                        close_session_bounded(&thread_id, session).await;
+                    }
+                    let _guard = self.threads.lock_thread(&thread_id).await;
+                    self.finish_turn_locked(
+                        &thread_id,
+                        &workspace_id,
+                        &turn_id,
+                        TurnEnd::StoreError,
+                    )
                     .await;
-            } else {
-                self.converge_turn_error_locked(
-                    &ctx,
-                    "driver_crashed",
-                    "agent session stream ended before turn completed",
-                    None,
-                    None,
-                )
-                .await;
+                    return;
+                }
             }
-        }
+        };
 
         drop(stream);
         drop(turn_guard);
@@ -147,21 +129,17 @@ impl DaemonRuntime {
             } else if let Err(err) = self.launch_turn(claim).await {
                 tracing::warn!(%thread_id, error = ?err, "queued turn failed to launch");
             }
-        } else {
-            let _thread_guard = self.threads.lock_thread(&thread_id).await;
-            self.threads.cleanup_active_turn(&thread_id, &turn_id).await;
         }
     }
 
-    /// Processes a single normalized [`DriverEvent`] while holding `thread_lock`, returning `true`
-    /// if a terminal turn boundary was handled (or the turn is no longer active).
     async fn handle_driver_event_locked(
         &self,
         ctx: &TurnEventContext<'_>,
         event: DriverEvent,
-    ) -> bool {
+    ) -> Result<TurnStep, StoreError> {
+        let (thread_id, workspace_id, turn_id) = (ctx.thread_id, ctx.workspace_id, ctx.turn_id);
         if !self.threads.is_streaming(ctx.thread_id, ctx.turn_id).await {
-            return true;
+            return Ok(TurnStep::Stopped);
         }
         if let Some(delta) = map_stream_delta_driver_event(&event) {
             self.streams.push_delta(ThreadStreamDeltaNotification {
@@ -171,11 +149,11 @@ impl DaemonRuntime {
                 delta,
                 created_at_ms: now_unix_ms(),
             });
-            return false;
+            return Ok(TurnStep::Continue);
         }
         // A resumed provider session can replay a prior turn's plan.
         if matches!(&event, DriverEvent::PlanUpdated { turn_id, .. } if turn_id != ctx.turn_id) {
-            return false;
+            return Ok(TurnStep::Continue);
         }
         if let Some(mut payload) = map_durable_content_driver_event(&event) {
             if let EventPayload::Reasoning(reasoning) = &mut payload {
@@ -185,34 +163,9 @@ impl DaemonRuntime {
                     &reasoning.item_id,
                 );
             }
-            let publication = self.projections.append().await;
-            match self
-                .append_under_publication(
-                    &publication,
-                    ctx.thread_id,
-                    ctx.workspace_id,
-                    ctx.turn_id,
-                    payload,
-                )
-                .await
-            {
-                Ok(_) => match event {
-                    DriverEvent::AssistantMessageCompleted { item_id, .. } => self
-                        .streams
-                        .clear_assistant_item(ctx.thread_id, ctx.turn_id, &item_id),
-                    DriverEvent::ReasoningCompleted { item_id, .. } => self
-                        .streams
-                        .clear_reasoning_item(ctx.thread_id, ctx.turn_id, &item_id),
-                    DriverEvent::ToolCallCompleted { tool_call_id, .. } => self
-                        .streams
-                        .clear_tool_output(ctx.thread_id, ctx.turn_id, &tool_call_id),
-                    _ => {}
-                },
-                Err(err) => {
-                    tracing::warn!(thread_id = %ctx.thread_id, error = %err, "failed to append turn content")
-                }
-            }
-            return false;
+            self.append_and_broadcast_event(thread_id, workspace_id, turn_id, payload)
+                .await?;
+            return Ok(TurnStep::Continue);
         }
 
         match event {
@@ -220,11 +173,9 @@ impl DaemonRuntime {
                 provider_turn_id, ..
             } => {
                 tracing::trace!(thread_id = %ctx.thread_id, turn_id = %ctx.turn_id, ?provider_turn_id, "driver acknowledged turn start");
-                false
             }
             DriverEvent::TurnDiffUpdated { diff, .. } => {
                 tracing::debug!(thread_id = %ctx.thread_id, turn_id = %ctx.turn_id, diff_bytes = diff.len(), "received turn diff update");
-                false
             }
             DriverEvent::ApprovalRequested {
                 auto_review,
@@ -234,21 +185,37 @@ impl DaemonRuntime {
                 options,
                 ..
             } => {
-                self.handle_approval_requested_locked(
-                    ctx,
-                    auto_review,
-                    approval_id,
-                    tool_call_id,
-                    action,
-                    options,
-                )
-                .await;
-                false
+                let item = PendingDecisionItem {
+                    approval_id: approval_id.clone(),
+                    secret_ids: HashSet::new(),
+                    event_payload: EventPayload::ApprovalRequested(ApprovalRequestedEvent {
+                        approval_id,
+                        tool_call_id,
+                        action,
+                        options,
+                        auto_review,
+                    }),
+                };
+                self.enqueue_blocking_decision_locked(ctx, item).await?;
             }
             DriverEvent::ApprovalResolved { approval_id, .. } => {
-                self.handle_provider_approval_resolved_locked(ctx, approval_id)
-                    .await;
-                false
+                if self
+                    .threads
+                    .provider_resolves_visible(thread_id, turn_id, &approval_id)
+                    .await
+                {
+                    self.complete_decision_resolution_locked(
+                        thread_id,
+                        workspace_id,
+                        turn_id,
+                        &approval_id,
+                        EventPayload::ApprovalResolved(ApprovalResolvedEvent {
+                            approval_id: approval_id.clone(),
+                            resolution: ApprovalResolution::Provider,
+                        }),
+                    )
+                    .await?;
+                }
             }
             DriverEvent::QuestionAsked {
                 approval_id,
@@ -257,19 +224,34 @@ impl DaemonRuntime {
                 questions,
                 ..
             } => {
-                self.handle_question_asked_locked(
-                    ctx,
-                    approval_id,
+                let secret_ids = questions
+                    .iter()
+                    .filter(|q| q.is_secret)
+                    .map(|q| q.id.clone())
+                    .collect();
+                let payload = EventPayload::QuestionAsked(QuestionAskedEvent {
+                    approval_id: approval_id.clone(),
                     tool_call_id,
                     is_blocking,
                     questions,
-                )
-                .await;
-                false
+                });
+                if is_blocking {
+                    self.enqueue_blocking_decision_locked(
+                        ctx,
+                        PendingDecisionItem {
+                            approval_id,
+                            secret_ids,
+                            event_payload: payload,
+                        },
+                    )
+                    .await?;
+                } else {
+                    self.append_and_broadcast_event(thread_id, workspace_id, turn_id, payload)
+                        .await?;
+                }
             }
             DriverEvent::UsageReported { usage, .. } => {
                 self.handle_usage_reported(ctx, usage).await;
-                false
             }
             DriverEvent::QuotaUpdated { snapshot } => {
                 self.quotas
@@ -282,98 +264,36 @@ impl DaemonRuntime {
                         QuotaCommitOrder::LiveStreamPush,
                     )
                     .await;
-                false
             }
-            DriverEvent::TurnCompleted { .. }
-            | DriverEvent::TurnInterrupted { .. }
-            | DriverEvent::TurnFailed { .. } => {
-                self.handle_terminal_driver_event_locked(ctx, event).await;
-                true
-            }
-            _ => {
-                tracing::debug!(thread_id = %ctx.thread_id, "ignoring forward-compatible DriverEvent variant");
-                false
-            }
-        }
-    }
-
-    async fn handle_terminal_driver_event_locked(
-        &self,
-        ctx: &TurnEventContext<'_>,
-        event: DriverEvent,
-    ) {
-        match event {
             DriverEvent::TurnCompleted { duration_ms, .. } => {
-                self.handle_turn_completed_locked(ctx, duration_ms).await;
+                return Ok(self
+                    .finish_turn_locked(
+                        thread_id,
+                        workspace_id,
+                        turn_id,
+                        TurnEnd::Completed(duration_ms),
+                    )
+                    .await);
             }
             DriverEvent::TurnInterrupted { duration_ms, .. } => {
-                let _ = self
-                    .converge_turn_cancelled_locked(
-                        ctx.thread_id,
-                        ctx.workspace_id,
-                        ctx.turn_id,
-                        duration_ms,
+                return Ok(self
+                    .finish_turn_locked(
+                        thread_id,
+                        workspace_id,
+                        turn_id,
+                        TurnEnd::Cancelled(duration_ms),
                     )
-                    .await;
+                    .await);
             }
             DriverEvent::TurnFailed { failure, .. } => {
                 self.handle_turn_failed_locked(ctx, failure).await;
+                return Ok(TurnStep::Stopped);
             }
-            _ => {}
-        }
-    }
-
-    async fn handle_turn_completed_locked(
-        &self,
-        ctx: &TurnEventContext<'_>,
-        duration_ms: Option<u64>,
-    ) {
-        let Ok(Some(current)) = self.store.get_thread(ctx.thread_id).await else {
-            return;
-        };
-        if current.status.active_turn_id() != Some(ctx.turn_id) {
-            return;
-        }
-        let running_from = match &current.status {
-            ThreadStatus::Running { .. } => Some(current.status),
-            ThreadStatus::NeedsDecision { .. } => {
-                // Rare provider sequence where turn completed without an explicit resolve echo.
-                // Hold the read barrier across this DB status change so concurrent projection
-                // snapshots never observe `NeedsDecision` paired with post-transition focus counts,
-                // then drop it before `transition_status_with_event_and_broadcast` acquires its own.
-                let running = ThreadStatus::Running {
-                    turn_id: ctx.turn_id.clone(),
-                };
-                let _publication = self.projections.mutation().await;
-                self.store
-                    .transition_thread_status(ctx.thread_id, &current.status, running.clone())
-                    .await
-                    .is_ok()
-                    .then_some(running)
+            _ => {
+                tracing::debug!(%thread_id, "ignoring forward-compatible DriverEvent variant");
             }
-            _ => None,
-        };
-        if let Some(expected) = running_from {
-            let _ = self
-                .transition_status_with_event_and_broadcast(
-                    ctx.thread_id,
-                    ctx.workspace_id,
-                    TurnTransition {
-                        expected: &expected,
-                        next: ThreadStatus::Ready,
-                        turn_id: ctx.turn_id.clone(),
-                        payload: EventPayload::TurnCompleted(TurnCompletedEvent {
-                            turn_id: ctx.turn_id.clone(),
-                            duration_ms,
-                        }),
-                        queue: QueueMutation::Unchanged,
-                    },
-                )
-                .await;
-            self.threads
-                .cleanup_active_turn(ctx.thread_id, ctx.turn_id)
-                .await;
         }
+        Ok(TurnStep::Continue)
     }
 
     async fn handle_turn_failed_locked(
@@ -395,12 +315,14 @@ impl DaemonRuntime {
         if matches!(failure.kind, TurnFailureKind::Unauthorized { .. }) {
             self.health_cache.invalidate_instance(ctx.instance_id);
         }
-        self.converge_turn_error_locked(
-            ctx,
-            &code,
-            &failure.message,
-            failure.additional_details.as_deref(),
-            reset_at_ms,
+        let mut error = terminal_error(&code, failure.message);
+        error.additional_details = failure.additional_details;
+        error.reset_at_ms = reset_at_ms;
+        self.finish_turn_locked(
+            ctx.thread_id,
+            ctx.workspace_id,
+            ctx.turn_id,
+            TurnEnd::Failed(error),
         )
         .await;
     }
@@ -409,158 +331,16 @@ impl DaemonRuntime {
         &self,
         ctx: &TurnEventContext<'_>,
         item: PendingDecisionItem,
-    ) {
-        if !self
+    ) -> Result<(), StoreError> {
+        if let Some(item) = self
             .threads
-            .enqueue(ctx.thread_id, ctx.turn_id, &item)
+            .defer_if_busy(ctx.thread_id, ctx.turn_id, item)
             .await
         {
-            return;
+            self.present_decision_locked(ctx.thread_id, ctx.workspace_id, ctx.turn_id, item)
+                .await?;
         }
-
-        let expected = ThreadStatus::Running {
-            turn_id: ctx.turn_id.clone(),
-        };
-        let next = ThreadStatus::NeedsDecision {
-            turn_id: ctx.turn_id.clone(),
-            approval_id: item.approval_id.clone(),
-        };
-        if let Err(err) = self
-            .transition_status_with_event_and_broadcast(
-                ctx.thread_id,
-                ctx.workspace_id,
-                TurnTransition {
-                    expected: &expected,
-                    next,
-                    turn_id: ctx.turn_id.clone(),
-                    payload: item.event_payload,
-                    queue: QueueMutation::Unchanged,
-                },
-            )
-            .await
-        {
-            tracing::warn!(
-                thread_id = %ctx.thread_id,
-                error = %err,
-                "failed to transition thread to needs_decision on blocking decision"
-            );
-        }
-    }
-
-    async fn handle_approval_requested_locked(
-        &self,
-        ctx: &TurnEventContext<'_>,
-        auto_review: Option<harn_protocol::ToolAutoReview>,
-        approval_id: ApprovalId,
-        tool_call_id: Option<String>,
-        action: harn_protocol::ApprovalAction,
-        options: Vec<harn_protocol::ApprovalOption>,
-    ) {
-        let payload = EventPayload::ApprovalRequested(ApprovalRequestedEvent {
-            approval_id: approval_id.clone(),
-            tool_call_id,
-            action,
-            options,
-            auto_review,
-        });
-        let item = PendingDecisionItem {
-            approval_id,
-            secret_ids: HashSet::new(),
-            event_payload: payload,
-        };
-        self.enqueue_blocking_decision_locked(ctx, item).await;
-    }
-
-    async fn handle_provider_approval_resolved_locked(
-        &self,
-        ctx: &TurnEventContext<'_>,
-        approval_id: ApprovalId,
-    ) {
-        let (was_front, next_queued) = self
-            .threads
-            .resolve_provider(ctx.thread_id, ctx.turn_id, &approval_id)
-            .await;
-        if was_front {
-            let expected = ThreadStatus::NeedsDecision {
-                turn_id: ctx.turn_id.clone(),
-                approval_id: approval_id.clone(),
-            };
-            let running = ThreadStatus::Running {
-                turn_id: ctx.turn_id.clone(),
-            };
-            if self
-                .transition_status_with_event_and_broadcast(
-                    ctx.thread_id,
-                    ctx.workspace_id,
-                    TurnTransition {
-                        expected: &expected,
-                        next: running.clone(),
-                        turn_id: ctx.turn_id.clone(),
-                        payload: EventPayload::ApprovalResolved(ApprovalResolvedEvent {
-                            approval_id,
-                            resolution: ApprovalResolution::Provider,
-                        }),
-                        queue: QueueMutation::Unchanged,
-                    },
-                )
-                .await
-                .is_ok()
-                && let Some(next_item) = next_queued
-            {
-                let next_status = ThreadStatus::NeedsDecision {
-                    turn_id: ctx.turn_id.clone(),
-                    approval_id: next_item.approval_id.clone(),
-                };
-                let _ = self
-                    .transition_status_with_event_and_broadcast(
-                        ctx.thread_id,
-                        ctx.workspace_id,
-                        TurnTransition {
-                            expected: &running,
-                            next: next_status,
-                            turn_id: ctx.turn_id.clone(),
-                            payload: next_item.event_payload,
-                            queue: QueueMutation::Unchanged,
-                        },
-                    )
-                    .await;
-            }
-        }
-    }
-
-    async fn handle_question_asked_locked(
-        &self,
-        ctx: &TurnEventContext<'_>,
-        approval_id: ApprovalId,
-        tool_call_id: Option<String>,
-        is_blocking: bool,
-        questions: Vec<harn_protocol::QuestionItem>,
-    ) {
-        let secret_ids: HashSet<String> = questions
-            .iter()
-            .filter(|question| question.is_secret)
-            .map(|question| question.id.clone())
-            .collect();
-        let payload = EventPayload::QuestionAsked(QuestionAskedEvent {
-            approval_id: approval_id.clone(),
-            tool_call_id,
-            is_blocking,
-            questions,
-        });
-
-        if !is_blocking {
-            let _ = self
-                .append_and_broadcast_event(ctx.thread_id, ctx.workspace_id, ctx.turn_id, payload)
-                .await;
-            return;
-        }
-
-        let item = PendingDecisionItem {
-            approval_id,
-            secret_ids,
-            event_payload: payload,
-        };
-        self.enqueue_blocking_decision_locked(ctx, item).await;
+        Ok(())
     }
 
     async fn handle_usage_reported(
@@ -569,15 +349,15 @@ impl DaemonRuntime {
         usage: harn_protocol::UsageReport,
     ) {
         let delta = {
-            let mut ledger = self
+            let ledger = self
                 .usage_ledger
                 .lock()
                 .expect("usage ledger mutex poisoned");
-            ledger.record_usage(ctx.instance_id, ctx.thread_id, ctx.model_id, &usage)
+            ledger.usage_delta(ctx.thread_id, &usage)
         };
         let payload = EventPayload::UsageReported(UsageReportedEvent {
             provider_session_id: ctx.provider_session_id.map(str::to_owned),
-            usage,
+            usage: usage.clone(),
             delta_input_tokens: delta.input_tokens,
             delta_output_tokens: delta.output_tokens,
         });
@@ -601,6 +381,10 @@ impl DaemonRuntime {
             .await
         {
             Ok(seq) => {
+                self.usage_ledger
+                    .lock()
+                    .expect("usage ledger mutex poisoned")
+                    .record_usage(ctx.instance_id, ctx.thread_id, ctx.model_id, &usage);
                 publication.publish_event(EventAppendedNotification {
                     seq,
                     thread_id: ctx.thread_id.clone(),
@@ -613,6 +397,7 @@ impl DaemonRuntime {
             Err(err) => {
                 tracing::warn!(
                     thread_id = %ctx.thread_id,
+                    turn_id = %ctx.turn_id,
                     error = %err,
                     "failed to atomically persist thread token usage and event"
                 );
@@ -625,7 +410,7 @@ impl DaemonRuntime {
         ctx: &TurnEventContext<'_>,
         slot: &SessionSlot,
         session_generation: u64,
-        driver_err: DriverError,
+        driver_err: Option<DriverError>,
     ) {
         // Because any stream `Err` ends turn consumption, always evict and close this session
         // generation BEFORE exposing `Error`/`Idle` so a subsequent retry never hits a stranded
@@ -635,35 +420,43 @@ impl DaemonRuntime {
         }
 
         let _thread_guard = self.threads.lock_thread(ctx.thread_id).await;
-        let (code, reset_at_ms) = classify_driver_error_code(&driver_err);
-        if matches!(driver_err, DriverError::RateLimited { .. }) {
-            self.quotas
-                .mark_rate_limited(
-                    &self.projections,
-                    ctx.instance_id,
-                    ctx.driver_kind,
-                    reset_at_ms,
-                )
-                .await;
-        }
-        if matches!(
-            driver_err,
-            DriverError::CliNotInstalled { .. } | DriverError::Unauthenticated { .. }
-        ) {
-            self.health_cache.invalidate_instance(ctx.instance_id);
-        }
+        let error = if let Some(driver_err) = driver_err {
+            let (code, reset_at_ms) = classify_driver_error_code(&driver_err);
+            if matches!(driver_err, DriverError::RateLimited { .. }) {
+                self.quotas
+                    .mark_rate_limited(
+                        &self.projections,
+                        ctx.instance_id,
+                        ctx.driver_kind,
+                        reset_at_ms,
+                    )
+                    .await;
+            }
+            if matches!(
+                driver_err,
+                DriverError::CliNotInstalled { .. } | DriverError::Unauthenticated { .. }
+            ) {
+                self.health_cache.invalidate_instance(ctx.instance_id);
+            }
+            let mut error = terminal_error(code, driver_err.to_string());
+            error.reset_at_ms = reset_at_ms;
+            error
+        } else {
+            terminal_error(
+                "driver_crashed",
+                "agent session stream ended before turn completed".to_owned(),
+            )
+        };
         let cancel_requested = self
             .threads
             .cancel_requested(ctx.thread_id, Some(ctx.turn_id))
             .await;
-        if cancel_requested {
-            let _ = self
-                .converge_turn_cancelled_locked(ctx.thread_id, ctx.workspace_id, ctx.turn_id, None)
-                .await;
-            return;
-        }
-
-        self.converge_turn_error_locked(ctx, code, &driver_err.to_string(), None, reset_at_ms)
+        let end = if cancel_requested {
+            TurnEnd::Cancelled(None)
+        } else {
+            TurnEnd::Failed(error)
+        };
+        self.finish_turn_locked(ctx.thread_id, ctx.workspace_id, ctx.turn_id, end)
             .await;
     }
 }

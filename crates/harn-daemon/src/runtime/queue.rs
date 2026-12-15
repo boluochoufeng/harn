@@ -6,7 +6,7 @@ use harn_protocol::{
     PromptAttachment, PromptContext, QueueAction, QueuedMessage, RpcErrorKind, RpcErrorObject,
     ThreadId, ThreadQueue, ThreadQueueParams, ThreadStatus, WorkspaceId,
 };
-use harn_store::{Store, StoreError, ThreadRecord};
+use harn_store::{StoreError, ThreadRecord};
 
 use super::{ClaimedTurn, DaemonRuntime, map_store_error};
 
