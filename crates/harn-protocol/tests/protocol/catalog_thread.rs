@@ -1,0 +1,532 @@
+//! Project, workspace, provider, thread, and notification DTO contract tests.
+
+use std::collections::BTreeMap;
+
+use harn_protocol::{
+    ApprovalDecision, ApprovalId, AssistantMessageEvent, AssistantMessagePhase, AuthStatus,
+    DriverKind, EnvironmentId, EventAppendedNotification, EventPayload, EventSeq, FocusCounts,
+    FocusCountsChangedNotification, HomeIsolation, METHOD_PROJECT_REMOVE, METHOD_WORKSPACE_CREATE,
+    METHOD_WORKSPACE_REMOVE, ModelInfo, PermissionModeOption, ProbeFreshness, Project,
+    ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
+    ProjectRemoveParams, ProjectRemoveResult, PromptAttachment, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
+    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
+    ProviderRefreshQuotaResult, QuestionAskedEvent, QuestionItem, QuestionOption,
+    QuotaAvailability, QuotaUpdatedNotification, ReasoningEffortCatalog, ReasoningEffortOption,
+    RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
+    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams,
+    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
+    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
+    ThreadStatusChangedNotification, TurnId, VcsKind, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
+    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+};
+use serde_json::json;
+
+use crate::common::{assert_json_round_trip, sample_quota_snapshot};
+
+#[test]
+fn project_workspace_and_subscribe_dtos_round_trip() {
+    let project_id = ProjectId::try_new("prj_1").unwrap();
+    let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
+
+    assert_json_round_trip(&SystemSubscribeEventsParams {
+        after_seq: EventSeq::new(42),
+        workspace_id: Some(workspace_id.clone()),
+    });
+    assert_json_round_trip(&SystemSubscribeEventsResult {
+        subscribed: true,
+        latest_event_seq: EventSeq::new(45),
+    });
+
+    let project = Project {
+        id: project_id.clone(),
+        environment_id: EnvironmentId::local(),
+        name: "harn".to_owned(),
+        root_path: "/repos/harn".to_owned(),
+        default_base_ref: "master".to_owned(),
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    assert_json_round_trip(&ProjectListParams {
+        environment_id: Some(EnvironmentId::local()),
+    });
+    assert_json_round_trip(&ProjectListResult {
+        projects: vec![project.clone()],
+    });
+    assert_json_round_trip(&ProjectAddParams {
+        root_path: "/repos/harn".to_owned(),
+        name: Some("harn".to_owned()),
+        default_base_ref: Some("master".to_owned()),
+    });
+    assert_json_round_trip(&ProjectAddResult { project });
+
+    let workspace = Workspace {
+        id: workspace_id,
+        project_id: project_id.clone(),
+        parent_workspace_id: None,
+        name: "main".to_owned(),
+        vcs_kind: VcsKind::GitBranch,
+        path: "/repos/harn".to_owned(),
+        branch_or_change: "local".to_owned(),
+        base_ref: "master".to_owned(),
+        preview_port: Some(5173),
+        memory_limit_mb: Some(2048),
+        sort_order: 0,
+        created_at_ms: 1_100,
+        updated_at_ms: 1_100,
+    };
+    assert_json_round_trip(&WorkspaceListParams {
+        project_id: Some(project_id.clone()),
+    });
+    assert_json_round_trip(&WorkspaceListResult {
+        workspaces: vec![workspace.clone()],
+    });
+    assert_json_round_trip(&WorkspaceRegisterLocalParams {
+        project_id,
+        path: "/repos/harn".to_owned(),
+        name: Some("main".to_owned()),
+        branch_or_change: Some("master".to_owned()),
+        base_ref: Some("master".to_owned()),
+    });
+    assert_json_round_trip(&WorkspaceRegisterLocalResult { workspace });
+}
+
+#[test]
+fn provider_dtos_round_trip() {
+    let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
+    let quota = sample_quota_snapshot();
+    let instance = ProviderInstance {
+        system_prompt_append: None,
+        id: instance_id.clone(),
+        driver_kind: DriverKind::Codex,
+        label: "Work Account".to_owned(),
+        isolated_home_dir: Some("/home/u/.harn/accounts/prv_1".to_owned()),
+        quota_availability: QuotaAvailability::Available,
+        quota_snapshot: Some(quota.clone()),
+        quota_updated_at_ms: Some(1_200),
+        created_at_ms: 1_200,
+        updated_at_ms: 1_200,
+    };
+    assert_json_round_trip(&HomeIsolation::Managed);
+    assert_json_round_trip(&HomeIsolation::HostDefault);
+    assert_json_round_trip(&HomeIsolation::Custom {
+        path: "/tmp/custom".to_owned(),
+    });
+    assert_json_round_trip(&ProviderListInstancesResult {
+        instances: vec![instance.clone()],
+    });
+    for driver_kind in [
+        DriverKind::Codex,
+        DriverKind::Agy,
+        DriverKind::Qwen,
+        DriverKind::Cursor,
+    ] {
+        assert_json_round_trip(&ProviderAddInstanceParams {
+            driver_kind,
+            label: "Work Account".to_owned(),
+            isolation: HomeIsolation::Managed,
+        });
+        assert_json_round_trip(&ProviderAddInstanceResult {
+            instance: ProviderInstance {
+                driver_kind,
+                ..instance.clone()
+            },
+        });
+    }
+    assert_json_round_trip(&ProviderProbeHealthParams {
+        instance_id: Some(instance_id.clone()),
+        model_id: Some("model-a".into()),
+        freshness: ProbeFreshness::ForceRefresh,
+    });
+    let default_probe: ProviderProbeHealthParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(default_probe.freshness, ProbeFreshness::CachedOrProbe);
+    assert_json_round_trip(&ProviderProbeHealthResult {
+        instances: vec![
+            ProviderInstanceHealth {
+                instance_id: instance_id.clone(),
+                driver_kind: DriverKind::Codex,
+                label: "Work Account".to_owned(),
+                health: ProviderHealthStatus::Healthy {
+                    supports_system_prompt_append: None,
+                    quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                    tier: None,
+                    cli_version: Some("0.174.0".to_owned()),
+                    auth: AuthStatus::Authenticated {
+                        auth_mode: "chatgpt".to_owned(),
+                        plan_type: Some("pro".to_owned()),
+                    },
+                    models: vec![ModelInfo {
+                        id: "gpt-5-codex".to_owned(),
+                        display_name: "GPT-5 Codex".to_owned(),
+                        is_default: true,
+                        reasoning_efforts: ReasoningEffortCatalog::Supported {
+                            options: vec![ReasoningEffortOption {
+                                id: "high".to_owned(),
+                                label: None,
+                            }],
+                            default: Some("high".to_owned()),
+                        },
+                    }],
+                    allowed_permission_modes: vec![PermissionModeOption {
+                        id: "ask".to_owned(),
+                        label: "Ask".to_owned(),
+                        description: None,
+                        is_read_only_hint: Some(false),
+                    }],
+                    default_permission_mode: Some("own".to_owned()),
+                },
+            },
+            ProviderInstanceHealth {
+                instance_id: ProviderInstanceId::try_new("prv_2").unwrap(),
+                driver_kind: DriverKind::Agy,
+                label: "Missing".to_owned(),
+                health: ProviderHealthStatus::Unavailable {
+                    error: RpcErrorObject::from_kind(
+                        RpcErrorKind::DriverUnavailable {
+                            install_hint: Some("install cli".to_owned()),
+                        },
+                        "missing cli",
+                    ),
+                },
+            },
+        ],
+    });
+    assert_json_round_trip(&ProviderRefreshQuotaParams {
+        instance_id: Some(instance_id.clone()),
+    });
+    assert_json_round_trip(&ProviderRefreshQuotaResult {
+        quotas: vec![ProviderQuotaEntry {
+            refresh_error: None,
+            instance_id,
+            driver_kind: DriverKind::Codex,
+            quota_availability: QuotaAvailability::Available,
+            quota_snapshot: Some(quota),
+            updated_at_ms: Some(1_250),
+        }],
+    });
+}
+
+#[test]
+fn prompt_attachments_require_variant_specific_fields() {
+    for invalid in [
+        json!({"kind":"file","id":"a","label":"file","payload":"text"}),
+        json!({"kind":"diff_note","id":"a","label":"diff","payload":"text"}),
+        json!({"kind":"diff_note","id":"a","label":"diff","payload":"text","file_path":"lib.rs"}),
+    ] {
+        assert!(serde_json::from_value::<PromptAttachment>(invalid).is_err());
+    }
+}
+
+#[test]
+fn thread_dtos_round_trip() {
+    let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
+    let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
+    let thread_id = ThreadId::try_new("thr_1").unwrap();
+    let turn_id = TurnId::try_new("trn_1").unwrap();
+    let approval_id = ApprovalId::try_new("apr_1").unwrap();
+
+    let thread = Thread {
+        id: thread_id.clone(),
+        workspace_id: workspace_id.clone(),
+        parent_thread_id: None,
+        provider_instance_id: instance_id.clone(),
+        model_id: Some("gpt-5-codex".to_owned()),
+        permission_mode: Some("ask".to_owned()),
+        provider_session_id: Some("codex_thr_1".to_owned()),
+        title: "Build A1.3".to_owned(),
+        status: ThreadStatus::NeedsDecision {
+            turn_id: turn_id.clone(),
+            approval_id: approval_id.clone(),
+        },
+        total_input_tokens: 1_200,
+        total_output_tokens: 450,
+        created_at_ms: 1_300,
+        updated_at_ms: 1_350,
+    };
+    assert_json_round_trip(&ThreadListParams {
+        workspace_id: Some(workspace_id.clone()),
+    });
+    assert_json_round_trip(&ThreadListResult {
+        threads: vec![thread.clone()],
+    });
+    assert_json_round_trip(&ThreadCreateParams {
+        workspace_id,
+        provider_instance_id: instance_id,
+        model_id: Some("gpt-5-codex".to_owned()),
+        permission_mode: Some("ask".to_owned()),
+        title: Some("Build A1.3".to_owned()),
+    });
+    assert_json_round_trip(&ThreadCreateResult { thread });
+    assert_json_round_trip(&ThreadSendMessageParams {
+        thread_id: thread_id.clone(),
+        text: "Run cargo test".to_owned(),
+        context: None,
+        reasoning_effort: Some("high".to_owned()),
+    });
+    assert_json_round_trip(&ThreadSendMessageResult {
+        turn_id: turn_id.clone(),
+        event_seq: EventSeq::new(10),
+    });
+    assert_json_round_trip(&ThreadCancelTurnParams {
+        thread_id: thread_id.clone(),
+    });
+    assert_json_round_trip(&ThreadCancelTurnResult { ok: true });
+    assert_json_round_trip(&ThreadMarkReadParams {
+        thread_id: thread_id.clone(),
+    });
+    assert_json_round_trip(&ThreadMarkReadResult { ok: true });
+    assert_json_round_trip(&ThreadResolveApprovalParams {
+        thread_id: thread_id.clone(),
+        approval_id: approval_id.clone(),
+        decision: ApprovalDecision::AllowOnce,
+    });
+    assert_json_round_trip(&ThreadResolveApprovalResult { ok: true });
+    assert_json_round_trip(&ThreadAnswerQuestionParams {
+        thread_id: thread_id.clone(),
+        approval_id: approval_id.clone(),
+        answers: BTreeMap::from([("q1".to_owned(), vec!["yes".to_owned()])]),
+    });
+    assert_json_round_trip(&ThreadAnswerQuestionResult { ok: true });
+    assert_json_round_trip(&ThreadEventsParams {
+        thread_id: thread_id.clone(),
+        after_seq: Some(EventSeq::new(5)),
+        limit: Some(50),
+    });
+    assert_json_round_trip(&ThreadEventsResult {
+        events: vec![ThreadEvent {
+            seq: EventSeq::new(6),
+            thread_id,
+            turn_id: Some(turn_id),
+            payload: EventPayload::QuestionAsked(QuestionAskedEvent {
+                approval_id,
+                tool_call_id: None,
+                is_blocking: true,
+                questions: vec![QuestionItem {
+                    id: "q1".to_owned(),
+                    header: Some("Confirm".to_owned()),
+                    question: "Proceed?".to_owned(),
+                    options: vec![QuestionOption {
+                        label: "Yes".to_owned(),
+                        description: Some("Continue".to_owned()),
+                    }],
+                    allow_other: false,
+                    is_secret: false,
+                }],
+            }),
+            created_at_ms: 1_400,
+        }],
+    });
+}
+
+#[test]
+fn catalog_notifications_preserve_empty_collections_and_explicit_prompt_reset() {
+    use harn_protocol::{CatalogChangedNotification, CatalogSnapshotNotification};
+
+    let snapshot = CatalogSnapshotNotification {
+        projects: vec![],
+        workspaces: vec![],
+        threads: vec![],
+        provider_instances: vec![],
+    };
+    assert_json_round_trip(&snapshot);
+    assert_eq!(
+        serde_json::to_value(snapshot).unwrap(),
+        json!({
+            "projects": [], "workspaces": [], "threads": [], "provider_instances": []
+        })
+    );
+
+    let change = CatalogChangedNotification::ProviderSystemPromptUpdated {
+        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+        system_prompt_append: None,
+        updated_at_ms: 42,
+    };
+    assert_json_round_trip(&change);
+    assert_eq!(
+        serde_json::to_value(change).unwrap(),
+        json!({
+            "kind": "provider_system_prompt_updated", "instance_id": "prv_1",
+            "system_prompt_append": null, "updated_at_ms": 42
+        })
+    );
+}
+
+#[test]
+fn notification_dtos_round_trip() {
+    let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
+    let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
+    let thread_id = ThreadId::try_new("thr_1").unwrap();
+    let turn_id = TurnId::try_new("trn_1").unwrap();
+    let quota = sample_quota_snapshot();
+
+    assert_json_round_trip(&EventAppendedNotification {
+        seq: EventSeq::new(11),
+        thread_id: thread_id.clone(),
+        workspace_id: workspace_id.clone(),
+        turn_id: Some(turn_id),
+        payload: EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
+            item_id: "msg_1".to_owned(),
+            text: "done".to_owned(),
+            phase: Some(AssistantMessagePhase::FinalAnswer),
+        }),
+        created_at_ms: 1_450,
+    });
+    assert_json_round_trip(&ThreadStatusChangedNotification {
+        thread_id,
+        workspace_id,
+        status: ThreadStatus::Ready,
+    });
+    let focus = FocusCounts {
+        needs_decision: 1,
+        ready: 2,
+        error: 3,
+    };
+    let focus_notif = FocusCountsChangedNotification::from(focus);
+    assert_eq!(FocusCounts::from(focus_notif), focus);
+    assert_json_round_trip(&focus_notif);
+    assert_json_round_trip(&QuotaUpdatedNotification {
+        provider_instance_id: instance_id,
+        quota_availability: QuotaAvailability::Available,
+        quota_snapshot: Some(quota),
+        updated_at_ms: Some(1_500),
+    });
+}
+
+#[test]
+fn project_and_workspace_lifecycle_dtos_round_trip() {
+    assert_eq!(METHOD_PROJECT_REMOVE, "project.remove");
+    assert_eq!(METHOD_WORKSPACE_CREATE, "workspace.create");
+    assert_eq!(METHOD_WORKSPACE_REMOVE, "workspace.remove");
+
+    let project_id = ProjectId::try_new("prj_1").unwrap();
+    let parent_id = WorkspaceId::try_new("ws_parent").unwrap();
+    let child_id = WorkspaceId::try_new("ws_child").unwrap();
+
+    // `project.remove` defaults to RemoveMode::Safe when omitted on the wire.
+    let decoded_proj_rm: ProjectRemoveParams =
+        serde_json::from_value(json!({"project_id": "prj_1"})).unwrap();
+    assert_eq!(
+        decoded_proj_rm,
+        ProjectRemoveParams {
+            project_id: project_id.clone(),
+            remove_mode: RemoveMode::Safe,
+        }
+    );
+    assert_json_round_trip(&ProjectRemoveParams {
+        project_id: project_id.clone(),
+        remove_mode: RemoveMode::Force,
+    });
+    assert_json_round_trip(&ProjectRemoveResult {
+        project_id: project_id.clone(),
+        removed_workspace_ids: vec![parent_id.clone(), child_id.clone()],
+    });
+
+    // `workspace.create` tagged enum variants and wire shapes.
+    let new_wt_params = WorkspaceCreateParams {
+        project_id: project_id.clone(),
+        name: Some("Auth worktree".to_owned()),
+        mode: WorkspaceCreateMode::NewWorktree {
+            branch_name: "feat/auth".to_owned(),
+            base_ref: Some("main".to_owned()),
+            parent_workspace_id: Some(parent_id.clone()),
+        },
+    };
+    let new_wt_json = serde_json::to_value(&new_wt_params).unwrap();
+    assert_eq!(
+        new_wt_json,
+        json!({
+            "project_id": "prj_1",
+            "name": "Auth worktree",
+            "mode": {
+                "kind": "new_worktree",
+                "branch_name": "feat/auth",
+                "base_ref": "main",
+                "parent_workspace_id": "ws_parent"
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<WorkspaceCreateParams>(new_wt_json).unwrap(),
+        new_wt_params
+    );
+
+    let existing_branch_params = WorkspaceCreateParams {
+        project_id: project_id.clone(),
+        name: None,
+        mode: WorkspaceCreateMode::ExistingBranch {
+            branch_name: "main".to_owned(),
+            base_ref: None,
+        },
+    };
+    let existing_json = serde_json::to_value(&existing_branch_params).unwrap();
+    assert_eq!(
+        existing_json,
+        json!({
+            "project_id": "prj_1",
+            "mode": {
+                "kind": "existing_branch",
+                "branch_name": "main"
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<WorkspaceCreateParams>(existing_json).unwrap(),
+        existing_branch_params
+    );
+
+    assert_json_round_trip(&WorkspaceCreateResult {
+        workspace: Workspace {
+            id: child_id.clone(),
+            project_id,
+            parent_workspace_id: Some(parent_id.clone()),
+            name: "feat/auth".to_owned(),
+            vcs_kind: VcsKind::GitWorktree,
+            path: "/tmp/harn/worktrees/prj_1/feat-auth-ws_child".to_owned(),
+            branch_or_change: "feat/auth".to_owned(),
+            base_ref: "main".to_owned(),
+            preview_port: None,
+            memory_limit_mb: None,
+            sort_order: 1,
+            created_at_ms: 1_600,
+            updated_at_ms: 1_600,
+        },
+    });
+
+    // `workspace.remove` defaults to Safe + KeepChildren.
+    assert_eq!(
+        WorkspaceChildPolicy::default(),
+        WorkspaceChildPolicy::KeepChildren
+    );
+    assert_eq!(
+        serde_json::to_value(WorkspaceChildPolicy::KeepChildren).unwrap(),
+        json!("keep_children")
+    );
+    assert_eq!(
+        serde_json::to_value(WorkspaceChildPolicy::RemoveChildren).unwrap(),
+        json!("remove_children")
+    );
+    let decoded_ws_rm: WorkspaceRemoveParams =
+        serde_json::from_value(json!({"workspace_id": "ws_parent"})).unwrap();
+    assert_eq!(
+        decoded_ws_rm,
+        WorkspaceRemoveParams {
+            workspace_id: parent_id.clone(),
+            remove_mode: RemoveMode::Safe,
+            child_policy: WorkspaceChildPolicy::KeepChildren,
+        }
+    );
+    assert_json_round_trip(&WorkspaceRemoveParams {
+        workspace_id: parent_id.clone(),
+        remove_mode: RemoveMode::Force,
+        child_policy: WorkspaceChildPolicy::RemoveChildren,
+    });
+    assert_json_round_trip(&WorkspaceRemoveResult {
+        removed_workspace_ids: vec![parent_id],
+        detached_child_ids: vec![child_id],
+    });
+}

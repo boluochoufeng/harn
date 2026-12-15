@@ -35,15 +35,27 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Backoff applied after transient `accept()` errors (such as `EMFILE` or `ECONNABORTED`).
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
+/// RAII guard for the daemon socket advisory lock file.
+#[derive(Debug)]
+struct SocketLock(fs::File);
+
+impl Drop for SocketLock {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases `flock(2)` immediately even if a concurrent thread's
+        // `fork()` still holds a pre-`execve` duplicate fd to the same open file description.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Ownership handle for the Unix socket file and exclusive advisory lock bound by this daemon.
 struct OwnedSocket {
     path: PathBuf,
     inode: (u64, u64),
-    _lock_file: fs::File,
+    _lock_file: SocketLock,
 }
 
 impl OwnedSocket {
-    fn new(path: PathBuf, lock_file: fs::File) -> Result<Self, DaemonError> {
+    fn new(path: PathBuf, lock_file: SocketLock) -> Result<Self, DaemonError> {
         let meta = fs::symlink_metadata(&path).map_err(|err| {
             DaemonError::io("inspect bound daemon socket", Some(path.clone()), err)
         })?;
@@ -81,7 +93,7 @@ fn socket_lock_path(socket_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn acquire_socket_lock(socket_path: &Path) -> Result<fs::File, DaemonError> {
+fn acquire_socket_lock(socket_path: &Path) -> Result<SocketLock, DaemonError> {
     let lock_path = socket_lock_path(socket_path);
     let file = fs::OpenOptions::new()
         .create(true)
@@ -93,7 +105,7 @@ fn acquire_socket_lock(socket_path: &Path) -> Result<fs::File, DaemonError> {
         .map_err(|err| DaemonError::io("open daemon socket lock", Some(lock_path.clone()), err))?;
 
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(SocketLock(file)),
         Err(fs::TryLockError::WouldBlock) => Err(DaemonError::SocketInUse {
             path: socket_path.to_path_buf(),
         }),
@@ -761,3 +773,45 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<DaemonServer>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempLockDir(PathBuf);
+
+    impl Drop for TempLockDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn socket_lock_drop_unlocks_even_while_cloned_fd_remains_open() {
+        let dir = TempLockDir(
+            std::env::temp_dir().join(format!("harn-sock-lock-test-{}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0).unwrap();
+        let sock_path = dir.0.join("harnd.sock");
+
+        let lock = acquire_socket_lock(&sock_path).unwrap();
+        assert!(matches!(
+            acquire_socket_lock(&sock_path),
+            Err(DaemonError::SocketInUse { .. })
+        ));
+
+        // Simulate a concurrent `fork()` holding a duplicate fd to the same open file description.
+        let cloned_fd = lock.0.try_clone().unwrap();
+        drop(lock);
+
+        // Explicit `LOCK_UN` in `SocketLock::drop` must allow immediate reacquisition while the
+        // duplicate fd is still open.
+        let reacquired = acquire_socket_lock(&sock_path);
+        assert!(
+            reacquired.is_ok(),
+            "reacquiring socket lock while cloned fd stays open failed: {reacquired:?}"
+        );
+        drop(reacquired);
+        drop(cloned_fd);
+    }
+}

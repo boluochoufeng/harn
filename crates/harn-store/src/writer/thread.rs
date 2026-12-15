@@ -1,0 +1,705 @@
+//! Thread lifecycle, queue, token usage, boot reconciliation, and event SQL executors.
+
+use harn_protocol::{
+    ErrorEvent, EventPayload, EventSeq, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
+};
+use tokio::sync::oneshot;
+use turso::transaction::{Transaction, TransactionBehavior};
+use turso::{Connection, Value};
+
+use crate::codec::{
+    decode_thread_status_at, map_turso_error, opt_str_value, opt_string_value, opt_text, req_i64,
+    req_text,
+};
+use crate::error::StoreError;
+use crate::models::{
+    NewEvent, NewThread, ReconciledThread, ThreadRecord, ThreadTransitionCommit,
+    encode_thread_status,
+};
+
+use super::now_unix_ms;
+
+/// Serializes thread, usage and event mutations.
+pub(crate) enum ThreadWrite {
+    CreateThread {
+        thread: NewThread,
+        reply: oneshot::Sender<Result<ThreadRecord, StoreError>>,
+    },
+    DeleteThread {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    TransitionThreadStatus {
+        thread_id: ThreadId,
+        expected: ThreadStatus,
+        next: ThreadStatus,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    SaveThreadQueue {
+        thread_id: ThreadId,
+        queue: ThreadQueue,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    TransitionThreadStatusWithEvent {
+        commit: Box<ThreadTransitionCommit>,
+        reply: oneshot::Sender<Result<EventSeq, StoreError>>,
+    },
+    UpdateThreadProviderSession {
+        thread_id: ThreadId,
+        provider_session_id: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    AddThreadTokenUsage {
+        thread_id: ThreadId,
+        delta_input: u64,
+        delta_output: u64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    RecordThreadUsageWithEvent {
+        thread_id: ThreadId,
+        delta_input: u64,
+        delta_output: u64,
+        event: NewEvent,
+        reply: oneshot::Sender<Result<EventSeq, StoreError>>,
+    },
+    ReconcileInterruptedThreads {
+        error_code: String,
+        error_message: String,
+        reply: oneshot::Sender<Result<Vec<ReconciledThread>, StoreError>>,
+    },
+    AppendEvent {
+        event: NewEvent,
+        reply: oneshot::Sender<Result<EventSeq, StoreError>>,
+    },
+}
+
+pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite) {
+    match command {
+        ThreadWrite::CreateThread { thread, reply } => {
+            let _ = reply.send(exec_create_thread(conn, thread).await);
+        }
+        ThreadWrite::DeleteThread { thread_id, reply } => {
+            let _ = reply.send(exec_delete_thread(conn, &thread_id).await);
+        }
+        ThreadWrite::TransitionThreadStatus {
+            thread_id,
+            expected,
+            next,
+            reply,
+        } => {
+            let _ =
+                reply.send(exec_transition_thread_status(conn, &thread_id, &expected, &next).await);
+        }
+        ThreadWrite::SaveThreadQueue {
+            thread_id,
+            queue,
+            reply,
+        } => {
+            let _ = reply.send(exec_save_thread_queue(conn, &thread_id, &queue).await);
+        }
+        ThreadWrite::TransitionThreadStatusWithEvent { commit, reply } => {
+            let _ = reply.send(exec_transition_thread_status_with_event(conn, *commit).await);
+        }
+        ThreadWrite::UpdateThreadProviderSession {
+            thread_id,
+            provider_session_id,
+            reply,
+        } => {
+            let _ = reply.send(
+                exec_update_thread_provider_session(conn, &thread_id, &provider_session_id).await,
+            );
+        }
+        ThreadWrite::AddThreadTokenUsage {
+            thread_id,
+            delta_input,
+            delta_output,
+            reply,
+        } => {
+            let _ = reply.send(
+                exec_add_thread_token_usage(conn, &thread_id, delta_input, delta_output).await,
+            );
+        }
+        ThreadWrite::RecordThreadUsageWithEvent {
+            thread_id,
+            delta_input,
+            delta_output,
+            event,
+            reply,
+        } => {
+            let _ = reply.send(
+                exec_record_thread_usage_with_event(
+                    conn,
+                    &thread_id,
+                    delta_input,
+                    delta_output,
+                    event,
+                )
+                .await,
+            );
+        }
+        ThreadWrite::ReconcileInterruptedThreads {
+            error_code,
+            error_message,
+            reply,
+        } => {
+            let _ = reply
+                .send(exec_reconcile_interrupted_threads(conn, &error_code, &error_message).await);
+        }
+        ThreadWrite::AppendEvent { event, reply } => {
+            let _ = reply.send(exec_append_event(conn, event).await);
+        }
+    }
+}
+
+async fn exec_create_thread(
+    conn: &Connection,
+    thread: NewThread,
+) -> Result<ThreadRecord, StoreError> {
+    let initial_status = ThreadStatus::Idle;
+    let status_cols = encode_thread_status(&initial_status)?;
+    let updated_at_ms = thread.created_at_ms;
+
+    conn.execute(
+        "INSERT INTO threads \
+         (id, workspace_id, parent_thread_id, provider_instance_id, model_id, permission_mode, \
+          provider_session_id, title, status, active_turn_id, pending_approval_id, error_code, \
+          error_message, total_input_tokens, total_output_tokens, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15)",
+        vec![
+            Value::Text(thread.id.as_str().to_owned()),
+            Value::Text(thread.workspace_id.as_str().to_owned()),
+            opt_str_value(thread.parent_thread_id.as_ref().map(ThreadId::as_str)),
+            Value::Text(thread.provider_instance_id.as_str().to_owned()),
+            opt_str_value(thread.model_id.as_deref()),
+            opt_str_value(thread.permission_mode.as_deref()),
+            opt_str_value(thread.provider_session_id.as_deref()),
+            Value::Text(thread.title.clone()),
+            Value::Text(status_cols.status.to_owned()),
+            opt_str_value(status_cols.active_turn_id),
+            opt_str_value(status_cols.pending_approval_id),
+            opt_str_value(status_cols.error_code),
+            opt_str_value(status_cols.error_message),
+            Value::Integer(thread.created_at_ms),
+            Value::Integer(updated_at_ms),
+        ],
+    )
+    .await
+    .map_err(map_turso_error)?;
+
+    Ok(ThreadRecord {
+        id: thread.id,
+        workspace_id: thread.workspace_id,
+        parent_thread_id: thread.parent_thread_id,
+        provider_instance_id: thread.provider_instance_id,
+        model_id: thread.model_id,
+        permission_mode: thread.permission_mode,
+        provider_session_id: thread.provider_session_id,
+        title: thread.title,
+        status: initial_status,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        created_at_ms: thread.created_at_ms,
+        updated_at_ms,
+    })
+}
+
+async fn exec_delete_thread(conn: &mut Connection, thread_id: &ThreadId) -> Result<(), StoreError> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
+    let result = async {
+        // Clear `sent_turn_id` alongside the FK `ON DELETE SET NULL` on `sent_thread_id` so
+        // deleted threads never leave orphaned turn backlinks on sent annotations.
+        tx.execute(
+            "UPDATE diff_annotations SET sent_turn_id = NULL WHERE sent_thread_id = ?1",
+            [Value::Text(thread_id.as_str().to_owned())],
+        )
+        .await
+        .map_err(map_turso_error)?;
+        let affected = tx
+            .execute(
+                "DELETE FROM threads WHERE id = ?1",
+                [Value::Text(thread_id.as_str().to_owned())],
+            )
+            .await
+            .map_err(map_turso_error)?;
+
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "thread",
+                id: thread_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn exec_transition_thread_status(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    expected: &ThreadStatus,
+    next: &ThreadStatus,
+) -> Result<(), StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT status, active_turn_id, pending_approval_id, error_code, error_message \
+             FROM threads WHERE id = ?1",
+            [Value::Text(thread_id.as_str().to_owned())],
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+    let Some(row) = rows.next().await.map_err(map_turso_error)? else {
+        return Err(StoreError::NotFound {
+            entity: "thread",
+            id: thread_id.to_string(),
+        });
+    };
+    while rows.next().await.map_err(map_turso_error)?.is_some() {}
+    drop(rows);
+
+    let current = decode_thread_status_at(&row, 0)?;
+    if &current != expected {
+        let reason = if expected.as_str() == current.as_str() {
+            format!("expected {expected:?}, found {current:?}")
+        } else {
+            format!(
+                "expected status {}, found {}",
+                expected.as_str(),
+                current.as_str()
+            )
+        };
+        return Err(StoreError::InvalidStateTransition {
+            entity: "thread",
+            id: thread_id.to_string(),
+            reason,
+        });
+    }
+
+    current
+        .validate_transition(next)
+        .map_err(|reason| StoreError::InvalidStateTransition {
+            entity: "thread",
+            id: thread_id.to_string(),
+            reason: reason.to_string(),
+        })?;
+
+    let cols = encode_thread_status(next)?;
+    let now = now_unix_ms();
+    let updated = conn
+        .execute(
+            "UPDATE threads \
+             SET status = ?1, active_turn_id = ?2, pending_approval_id = ?3, \
+                 error_code = ?4, error_message = ?5, updated_at_ms = ?6 \
+             WHERE id = ?7",
+            vec![
+                Value::Text(cols.status.to_owned()),
+                opt_str_value(cols.active_turn_id),
+                opt_str_value(cols.pending_approval_id),
+                opt_str_value(cols.error_code),
+                opt_str_value(cols.error_message),
+                Value::Integer(now),
+                Value::Text(thread_id.as_str().to_owned()),
+            ],
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "thread",
+            id: thread_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn exec_save_thread_queue(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    queue: &ThreadQueue,
+) -> Result<(), StoreError> {
+    let revision =
+        i64::try_from(queue.revision).map_err(|err| StoreError::ConstraintViolation {
+            message: err.to_string(),
+        })?;
+    conn.execute(
+        "INSERT INTO thread_queues (thread_id, revision, paused, items_json) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(thread_id) DO UPDATE SET revision = excluded.revision, paused = excluded.paused, items_json = excluded.items_json",
+        (thread_id.as_str(), revision, i64::from(queue.paused), serde_json::to_string(&queue.items)?),
+    ).await.map_err(map_turso_error)?;
+    Ok(())
+}
+
+async fn exec_transition_thread_status_with_event(
+    conn: &mut Connection,
+    commit: ThreadTransitionCommit,
+) -> Result<EventSeq, StoreError> {
+    let ThreadTransitionCommit {
+        thread_id,
+        expected,
+        next,
+        event,
+        queue,
+    } = commit;
+    if event.thread_id != thread_id {
+        return Err(StoreError::ConstraintViolation {
+            message: format!(
+                "event thread_id {} does not match transition thread_id {thread_id}",
+                event.thread_id
+            ),
+        });
+    }
+
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
+
+    let result = async {
+        exec_transition_thread_status(&tx, &thread_id, &expected, &next).await?;
+        if let Some(queue) = queue {
+            exec_save_thread_queue(&tx, &thread_id, &queue).await?;
+        }
+        append_event_in_tx(&tx, event).await
+    }
+    .await;
+
+    match result {
+        Ok(seq) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(seq)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn exec_update_thread_provider_session(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    provider_session_id: &str,
+) -> Result<(), StoreError> {
+    let now = now_unix_ms();
+    let updated = conn
+        .execute(
+            "UPDATE threads \
+             SET provider_session_id = ?1, updated_at_ms = ?2 \
+             WHERE id = ?3",
+            vec![
+                Value::Text(provider_session_id.to_owned()),
+                Value::Integer(now),
+                Value::Text(thread_id.as_str().to_owned()),
+            ],
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "thread",
+            id: thread_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn exec_add_thread_token_usage(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    delta_input: u64,
+    delta_output: u64,
+) -> Result<(), StoreError> {
+    let delta_in_i64 = i64::try_from(delta_input)
+        .map_err(|_| StoreError::Database("input token delta exceeds i64::MAX".to_owned()))?;
+    let delta_out_i64 = i64::try_from(delta_output)
+        .map_err(|_| StoreError::Database("output token delta exceeds i64::MAX".to_owned()))?;
+
+    let mut rows = conn
+        .query(
+            "SELECT total_input_tokens, total_output_tokens FROM threads WHERE id = ?1",
+            [Value::Text(thread_id.as_str().to_owned())],
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+    let Some(row) = rows.next().await.map_err(map_turso_error)? else {
+        return Err(StoreError::NotFound {
+            entity: "thread",
+            id: thread_id.to_string(),
+        });
+    };
+    while rows.next().await.map_err(map_turso_error)?.is_some() {}
+    drop(rows);
+
+    let current_in = req_i64(&row, 0, "threads.total_input_tokens")?;
+    let current_out = req_i64(&row, 1, "threads.total_output_tokens")?;
+    let next_in = current_in
+        .checked_add(delta_in_i64)
+        .ok_or_else(|| StoreError::Database("total_input_tokens overflow".to_owned()))?;
+    let next_out = current_out
+        .checked_add(delta_out_i64)
+        .ok_or_else(|| StoreError::Database("total_output_tokens overflow".to_owned()))?;
+
+    let now = now_unix_ms();
+    let updated = conn
+        .execute(
+            "UPDATE threads \
+             SET total_input_tokens = ?1, total_output_tokens = ?2, updated_at_ms = ?3 \
+             WHERE id = ?4",
+            vec![
+                Value::Integer(next_in),
+                Value::Integer(next_out),
+                Value::Integer(now),
+                Value::Text(thread_id.as_str().to_owned()),
+            ],
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+    if updated == 0 {
+        return Err(StoreError::NotFound {
+            entity: "thread",
+            id: thread_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn exec_record_thread_usage_with_event(
+    conn: &mut Connection,
+    thread_id: &ThreadId,
+    delta_input: u64,
+    delta_output: u64,
+    event: NewEvent,
+) -> Result<EventSeq, StoreError> {
+    if &event.thread_id != thread_id {
+        return Err(StoreError::ConstraintViolation {
+            message: format!(
+                "event thread_id {} does not match usage thread_id {thread_id}",
+                event.thread_id
+            ),
+        });
+    }
+
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
+
+    let result = async {
+        if delta_input > 0 || delta_output > 0 {
+            exec_add_thread_token_usage(&tx, thread_id, delta_input, delta_output).await?;
+        }
+        append_event_in_tx(&tx, event).await
+    }
+    .await;
+
+    match result {
+        Ok(seq) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(seq)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn exec_reconcile_interrupted_threads(
+    conn: &mut Connection,
+    error_code: &str,
+    error_message: &str,
+) -> Result<Vec<ReconciledThread>, StoreError> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
+
+    match reconcile_interrupted_threads_in_tx(&tx, error_code, error_message).await {
+        Ok(reconciled) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(reconciled)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn reconcile_interrupted_threads_in_tx(
+    tx: &Transaction<'_>,
+    error_code: &str,
+    error_message: &str,
+) -> Result<Vec<ReconciledThread>, StoreError> {
+    // A restart must not silently run pending prompts, even between completion and dispatch.
+    tx.execute(
+        "UPDATE thread_queues SET paused = 1, revision = revision + 1 WHERE paused = 0 AND items_json <> '[]'",
+        (),
+    ).await.map_err(map_turso_error)?;
+    let mut rows = tx
+        .query(
+            "SELECT id, workspace_id, active_turn_id \
+             FROM threads \
+             WHERE status IN ('running', 'needs_decision') \
+             ORDER BY created_at_ms ASC, id ASC",
+            (),
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+    let mut targets = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_turso_error)? {
+        let raw_thread_id = req_text(&row, 0, "threads.id")?;
+        let raw_workspace_id = req_text(&row, 1, "threads.workspace_id")?;
+        let raw_turn = opt_text(&row, 2, "threads.active_turn_id")?;
+
+        let thread_id =
+            ThreadId::try_new(raw_thread_id).map_err(|err| StoreError::CorruptedData {
+                location: "threads.id",
+                detail: err.to_string(),
+            })?;
+        let workspace_id =
+            WorkspaceId::try_new(raw_workspace_id).map_err(|err| StoreError::CorruptedData {
+                location: "threads.workspace_id",
+                detail: err.to_string(),
+            })?;
+        let active_turn_id = raw_turn
+            .map(|val| {
+                TurnId::try_new(val).map_err(|err| StoreError::CorruptedData {
+                    location: "threads.active_turn_id",
+                    detail: err.to_string(),
+                })
+            })
+            .transpose()?;
+        targets.push((thread_id, workspace_id, active_turn_id));
+    }
+    drop(rows);
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now = now_unix_ms();
+    let payload = EventPayload::Error(ErrorEvent {
+        code: error_code.to_owned(),
+        message: error_message.to_owned(),
+        transient: false,
+        additional_details: None,
+        reset_at_ms: None,
+        limit_mb: None,
+        install_hint: None,
+    });
+    let mut reconciled = Vec::with_capacity(targets.len());
+
+    for (thread_id, workspace_id, active_turn_id) in targets {
+        tx.execute(
+            "UPDATE threads \
+             SET status = 'error', active_turn_id = NULL, pending_approval_id = NULL, \
+                 error_code = ?1, error_message = ?2, updated_at_ms = ?3 \
+             WHERE id = ?4",
+            vec![
+                Value::Text(error_code.to_owned()),
+                Value::Text(error_message.to_owned()),
+                Value::Integer(now),
+                Value::Text(thread_id.as_str().to_owned()),
+            ],
+        )
+        .await
+        .map_err(map_turso_error)?;
+
+        let event = NewEvent {
+            thread_id: thread_id.clone(),
+            turn_id: active_turn_id,
+            payload: payload.clone(),
+            created_at_ms: now,
+        };
+        let error_event_seq = append_event_in_tx(tx, event).await?;
+        reconciled.push(ReconciledThread {
+            thread_id,
+            workspace_id,
+            error_event_seq,
+        });
+    }
+
+    Ok(reconciled)
+}
+
+async fn exec_append_event(conn: &mut Connection, event: NewEvent) -> Result<EventSeq, StoreError> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
+
+    match append_event_in_tx(&tx, event).await {
+        Ok(seq) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(seq)
+        }
+        Err(err) => {
+            // Roll back explicitly so failed writes never leave a dangling transaction on the writer connection.
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn append_event_in_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<EventSeq, StoreError> {
+    let (kind, payload_json) = event.payload.to_kind_and_json()?;
+
+    let mut seq_rows = tx
+        .query("SELECT last_seq FROM event_seq_state WHERE id = 1", ())
+        .await
+        .map_err(map_turso_error)?;
+    let seq_row = seq_rows
+        .next()
+        .await
+        .map_err(map_turso_error)?
+        .ok_or_else(|| StoreError::CorruptedData {
+            location: "event_seq_state",
+            detail: "missing singleton event sequence counter row".to_owned(),
+        })?;
+    while seq_rows.next().await.map_err(map_turso_error)?.is_some() {}
+    drop(seq_rows);
+
+    let current_seq = req_i64(&seq_row, 0, "event_seq_state.last_seq")?;
+    let next_seq = current_seq
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Database("event sequence counter overflow".to_owned()))?;
+
+    tx.execute(
+        "UPDATE event_seq_state SET last_seq = ?1 WHERE id = 1",
+        [Value::Integer(next_seq)],
+    )
+    .await
+    .map_err(map_turso_error)?;
+
+    tx.execute(
+        "INSERT INTO events (seq, thread_id, turn_id, kind, payload_json, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        vec![
+            Value::Integer(next_seq),
+            Value::Text(event.thread_id.into_inner()),
+            opt_string_value(event.turn_id.map(TurnId::into_inner)),
+            Value::Text(kind.as_str().to_owned()),
+            Value::Text(payload_json),
+            Value::Integer(event.created_at_ms),
+        ],
+    )
+    .await
+    .map_err(map_turso_error)?;
+
+    Ok(EventSeq::new(next_seq))
+}

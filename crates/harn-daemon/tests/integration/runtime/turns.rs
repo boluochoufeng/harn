@@ -1,0 +1,1102 @@
+//! Core turn lifecycle, approval/question interaction, cancellation, and error recovery tests.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use harn_agent::acp::{AcpAgent, AcpDriver, AcpDriverConfig, AcpLaunch};
+use harn_agent::{ModelInfo, ToolCallStatus};
+use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
+use harn_ledger::QuotaAvailability;
+use harn_protocol::{
+    ApprovalDecision, ApprovalId, AssistantMessageEvent, DriverKind, EventAppendedNotification,
+    EventKind, EventPayload, EventSeq, FocusCounts, HomeIsolation, METHOD_PROJECT_ADD,
+    METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CANCEL_TURN,
+    METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_REGISTER_LOCAL,
+    NOTIF_EVENT_APPENDED, PlanStepStatus, ProbeFreshness, ProjectAddParams, ProjectAddResult,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    RPC_CODE_INVALID_STATE_TRANSITION, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadCancelTurnParams, ThreadCancelTurnResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadEventsParams, ThreadEventsResult,
+    ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
+    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
+    ToolResultEvent, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+};
+use tokio::time;
+
+use super::scripted_driver::*;
+use crate::common::{RpcClient, ShortTempDir};
+
+#[tokio::test]
+async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions() {
+    let temp = ShortTempDir::new("life");
+    let project_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let fake_driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = fake_driver.telemetry();
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(fake_driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+
+    let (project_id, workspace_id, provider) =
+        seed_project_ws_provider(&mut client, &project_dir, HomeIsolation::Managed).await;
+    assert_provider_probe_and_quota(&mut client, &fake_driver, &project_id, &provider).await;
+
+    let thread = create_thread(
+        &mut client,
+        &workspace_id,
+        &provider.id,
+        Some("Lifecycle test"),
+    )
+    .await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    let mut subscriber = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = subscriber
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: EventSeq::ZERO,
+                workspace_id: Some(workspace_id.clone()),
+            }),
+        )
+        .await;
+    assert_approval_and_question_turn(&mut client, &workspace_id, &thread.id).await;
+
+    let at_ready = wait_for_thread_status(&mut client, &workspace_id, &thread.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert_eq!(at_ready.total_input_tokens, 150);
+    assert_eq!(at_ready.total_output_tokens, 50);
+    assert_eq!(
+        at_ready.provider_session_id.as_deref(),
+        Some("fake_codex_session_1")
+    );
+
+    let mark_res: ThreadMarkReadResult = client
+        .call(
+            METHOD_THREAD_MARK_READ,
+            Some(ThreadMarkReadParams {
+                thread_id: thread.id.clone(),
+            }),
+        )
+        .await;
+    assert!(mark_res.ok);
+
+    let final_status: SystemStatusResult = client
+        .call::<serde_json::Value, _>(METHOD_SYSTEM_STATUS, None)
+        .await;
+    assert_eq!(final_status.active_turns, 0);
+    assert_eq!(final_status.focus_counts, FocusCounts::default());
+
+    let events: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thread.id.clone(),
+                after_seq: None,
+                limit: Some(100),
+            }),
+        )
+        .await;
+    assert_eq!(
+        events
+            .events
+            .iter()
+            .filter(|e| e.kind() == EventKind::ApprovalResolved)
+            .count(),
+        1,
+        "echoed approval resolution must dedup"
+    );
+    assert_eq!(
+        events
+            .events
+            .iter()
+            .filter(|e| e.kind() == EventKind::QuestionAnswered)
+            .count(),
+        1,
+        "question answer must record once"
+    );
+
+    let plan = events
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::PlanUpdated(plan) => Some(plan),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(plan.steps[0].status, PlanStepStatus::InProgress);
+    let answered = events
+        .events
+        .iter()
+        .find(|e| e.kind() == EventKind::QuestionAnswered)
+        .unwrap();
+    let EventPayload::QuestionAnswered(answered_payload) = &answered.payload else {
+        panic!("expected QuestionAnswered payload");
+    };
+    assert_eq!(answered_payload.answers["env"][0], "staging");
+    assert_eq!(answered_payload.answers["token"][0], "[REDACTED]");
+    assert_eq!(
+        telemetry.answered_questions.lock().unwrap()[0].1["token"][0],
+        "private-test-answer"
+    );
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("private-test-answer")
+    );
+    loop {
+        let notif = subscriber.next_notification().await;
+        if notif.method == NOTIF_EVENT_APPENDED {
+            let event: harn_protocol::EventAppendedNotification =
+                serde_json::from_value(notif.params.unwrap()).unwrap();
+            if event.seq == answered.seq {
+                assert_eq!(event.payload, answered.payload);
+                break;
+            }
+        }
+    }
+    drop(subscriber);
+    assert_deny_approval_turn(&mut client, &workspace_id, &thread.id).await;
+
+    assert_eq!(telemetry.resolved_approvals.lock().unwrap().len(), 2);
+    assert_eq!(telemetry.answered_questions.lock().unwrap().len(), 1);
+
+    drop(client);
+    server.shutdown().await.unwrap();
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+}
+
+async fn assert_deny_approval_turn(
+    client: &mut RpcClient,
+    workspace_id: &harn_protocol::WorkspaceId,
+    thread_id: &harn_protocol::ThreadId,
+) {
+    let _ = send_message(client, thread_id, "deny_approval").await;
+    let _ = wait_for_thread_status(client, workspace_id, thread_id, |s| {
+        matches!(s, ThreadStatus::NeedsDecision { .. })
+    })
+    .await;
+    let deny_res: ThreadResolveApprovalResult = client
+        .call(
+            METHOD_THREAD_RESOLVE_APPROVAL,
+            Some(ThreadResolveApprovalParams {
+                thread_id: thread_id.clone(),
+                approval_id: ApprovalId::try_new("apr_deny_1").expect("static id valid"),
+                decision: ApprovalDecision::Deny {
+                    reason: Some("unsafe command".to_owned()),
+                },
+            }),
+        )
+        .await;
+    assert!(deny_res.ok);
+    let _ = wait_for_thread_status(client, workspace_id, thread_id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
+    use harn_protocol::{
+        METHOD_PROVIDER_SET_SYSTEM_PROMPT, ProviderInstance, ProviderSetSystemPromptParams,
+        RPC_CODE_INVALID_PARAMS,
+    };
+    let temp = ShortTempDir::new("instructions");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start(&config).await.unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    for driver_kind in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
+        let created: ProviderAddInstanceResult = client
+            .call(
+                METHOD_PROVIDER_ADD_INSTANCE,
+                Some(ProviderAddInstanceParams {
+                    driver_kind,
+                    isolation: HomeIsolation::Managed,
+                    label: driver_kind.to_string(),
+                }),
+            )
+            .await;
+        let params = ProviderSetSystemPromptParams {
+            instance_id: created.instance.id,
+            system_prompt_append: "Keep answers brief.".into(),
+        };
+        if driver_kind == DriverKind::Agy {
+            let updated: ProviderInstance = client
+                .call(METHOD_PROVIDER_SET_SYSTEM_PROMPT, Some(params))
+                .await;
+            assert_eq!(
+                updated.system_prompt_append.as_deref(),
+                Some("Keep answers brief.")
+            );
+        } else {
+            let error = client
+                .call_err(METHOD_PROVIDER_SET_SYSTEM_PROMPT, Some(params))
+                .await;
+            assert_eq!(error.code, RPC_CODE_INVALID_PARAMS);
+        }
+    }
+    let list: ProviderListInstancesResult = client
+        .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
+        .await;
+    assert_eq!(
+        list.instances[0].system_prompt_append.as_deref(),
+        Some("Keep answers brief.")
+    );
+    assert!(list.instances[1].system_prompt_append.is_none());
+    let cleared: ProviderInstance = client
+        .call(
+            METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+            Some(ProviderSetSystemPromptParams {
+                instance_id: list.instances[0].id.clone(),
+                system_prompt_append: "  \n".into(),
+            }),
+        )
+        .await;
+    assert!(cleared.system_prompt_append.is_none());
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_live_rpc_approvals_cancel_and_persist_events() {
+    let temp = ShortTempDir::new("acp");
+    let repo = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let mock = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../harn-agent/tests/mock_acp_agent.py")
+        .canonicalize()
+        .unwrap();
+    let record = temp.root.join("acp-record.json");
+    let driver = AcpDriver::with_config(
+        AcpAgent::Agy,
+        AcpDriverConfig {
+            launch_override: Some(AcpLaunch {
+                executable: "python3".into(),
+                args: vec![
+                    mock.display().to_string(),
+                    "--record".into(),
+                    record.display().to_string(),
+                ],
+            }),
+            ..AcpDriverConfig::default()
+        },
+    );
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(driver)),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let project: ProjectAddResult = client
+        .call(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: repo.display().to_string(),
+                name: Some("ACP".into()),
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    let ws: WorkspaceRegisterLocalResult = client
+        .call(
+            METHOD_WORKSPACE_REGISTER_LOCAL,
+            Some(WorkspaceRegisterLocalParams {
+                project_id: project.project.id,
+                path: repo.display().to_string(),
+                name: None,
+                branch_or_change: None,
+                base_ref: None,
+            }),
+        )
+        .await;
+    let provider: ProviderAddInstanceResult = client
+        .call(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Agy,
+                isolation: HomeIsolation::Managed,
+                label: "Mock ACP".into(),
+            }),
+        )
+        .await;
+    assert_eq!(provider.instance.driver_kind, DriverKind::Agy);
+    let health: ProviderProbeHealthResult = client
+        .call(
+            METHOD_PROVIDER_PROBE_HEALTH,
+            Some(ProviderProbeHealthParams {
+                instance_id: Some(provider.instance.id.clone()),
+                model_id: None,
+                freshness: ProbeFreshness::CachedOrProbe,
+            }),
+        )
+        .await;
+    let ProviderHealthStatus::Healthy {
+        models,
+        allowed_permission_modes,
+        ..
+    } = &health.instances[0].health
+    else {
+        panic!(
+            "mock ACP health probe failed: {:?}",
+            health.instances[0].health
+        );
+    };
+    assert_eq!(models.len(), 2);
+    assert!(
+        allowed_permission_modes
+            .iter()
+            .any(|mode| mode.id == "interactive")
+    );
+    let probe_record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        probe_record["env"]["HOME"],
+        provider.instance.isolated_home_dir.as_deref().unwrap()
+    );
+    let workspace_id = ws.workspace.id;
+    let thread: ThreadCreateResult = client
+        .call(
+            METHOD_THREAD_CREATE,
+            Some(ThreadCreateParams {
+                workspace_id: workspace_id.clone(),
+                provider_instance_id: provider.instance.id,
+                model_id: Some("model-b".into()),
+                permission_mode: Some("interactive".into()),
+                title: None,
+            }),
+        )
+        .await;
+    let thread_id = thread.thread.id;
+    for decision in [
+        Some(ApprovalDecision::SelectOption {
+            option_id: "persist".into(),
+        }),
+        Some(ApprovalDecision::Deny {
+            reason: Some("declined".into()),
+        }),
+        None,
+    ] {
+        let _ = send_message(&mut client, &thread_id, "mock turn").await;
+        let pending = wait_for_thread_status(&mut client, &workspace_id, &thread_id, |status| {
+            matches!(status, ThreadStatus::NeedsDecision { .. })
+        })
+        .await;
+        let ThreadStatus::NeedsDecision { approval_id, .. } = pending.status else {
+            panic!("ACP turn must be waiting for a human decision");
+        };
+        if let Some(decision) = decision {
+            let result: ThreadResolveApprovalResult = client
+                .call(
+                    METHOD_THREAD_RESOLVE_APPROVAL,
+                    Some(ThreadResolveApprovalParams {
+                        thread_id: thread_id.clone(),
+                        approval_id,
+                        decision,
+                    }),
+                )
+                .await;
+            assert!(result.ok);
+            wait_for_thread_status(&mut client, &workspace_id, &thread_id, |status| {
+                matches!(status, ThreadStatus::Ready)
+            })
+            .await;
+        } else {
+            let result: ThreadCancelTurnResult = client
+                .call(
+                    METHOD_THREAD_CANCEL_TURN,
+                    Some(ThreadCancelTurnParams {
+                        thread_id: thread_id.clone(),
+                    }),
+                )
+                .await;
+            assert!(result.ok);
+            wait_for_thread_status(&mut client, &workspace_id, &thread_id, |status| {
+                matches!(status, ThreadStatus::Idle)
+            })
+            .await;
+        }
+    }
+    let events: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thread_id.clone(),
+                after_seq: None,
+                limit: Some(100),
+            }),
+        )
+        .await;
+    let count = |kind| {
+        events
+            .events
+            .iter()
+            .filter(|event| event.kind() == kind)
+            .count()
+    };
+    assert_eq!(count(EventKind::ApprovalRequested), 3);
+    assert_eq!(count(EventKind::TurnCompleted), 2);
+    assert_eq!(count(EventKind::TurnCancelled), 1);
+    assert!(events.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ToolCall(tc) if tc.tool_call_id == "call-1\nopaque-id"
+    )));
+    assert!(events.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+            if text == "done"
+    )));
+    assert!(events.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ToolResult(ToolResultEvent::Completed {
+            status: ToolCallStatus::Declined,
+            ..
+        })
+    )));
+    drop(client);
+    server.shutdown().await.unwrap();
+
+    let server = DaemonServer::start(&config).await.unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let persisted: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id,
+                after_seq: None,
+                limit: Some(100),
+            }),
+        )
+        .await;
+    assert_eq!(persisted, events);
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_turn_and_rate_limit_error_retry_flow() {
+    let temp = ShortTempDir::new("cancel-rl");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+
+    let (_project_id, ws_id, prov) =
+        seed_project_ws_provider(&mut client, &repo_dir, HomeIsolation::HostDefault).await;
+    let thread = create_thread(&mut client, &ws_id, &prov.id, None).await;
+    let thread_id = thread.id;
+
+    // 1. Cancel while Running -> Idle.
+    let _ = send_message(&mut client, &thread_id, "wait_cancel").await;
+    let cancel_res: ThreadCancelTurnResult = client
+        .call(
+            METHOD_THREAD_CANCEL_TURN,
+            Some(ThreadCancelTurnParams {
+                thread_id: thread_id.clone(),
+            }),
+        )
+        .await;
+    assert!(cancel_res.ok);
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thread_id, |s| {
+        matches!(s, ThreadStatus::Idle)
+    })
+    .await;
+
+    // 2. Cancel while NeedsDecision -> Idle.
+    let _ = send_message(&mut client, &thread_id, "wait_cancel_in_approval").await;
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thread_id, |s| {
+        matches!(s, ThreadStatus::NeedsDecision { .. })
+    })
+    .await;
+    let cancel_res2: ThreadCancelTurnResult = client
+        .call(
+            METHOD_THREAD_CANCEL_TURN,
+            Some(ThreadCancelTurnParams {
+                thread_id: thread_id.clone(),
+            }),
+        )
+        .await;
+    assert!(cancel_res2.ok);
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thread_id, |s| {
+        matches!(s, ThreadStatus::Idle)
+    })
+    .await;
+
+    // 3. Rate limit failure -> Error + QuotaTracker marks account rate limited -> retry succeeds.
+    let _ = send_message(&mut client, &thread_id, "rate_limit").await;
+    let errored = wait_for_thread_status(&mut client, &ws_id, &thread_id, |s| {
+        matches!(s, ThreadStatus::Error { .. })
+    })
+    .await;
+    assert_eq!(
+        errored.status,
+        ThreadStatus::Error {
+            code: "rate_limited".to_owned(),
+            message: "usage limit exceeded".to_owned(),
+        }
+    );
+    assert_eq!(
+        server.quota_availability(&prov.id),
+        QuotaAvailability::RateLimited {
+            earliest_reset_at_ms: Some(4_102_444_800_000),
+        }
+    );
+
+    let _ = send_message(&mut client, &thread_id, "hello after retry").await;
+    let recovered = wait_for_thread_status(&mut client, &ws_id, &thread_id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert_eq!(recovered.status, ThreadStatus::Ready);
+
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_during_session_launch_converges_cleanly_without_orphaning_session() {
+    let temp = ShortTempDir::new("launch-cancel");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let fake_driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = fake_driver.telemetry();
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(fake_driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut c1 = RpcClient::connect(server.socket_path()).await;
+    let mut c2 = RpcClient::connect(server.socket_path()).await;
+
+    let (_prj, ws_id, prov) =
+        seed_project_ws_provider(&mut c1, &repo_dir, HomeIsolation::HostDefault).await;
+    let thr = create_thread(&mut c1, &ws_id, &prov.id, Some("Launch cancel")).await;
+
+    let (start_entered, release_start) = fake_driver.pause_next_start();
+    let send_thread_id = thr.id.clone();
+    let send_task = tokio::spawn(async move {
+        let err = c1
+            .call_err(
+                METHOD_THREAD_SEND_MESSAGE,
+                Some(ThreadSendMessageParams {
+                    thread_id: send_thread_id,
+                    text: "should never reach driver".to_owned(),
+                    context: None,
+                    reasoning_effort: None,
+                }),
+            )
+            .await;
+        (c1, err)
+    });
+
+    time::timeout(Duration::from_secs(5), start_entered.notified())
+        .await
+        .expect("timed out waiting for driver start_session");
+    let cancel_res: ThreadCancelTurnResult = c2
+        .call(
+            METHOD_THREAD_CANCEL_TURN,
+            Some(ThreadCancelTurnParams {
+                thread_id: thr.id.clone(),
+            }),
+        )
+        .await;
+    assert!(cancel_res.ok);
+
+    // Still Running while launch finishes cleanly; now release `start_session`.
+    release_start.notify_one();
+    let (mut c1, send_err) = send_task.await.unwrap();
+    assert_eq!(send_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+
+    let after = wait_for_thread_status(&mut c2, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Idle)
+    })
+    .await;
+    assert_eq!(after.status, ThreadStatus::Idle);
+    assert!(telemetry.sent_prompts.lock().unwrap().is_empty());
+
+    // Subsequent send reuses the cleanly parked session and finishes Ready.
+    let _ = send_message(&mut c1, &thr.id, "after launch cancel").await;
+    let _ = wait_for_thread_status(&mut c2, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert_eq!(telemetry.start_specs.lock().unwrap().len(), 1);
+
+    drop(c1);
+    drop(c2);
+    server.shutdown().await.unwrap();
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+}
+
+async fn resolve_approval_once(
+    client: &mut RpcClient,
+    thread_id: &harn_protocol::ThreadId,
+    apr_id: &str,
+) {
+    let res: ThreadResolveApprovalResult = client
+        .call(
+            METHOD_THREAD_RESOLVE_APPROVAL,
+            Some(ThreadResolveApprovalParams {
+                thread_id: thread_id.clone(),
+                approval_id: ApprovalId::try_new(apr_id).expect("static approval id is valid"),
+                decision: ApprovalDecision::AllowOnce,
+            }),
+        )
+        .await;
+    assert!(res.ok);
+}
+
+#[tokio::test]
+async fn simultaneous_approvals_queue_in_order_with_strict_chronology() {
+    let temp = ShortTempDir::new("par-apr");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+
+    let (_prj, ws_id, prov) =
+        seed_project_ws_provider(&mut client, &repo_dir, HomeIsolation::HostDefault).await;
+    let thr = create_thread(&mut client, &ws_id, &prov.id, Some("Parallel approvals")).await;
+    let _: SystemSubscribeEventsResult = sub
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: EventSeq::ZERO,
+                workspace_id: Some(ws_id.clone()),
+            }),
+        )
+        .await;
+
+    let _ = send_message(&mut client, &thr.id, "two_approvals").await;
+    // Wait for `ApprovalRequested(apr_par_1)` AND the marker emitted AFTER `apr_par_2`, proving
+    // `apr_par_2` is already queued in `pending_decisions` before we resolve `apr_par_1`.
+    let mut saw_apr_1 = false;
+    let mut saw_queued_marker = false;
+    while !(saw_apr_1 && saw_queued_marker) {
+        let notif = sub.next_notification().await;
+        if notif.method == NOTIF_EVENT_APPENDED {
+            let ev: EventAppendedNotification =
+                serde_json::from_value(notif.params.unwrap()).unwrap();
+            match &ev.payload {
+                EventPayload::ApprovalRequested(req) => {
+                    assert_eq!(req.approval_id.as_str(), "apr_par_1");
+                    saw_apr_1 = true;
+                }
+                EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
+                    if delta == "queued_both" =>
+                {
+                    saw_queued_marker = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    resolve_approval_once(&mut client, &thr.id, "apr_par_1").await;
+
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thr.id, |s| {
+        matches!(
+            s,
+            ThreadStatus::NeedsDecision { approval_id, .. } if approval_id.as_str() == "apr_par_2"
+        )
+    })
+    .await;
+    resolve_approval_once(&mut client, &thr.id, "apr_par_2").await;
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+
+    // Verify canonical chronology: resolved(1) < requested(2) < resolved(2) < completed.
+    let history: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thr.id.clone(),
+                after_seq: None,
+                limit: Some(100),
+            }),
+        )
+        .await;
+    let seq_of = |kind: EventKind, apr: Option<&str>| {
+        history
+            .events
+            .iter()
+            .find(|e| {
+                e.kind() == kind
+                    && apr.is_none_or(|id| match &e.payload {
+                        EventPayload::ApprovalRequested(ev) => ev.approval_id.as_str() == id,
+                        EventPayload::ApprovalResolved(ev) => ev.approval_id.as_str() == id,
+                        EventPayload::QuestionAsked(ev) => ev.approval_id.as_str() == id,
+                        EventPayload::QuestionAnswered(ev) => ev.approval_id.as_str() == id,
+                        _ => false,
+                    })
+            })
+            .map(|e| e.seq)
+            .expect("expected event in history")
+    };
+    assert!(
+        seq_of(EventKind::ApprovalResolved, Some("apr_par_1"))
+            < seq_of(EventKind::ApprovalRequested, Some("apr_par_2"))
+    );
+    assert!(
+        seq_of(EventKind::ApprovalResolved, Some("apr_par_2"))
+            < seq_of(EventKind::TurnCompleted, None)
+    );
+
+    drop(sub);
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path() {
+    async fn next_model(client: &mut RpcClient) -> Option<ModelInfo> {
+        loop {
+            let notif = client.next_notification().await;
+            if notif.method == harn_protocol::NOTIF_THREAD_MODEL_CHANGED {
+                return serde_json::from_value::<harn_protocol::ThreadModelChangedNotification>(
+                    notif.params.unwrap(),
+                )
+                .unwrap()
+                .model;
+            }
+        }
+    }
+
+    let temp = ShortTempDir::new("stream-err");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let mut driver = ScriptedFakeDriver::new();
+    driver.model = Some(ModelInfo {
+        id: "live".into(),
+        display_name: "Live".into(),
+        is_default: true,
+        reasoning_efforts: harn_protocol::ReasoningEffortCatalog::Supported {
+            options: ["low".into()]
+                .into_iter()
+                .map(|id| harn_protocol::ReasoningEffortOption { id, label: None })
+                .collect(),
+            default: Some("low".into()),
+        },
+    });
+    let fake_driver = Arc::new(driver);
+    let telemetry = fake_driver.telemetry();
+    let server =
+        DaemonServer::start_with_drivers(&config, DriverRegistry::empty().with_driver(fake_driver))
+            .await
+            .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+
+    let rel_err = client
+        .call_err(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: "./relative".to_owned(),
+                name: None,
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    assert_eq!(rel_err.code, harn_protocol::RPC_CODE_INVALID_PARAMS);
+
+    let (_prj, ws_id, prov) =
+        seed_project_ws_provider(&mut client, &repo_dir, HomeIsolation::HostDefault).await;
+    let thr = create_thread(&mut client, &ws_id, &prov.id, Some("Stream err")).await;
+
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = sub
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: EventSeq::ZERO,
+                workspace_id: Some(ws_id.clone()),
+            }),
+        )
+        .await;
+    let _ = send_message(&mut client, &thr.id, "prime session").await;
+    assert_eq!(next_model(&mut sub).await.unwrap().id, "live");
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+
+    let _ = send_message(&mut client, &thr.id, "stream_rate_limit_err").await;
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Error { .. })
+    })
+    .await;
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+
+    assert_eq!(next_model(&mut sub).await, None);
+    let _ = send_message(&mut client, &thr.id, "retry cleanly").await;
+    assert_eq!(next_model(&mut sub).await.unwrap().id, "live");
+    drop(sub);
+    let _ = wait_for_thread_status(&mut client, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert_eq!(telemetry.start_specs.lock().unwrap().len(), 2);
+
+    drop(client);
+    server.shutdown().await.unwrap();
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_terminal_event() {
+    let temp = ShortTempDir::new("close-cancel");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let fake_driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = fake_driver.telemetry();
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(fake_driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut c1 = RpcClient::connect(server.socket_path()).await;
+    let mut c2 = RpcClient::connect(server.socket_path()).await;
+
+    let (_prj, ws_id, prov) =
+        seed_project_ws_provider(&mut c1, &repo_dir, HomeIsolation::HostDefault).await;
+    let thr = create_thread(&mut c1, &ws_id, &prov.id, Some("Close cancel race")).await;
+
+    let (close_entered, release_close) = fake_driver.pause_next_close();
+    let _ = send_message(&mut c1, &thr.id, "stream_rate_limit_err").await;
+    time::timeout(Duration::from_secs(5), close_entered.notified())
+        .await
+        .expect("timed out waiting for broken session close to begin");
+
+    // Cancel while the broken session is mid-close: must record intent without exposing Idle.
+    let cancel_res: ThreadCancelTurnResult = c2
+        .call(
+            METHOD_THREAD_CANCEL_TURN,
+            Some(ThreadCancelTurnParams {
+                thread_id: thr.id.clone(),
+            }),
+        )
+        .await;
+    assert!(cancel_res.ok);
+
+    let overlap_err = c2
+        .call_err(
+            METHOD_THREAD_SEND_MESSAGE,
+            Some(ThreadSendMessageParams {
+                thread_id: thr.id.clone(),
+                text: "must not overlap closing session".to_owned(),
+                context: None,
+                reasoning_effort: None,
+            }),
+        )
+        .await;
+    assert_eq!(overlap_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+
+    // Release close -> consumer converges cleanly to Idle with exactly one terminal event.
+    release_close.notify_one();
+    let _ = wait_for_thread_status(&mut c2, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Idle)
+    })
+    .await;
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+
+    let history: ThreadEventsResult = c2
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thr.id.clone(),
+                after_seq: None,
+                limit: Some(100),
+            }),
+        )
+        .await;
+    let cancelled_count = history
+        .events
+        .iter()
+        .filter(|e| e.kind() == EventKind::TurnCancelled)
+        .count();
+    let error_count = history
+        .events
+        .iter()
+        .filter(|e| e.kind() == EventKind::Error)
+        .count();
+    assert_eq!((cancelled_count, error_count), (1, 0));
+
+    // Subsequent send starts a clean resumed session and completes Ready.
+    let _ = send_message(&mut c1, &thr.id, "resumed after close").await;
+    let _ = wait_for_thread_status(&mut c2, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert_eq!(telemetry.start_specs.lock().unwrap().len(), 2);
+
+    drop(c1);
+    drop(c2);
+    server.shutdown().await.unwrap();
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn resumed_session_after_restart_does_not_double_count_cumulative_usage() {
+    let temp = ShortTempDir::new("resume-usage");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+
+    let (ws_id, thr_id) = {
+        let server1 = DaemonServer::start_with_drivers(
+            &config,
+            DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+        )
+        .await
+        .unwrap();
+        let mut c1 = RpcClient::connect(server1.socket_path()).await;
+        let (_prj, ws_id, prov) =
+            seed_project_ws_provider(&mut c1, &repo_dir, HomeIsolation::HostDefault).await;
+        let thr = create_thread(&mut c1, &ws_id, &prov.id, Some("Usage resume")).await;
+        let _ = send_message(&mut c1, &thr.id, "usage_boot1").await;
+        let done = wait_for_thread_status(&mut c1, &ws_id, &thr.id, |s| {
+            matches!(s, ThreadStatus::Ready)
+        })
+        .await;
+        assert_eq!(
+            (done.total_input_tokens, done.total_output_tokens),
+            (18_381, 45)
+        );
+        drop(c1);
+        server1.shutdown().await.unwrap();
+        (ws_id, thr.id)
+    };
+
+    let server2 = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut c2 = RpcClient::connect(server2.socket_path()).await;
+    let _ = send_message(&mut c2, &thr_id, "usage_boot2").await;
+    let done2 = wait_for_thread_status(&mut c2, &ws_id, &thr_id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert_eq!(
+        (done2.total_input_tokens, done2.total_output_tokens),
+        (36_830, 56)
+    );
+
+    drop(c2);
+    server2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
+    let temp = ShortTempDir::new("effort");
+    let project_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let fake_driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = fake_driver.telemetry();
+    let server =
+        DaemonServer::start_with_drivers(&config, DriverRegistry::empty().with_driver(fake_driver))
+            .await
+            .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+
+    let (_project_id, workspace_id, provider) =
+        seed_project_ws_provider(&mut client, &project_dir, HomeIsolation::Managed).await;
+    let thread = create_thread(&mut client, &workspace_id, &provider.id, Some("Effort")).await;
+
+    let blank_err = client
+        .call_err(
+            METHOD_THREAD_SEND_MESSAGE,
+            Some(ThreadSendMessageParams {
+                thread_id: thread.id.clone(),
+                text: "Hello".to_owned(),
+                context: None,
+                reasoning_effort: Some("   ".to_owned()),
+            }),
+        )
+        .await;
+    assert_eq!(blank_err.code, harn_protocol::RPC_CODE_INVALID_PARAMS);
+
+    let _res: ThreadSendMessageResult = client
+        .call(
+            METHOD_THREAD_SEND_MESSAGE,
+            Some(ThreadSendMessageParams {
+                thread_id: thread.id.clone(),
+                text: "[Context: File · src/main.rs]\n\nThink deeply".to_owned(),
+                context: Some(harn_protocol::PromptContext {
+                    body_text: "Think deeply".to_owned(),
+                    attachments: vec![harn_protocol::PromptAttachment::File {
+                        id: "a".into(),
+                        label: "src/main.rs".into(),
+                        payload: "src/main.rs".into(),
+                        file_path: "src/main.rs".into(),
+                    }],
+                }),
+                reasoning_effort: Some("xhigh".to_owned()),
+            }),
+        )
+        .await;
+    let _ = wait_for_thread_status(&mut client, &workspace_id, &thread.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+
+    let history: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thread.id.clone(),
+                after_seq: None,
+                limit: None,
+            }),
+        )
+        .await;
+    let EventPayload::UserMessage(user) = &history.events[0].payload else {
+        panic!("expected UserMessage payload");
+    };
+    let user_ctx = user.context.as_ref().expect("user context should exist");
+    assert!(
+        matches!(&user_ctx.attachments[0], harn_protocol::PromptAttachment::File { file_path, .. } if file_path == "src/main.rs")
+    );
+    assert_eq!(user_ctx.body_text, "Think deeply");
+    assert_eq!(
+        telemetry.sent_prompts.lock().unwrap()[0],
+        "[Context: File · src/main.rs]\n\nThink deeply"
+    );
+
+    assert_eq!(
+        telemetry
+            .sent_efforts
+            .lock()
+            .expect("sent_efforts mutex poisoned")
+            .as_slice(),
+        &[Some("xhigh".to_owned())]
+    );
+
+    drop(client);
+    server.shutdown().await.unwrap();
+}

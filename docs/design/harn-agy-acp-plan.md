@@ -44,7 +44,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 使用独立的 Harn Web、daemon 和临时 Git 工作区，按 `agy` 注册实例。Neon、Carbon 和 Orchestrator (Neon) 在网页上分别显示四档、三档和无选择器。真实生成覆盖 Neon、Carbon，共七轮成功结束。
 - [x] Neon 首轮选 Extra，ACP 确认 `xhigh` 后发送正文。运行中排队的下一轮在确认 `low` 后发送。重启 daemon 后 `session/resume` 返回 `high`，显式选择的 `low` 在 prompt 前重新生效。刷新页面后仍显示会话的 Low。再次重启并验证恢复后从 Extra 到 Low 的排队发送。
-- [x] Carbon 选择 Medium 后真实生成成功。通过 daemon 入队不支持的 `xhigh`，确认未向模型发出该条正文，页面提示原因并暂停后续队列。服务端返回 `-32602`、回读值不符和缺少配置选项的路径由 [Mock 进程测试](../../crates/harn-agent/tests/acp_live.rs) 覆盖。[离线回放](../../crates/harn-agent/tests/acp_replay.rs)覆盖 Agy 1.5.23 的档位映射以及无此选项的其他 ACP 驱动。
+- [x] Carbon 选择 Medium 后真实生成成功。通过 daemon 入队不支持的 `xhigh`，确认未向模型发出该条正文，页面提示原因并暂停后续队列。服务端返回 `-32602`、回读值不符和缺少配置选项的路径由 [Mock 进程测试](../../crates/harn-agent/tests/agent/acp/live.rs) 覆盖。[离线回放](../../crates/harn-agent/tests/agent/acp/replay.rs)覆盖 Agy 1.5.23 的档位映射以及无此选项的其他 ACP 驱动。
 
 验证范围为配置回读、实际请求顺序和生成结果。模型内部推理预算未单独测量。另观察到恢复后部分轮次的 Token 汇总没有增长，计数口径已在 A2 核对并修正。
 
@@ -52,7 +52,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 手选的 ACP 思考强度只对下一条消息生效。发送或入队成功后清除已使用的选择，保留等待期间新选的档位。使用 `agy 1.5.30` 和 Gemini 4 Neon，网页首轮选择 Low，第二个客户端将同一会话切到 High。网页随之更新，第三轮未指定强度，实际沿用 High。第四轮选择 Low，入队的第五轮按 Medium 执行。五轮均返回 `end_turn`。
 - [x] [Web](../../apps/web/src/state/workbenchStore.tsx) 通过独立连接探测非默认模型，同一目录项的并发探测共享请求。测试期间延迟真实 Carbon 探测，连续选择 Carbon、Neon、Carbon 只触发一次 Carbon 探测。探测结束前，原聊天连接的单次允许已送达 Agy，命令返回 `42`。[回归测试](../../apps/web/src/test/liveMode.test.tsx)覆盖探测失败后关闭连接和再次探测。
-- [x] daemon 移出会话后会清除单线程模型配置。旧会话关闭时若已有新会话接管，则保留新配置。[回归测试](../../crates/harn-daemon/tests/runtime.rs)验证驱动流报错、清空和重试的顺序。使用真实 Neon 会话时，测试代理在第二次生成结束后断开 ACP 输入，并在下一次真实恢复握手后模拟返回错误。订阅端收到 `model: null`，网页从 Low 回到目录默认 High。再次恢复并选 Medium 后，模型成功生成。
+- [x] daemon 移出会话后会清除单线程模型配置。旧会话关闭时若已有新会话接管，则保留新配置。[回归测试](../../crates/harn-daemon/tests/integration/runtime/turns.rs)验证驱动流报错、清空和重试的顺序。使用真实 Neon 会话时，测试代理在第二次生成结束后断开 ACP 输入，并在下一次真实恢复握手后模拟返回错误。订阅端收到 `model: null`，网页从 Low 回到目录默认 High。再次恢复并选 Medium 后，模型成功生成。
 
 ## A2 · 套餐、账户额度与轮次用量
 
@@ -72,7 +72,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 **验收记录 · 2026-12-12**
 
-- [x] 隔离 Harn Web、daemon 和 Git 工作区，使用 `agy 1.5.30` 与 Gemini 4 Neon。实例页显示真实套餐。逐项核对同一次 CLI 查询的两个模型组、四个额度池，比例及毫秒时间一致。没有重置时间的池不显示重置时间。[进程测试](../../crates/harn-agent/tests/acp_live.rs)验证 0.25 显示为 25% 剩余、独立 HOME、无套餐查询、非 Agy 跳过命令。
+- [x] 隔离 Harn Web、daemon 和 Git 工作区，使用 `agy 1.5.30` 与 Gemini 4 Neon。实例页显示真实套餐。逐项核对同一次 CLI 查询的两个模型组、四个额度池，比例及毫秒时间一致。没有重置时间的池不显示重置时间。[进程测试](../../crates/harn-agent/tests/agent/acp/live.rs)验证 0.25 显示为 25% 剩余、独立 HOME、无套餐查询、非 Agy 跳过命令。
 - [x] 测试代理注入命令失败，确认页面报错、快照和原时间不变。注入另一组额度为零和缺失，页面分别显示 Exhausted 和 Unknown，Neon 仍能真实生成。屏蔽套餐扩展后真实额度刷新成功。延迟额度命令时，模型在刷新结束前完成回答。
 - [x] 最终版本新线程两轮真实生成的输入合计 23,116，输出合计 61。重启 daemon 后恢复另一个线程，该轮普通输入 2,291、缓存读取 9,467、输出 32，线程增量与原始响应一致。此前已保存的汇总不回填。其他 ACP 保留累计语义。Codex 额度和限流行为通过自动化回归验证。
 
@@ -88,7 +88,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 在独立 Web、daemon 和 Git 工作区使用 `agy 1.5.30`。Gemini 4 Carbon 新建会话返回第一枚随机校验码，保存第二枚后当前会话仍返回第一枚。重启 daemon 后走 `session/resume`，再选中 Carbon，当前轮和排队轮均返回第二枚。测试代理只从握手中隐藏 `resume`，让 Harn 使用真实 `session/load`，模型返回第三枚。三次指令与实际请求的摘要逐一匹配。
 - [x] 测试代理隐藏追加能力时，实例页提示未应用，Gemini 4 Neon 正常生成。恢复能力并清空设置后，新会话也没有追加字段。以上七轮均收到 `end_turn`。逐一核对 ACP 请求、实际队列和 60 条 Harn 事件，用户消息不含校验码，队列和事件没有追加指令正文。模型按要求返回的校验码保留在回答中。
-- [x] [进程测试](../../crates/harn-agent/tests/acp_live.rs)与[回放](../../crates/harn-agent/tests/acp_replay.rs)覆盖未配置、扩展缺失、其他 ACP、逐轮发送和错误回显脱敏。[RPC 测试](../../crates/harn-daemon/tests/runtime.rs)验证实例隔离、持久化读取和清空。
+- [x] [进程测试](../../crates/harn-agent/tests/agent/acp/live.rs)与[回放](../../crates/harn-agent/tests/agent/acp/replay.rs)覆盖未配置、扩展缺失、其他 ACP、逐轮发送和错误回显脱敏。[RPC 测试](../../crates/harn-daemon/tests/integration/runtime/turns.rs)验证实例隔离、持久化读取和清空。
 
 **审查后复验 · 2026-12-13**
 
@@ -110,7 +110,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 在独立 Web、daemon 和 Git 工作区使用 `agy 1.5.30`、Gemini 4 Neon、Low、`accept-edits`。六轮共 73 条事件，七次工具调用逐一核对原始 ACP 元数据。两次临时文件编辑自动放行，一次普通编辑成功但没有审查元数据，页面未标注来源。
 - [x] 四次命令转人工，均保留单次允许和拒绝选项。允许一次得到 `42`，拒绝两次得到 `declined`，一次在等待审批时通过 `harn thread cancel` 取消得到 `cancelled`。四个请求各结算一次。刷新页面没有重新发起审批，重启 daemon 后前五轮 60 条事件完全一致。第六轮的自动放行和人工拒绝分别显示在对应工具上。
-- [x] 直接用 ACP 在 `auto` 模式采集到 `escalated` 以及无元数据的执行样本。[进程测试](../../crates/harn-agent/tests/acp_live.rs)覆盖按工具关联和重复元数据，[回放](../../crates/harn-agent/tests/acp_replay.rs)覆盖无扩展的历史记录，[Web 测试](../../apps/web/src/test/transportAndProjection.test.ts)核对实时更新和历史回放的一致性。
+- [x] 直接用 ACP 在 `auto` 模式采集到 `escalated` 以及无元数据的执行样本。[进程测试](../../crates/harn-agent/tests/agent/acp/live.rs)覆盖按工具关联和重复元数据，[回放](../../crates/harn-agent/tests/agent/acp/replay.rs)覆盖无扩展的历史记录，[Web 测试](../../apps/web/src/test/transportAndProjection.test.ts)核对实时更新和历史回放的一致性。
 
 ## 后续候选
 
@@ -123,7 +123,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 ## 交付检查
 
-1. 每项沿用 [ACP 回放](../../crates/harn-agent/tests/acp_replay.rs) 和 [Mock 进程测试](../../crates/harn-agent/tests/acp_live.rs)，新增最小脱敏样本，覆盖实际行为与扩展缺失。协议变更由 `harn-protocol` 同步生成 TypeScript。
+1. 每项沿用 [ACP 回放](../../crates/harn-agent/tests/agent/acp/replay.rs) 和 [Mock 进程测试](../../crates/harn-agent/tests/agent/acp/live.rs)，新增最小脱敏样本，覆盖实际行为与扩展缺失。协议变更由 `harn-protocol` 同步生成 TypeScript。
 2. 按仓库要求执行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`。涉及 Web 时在 `apps/web` 执行 `npm run typecheck`、`npm test`、`npm run build`。
 3. 使用临时 Git 工作区、独立 `HARN_HOME`、未继承 `HARN_SOCKET` 的 daemon 和专用 Web 页面，添加注册 ID 为 `agy` 的实例。验证 Web → daemon → ACP → 真实模型，记录版本、实际模型、通过项和仅回放覆盖项。结束后清理测试资源，不改动体验服务。
 

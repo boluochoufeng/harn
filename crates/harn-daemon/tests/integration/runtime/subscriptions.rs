@@ -1,0 +1,480 @@
+//! Live event subscription, replay, workspace filtering, and lagged projection resync tests.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
+use harn_ledger::QuotaAvailability;
+use harn_protocol::{
+    EventAppendedNotification, EventKind, EventSeq, FocusCounts, FocusCountsChangedNotification,
+    HomeIsolation, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_EVENTS,
+    METHOD_THREAD_MARK_READ, METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, ProbeFreshness,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    QuotaUpdatedNotification, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadEventsParams, ThreadEventsResult, ThreadMarkReadParams,
+    ThreadMarkReadResult, ThreadStatus, ThreadStatusChangedNotification, TurnId,
+    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+};
+use tokio::time;
+
+use super::scripted_driver::*;
+use crate::common::{RpcClient, ShortTempDir};
+
+#[tokio::test]
+async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clients() {
+    let temp = ShortTempDir::new("limit");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (_, ws_id, provider) = seed_project_ws_provider(
+        &mut client,
+        &temp.make_dir("repo"),
+        HomeIsolation::HostDefault,
+    )
+    .await;
+    let thread = create_thread(&mut client, &ws_id, &provider.id, None).await;
+    let expected = QuotaAvailability::RateLimited {
+        earliest_reset_at_ms: Some(4_102_444_800_000),
+    };
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = sub.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    send_message(&mut client, &thread.id, "stream_rate_limit_err").await;
+    let live = loop {
+        let notif = sub.next_notification().await;
+        if notif.method == NOTIF_QUOTA_UPDATED {
+            break serde_json::from_value::<QuotaUpdatedNotification>(notif.params.unwrap())
+                .unwrap();
+        }
+    };
+    assert_eq!(live.provider_instance_id, provider.id);
+    assert_eq!(live.quota_availability, expected);
+    assert_eq!(live.quota_snapshot, None);
+    assert_eq!(live.updated_at_ms, None);
+    let listed: ProviderListInstancesResult = client
+        .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
+        .await;
+    assert_eq!(listed.instances[0].quota_availability, expected);
+
+    let mut reconnect = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = reconnect
+        .call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>)
+        .await;
+    let mut catalog_seen = false;
+    loop {
+        let notif = reconnect.next_notification().await;
+        match notif.method.as_str() {
+            harn_protocol::NOTIF_CATALOG_SNAPSHOT => {
+                let catalog: harn_protocol::CatalogSnapshotNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                assert_eq!(catalog.provider_instances, listed.instances);
+                catalog_seen = true;
+            }
+            NOTIF_QUOTA_UPDATED => {
+                assert_eq!(
+                    serde_json::from_value::<QuotaUpdatedNotification>(notif.params.unwrap())
+                        .unwrap(),
+                    live
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(catalog_seen);
+    drop((client, sub, reconnect));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() {
+    let temp = ShortTempDir::new("lag-resync");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let fake_driver = Arc::new(ScriptedFakeDriver::new());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(fake_driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut ctrl = RpcClient::connect(server.socket_path()).await;
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+
+    let (_prj, ws_id, prov) =
+        seed_project_ws_provider(&mut ctrl, &repo_dir, HomeIsolation::HostDefault).await;
+    let thr = create_thread(&mut ctrl, &ws_id, &prov.id, Some("Lag test")).await;
+    let _: SystemSubscribeEventsResult = sub.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_CATALOG_SNAPSHOT
+    );
+    assert_eq!(
+        sub.next_notification().await.method,
+        NOTIF_THREAD_STATUS_CHANGED
+    );
+    assert_eq!(
+        sub.next_notification().await.method,
+        NOTIF_FOCUS_COUNTS_CHANGED
+    );
+
+    // 1. Fill `sub`'s Unix socket send/recv buffer so its writer blocks while `sub` is idle.
+    let _ = send_message(&mut ctrl, &thr.id, "lag_fill").await;
+    let _ = wait_for_thread_status(&mut ctrl, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    // 2. Emit `quota.updated` (35%) while `sub` is blocked, then push >1024 events so that
+    //    notification is evicted from the broadcast ring and can ONLY arrive via lag resync.
+    fake_driver.set_probe_quota_percent(35);
+    let _: ProviderProbeHealthResult = ctrl
+        .call(
+            METHOD_PROVIDER_PROBE_HEALTH,
+            Some(ProviderProbeHealthParams {
+                instance_id: Some(prov.id.clone()),
+                model_id: None,
+                freshness: ProbeFreshness::CachedOrProbe,
+            }),
+        )
+        .await;
+    let _ = send_message(&mut ctrl, &thr.id, "lag_evict").await;
+    let _ = wait_for_thread_status(&mut ctrl, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    let _: ThreadMarkReadResult = ctrl
+        .call(
+            METHOD_THREAD_MARK_READ,
+            Some(ThreadMarkReadParams {
+                thread_id: thr.id.clone(),
+            }),
+        )
+        .await;
+
+    // This delta is still in the ring but is superseded by the recovery snapshot.
+    let added = create_thread(&mut ctrl, &ws_id, &prov.id, Some("During lag")).await;
+    let mut saw_catalog = false;
+    let mut saw_idle = false;
+    let mut saw_zero_focus = false;
+    let mut saw_quota_35 = false;
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    while !(saw_catalog && saw_idle && saw_zero_focus && saw_quota_35) {
+        assert!(
+            time::Instant::now() < deadline,
+            "timed out waiting for lag projection resync (catalog={saw_catalog}, idle={saw_idle}, focus={saw_zero_focus}, quota={saw_quota_35})"
+        );
+        let notif = sub.next_notification().await;
+        match notif.method.as_str() {
+            harn_protocol::NOTIF_CATALOG_SNAPSHOT => {
+                let catalog: harn_protocol::CatalogSnapshotNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                assert!(catalog.threads.contains(&added));
+                saw_catalog = true;
+            }
+            harn_protocol::NOTIF_CATALOG_CHANGED => panic!("stale catalog delta during recovery"),
+            NOTIF_THREAD_STATUS_CHANGED => {
+                let st: ThreadStatusChangedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                if st.thread_id == thr.id && st.status == ThreadStatus::Idle {
+                    saw_idle = true;
+                }
+            }
+            NOTIF_FOCUS_COUNTS_CHANGED => {
+                let fc: FocusCountsChangedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                if FocusCounts::from(fc) == FocusCounts::default() {
+                    saw_zero_focus = true;
+                }
+            }
+            NOTIF_QUOTA_UPDATED => {
+                let q: QuotaUpdatedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                let used = q
+                    .quota_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.buckets.first())
+                    .and_then(|b| b.primary.as_ref())
+                    .map(|p| p.used_percent);
+                if q.provider_instance_id == prov.id && used == Some(35) {
+                    saw_quota_35 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fresh = create_thread(&mut ctrl, &ws_id, &prov.id, Some("After recovery")).await;
+    let change = sub.next_notification().await;
+    assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
+    assert_eq!(change.params.unwrap()["thread"]["id"], fresh.id.as_str());
+
+    drop(sub);
+    drop(ctrl);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn initial_subscribe_reconnect_resyncs_offline_mark_read_without_new_events() {
+    let temp = ShortTempDir::new("reconn-proj");
+    let repo_dir = temp.make_dir("repo");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut ctrl = RpcClient::connect(server.socket_path()).await;
+
+    let (_prj, ws_id, prov) =
+        seed_project_ws_provider(&mut ctrl, &repo_dir, HomeIsolation::HostDefault).await;
+    let thr = create_thread(&mut ctrl, &ws_id, &prov.id, Some("Reconnect state")).await;
+
+    let _ = send_message(&mut ctrl, &thr.id, "finish before disconnect").await;
+    let _ = wait_for_thread_status(&mut ctrl, &ws_id, &thr.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    let before_disconnect: ThreadEventsResult = ctrl
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thr.id.clone(),
+                after_seq: None,
+                limit: Some(100),
+            }),
+        )
+        .await;
+    let last_seen_seq = before_disconnect.events.last().unwrap().seq;
+
+    // While the subscriber is offline, another client marks the thread read (no canonical event!).
+    let _: ThreadMarkReadResult = ctrl
+        .call(
+            METHOD_THREAD_MARK_READ,
+            Some(ThreadMarkReadParams {
+                thread_id: thr.id.clone(),
+            }),
+        )
+        .await;
+
+    // Reconnecting with `after_seq = last_seen_seq` must still push Idle + zero FocusCounts.
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let sub_res: SystemSubscribeEventsResult = sub
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: last_seen_seq,
+                workspace_id: Some(ws_id.clone()),
+            }),
+        )
+        .await;
+    assert_eq!(sub_res.latest_event_seq, last_seen_seq);
+
+    let mut saw_idle = false;
+    let mut saw_zero_focus = false;
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    while !(saw_idle && saw_zero_focus) {
+        assert!(
+            time::Instant::now() < deadline,
+            "timed out waiting for reconnect projection snapshot"
+        );
+        let notif = sub.next_notification().await;
+        match notif.method.as_str() {
+            NOTIF_THREAD_STATUS_CHANGED => {
+                let st: ThreadStatusChangedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                if st.thread_id == thr.id && st.status == ThreadStatus::Idle {
+                    saw_idle = true;
+                }
+            }
+            NOTIF_FOCUS_COUNTS_CHANGED => {
+                let fc: FocusCountsChangedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                if FocusCounts::from(fc) == FocusCounts::default() {
+                    saw_zero_focus = true;
+                }
+            }
+            NOTIF_EVENT_APPENDED => panic!("unexpected canonical event after latest seq"),
+            _ => {}
+        }
+    }
+
+    drop(sub);
+    drop(ctrl);
+    server.shutdown().await.unwrap();
+}
+
+async fn collect_ws_notifications(
+    sub: &mut RpcClient,
+    ws1_id: &harn_protocol::WorkspaceId,
+    prov_id: &harn_protocol::ProviderInstanceId,
+    after_seq: EventSeq,
+    second_turn_id: &TurnId,
+) -> Vec<EventSeq> {
+    let mut seen_seqs = Vec::new();
+    let mut seen_set = HashSet::new();
+    let mut saw_second_complete = false;
+    let mut saw_status_ready = false;
+    let mut saw_focus = false;
+    let mut saw_quota = false;
+
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    while !(saw_second_complete && saw_status_ready && saw_focus && saw_quota) {
+        assert!(
+            time::Instant::now() < deadline,
+            "timed out collecting push notifications"
+        );
+        let notif = sub.next_notification().await;
+        let params = notif.params.expect("notification must have params");
+        match notif.method.as_str() {
+            NOTIF_EVENT_APPENDED => {
+                let ev: EventAppendedNotification =
+                    serde_json::from_value(params).expect("event.appended must deserialize");
+                assert_eq!(&ev.workspace_id, ws1_id, "workspace filter violated");
+                assert!(ev.seq > after_seq, "replayed event <= after_seq");
+                assert!(seen_set.insert(ev.seq), "duplicate event seq {}", ev.seq);
+                if let Some(&prev) = seen_seqs.last() {
+                    assert!(ev.seq > prev, "non-monotonic seq: {} <= {}", ev.seq, prev);
+                }
+                seen_seqs.push(ev.seq);
+                if ev.kind() == EventKind::TurnCompleted
+                    && ev.turn_id.as_ref() == Some(second_turn_id)
+                {
+                    saw_second_complete = true;
+                }
+            }
+            NOTIF_THREAD_STATUS_CHANGED => {
+                let st: ThreadStatusChangedNotification =
+                    serde_json::from_value(params).expect("thread.status_changed must deserialize");
+                assert_eq!(&st.workspace_id, ws1_id);
+                if st.status == ThreadStatus::Ready {
+                    saw_status_ready = true;
+                }
+            }
+            NOTIF_FOCUS_COUNTS_CHANGED => {
+                let _fc: FocusCountsChangedNotification =
+                    serde_json::from_value(params).expect("focus.counts_changed must deserialize");
+                saw_focus = true;
+            }
+            NOTIF_QUOTA_UPDATED => {
+                let q: QuotaUpdatedNotification =
+                    serde_json::from_value(params).expect("quota.updated must deserialize");
+                assert_eq!(&q.provider_instance_id, prov_id);
+                saw_quota = true;
+            }
+            other => panic!("unexpected notification method {other}"),
+        }
+    }
+    seen_seqs
+}
+
+#[tokio::test]
+async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_dup() {
+    let temp = ShortTempDir::new("sub");
+    let repo_dir = temp.make_dir("repo");
+    let ws2_dir = temp.make_dir("ws2");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut ctrl = RpcClient::connect(server.socket_path()).await;
+
+    let (project_id, ws1_id, prov) =
+        seed_project_ws_provider(&mut ctrl, &repo_dir, HomeIsolation::HostDefault).await;
+    let ws2: WorkspaceRegisterLocalResult = ctrl
+        .call(
+            METHOD_WORKSPACE_REGISTER_LOCAL,
+            Some(WorkspaceRegisterLocalParams {
+                project_id,
+                path: ws2_dir.display().to_string(),
+                name: Some("ws2".to_owned()),
+                branch_or_change: None,
+                base_ref: None,
+            }),
+        )
+        .await;
+    let t1 = create_thread(&mut ctrl, &ws1_id, &prov.id, Some("t1")).await;
+    let t2 = create_thread(&mut ctrl, &ws2.workspace.id, &prov.id, Some("t2")).await;
+
+    // Run turn 1 on t1 and turn 1 on t2 before subscribing.
+    let first_send = send_message(&mut ctrl, &t1.id, "first on ws1").await;
+    let _ = wait_for_thread_status(&mut ctrl, &ws1_id, &t1.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    let _ = send_message(&mut ctrl, &t2.id, "noise on ws2").await;
+    let _ = wait_for_thread_status(&mut ctrl, &ws2.workspace.id, &t2.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let sub_res: SystemSubscribeEventsResult = sub
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: first_send.event_seq,
+                workspace_id: Some(ws1_id.clone()),
+            }),
+        )
+        .await;
+    assert!(sub_res.subscribed);
+    assert!(sub_res.latest_event_seq > first_send.event_seq);
+
+    let second_send = send_message(&mut ctrl, &t1.id, "second live on ws1").await;
+    let _: ProviderProbeHealthResult = ctrl
+        .call(
+            METHOD_PROVIDER_PROBE_HEALTH,
+            Some(ProviderProbeHealthParams {
+                instance_id: Some(prov.id.clone()),
+                model_id: None,
+                freshness: ProbeFreshness::CachedOrProbe,
+            }),
+        )
+        .await;
+
+    let seen_seqs = collect_ws_notifications(
+        &mut sub,
+        &ws1_id,
+        &prov.id,
+        first_send.event_seq,
+        &second_send.turn_id,
+    )
+    .await;
+
+    // Confirm the subscribed connection still handles normal RPC requests cleanly (cancel-safe reader).
+    let status_on_sub: SystemStatusResult = sub
+        .call::<serde_json::Value, _>(METHOD_SYSTEM_STATUS, None)
+        .await;
+    assert_eq!(status_on_sub.active_turns, 0);
+
+    let persisted: ThreadEventsResult = ctrl
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: t1.id,
+                after_seq: Some(first_send.event_seq),
+                limit: Some(100),
+            }),
+        )
+        .await;
+    let persisted_seqs: Vec<EventSeq> = persisted.events.iter().map(|e| e.seq).collect();
+    assert_eq!(
+        seen_seqs, persisted_seqs,
+        "replayed+live seqs must match store exactly"
+    );
+
+    drop(sub);
+    drop(ctrl);
+    server.shutdown().await.unwrap();
+}

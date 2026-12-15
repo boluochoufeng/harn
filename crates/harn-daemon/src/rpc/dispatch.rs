@@ -1,0 +1,537 @@
+//! JSON-RPC 2.0 `system.hello` handshake, method routing, and parameter/result codecs.
+
+use std::sync::Arc;
+
+use harn_protocol::{
+    AnnotationCreateParams, AnnotationDeleteParams, AnnotationListParams,
+    AnnotationSendBatchParams, AnnotationUpdateParams, ClientKind, FsListDirParams,
+    METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
+    METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_FS_LIST_DIR, METHOD_PROJECT_ADD,
+    METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
+    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
+    METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN,
+    METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
+    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
+    ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
+    ProviderRefreshQuotaParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
+    RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
+    ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadListParams,
+    ThreadMarkReadParams, ThreadQueueParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
+    WorkspaceCreateParams, WorkspaceDiffParams, WorkspaceListParams, WorkspaceRegisterLocalParams,
+    WorkspaceRemoveParams,
+};
+use harn_store::Store;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::{ConnectionPhase, FrameAction};
+use crate::runtime::{DaemonRuntime, map_store_error};
+use crate::system_probe;
+
+/// Maximum UTF-8 bytes of a client-supplied method name echoed in error messages.
+const MAX_ECHOED_METHOD_BYTES: usize = 128;
+
+pub(super) async fn dispatch_frame(
+    frame: RpcFrame,
+    phase: &mut ConnectionPhase,
+    runtime: &Arc<DaemonRuntime>,
+) -> FrameAction {
+    match *phase {
+        ConnectionPhase::AwaitingHello => {
+            handle_handshake_frame(frame, phase, runtime.store()).await
+        }
+        ConnectionPhase::Ready { client_kind } => {
+            handle_ready_frame(frame, client_kind, runtime).await
+        }
+    }
+}
+
+async fn handle_handshake_frame(
+    frame: RpcFrame,
+    phase: &mut ConnectionPhase,
+    store: &dyn Store,
+) -> FrameAction {
+    let RpcFrame::Request(req) = frame else {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            None,
+            RpcErrorObject::invalid_request("first frame must be a system.hello request"),
+        ));
+    };
+
+    if req.method != METHOD_SYSTEM_HELLO {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_request(format!(
+                "handshake required: first request must be {METHOD_SYSTEM_HELLO}"
+            )),
+        ));
+    }
+
+    let Some(params_val) = req.params else {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("missing system.hello params"),
+        ));
+    };
+
+    let params: SystemHelloParams = match serde_json::from_value(params_val) {
+        Ok(params) => params,
+        Err(err) => {
+            return FrameAction::RespondAndClose(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::invalid_params(format!("invalid system.hello params: {err}")),
+            ));
+        }
+    };
+
+    if params.protocol_version != PROTOCOL_VERSION {
+        let mut error = RpcErrorObject::invalid_params(format!(
+            "unsupported protocol_version {}: server requires {PROTOCOL_VERSION}",
+            params.protocol_version
+        ));
+        error.data = Some(RpcErrorData::Raw(json!({
+            "expected_protocol_version": PROTOCOL_VERSION,
+            "actual_protocol_version": params.protocol_version,
+        })));
+        return FrameAction::RespondAndClose(RpcResponse::err(Some(req.id), error));
+    }
+
+    let latest_event_seq = match store.latest_event_seq().await {
+        Ok(seq) => seq,
+        Err(err) => {
+            return FrameAction::RespondAndClose(RpcResponse::err(
+                Some(req.id),
+                map_store_error(&err),
+            ));
+        }
+    };
+
+    let result = SystemHelloResult {
+        harnd_version: env!("CARGO_PKG_VERSION").to_owned(),
+        host_arch: std::env::consts::ARCH.to_owned(),
+        host_os: std::env::consts::OS.to_owned(),
+        latest_event_seq,
+    };
+
+    let payload = match serde_json::to_value(result) {
+        Ok(value) => value,
+        Err(err) => {
+            return FrameAction::RespondAndClose(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::internal_error(format!(
+                    "failed to serialize system.hello result: {err}"
+                )),
+            ));
+        }
+    };
+
+    *phase = ConnectionPhase::Ready {
+        client_kind: params.client_kind,
+    };
+    tracing::debug!(client_kind = ?params.client_kind, "completed system.hello handshake");
+    FrameAction::Respond(RpcResponse::ok(req.id, payload))
+}
+
+async fn handle_ready_frame(
+    frame: RpcFrame,
+    _client_kind: ClientKind,
+    runtime: &Arc<DaemonRuntime>,
+) -> FrameAction {
+    match frame {
+        RpcFrame::Request(req) => handle_request(req, runtime).await,
+        RpcFrame::Notification(notif) => {
+            tracing::debug!(method = %notif.method, "ignoring unsupported client notification");
+            FrameAction::Continue
+        }
+        RpcFrame::Response(_) => FrameAction::Respond(RpcResponse::err(
+            None,
+            RpcErrorObject::invalid_request("unexpected response frame from client"),
+        )),
+    }
+}
+
+async fn handle_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> FrameAction {
+    if req.method == METHOD_SYSTEM_SUBSCRIBE_EVENTS {
+        return handle_system_subscribe_events(req, runtime).await;
+    }
+
+    if req.method == METHOD_SYSTEM_HELLO {
+        return FrameAction::Respond(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_request("system.hello handshake already completed"),
+        ));
+    }
+
+    FrameAction::Spawn(req)
+}
+
+pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {
+    match req.method.as_str() {
+        METHOD_SYSTEM_STATUS => handle_system_status(req, runtime).await,
+        METHOD_FS_LIST_DIR => {
+            dispatch_optional_params(req, |params: FsListDirParams| runtime.fs_list_dir(params))
+                .await
+        }
+        METHOD_PROJECT_LIST => {
+            dispatch_optional_params(req, |params: ProjectListParams| {
+                runtime.project_list(params)
+            })
+            .await
+        }
+        METHOD_PROJECT_ADD => {
+            dispatch_required_params(req, |params: ProjectAddParams| runtime.project_add(params))
+                .await
+        }
+        METHOD_PROJECT_REMOVE => {
+            dispatch_required_params(req, |params: ProjectRemoveParams| {
+                runtime.project_remove(params)
+            })
+            .await
+        }
+        METHOD_WORKSPACE_LIST => {
+            dispatch_optional_params(req, |params: WorkspaceListParams| {
+                runtime.workspace_list(params)
+            })
+            .await
+        }
+        METHOD_WORKSPACE_CREATE => {
+            dispatch_required_params(req, |params: WorkspaceCreateParams| {
+                runtime.workspace_create(params)
+            })
+            .await
+        }
+        METHOD_WORKSPACE_REMOVE => {
+            dispatch_required_params(req, |params: WorkspaceRemoveParams| {
+                runtime.workspace_remove(params)
+            })
+            .await
+        }
+        METHOD_WORKSPACE_REGISTER_LOCAL => {
+            dispatch_required_params(req, |params: WorkspaceRegisterLocalParams| {
+                runtime.workspace_register_local(params)
+            })
+            .await
+        }
+        METHOD_WORKSPACE_DIFF => {
+            dispatch_required_params(req, |params: WorkspaceDiffParams| {
+                runtime.workspace_diff(params)
+            })
+            .await
+        }
+        METHOD_ANNOTATION_LIST
+        | METHOD_ANNOTATION_CREATE
+        | METHOD_ANNOTATION_UPDATE
+        | METHOD_ANNOTATION_DELETE
+        | METHOD_ANNOTATION_SEND_BATCH => handle_annotation_request(req, runtime).await,
+        METHOD_PROVIDER_LIST_INSTANCES => handle_provider_list_instances(req, runtime).await,
+        METHOD_PROVIDER_ADD_INSTANCE => {
+            dispatch_required_params(req, |params: ProviderAddInstanceParams| {
+                runtime.provider_add_instance(params)
+            })
+            .await
+        }
+        METHOD_PROVIDER_SET_SYSTEM_PROMPT => {
+            dispatch_required_params(req, |params: ProviderSetSystemPromptParams| {
+                runtime.provider_set_system_prompt(params)
+            })
+            .await
+        }
+        METHOD_PROVIDER_PROBE_HEALTH => {
+            dispatch_optional_params(req, |params: ProviderProbeHealthParams| {
+                runtime.provider_probe_health(params)
+            })
+            .await
+        }
+        METHOD_PROVIDER_REFRESH_QUOTA => {
+            dispatch_optional_params(req, |params: ProviderRefreshQuotaParams| {
+                runtime.provider_refresh_quota(params)
+            })
+            .await
+        }
+        METHOD_THREAD_LIST
+        | METHOD_THREAD_CREATE
+        | METHOD_THREAD_QUEUE
+        | METHOD_THREAD_SEND_MESSAGE
+        | METHOD_THREAD_CANCEL_TURN
+        | METHOD_THREAD_MARK_READ
+        | METHOD_THREAD_RESOLVE_APPROVAL
+        | METHOD_THREAD_ANSWER_QUESTION
+        | METHOD_THREAD_EVENTS => handle_thread_request(req, runtime).await,
+        _ => {
+            let method = truncate_for_error(&req.method, MAX_ECHOED_METHOD_BYTES);
+            RpcResponse::err(Some(req.id), RpcErrorObject::method_not_found(&method))
+        }
+    }
+}
+
+async fn handle_annotation_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {
+    match req.method.as_str() {
+        METHOD_ANNOTATION_LIST => {
+            dispatch_required_params(req, |params: AnnotationListParams| {
+                runtime.annotation_list(params)
+            })
+            .await
+        }
+        METHOD_ANNOTATION_CREATE => {
+            dispatch_required_params(req, |params: AnnotationCreateParams| {
+                runtime.annotation_create(params)
+            })
+            .await
+        }
+        METHOD_ANNOTATION_UPDATE => {
+            dispatch_required_params(req, |params: AnnotationUpdateParams| {
+                runtime.annotation_update(params)
+            })
+            .await
+        }
+        METHOD_ANNOTATION_DELETE => {
+            dispatch_required_params(req, |params: AnnotationDeleteParams| {
+                runtime.annotation_delete(params)
+            })
+            .await
+        }
+        METHOD_ANNOTATION_SEND_BATCH => {
+            dispatch_required_params(req, |params: AnnotationSendBatchParams| {
+                runtime.annotation_send_batch(params)
+            })
+            .await
+        }
+        _ => unreachable!("handle_annotation_request called with non-annotation method"),
+    }
+}
+
+async fn handle_thread_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {
+    match req.method.as_str() {
+        METHOD_THREAD_LIST => {
+            dispatch_optional_params(req, |params: ThreadListParams| runtime.thread_list(params))
+                .await
+        }
+        METHOD_THREAD_CREATE => {
+            dispatch_required_params(req, |params: ThreadCreateParams| {
+                runtime.thread_create(params)
+            })
+            .await
+        }
+        METHOD_THREAD_QUEUE => {
+            dispatch_required_params(req, |params: ThreadQueueParams| {
+                runtime.thread_queue(params)
+            })
+            .await
+        }
+        METHOD_THREAD_SEND_MESSAGE => {
+            dispatch_required_params(req, |params: ThreadSendMessageParams| {
+                runtime.thread_send_message(params)
+            })
+            .await
+        }
+        METHOD_THREAD_CANCEL_TURN => {
+            dispatch_required_params(req, |params: ThreadCancelTurnParams| {
+                runtime.thread_cancel_turn(params)
+            })
+            .await
+        }
+        METHOD_THREAD_MARK_READ => {
+            dispatch_required_params(req, |params: ThreadMarkReadParams| {
+                runtime.thread_mark_read(params)
+            })
+            .await
+        }
+        METHOD_THREAD_RESOLVE_APPROVAL => {
+            dispatch_required_params(req, |params: ThreadResolveApprovalParams| {
+                runtime.thread_resolve_approval(params)
+            })
+            .await
+        }
+        METHOD_THREAD_ANSWER_QUESTION => {
+            dispatch_required_params(req, |params: ThreadAnswerQuestionParams| {
+                runtime.thread_answer_question(params)
+            })
+            .await
+        }
+        METHOD_THREAD_EVENTS => {
+            dispatch_required_params(req, |params: ThreadEventsParams| {
+                runtime.thread_events(params)
+            })
+            .await
+        }
+        _ => {
+            let method = truncate_for_error(&req.method, MAX_ECHOED_METHOD_BYTES);
+            RpcResponse::err(Some(req.id), RpcErrorObject::method_not_found(&method))
+        }
+    }
+}
+
+async fn handle_system_status(req: RpcRequest, runtime: &DaemonRuntime) -> RpcResponse {
+    if !is_empty_params(req.params.as_ref()) {
+        return RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("system.status does not accept parameters"),
+        );
+    }
+
+    let focus_counts = match runtime.store().focus_counts().await {
+        Ok(counts) => counts,
+        Err(err) => return RpcResponse::err(Some(req.id), map_store_error(&err)),
+    };
+
+    let status = SystemStatusResult {
+        focus_counts,
+        active_turns: runtime.active_turn_count(),
+        memory_rss_bytes: system_probe::read_memory_rss_bytes(),
+        cgroup_available: runtime.cgroup_available(),
+    };
+
+    encode_result(req.id, METHOD_SYSTEM_STATUS, status)
+}
+
+async fn handle_provider_list_instances(req: RpcRequest, runtime: &DaemonRuntime) -> RpcResponse {
+    if !is_empty_params(req.params.as_ref()) {
+        return RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("provider.list_instances does not accept parameters"),
+        );
+    }
+
+    match runtime.provider_list_instances().await {
+        Ok(result) => encode_result(req.id, METHOD_PROVIDER_LIST_INSTANCES, result),
+        Err(err) => RpcResponse::err(Some(req.id), err),
+    }
+}
+
+async fn handle_system_subscribe_events(req: RpcRequest, runtime: &DaemonRuntime) -> FrameAction {
+    let params: SystemSubscribeEventsParams = match parse_optional_params(req.params, &req.method) {
+        Ok(params) => params,
+        Err(err) => return FrameAction::Respond(RpcResponse::err(Some(req.id), err)),
+    };
+
+    // Subscribe to the live broadcast channel BEFORE querying or replaying persisted history so
+    // no live events committed during replay can slip through a gap.
+    let rx = runtime.subscribe_broadcast();
+    let latest_event_seq = match runtime.store().latest_event_seq().await {
+        Ok(seq) => seq,
+        Err(err) => {
+            return FrameAction::Respond(RpcResponse::err(Some(req.id), map_store_error(&err)));
+        }
+    };
+
+    let response = encode_result(
+        req.id,
+        METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+        SystemSubscribeEventsResult {
+            subscribed: true,
+            latest_event_seq,
+        },
+    );
+
+    FrameAction::Subscribe {
+        response,
+        rx,
+        after_seq: params.after_seq,
+        workspace_filter: params.workspace_id,
+    }
+}
+
+async fn dispatch_required_params<P, R, F, Fut>(req: RpcRequest, handler: F) -> RpcResponse
+where
+    P: DeserializeOwned,
+    R: Serialize,
+    F: FnOnce(P) -> Fut,
+    Fut: std::future::Future<Output = Result<R, RpcErrorObject>>,
+{
+    let Some(raw) = req.params else {
+        return RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params(format!("missing {} params", req.method)),
+        );
+    };
+    let params: P = match serde_json::from_value(raw) {
+        Ok(params) => params,
+        Err(err) => {
+            return RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::invalid_params(format!("invalid {} params: {err}", req.method)),
+            );
+        }
+    };
+    match handler(params).await {
+        Ok(result) => encode_result(req.id, &req.method, result),
+        Err(err) => RpcResponse::err(Some(req.id), err),
+    }
+}
+
+async fn dispatch_optional_params<P, R, F, Fut>(req: RpcRequest, handler: F) -> RpcResponse
+where
+    P: DeserializeOwned + Default,
+    R: Serialize,
+    F: FnOnce(P) -> Fut,
+    Fut: std::future::Future<Output = Result<R, RpcErrorObject>>,
+{
+    let params: P = match parse_optional_params(req.params, &req.method) {
+        Ok(params) => params,
+        Err(err) => return RpcResponse::err(Some(req.id), err),
+    };
+    match handler(params).await {
+        Ok(result) => encode_result(req.id, &req.method, result),
+        Err(err) => RpcResponse::err(Some(req.id), err),
+    }
+}
+
+fn parse_optional_params<P>(raw: Option<Value>, method: &str) -> Result<P, RpcErrorObject>
+where
+    P: DeserializeOwned + Default,
+{
+    match raw {
+        None => Ok(P::default()),
+        Some(Value::Object(map)) if map.is_empty() => Ok(P::default()),
+        Some(value) => serde_json::from_value(value).map_err(|err| {
+            RpcErrorObject::invalid_params(format!("invalid {method} params: {err}"))
+        }),
+    }
+}
+
+fn encode_result<R: Serialize>(
+    id: harn_protocol::RequestId,
+    method: &str,
+    result: R,
+) -> RpcResponse {
+    match serde_json::to_value(result) {
+        Ok(payload) => RpcResponse::ok(id, payload),
+        Err(err) => RpcResponse::err(
+            Some(id),
+            RpcErrorObject::internal_error(format!("failed to serialize {method} result: {err}")),
+        ),
+    }
+}
+
+fn truncate_for_error(value: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if value.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let end = value.floor_char_boundary(max_bytes);
+    std::borrow::Cow::Owned(format!("{}...", &value[..end]))
+}
+
+fn is_empty_params(params: Option<&Value>) -> bool {
+    match params {
+        None => true,
+        Some(Value::Object(map)) => map.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_overlong_method_names_on_utf8_boundaries() {
+        assert_eq!(truncate_for_error("system.status", 128), "system.status");
+        assert_eq!(truncate_for_error("中文测试", 5), "中...");
+    }
+}
