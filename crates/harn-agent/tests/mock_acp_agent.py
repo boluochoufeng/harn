@@ -290,7 +290,7 @@ def serve():
             if method != "session/new":
                 session_id = params["sessionId"]
                 mode = "interactive"
-            assert params["cwd"] == os.getcwd()
+            assert os.path.isabs(params["cwd"]) and os.path.samefile(params["cwd"], os.getcwd())
             result = {"sessionId": session_id, "modes": modes(), "configOptions": configs()}
             if args.scenario == "tier":
                 result["_meta"] = {"antigravity": {"tier": {"id": "test-id", "name": "Test Plan"}}}
