@@ -41,6 +41,47 @@ async fn workspace_root_requires_a_main_or_linked_checkout_root() {
 }
 
 #[tokio::test]
+async fn current_branch_tracks_symbolic_and_detached_head_from_within_the_worktree() {
+    let (_temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+    git_cmd(&repo, &["checkout", "-b", "feature/review"]);
+    let nested = repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for dir in [&repo, &nested] {
+        assert_eq!(
+            vcs.current_branch(dir).await.unwrap().as_deref(),
+            Some("feature/review"),
+            "{dir:?}"
+        );
+    }
+
+    git_cmd(&repo, &["checkout", "--detach"]);
+    assert_eq!(vcs.current_branch(&repo).await.unwrap(), None);
+
+    git_cmd(&repo, &["checkout", "--orphan", "develop"]);
+    assert_eq!(
+        vcs.current_branch(&repo).await.unwrap().as_deref(),
+        Some("develop")
+    );
+}
+
+#[tokio::test]
+async fn current_branch_distinguishes_plain_directories_from_bare_repositories() {
+    let temp = tempfile::tempdir().unwrap();
+    let vcs = GitVcs::new();
+    assert!(matches!(
+        vcs.current_branch(temp.path()).await,
+        Err(VcsError::NotARepository { .. })
+    ));
+
+    git_cmd(temp.path(), &["init", "--bare"]);
+    assert!(matches!(
+        vcs.current_branch(temp.path()).await,
+        Err(VcsError::BareRepository { .. })
+    ));
+}
+
+#[tokio::test]
 async fn creates_new_worktree_on_new_branch_and_lists_worktrees() {
     let (temp, repo) = init_temp_repo("main");
     let vcs: Arc<dyn WorkspaceVcs> = Arc::new(GitVcs::new());

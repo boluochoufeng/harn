@@ -261,6 +261,21 @@ pub trait WorkspaceVcs: Send + Sync {
         repo_root: &'a Path,
     ) -> BoxFuture<'a, Result<Vec<WorktreeInfo>, VcsError>>;
 
+    /// Returns the working tree's current branch, including an unborn branch, or `None` for detached HEAD.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: reads repository metadata without mutating the working tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VcsError::NotARepository`] outside a repository, [`VcsError::BareRepository`]
+    /// for a bare repository, or a subprocess or I/O error if the probe fails.
+    fn current_branch<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<String>, VcsError>>;
+
     /// Detects the repository's default base branch or ref (e.g., `"main"` or `"master"`).
     ///
     /// # Errors

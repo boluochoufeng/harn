@@ -232,6 +232,16 @@ impl WorkspaceVcs for GitVcs {
         Box::pin(self.list_worktrees_impl(repo_root))
     }
 
+    fn current_branch<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<String>, VcsError>> {
+        Box::pin(async move {
+            let root = self.resolve_toplevel(workspace_path).await?;
+            self.current_branch_name(&root).await
+        })
+    }
+
     fn detect_default_base_ref<'a>(
         &'a self,
         repo_root: &'a Path,

@@ -252,6 +252,13 @@ impl WorkspaceVcs for FaultInjectableGitVcs {
         self.inner.ensure_workspace_root(workspace_path)
     }
 
+    fn current_branch<'a>(
+        &'a self,
+        workspace_path: &'a Path,
+    ) -> VcsBoxFuture<'a, Result<Option<String>, VcsError>> {
+        self.inner.current_branch(workspace_path)
+    }
+
     fn detect_default_base_ref<'a>(
         &'a self,
         repo_root: &'a Path,

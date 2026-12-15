@@ -11,7 +11,7 @@ use harn_protocol::{
     ProviderAddInstanceResult, RPC_CODE_BRANCH_IN_USE, RPC_CODE_INVALID_PARAMS, RemoveMode,
     RequestId, RpcErrorKind, RpcFrame, RpcResponse, SystemSubscribeEventsResult, VcsKind,
     WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
-    WorkspaceRemoveParams, WorkspaceRemoveResult,
+    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use serde_json::{Value, json};
 
@@ -112,6 +112,55 @@ async fn project_add_detects_default_branch_handles_unborn_plain_dirs_and_canoni
 
     drop(client);
     server.shutdown().await.expect("daemon should shut down");
+}
+
+#[tokio::test]
+async fn register_local_uses_the_directory_branch_independently_of_the_project_base() {
+    let temp = ShortTempDir::new("register");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    git_in(&repo, &["checkout", "-b", "feature/review"]);
+    let detached = init_git_repo(&temp.path("detached"), "main");
+    git_in(&detached, &["checkout", "--detach"]);
+    let unborn = init_unborn_git_repo(&temp.path("unborn"), "develop");
+    let plain = temp.make_dir("plain");
+    let bare = temp.make_dir("bare.git");
+    git_in(&bare, &["init", "--bare"]);
+    let custom = init_git_repo(&temp.path("custom"), "topic");
+
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let added: ProjectAddResult = client
+        .call(METHOD_PROJECT_ADD, Some(json!({"root_path": repo})))
+        .await;
+    assert_eq!(added.project.default_base_ref, "main");
+
+    for (path, label, expected) in [
+        (repo, None, "feature/review"),
+        (unborn, None, "develop"),
+        (detached, None, "detached HEAD"),
+        (plain, None, "local"),
+        (bare, None, "local"),
+        (custom, Some("custom label"), "custom label"),
+    ] {
+        let registered: WorkspaceRegisterLocalResult = client
+            .call(
+                harn_protocol::METHOD_WORKSPACE_REGISTER_LOCAL,
+                Some(json!({
+                    "project_id": added.project.id,
+                    "path": path,
+                    "branch_or_change": label,
+                })),
+            )
+            .await;
+        assert_eq!(registered.workspace.branch_or_change, expected, "{path:?}");
+        assert_eq!(registered.workspace.base_ref, "main");
+    }
+
+    drop(client);
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

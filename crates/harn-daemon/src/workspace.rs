@@ -66,6 +66,12 @@ pub(crate) struct ChildWorktreeProvisionRequest {
 /// unborn repository without a symbolic branch or commit.
 const FALLBACK_DEFAULT_BASE_REF: &str = "main";
 
+/// Labels a Git checkout whose HEAD points directly to a commit.
+const DETACHED_HEAD_LABEL: &str = "detached HEAD";
+
+/// Labels a registered directory outside a Git working tree.
+const LOCAL_DIRECTORY_LABEL: &str = "local";
+
 fn default_dir_name(path: &Path, fallback: &'static str) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -308,7 +314,7 @@ impl DaemonRuntime {
     ///
     /// # Errors
     ///
-    /// Reports an unknown project, invalid directory, or catalog conflict.
+    /// Reports an unknown project, invalid directory, branch lookup failure, or catalog conflict.
     pub(crate) async fn workspace_register_local(
         self: &Arc<Self>,
         params: WorkspaceRegisterLocalParams,
@@ -335,8 +341,17 @@ impl DaemonRuntime {
         let path_str = path_to_utf8(&canonical_path, "path")?;
         let name = resolve_optional_label(params.name.as_deref())
             .unwrap_or_else(|| default_dir_name(&canonical_path, "workspace"));
-        let branch_or_change = resolve_optional_label(params.branch_or_change.as_deref())
-            .unwrap_or_else(|| "local".to_owned());
+        let branch_or_change = match resolve_optional_label(params.branch_or_change.as_deref()) {
+            Some(label) => label,
+            None => match self.vcs.current_branch(&canonical_path).await {
+                Ok(Some(branch)) => branch,
+                Ok(None) => DETACHED_HEAD_LABEL.to_owned(),
+                Err(VcsError::NotARepository { .. } | VcsError::BareRepository { .. }) => {
+                    LOCAL_DIRECTORY_LABEL.to_owned()
+                }
+                Err(err) => return Err(map_vcs_error(&err)),
+            },
+        };
         let base_ref =
             resolve_optional_label(params.base_ref.as_deref()).unwrap_or(project.default_base_ref);
 

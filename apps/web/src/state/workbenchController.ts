@@ -881,7 +881,7 @@ export class WorkbenchController {
           project_id: res.project.id,
           path: res.project.root_path,
           name: res.project.name,
-          branch_or_change: res.project.default_base_ref,
+          branch_or_change: null,
           base_ref: res.project.default_base_ref,
         });
         registeredWs = wsRes.workspace;

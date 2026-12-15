@@ -280,7 +280,7 @@ export function NewWorkspaceModal({
                   type="text"
                   value={localBranchLabel}
                   onChange={(e) => setLocalBranchLabel(e.target.value)}
-                  placeholder="local"
+                  placeholder="Auto-detect branch"
                   className="harn-mono h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
                   style={inputStyle}
                 />

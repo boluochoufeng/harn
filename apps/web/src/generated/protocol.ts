@@ -3257,7 +3257,8 @@ path: string,
  */
 name?: string | null,
 /**
- * Optional branch or change label (defaults to `"local"`).
+ * Overrides the detected branch name, `"detached HEAD"` for a detached checkout,
+ * or `"local"` outside a Git working tree.
  */
 branch_or_change?: string | null,
 /**

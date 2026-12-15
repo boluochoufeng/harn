@@ -81,7 +81,8 @@ pub struct WorkspaceRegisterLocalParams {
     /// Optional workspace display name (defaults to the directory basename).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional branch or change label (defaults to `"local"`).
+    /// Overrides the detected branch name, `"detached HEAD"` for a detached checkout,
+    /// or `"local"` outside a Git working tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_or_change: Option<String>,
     /// Optional base ref (defaults to the owning project's `default_base_ref`).
