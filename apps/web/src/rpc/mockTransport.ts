@@ -37,6 +37,7 @@ import {
   NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_THREAD_STREAM_DELTA,
   PROTOCOL_VERSION,
   RPC_CODE_ANNOTATION_DETACHED,
   RPC_CODE_BRANCH_IN_USE,
@@ -63,6 +64,7 @@ import {
   type ProviderInstance,
   type ProviderInstanceHealth,
   type ProviderInstanceId,
+  type StreamDelta,
   type Thread,
   type ThreadEvent,
   type ThreadId,
@@ -1654,7 +1656,6 @@ export class MockTransport implements RpcTransport {
         this.appendEvent(thread, turnId, {
           kind: "assistant_message",
           payload: {
-            stage: "completed",
             item_id: msgId,
             text: "Understood. I skipped that command after your denial and kept the workspace untouched. Let me know if you want a read-only check instead.",
             phase: "final_answer",
@@ -1688,7 +1689,6 @@ export class MockTransport implements RpcTransport {
       this.appendEvent(thread, turnId, {
         kind: "tool_result",
         payload: {
-          stage: "completed",
           tool_call_id: toolId,
           kind: "command_execution",
           status: "completed",
@@ -1702,7 +1702,6 @@ export class MockTransport implements RpcTransport {
       this.appendEvent(thread, turnId, {
         kind: "assistant_message",
         payload: {
-          stage: "completed",
           item_id: msgId,
           text: "All 4 `auth_pkce` tests passed with zero warnings. `AuthError::MissingBearer` now maps deterministically to `RPC_CODE_INVALID_PARAMS` while keeping internal typed context.",
           phase: "final_answer",
@@ -1723,16 +1722,25 @@ export class MockTransport implements RpcTransport {
     const reasonId = this.genId("rsn");
     const msgId = this.genId("msg");
     const lower = promptText.toLowerCase();
+    const emitDelta = (delta: StreamDelta) => {
+      this.emit({
+        method: NOTIF_THREAD_STREAM_DELTA,
+        params: {
+          thread_id: thread.id,
+          workspace_id: thread.workspace_id,
+          turn_id: turnId,
+          created_at_ms: Date.now(),
+          delta,
+        },
+      });
+    };
 
     step(d, () => {
-      this.appendEvent(thread, turnId, {
+      emitDelta({
         kind: "reasoning",
-        payload: {
-          stage: "delta",
-          item_id: reasonId,
-          summary_index: 0,
-          delta: "Inspecting workspace diff and checking Gate 1 protocol contracts...",
-        },
+        item_id: reasonId,
+        summary_index: 0,
+        delta: "Inspecting workspace diff and checking Gate 1 protocol contracts...",
       });
     });
 
@@ -1740,7 +1748,6 @@ export class MockTransport implements RpcTransport {
       this.appendEvent(thread, turnId, {
         kind: "reasoning",
         payload: {
-          stage: "completed",
           item_id: reasonId,
           summary_parts: [
             "Inspected workspace files and Gate 1 protocol types. Verified zero hand-written protocol drift.",
@@ -1781,32 +1788,25 @@ export class MockTransport implements RpcTransport {
     const chunk3 = "no breaking drift was detected.";
 
     step(d * 3, () => {
-      this.appendEvent(thread, turnId, {
+      emitDelta({
         kind: "assistant_message",
-        payload: {
-          stage: "delta",
-          item_id: msgId,
-          delta: chunk1,
-          phase: "final_answer",
-        },
+        item_id: msgId,
+        delta: chunk1,
+        phase: "final_answer",
       });
     });
     step(d * 4, () => {
-      this.appendEvent(thread, turnId, {
+      emitDelta({
         kind: "assistant_message",
-        payload: {
-          stage: "delta",
-          item_id: msgId,
-          delta: chunk2,
-          phase: "final_answer",
-        },
+        item_id: msgId,
+        delta: chunk2,
+        phase: "final_answer",
       });
     });
     step(d * 5, () => {
       this.appendEvent(thread, turnId, {
         kind: "assistant_message",
         payload: {
-          stage: "completed",
           item_id: msgId,
           text: chunk1 + chunk2 + chunk3,
           phase: "final_answer",

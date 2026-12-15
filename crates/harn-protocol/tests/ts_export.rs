@@ -160,6 +160,10 @@ const EXPECTED_TYPES: &[&str] = &[
     "ThreadSendMessageParams",
     "ThreadSendMessageResult",
     "ThreadStatus",
+    "StreamDelta",
+    "StreamSnapshotItem",
+    "ThreadStreamDeltaNotification",
+    "ThreadStreamSnapshotNotification",
     "ThreadStatusChangedNotification",
     "TurnCancelledEvent",
     "TurnCompletedEvent",
@@ -227,6 +231,8 @@ const EXPECTED_CONSTS: &[&str] = &[
     "NOTIF_CATALOG_CHANGED",
     "NOTIF_EVENT_APPENDED",
     "NOTIF_THREAD_QUEUE_CHANGED",
+    "NOTIF_THREAD_STREAM_DELTA",
+    "NOTIF_THREAD_STREAM_SNAPSHOT",
     "NOTIF_THREAD_STATUS_CHANGED",
     "NOTIF_FOCUS_COUNTS_CHANGED",
     "NOTIF_QUOTA_UPDATED",
@@ -319,6 +325,8 @@ fn typescript_bindings_have_valid_structure_and_references() {
         !rendered.contains("bigint"),
         "generated TypeScript must not contain `bigint`:\n{rendered}"
     );
+
+    assert!(rendered.contains("incomplete?: boolean"));
 
     // Wire envelope branches must declare mutually exclusive `?: never` guards and structured params.
     assert!(rendered.contains("id?: never"));

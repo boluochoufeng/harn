@@ -2,7 +2,7 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
-import { useThreadEvents, useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
+import { useThreadEvents, useThreadLiveStream, useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
 import { WorkbenchController, type WorkbenchSnapshot } from "@/state/workbenchController";
 import {
   JSONRPC_VERSION,
@@ -41,6 +41,8 @@ import {
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_THREAD_STREAM_DELTA,
+  NOTIF_THREAD_STREAM_SNAPSHOT,
   RPC_CODE_ANNOTATION_DETACHED,
   RPC_CODE_BRANCH_IN_USE,
   RPC_CODE_DIRTY_WORKSPACE,
@@ -4594,7 +4596,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           turn_id: "trn_a1",
           kind: "tool_result",
           payload: {
-            stage: "completed",
             tool_call_id: "tc_a1",
             kind: "file_change",
             status: "completed",
@@ -5181,7 +5182,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           turn_id: "trn_a1",
           kind: "tool_result",
           payload: {
-            stage: "completed",
             tool_call_id: "tc1",
             kind: "file_change",
             status: "completed",
@@ -5500,7 +5500,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
           turn_id: "trn_edge_a1",
           kind: "tool_result",
           payload: {
-            stage: "completed",
             tool_call_id: "tc_edge",
             kind: "file_change",
             status: "completed",
@@ -6721,6 +6720,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       () => ({
         wb: useWorkbench(),
         deletedEvents: useThreadEvents(thrDeleted.id),
+        live: useThreadLiveStream(thrDeleted.id),
       }),
       {
         wrapper: ({ children }) => (
@@ -6746,6 +6746,20 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(result.current.deletedEvents).toHaveLength(1);
     expect(result.current.wb.composerDraft).toBe("unsent draft on deleted thread");
+
+    const history = result.current.deletedEvents;
+    const stream = { thread_id: thrDeleted.id, workspace_id: wsDeleted.id, turn_id: "trn_1" };
+    act(() => {
+      transport.pushThreadStatus(thrDeleted.id, { state: "running", turn_id: stream.turn_id });
+      transport.emit({
+        method: NOTIF_THREAD_STREAM_DELTA,
+        params: { ...stream, created_at_ms: now, delta: { kind: "assistant_message", item_id: "a", delta: "live" } },
+      });
+    });
+    await waitFor(() => expect(result.current.live?.items[0]).toMatchObject({ text: "live" }));
+    expect(result.current.deletedEvents).toBe(history);
+    act(() => transport.pushThreadStatus(thrDeleted.id, { state: "idle" }));
+    expect(result.current.live).toBeNull();
 
     // Jump to `wsKept` so `prevJumpOrigin` points to `wsDeleted`, then populate diff review state
     // and open a modal targeting `wsDeleted`.
@@ -6779,12 +6793,25 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       workspaceId: wsDeleted.id,
     });
 
+    act(() => {
+      transport.pushThreadStatus(thrDeleted.id, { state: "running", turn_id: "trn_2" });
+      transport.emit({
+        method: NOTIF_THREAD_STREAM_SNAPSHOT,
+        params: {
+          ...stream, turn_id: "trn_2", updated_at_ms: now,
+          items: [{ kind: "assistant_message", item_id: "b", started_at_ms: now, text: "restored" }],
+        },
+      });
+    });
+    expect(result.current.live?.items[0]).toMatchObject({ text: "restored" });
+
     // Disconnect, delete `wsDeleted` on the server while offline, then reconnect via `retryConnection()`.
     act(() => {
       transport.simulateDisconnect("socket closed");
     });
     expect(result.current.wb.connectionState).toBe("error");
 
+    expect(result.current.live).toBeNull();
     transport.removeWorkspaceSilently(wsDeleted.id);
 
     act(() => {

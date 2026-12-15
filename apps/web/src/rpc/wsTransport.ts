@@ -8,6 +8,8 @@ import {
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_THREAD_STREAM_DELTA,
+  NOTIF_THREAD_STREAM_SNAPSHOT,
   RPC_CODE_INTERNAL_ERROR,
   type CatalogChangedNotification,
   type CatalogSnapshotNotification,
@@ -20,6 +22,8 @@ import {
   type ThreadModelChangedNotification,
   type ThreadQueueChangedNotification,
   type ThreadStatusChangedNotification,
+  type ThreadStreamDeltaNotification,
+  type ThreadStreamSnapshotNotification,
 } from "@/generated/protocol";
 import {
   HarnRpcError,
@@ -287,6 +291,10 @@ export class WebSocketRpcTransport implements RpcTransport {
       event = { method, params: params as ThreadModelChangedNotification };
     } else if (method === NOTIF_THREAD_QUEUE_CHANGED) {
       event = { method, params: params as ThreadQueueChangedNotification };
+    } else if (method === NOTIF_THREAD_STREAM_DELTA) {
+      event = { method, params: params as ThreadStreamDeltaNotification };
+    } else if (method === NOTIF_THREAD_STREAM_SNAPSHOT) {
+      event = { method, params: params as ThreadStreamSnapshotNotification };
     } else if (method === NOTIF_THREAD_STATUS_CHANGED) {
       event = { method, params: params as ThreadStatusChangedNotification };
     } else if (method === NOTIF_FOCUS_COUNTS_CHANGED) {

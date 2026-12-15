@@ -15,6 +15,7 @@ import {
   mergeEventsBatch,
   newThreadDraftKey,
   threadDraftKey,
+  type LiveThreadStream,
   type ThreadStreamStore,
 } from "./threadStreamStore";
 import type { WorkbenchContextValue } from "./types";
@@ -184,6 +185,23 @@ export function useThreadEvents(threadId: ThreadId | null): readonly ThreadEvent
   );
   const getSnapshot = useCallback(
     () => (threadId ? store.getThreadEventsSnapshot(threadId) : EMPTY_SNAPSHOT()),
+    [store, threadId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useThreadLiveStream(threadId: ThreadId | null): LiveThreadStream | null {
+  const store = useContext(ThreadEventsContext);
+  if (!store) {
+    throw new Error("useThreadLiveStream must be used inside WorkbenchProvider");
+  }
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      threadId ? store.subscribeThreadEvents(threadId, onStoreChange) : NOOP_SUBSCRIBE(),
+    [store, threadId],
+  );
+  const getSnapshot = useCallback(
+    () => (threadId ? store.getThreadLiveStreamSnapshot(threadId) : null),
     [store, threadId],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

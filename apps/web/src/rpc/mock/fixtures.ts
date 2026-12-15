@@ -537,7 +537,6 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "reasoning",
       payload: {
-        stage: "completed",
         item_id: "rsn_auth_1",
         summary_parts: [
           "Checked `crates/harn-daemon/src/rpc.rs` error mapping. Keeping wire code mapped to `RPC_CODE_INVALID_PARAMS` while preserving typed `AuthError` internally.",
@@ -568,7 +567,6 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "tool_result",
       payload: {
-        stage: "completed",
         tool_call_id: "tc_edit_rpc",
         kind: "file_change",
         status: "completed",
@@ -591,7 +589,6 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "assistant_message",
       payload: {
-        stage: "completed",
         item_id: "msg_auth_commentary",
         text: "Refactored `authorize_session` in `rpc.rs`. Ready to run targeted unit tests to verify error-code mapping.",
         phase: "commentary",
@@ -708,9 +705,10 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "tool_result",
       payload: {
-        stage: "delta",
         tool_call_id: "tc_git_diff",
-        delta:
+        kind: "command_execution",
+        status: "completed",
+        output:
           " crates/harn-daemon/src/rpc.rs | 20 ++++++++++++++++++--\n apps/web/src/rpc/wsTransport.ts | 10 ++++++++--",
       },
     },
@@ -722,9 +720,8 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "assistant_message",
       payload: {
-        stage: "delta",
         item_id: "msg_review_delta",
-        delta:
+        text:
           "Checking `projection_barrier` acquisition order relative to `event_append_lock` across `runtime.rs`...",
         phase: "commentary",
       },
@@ -775,7 +772,6 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "assistant_message",
       payload: {
-        stage: "completed",
         item_id: "msg_docs_final",
         text: "Updated the README CLI section to match `harn thread ls/new/send/read/approve/cancel --json` and verified all `--env` flags against `crates/harn-cli/src/main.rs`.",
         phase: "final_answer",
@@ -810,7 +806,6 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "assistant_message",
       payload: {
-        stage: "completed",
         item_id: "msg_main_final",
         text: "Gate 1 exports 19 RPC methods (`system.*`, `project.*`, `workspace.*`, `provider.*`, `thread.*`) and 4 push notifications (`event.appended`, `thread.status_changed`, `focus.counts_changed`, `quota.updated`).",
         phase: "final_answer",
@@ -861,9 +856,8 @@ export function createInitialMockState(): InitialMockState {
     {
       kind: "assistant_message",
       payload: {
-        stage: "delta",
         item_id: "msg_bill_1",
-        delta: "Inspecting `ledger_entries` unique constraints on remote `ssh:dev-box`...",
+        text: "Inspecting `ledger_entries` unique constraints on remote `ssh:dev-box`...",
         phase: "commentary",
       },
     },

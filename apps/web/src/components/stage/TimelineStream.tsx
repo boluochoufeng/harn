@@ -363,7 +363,7 @@ const TurnArticle = memo(function TurnArticle({
               return (
                 <div
                   data-trace-seq={item.seq}
-                  key={`${item.itemId}_${item.seq}`}
+                  key={`assistant_${item.itemId}`}
                   className={
                     isCommentary
                       ? "ml-0.5 flex items-start gap-2 pl-2.5"
@@ -389,6 +389,9 @@ const TurnArticle = memo(function TurnArticle({
                       streaming={item.streaming}
                       variant={isCommentary ? "commentary" : "final"}
                     />
+                    {item.incomplete && (
+                      <span className="text-[11.5px] text-[var(--harn-fg-muted)]">Interrupted</span>
+                    )}
                   </div>
                 </div>
               );

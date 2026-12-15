@@ -5,15 +5,15 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
-    AgentActivity, ApprovalAction, ApprovalDecision, ApprovalResolution, AssistantMessageEvent,
-    AuthStatus, ContextCompactionPhase, EventKind, EventPayload, Project, ProjectAddResult,
-    ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
-    ProviderRefreshQuotaResult, QuestionItem, ReasoningEvent, SubAgentActivityKind,
-    SystemHelloResult, SystemStatusResult, Thread, ThreadCreateResult, ThreadEvent,
-    ThreadEventsResult, ThreadListResult, ThreadSendMessageResult, ThreadStatus, ToolCallEvent,
-    ToolCallInput, ToolCallStatus, ToolResultEvent, TurnId, Workspace, WorkspaceCreateResult,
-    WorkspaceId, WorkspaceListResult, WorkspaceRegisterLocalResult, WorkspaceRemoveResult,
+    AgentActivity, ApprovalAction, ApprovalDecision, ApprovalResolution, AuthStatus,
+    ContextCompactionPhase, EventPayload, Project, ProjectAddResult, ProjectListResult,
+    ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
+    ProviderListInstancesResult, ProviderProbeHealthResult, ProviderRefreshQuotaResult,
+    QuestionItem, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
+    ThreadCreateResult, ThreadEventsResult, ThreadListResult, ThreadSendMessageResult,
+    ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus, ToolResultEvent, Workspace,
+    WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRegisterLocalResult,
+    WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -458,20 +458,10 @@ pub(crate) fn render_thread_events(
             if res.events.is_empty() {
                 return Ok("No events found.".to_owned());
             }
-            let completed_keys: std::collections::HashSet<(Option<&TurnId>, EventKind, &str)> = res
-                .events
-                .iter()
-                .filter(|ev| suppresses_deltas(&ev.payload))
-                .filter_map(|ev| {
-                    delta_item_key(&ev.payload).map(|key| (ev.turn_id.as_ref(), ev.kind(), key))
-                })
-                .collect();
-
             let mut out = String::new();
             for event in &res.events {
-                if let Some(line) = format_human_event(event, &completed_keys) {
-                    let _ = writeln!(out, "{line}");
-                }
+                let detail = format_event_detail(&event.payload);
+                let _ = writeln!(out, "#{} [{}] {}", event.seq, event.kind(), detail);
             }
             if let Some(last) = res.events.last() {
                 let _ = writeln!(out, "-- cursor: --after {}", last.seq);
@@ -481,69 +471,11 @@ pub(crate) fn render_thread_events(
     }
 }
 
-fn suppresses_deltas(payload: &EventPayload) -> bool {
-    match payload {
-        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { .. })
-        | EventPayload::Reasoning(ReasoningEvent::Completed { .. }) => true,
-        EventPayload::ToolResult(ToolResultEvent::Completed { output, .. }) => {
-            output.as_deref().is_some_and(|s| !s.trim().is_empty())
-        }
-        _ => false,
-    }
-}
-
-fn delta_item_key(payload: &EventPayload) -> Option<&str> {
-    match payload {
-        EventPayload::AssistantMessage(
-            AssistantMessageEvent::Delta { item_id, .. }
-            | AssistantMessageEvent::Completed { item_id, .. },
-        )
-        | EventPayload::Reasoning(
-            ReasoningEvent::Delta { item_id, .. } | ReasoningEvent::Completed { item_id, .. },
-        ) => Some(item_id.as_str()),
-        EventPayload::ToolResult(
-            ToolResultEvent::Delta { tool_call_id, .. }
-            | ToolResultEvent::Completed { tool_call_id, .. },
-        ) => Some(tool_call_id.as_str()),
-        _ => None,
-    }
-}
-
-fn format_human_event(
-    event: &ThreadEvent,
-    completed_keys: &std::collections::HashSet<(Option<&TurnId>, EventKind, &str)>,
-) -> Option<String> {
-    if event.payload.is_delta() {
-        if let Some(key) = delta_item_key(&event.payload)
-            && completed_keys.contains(&(event.turn_id.as_ref(), event.kind(), key))
-        {
-            return None;
-        }
-        let delta = match &event.payload {
-            EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
-            | EventPayload::Reasoning(ReasoningEvent::Delta { delta, .. })
-            | EventPayload::ToolResult(ToolResultEvent::Delta { delta, .. }) => delta.as_str(),
-            _ => "",
-        };
-        return Some(format!("#{} [{}:delta] {}", event.seq, event.kind(), delta));
-    }
-
-    let detail = format_event_detail(&event.payload);
-    Some(format!("#{} [{}] {}", event.seq, event.kind(), detail))
-}
-
 pub(crate) fn format_event_detail(payload: &EventPayload) -> String {
     match payload {
         EventPayload::UserMessage(ev) => ev.text.clone(),
-        EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
-        | EventPayload::Reasoning(ReasoningEvent::Delta { delta, .. })
-        | EventPayload::ToolResult(ToolResultEvent::Delta { delta, .. }) => delta.clone(),
-        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. }) => {
-            text.clone()
-        }
-        EventPayload::Reasoning(ReasoningEvent::Completed { summary_parts, .. }) => {
-            summary_parts.join(" ")
-        }
+        EventPayload::AssistantMessage(ev) => ev.text.clone(),
+        EventPayload::Reasoning(ev) => ev.summary_parts.join(" "),
         EventPayload::PlanUpdated(ev) => {
             let mut parts = vec![format!("{} step(s)", ev.steps.len())];
             if let Some(expl) = ev.explanation.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -553,7 +485,7 @@ pub(crate) fn format_event_detail(payload: &EventPayload) -> String {
         }
         EventPayload::AgentActivity(ev) => format_agent_activity_detail(&ev.activity),
         EventPayload::ToolCall(ev) => format_tool_call_summary(ev),
-        EventPayload::ToolResult(ToolResultEvent::Completed {
+        EventPayload::ToolResult(ToolResultEvent {
             tool_call_id,
             status,
             output,
@@ -1125,7 +1057,8 @@ mod tests {
     }
 
     #[test]
-    fn renders_tool_result_output_once_and_preserves_deltas_when_completed_has_no_output() {
+    fn renders_tool_results_with_and_without_output() {
+        use harn_protocol::{ThreadEvent, TurnId};
         let thr_id = harn_protocol::ThreadId::try_new("thr_1").unwrap();
         let trn_1 = TurnId::try_new("trn_1").unwrap();
         let trn_2 = TurnId::try_new("trn_2").unwrap();
@@ -1140,17 +1073,9 @@ mod tests {
         let events = ThreadEventsResult {
             events: vec![
                 mk(
-                    1,
-                    &trn_1,
-                    EventPayload::ToolResult(ToolResultEvent::Delta {
-                        tool_call_id: "tc_1".to_owned(),
-                        delta: "chunk1 ".to_owned(),
-                    }),
-                ),
-                mk(
                     2,
                     &trn_1,
-                    EventPayload::ToolResult(ToolResultEvent::Completed {
+                    EventPayload::ToolResult(ToolResultEvent {
                         tool_call_id: "tc_1".to_owned(),
                         kind: harn_protocol::ToolCallKind::CommandExecution,
                         status: ToolCallStatus::Completed,
@@ -1165,7 +1090,7 @@ mod tests {
                 mk(
                     3,
                     &trn_1,
-                    EventPayload::ToolResult(ToolResultEvent::Completed {
+                    EventPayload::ToolResult(ToolResultEvent {
                         tool_call_id: "tc_2".to_owned(),
                         kind: harn_protocol::ToolCallKind::CommandExecution,
                         status: ToolCallStatus::Failed,
@@ -1177,19 +1102,10 @@ mod tests {
                         auto_review: None,
                     }),
                 ),
-                // Turn 2 reuses `tc_1` with stream-only output; turn 1's completion must not hide it.
-                mk(
-                    4,
-                    &trn_2,
-                    EventPayload::ToolResult(ToolResultEvent::Delta {
-                        tool_call_id: "tc_1".to_owned(),
-                        delta: "turn2 stream-only output".to_owned(),
-                    }),
-                ),
                 mk(
                     5,
                     &trn_2,
-                    EventPayload::ToolResult(ToolResultEvent::Completed {
+                    EventPayload::ToolResult(ToolResultEvent {
                         tool_call_id: "tc_1".to_owned(),
                         kind: harn_protocol::ToolCallKind::CommandExecution,
                         status: ToolCallStatus::Completed,
@@ -1205,10 +1121,8 @@ mod tests {
         };
 
         let rendered = render_thread_events(OutputFormat::Human, &events).unwrap();
-        assert!(!rendered.contains("[tool_result:delta] chunk1 "));
         assert!(rendered.contains("#2 [tool_result] tc_1 completed (exit=0): chunk1 done"));
         assert!(rendered.contains("#3 [tool_result] tc_2 failed (exit=1)\n  line 1\n  line 2"));
-        assert!(rendered.contains("#4 [tool_result:delta] turn2 stream-only output"));
         assert!(rendered.contains("#5 [tool_result] tc_1 completed (exit=0)"));
     }
 }

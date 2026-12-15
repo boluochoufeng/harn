@@ -6,7 +6,7 @@ import {
   TimelineProjectionCache,
   type ProjectedTimeline,
 } from "@/state/timelineProjection";
-import { useThreadEvents, useWorkbench } from "@/state/workbenchStore";
+import { useThreadEvents, useThreadLiveStream, useWorkbench } from "@/state/workbenchStore";
 import { Composer, type MentionableFile } from "./Composer";
 import { NewThreadCanvas } from "./NewThreadCanvas";
 import type { StageDiffJumpInput } from "./ReportedEdits";
@@ -77,6 +77,7 @@ export function WorkspaceStage() {
   } = composerConfig;
   const activeThreadId = activeThread?.id ?? null;
   const activeEvents = useThreadEvents(activeThreadId);
+  const liveStream = useThreadLiveStream(activeThreadId);
 
   // Show TimelineStream immediately when submitting from NewThreadCanvas (zero white flash).
   const showNewThreadBrief = isComposingNew && !wb.pendingSend;
@@ -102,10 +103,11 @@ export function WorkspaceStage() {
       projectionCacheByThreadRef.current.set(activeThread.id, cache);
     }
     return projectThreadTimelineIncremental(cache, activeEvents, activeThread.status, {
+      liveStream,
       driverLabel: driverDisplayLabel,
       statusUpdatedAtMs: activeThread.updated_at_ms,
     });
-  }, [activeEvents, activeThread, driverDisplayLabel]);
+  }, [activeEvents, activeThread, driverDisplayLabel, liveStream]);
 
   const activeEnv = wb.environments.find(
     (env) =>

@@ -26,56 +26,30 @@ pub struct UserMessageEvent {
     pub context: Option<PromptContext>,
 }
 
-/// Assistant message payload: either an incremental chunk or a completed message item.
+/// Records the assistant text that replaces a live message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum AssistantMessageEvent {
-    /// Incremental streaming text chunk for an in-flight assistant message.
-    Delta {
-        /// Provider-native message item identifier.
-        item_id: String,
-        /// Incremental text chunk.
-        delta: String,
-        /// Delivery phase (`commentary` vs `final_answer`), when reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        phase: Option<AssistantMessagePhase>,
-    },
-    /// Completed assistant message item replacing any prior deltas for `item_id`.
-    Completed {
-        /// Provider-native message item identifier.
-        item_id: String,
-        /// Full assistant message text.
-        text: String,
-        /// Delivery phase (`commentary` vs `final_answer`), when reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        phase: Option<AssistantMessagePhase>,
-    },
+pub struct AssistantMessageEvent {
+    /// Identifies the provider message replaced by this event.
+    pub item_id: String,
+    /// Contains the complete answer or the saved prefix when interrupted.
+    pub text: String,
+    /// Distinguishes commentary from the final answer when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub phase: Option<AssistantMessagePhase>,
+    /// Marks text saved before completion on cancellation, failure, or graceful shutdown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub incomplete: bool,
 }
 
-/// Model reasoning summary payload: either an incremental chunk or completed summary parts.
+/// Records ordered reasoning sections for one provider item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ReasoningEvent {
-    /// Incremental reasoning summary chunk for a specific summary section.
-    Delta {
-        /// Provider-native reasoning item identifier.
-        item_id: String,
-        /// Zero-based index of the reasoning summary section.
-        summary_index: u32,
-        /// Incremental summary text chunk.
-        delta: String,
-    },
-    /// Completed reasoning item carrying ordered summary sections.
-    Completed {
-        /// Provider-native reasoning item identifier.
-        item_id: String,
-        /// Ordered reasoning summary sections.
-        summary_parts: Vec<String>,
-    },
+pub struct ReasoningEvent {
+    /// Identifies the provider reasoning item.
+    pub item_id: String,
+    /// Lists the summary sections in provider order.
+    pub summary_parts: Vec<String>,
 }
 
 /// Full replacement snapshot of the structured plan for the active turn.
@@ -109,50 +83,38 @@ pub struct ToolCallEvent {
     pub input: ToolCallInput,
 }
 
-/// Tool execution output: either a streaming output chunk or terminal completion metadata.
+/// Records the terminal execution outcome for a tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ToolResultEvent {
-    /// Incremental stdout/stderr chunk streamed from an active tool call.
-    Delta {
-        /// Opaque provider-native tool call identifier.
-        tool_call_id: String,
-        /// Incremental output text chunk.
-        delta: String,
-    },
-    /// Terminal execution outcome for a tool call.
-    Completed {
-        /// Opaque provider-native tool call identifier.
-        tool_call_id: String,
-        /// High-level tool category.
-        kind: ToolCallKind,
-        /// Terminal execution status.
-        status: ToolCallStatus,
-        /// Aggregated textual output, if reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        output: Option<String>,
-        /// Subprocess exit code for command executions, if reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        exit_code: Option<i32>,
-        /// Execution duration in milliseconds, if reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        duration_ms: Option<u64>,
-        /// Applied file changes for file-change tool calls.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        file_changes: Vec<FileChangeEntry>,
-        /// Refined invocation details when completion supplies richer metadata than start.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        input: Option<Box<ToolCallInput>>,
-        /// Provider automatic review recorded independently of execution status.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        auto_review: Option<Box<ToolAutoReview>>,
-    },
+pub struct ToolResultEvent {
+    /// Links the result to its provider invocation.
+    pub tool_call_id: String,
+    /// Identifies the category of tool that ran.
+    pub kind: ToolCallKind,
+    /// Reports how the tool call ended.
+    pub status: ToolCallStatus,
+    /// Preserves the aggregated output supplied by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output: Option<String>,
+    /// Reports the subprocess exit code for command executions when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exit_code: Option<i32>,
+    /// Records the execution duration in milliseconds when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub duration_ms: Option<u64>,
+    /// Lists the edits applied by a file-change tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<FileChangeEntry>,
+    /// Supplies refined invocation details reported at completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub input: Option<Box<ToolCallInput>>,
+    /// Records the provider review independently of execution status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_review: Option<Box<ToolAutoReview>>,
 }
 
 /// Human approval requested before executing a proposed action.
@@ -320,9 +282,9 @@ pub struct ErrorEvent {
 pub enum EventPayload {
     /// Message authored by the user.
     UserMessage(UserMessageEvent),
-    /// Message emitted by the assistant (streaming delta or completed item).
+    /// Message emitted by the assistant.
     AssistantMessage(AssistantMessageEvent),
-    /// Model reasoning summary item (streaming delta or completed summary parts).
+    /// Model reasoning summary item.
     Reasoning(ReasoningEvent),
     /// Full replacement of the structured plan for the active turn.
     PlanUpdated(PlanUpdatedEvent),
@@ -330,7 +292,7 @@ pub enum EventPayload {
     AgentActivity(AgentActivityEvent),
     /// Tool invocation started or proposed by the model.
     ToolCall(ToolCallEvent),
-    /// Tool execution output (streaming delta or terminal result).
+    /// Tool execution output.
     ToolResult(ToolResultEvent),
     /// Driver requested human approval before executing an action.
     ApprovalRequested(ApprovalRequestedEvent),
@@ -377,17 +339,6 @@ impl EventPayload {
             Self::UsageReported(_) => EventKind::UsageReported,
             Self::Error(_) => EventKind::Error,
         }
-    }
-
-    /// Returns `true` when this event carries an incremental streaming delta chunk.
-    #[must_use]
-    pub const fn is_delta(&self) -> bool {
-        matches!(
-            self,
-            Self::AssistantMessage(AssistantMessageEvent::Delta { .. })
-                | Self::Reasoning(ReasoningEvent::Delta { .. })
-                | Self::ToolResult(ToolResultEvent::Delta { .. })
-        )
     }
 
     /// Splits this payload into its canonical [`EventKind`] and inner JSON payload string for

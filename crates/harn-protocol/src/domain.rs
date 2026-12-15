@@ -117,7 +117,7 @@ impl FromStr for VcsKind {
 pub enum EventKind {
     /// Message authored by the user.
     UserMessage,
-    /// Message emitted by the assistant (streaming delta or completed item).
+    /// Message emitted by the assistant.
     AssistantMessage,
     /// Model reasoning trace item.
     Reasoning,

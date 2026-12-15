@@ -97,7 +97,7 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
     assert!(
         read_res.events.iter().any(|e| matches!(
             &e.payload,
-            EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+            EventPayload::AssistantMessage(AssistantMessageEvent { text, .. })
                 if text == "approved and done"
         )),
         "thread read should include completed assistant output"
@@ -114,6 +114,34 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
     let marked: ThreadMarkReadResult =
         run_harn_json(&sock, &["thread", "mark-read", tid, "--json"]).await;
     assert!(marked.ok);
+
+    let human = run_harn(&sock, &["thread", "send", tid, "hello", "--follow"]).await;
+    assert!(human.status.success());
+    assert_eq!(human.stdout, b"cli-echo:hello\n");
+    let json = run_harn(
+        &sock,
+        &["thread", "send", tid, "hello", "--follow", "--json"],
+    )
+    .await;
+    assert!(json.status.success());
+    let kinds: Vec<_> = String::from_utf8(json.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<EventAppendedNotification>(line)
+                .unwrap()
+                .kind()
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::UserMessage,
+            EventKind::TurnStarted,
+            EventKind::AssistantMessage,
+            EventKind::TurnCompleted
+        ]
+    );
 
     let _sent: ThreadSendMessageResult =
         run_harn_json(&sock, &["thread", "send", tid, "wait_cancel", "--json"]).await;

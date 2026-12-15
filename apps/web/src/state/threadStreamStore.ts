@@ -7,9 +7,13 @@ import {
   type PromptAttachment,
   type ProviderInstanceId,
   type QueueAction,
+  type StreamDelta,
+  type StreamSnapshotItem,
   type Thread,
   type ThreadEvent,
   type ThreadId,
+  type ThreadStreamDeltaNotification,
+  type ThreadStreamSnapshotNotification,
   type TurnId,
   type WorkspaceId,
 } from "@/generated/protocol";
@@ -32,11 +36,67 @@ export function newThreadDraftKey(workspaceId: WorkspaceId): string {
   return `new:${workspaceId}`;
 }
 
-function isStreamableDelta(ev: ThreadEvent): boolean {
-  return (
-    (ev.kind === "assistant_message" || ev.kind === "reasoning" || ev.kind === "tool_result") &&
-    ev.payload.stage === "delta"
-  );
+export interface LiveThreadStream {
+  turnId: TurnId;
+  items: readonly StreamSnapshotItem[];
+  updatedAtMs: number;
+}
+
+function streamItemKey(item: StreamDelta | StreamSnapshotItem): string {
+  return item.kind === "tool_output"
+    ? `tool_output:${item.tool_call_id}`
+    : `${item.kind}:${item.item_id}`;
+}
+
+function applyStreamDeltas(
+  previous: LiveThreadStream | undefined,
+  batch: ThreadStreamDeltaNotification[],
+): LiveThreadStream {
+  const { turn_id: turnId } = batch[0]!;
+  const items = new Map<string, StreamSnapshotItem>();
+  if (previous?.turnId === turnId) {
+    for (const item of previous.items) items.set(streamItemKey(item), item);
+  }
+  for (const { delta, created_at_ms } of batch) {
+    const key = streamItemKey(delta);
+    const current = items.get(key);
+    switch (delta.kind) {
+      case "assistant_message": {
+        const message = current?.kind === delta.kind ? current : undefined;
+        items.set(key, {
+          kind: delta.kind,
+          item_id: delta.item_id,
+          started_at_ms: message?.started_at_ms ?? created_at_ms,
+          phase: delta.phase ?? message?.phase,
+          text: (message?.text ?? "") + delta.delta,
+        });
+        break;
+      }
+      case "reasoning": {
+        const reasoning = current?.kind === delta.kind ? current : undefined;
+        const parts = reasoning?.summary_parts.slice() ?? [];
+        parts[delta.summary_index] = (parts[delta.summary_index] ?? "") + delta.delta;
+        items.set(key, {
+          kind: delta.kind,
+          item_id: delta.item_id,
+          started_at_ms: reasoning?.started_at_ms ?? created_at_ms,
+          summary_parts: parts,
+        });
+        break;
+      }
+      case "tool_output": {
+        const output = current?.kind === delta.kind ? current.output : "";
+        items.set(key, {
+          kind: delta.kind,
+          tool_call_id: delta.tool_call_id,
+          output: output + delta.delta,
+          updated_at_ms: created_at_ms,
+        });
+        break;
+      }
+    }
+  }
+  return { turnId, items: [...items.values()], updatedAtMs: batch.at(-1)!.created_at_ms };
 }
 
 /** Prepends a failed send's draft back ahead of any follow-up text/chips typed in the meantime. */
@@ -154,9 +214,12 @@ export interface ThreadStreamSnapshot {
  * never trigger re-renders in Sidebar, Inspector, or Composer.
  */
 export class ThreadStreamStore {
-  private eventsByThreadId: Record<ThreadId, ThreadEvent[]> = {};
+  private readonly eventsByThreadId: Record<ThreadId, ThreadEvent[]> = {};
   private readonly threadEventListeners = new Map<ThreadId, Set<() => void>>();
-  private readonly pendingDeltaQueue = new Map<ThreadId, ThreadEvent[]>();
+  private liveStreamByThreadId: Record<ThreadId, LiveThreadStream> = {};
+  private readonly pendingStreamDeltaQueue = new Map<ThreadId, ThreadStreamDeltaNotification[]>();
+  // A terminal marker replaces the turn's item IDs for as long as we retain its history.
+  private readonly completions = new Map<ThreadId, Map<TurnId, Set<string> | "terminal">>();
   private deltaFlushHandle: { kind: "raf" | "timeout"; id: number } | null = null;
 
   private readonly loadedThreadsByTransport = new WeakMap<RpcTransport, Set<ThreadId>>();
@@ -202,6 +265,9 @@ export class ThreadStreamStore {
 
   readonly getThreadEventsSnapshot = (threadId: ThreadId): readonly ThreadEvent[] =>
     this.eventsByThreadId[threadId] ?? EMPTY_THREAD_EVENTS;
+
+  readonly getThreadLiveStreamSnapshot = (threadId: ThreadId): LiveThreadStream | null =>
+    this.liveStreamByThreadId[threadId] ?? null;
 
   observeSeq(seq: EventSeq): void {
     if (seq > this.maxKnownSeq) {
@@ -420,7 +486,6 @@ export class ThreadStreamStore {
         ...(pending.reasoningEffort ? { reasoning_effort: pending.reasoningEffort } : {}),
       });
 
-      this.flushPendingDeltas(threadId);
       this.host.batch(() => {
         this.recordVisualTurnIdentity(
           `turn:${res.turn_id}`,
@@ -451,7 +516,6 @@ export class ThreadStreamStore {
       });
       return true;
     } catch (err) {
-      this.flushPendingDeltas(threadId);
       const hasPersistedLocally = () => {
         if (this.isLocalSendPersisted(pending.localId)) return true;
         return this.getThreadEventsSnapshot(threadId).some(
@@ -475,7 +539,7 @@ export class ThreadStreamStore {
           });
           verificationSucceeded = true;
           if (this.host.getTransport() === callTransport && verifyRes.events.length > 0) {
-            this.commitEventsMap(new Map([[threadId, verifyRes.events]]));
+            this.commitEvents(threadId, verifyRes.events);
           }
           persistedBeforeFailure = hasPersistedLocally();
         } catch {
@@ -595,8 +659,7 @@ export class ThreadStreamStore {
   }
 
   resetSession(): void {
-    this.cancelScheduledDeltaFlush();
-    this.pendingDeltaQueue.clear();
+    this.clearLiveStreams();
     this.markReadSentSeq.clear();
     if (this.state.loadedThreadIds.size > 0) {
       this.patchState({ loadedThreadIds: new Set<ThreadId>() });
@@ -626,7 +689,7 @@ export class ThreadStreamStore {
           if (!isCurrentTransport()) return;
           if (res.events.length === 0) break;
 
-          this.commitEventsMap(new Map([[threadId, res.events]]));
+          this.commitEvents(threadId, res.events);
           const lastSeq = res.events[res.events.length - 1]?.seq ?? afterSeq;
           if (lastSeq <= afterSeq) break;
           afterSeq = lastSeq;
@@ -644,80 +707,123 @@ export class ThreadStreamStore {
     })();
   }
 
+  clearLiveStreams(): void {
+    this.cancelScheduledDeltaFlush();
+    this.pendingStreamDeltaQueue.clear();
+    const changed = Object.keys(this.liveStreamByThreadId);
+    this.liveStreamByThreadId = {};
+    this.notifyThreadEventListeners(changed);
+  }
+
+  clearLiveStream(threadId: ThreadId): void {
+    this.pendingStreamDeltaQueue.delete(threadId);
+    if (this.liveStreamByThreadId[threadId]) {
+      delete this.liveStreamByThreadId[threadId];
+      this.notifyThreadEventListeners([threadId]);
+    }
+  }
+
+  ingestStreamDelta(notif: ThreadStreamDeltaNotification): void {
+    const { thread_id, turn_id, delta } = notif;
+    const completed = this.completions.get(thread_id)?.get(turn_id);
+    if (completed === "terminal" || completed?.has(streamItemKey(delta))) return;
+
+    const queue = this.pendingStreamDeltaQueue.get(thread_id);
+    if (queue?.[0]?.turn_id === turn_id) queue.push(notif);
+    else this.pendingStreamDeltaQueue.set(thread_id, [notif]);
+    this.scheduleDeltaFlush();
+  }
+
+  flushPendingDeltas(): void {
+    this.cancelScheduledDeltaFlush();
+    for (const [id, batch] of this.pendingStreamDeltaQueue) {
+      this.pendingStreamDeltaQueue.delete(id);
+      this.liveStreamByThreadId[id] = applyStreamDeltas(this.liveStreamByThreadId[id], batch);
+      this.notifyThreadEventListeners([id]);
+    }
+  }
+
+  ingestStreamSnapshot(notif: ThreadStreamSnapshotNotification): void {
+    const { thread_id, turn_id, updated_at_ms } = notif;
+    const completed = this.completions.get(thread_id)?.get(turn_id);
+    if (completed === "terminal") return;
+    const items = notif.items.filter((item) => !completed?.has(streamItemKey(item)));
+    if (items.length === 0 && notif.items.length > 0) return;
+
+    this.pendingStreamDeltaQueue.delete(thread_id);
+    if (items.length > 0) {
+      this.liveStreamByThreadId[thread_id] = { turnId: turn_id, items, updatedAtMs: updated_at_ms };
+    } else {
+      delete this.liveStreamByThreadId[thread_id];
+    }
+    this.notifyThreadEventListeners([thread_id]);
+  }
+
   ingestNotificationEvent(notif: EventAppendedNotification): void {
     const { workspace_id: _workspaceId, ...ev } = notif;
-    if (isStreamableDelta(ev)) {
-      const bucket = this.pendingDeltaQueue.get(ev.thread_id);
-      if (bucket) {
-        bucket.push(ev);
-      } else {
-        this.pendingDeltaQueue.set(ev.thread_id, [ev]);
-      }
-      this.scheduleDeltaFlush();
-    } else {
-      // Non-delta, decision, and terminal events flush queued deltas for this thread atomically.
-      const queued = this.pendingDeltaQueue.get(ev.thread_id);
-      if (queued) {
-        this.pendingDeltaQueue.delete(ev.thread_id);
-        if (this.pendingDeltaQueue.size === 0) {
-          this.cancelScheduledDeltaFlush();
-        }
-      }
-      const batch = queued ? [...queued, ev] : [ev];
-      this.commitEventsMap(new Map([[ev.thread_id, batch]]));
+    this.commitEvents(ev.thread_id, [ev]);
+  }
+
+  private commitEvents(threadId: ThreadId, incoming: ThreadEvent[]): void {
+    const existing = this.eventsByThreadId[threadId] ?? [];
+    const merged = mergeEventsBatch(existing, incoming);
+    if (merged === existing) return;
+    this.eventsByThreadId[threadId] = merged;
+    for (const ev of incoming) {
+      this.observeSeq(ev.seq);
+      this.pruneCompleted(ev);
+    }
+    this.notifyThreadEventListeners([threadId]);
+    for (const ev of incoming) {
+      if (ev.kind === "user_message") this.reconcileIncomingUserMessage(ev);
     }
   }
 
-  flushPendingDeltas(onlyThreadId?: ThreadId): void {
-    if (this.pendingDeltaQueue.size === 0) return;
-
-    if (onlyThreadId) {
-      const list = this.pendingDeltaQueue.get(onlyThreadId);
-      if (!list || list.length === 0) return;
-      this.pendingDeltaQueue.delete(onlyThreadId);
-      if (this.pendingDeltaQueue.size === 0) {
-        this.cancelScheduledDeltaFlush();
-      }
-      this.commitEventsMap(new Map([[onlyThreadId, list]]));
-      return;
+  private pruneCompleted(ev: ThreadEvent): void {
+    const { thread_id, turn_id } = ev;
+    if (!turn_id) return;
+    let key: string | null = null;
+    switch (ev.kind) {
+      case "assistant_message":
+      case "reasoning":
+        key = `${ev.kind}:${ev.payload.item_id}`;
+        break;
+      case "tool_result":
+        key = `tool_output:${ev.payload.tool_call_id}`;
+        break;
+      case "error":
+        if (ev.payload.transient) return;
+        break;
+      case "turn_cancelled":
+      case "turn_completed":
+        break;
+      default:
+        return;
     }
 
-    this.cancelScheduledDeltaFlush();
-    const snapshot = new Map(this.pendingDeltaQueue);
-    this.pendingDeltaQueue.clear();
-    this.commitEventsMap(snapshot);
-  }
-
-  private commitEventsMap(updates: Map<ThreadId, ThreadEvent[]>): void {
-    if (updates.size === 0) return;
-    const prev = this.eventsByThreadId;
-    let next: Record<ThreadId, ThreadEvent[]> | null = null;
-    const changedThreadIds: ThreadId[] = [];
-    const incomingUserMessages: Extract<ThreadEvent, { kind: "user_message" }>[] = [];
-
-    for (const [threadId, incoming] of updates.entries()) {
-      for (const ev of incoming) {
-        if (ev.seq > this.maxKnownSeq) {
-          this.maxKnownSeq = ev.seq;
-        }
-        if (ev.kind === "user_message") {
-          incomingUserMessages.push(ev);
-        }
-      }
-      const existing = prev[threadId] ?? [];
-      const merged = mergeEventsBatch(existing, incoming);
-      if (merged !== existing) {
-        if (!next) next = { ...prev };
-        next[threadId] = merged;
-        changedThreadIds.push(threadId);
-      }
+    let turns = this.completions.get(thread_id);
+    if (!turns) {
+      turns = new Map();
+      this.completions.set(thread_id, turns);
     }
-    if (next) {
-      this.eventsByThreadId = next;
-      this.notifyThreadEventListeners(changedThreadIds);
+    const completed = turns.get(turn_id);
+    if (completed === "terminal") return;
+    if (key === null) turns.set(turn_id, "terminal");
+    else turns.set(turn_id, (completed ?? new Set<string>()).add(key));
+
+    const queued = this.pendingStreamDeltaQueue.get(thread_id);
+    if (queued?.[0]?.turn_id === turn_id) {
+      const pending = key === null ? [] : queued.filter(({ delta }) => streamItemKey(delta) !== key);
+      if (pending.length) this.pendingStreamDeltaQueue.set(thread_id, pending);
+      else this.pendingStreamDeltaQueue.delete(thread_id);
     }
-    for (const ev of incomingUserMessages) {
-      this.reconcileIncomingUserMessage(ev);
+    const live = this.liveStreamByThreadId[thread_id];
+    if (live?.turnId === turn_id) {
+      const items = key === null ? [] : live.items.filter((item) => streamItemKey(item) !== key);
+      if (!items.length) delete this.liveStreamByThreadId[thread_id];
+      else if (items.length !== live.items.length) {
+        this.liveStreamByThreadId[thread_id] = { ...live, items };
+      }
     }
   }
 
@@ -860,26 +966,15 @@ export class ThreadStreamStore {
     removedThreadIds: ReadonlySet<ThreadId>,
   ): void {
     if (removedThreadIds.size > 0) {
-      let eventsChanged = false;
-      const nextEvents: Record<ThreadId, ThreadEvent[]> = {};
-      const notifiedIds: ThreadId[] = [];
-      for (const [threadId, events] of Object.entries(this.eventsByThreadId)) {
-        if (removedThreadIds.has(threadId)) {
-          eventsChanged = true;
-          notifiedIds.push(threadId);
-        } else {
-          nextEvents[threadId] = events;
-        }
-      }
-      if (eventsChanged) {
-        this.eventsByThreadId = nextEvents;
-        this.notifyThreadEventListeners(notifiedIds);
-      }
       for (const tid of removedThreadIds) {
+        delete this.eventsByThreadId[tid];
+        delete this.liveStreamByThreadId[tid];
+        this.completions.delete(tid);
         this.threadScrollTops.delete(tid);
         this.markReadSentSeq.delete(tid);
-        this.pendingDeltaQueue.delete(tid);
+        this.pendingStreamDeltaQueue.delete(tid);
       }
+      this.notifyThreadEventListeners(removedThreadIds);
     }
 
     const patch: Partial<ThreadStreamSnapshot> = {};

@@ -260,6 +260,7 @@ impl DaemonRuntime {
             .delete_project(&project.id)
             .await
             .map_err(|err| map_store_error(&err))?;
+        self.streams.clear_workspaces(&removed_workspace_ids);
         catalog.publish_catalog_changed(CatalogChangedNotification::ProjectRemoved {
             project_id: project.id.clone(),
             removed_workspace_ids: removed_workspace_ids.clone(),
@@ -696,6 +697,7 @@ impl DaemonRuntime {
             .delete_workspaces(&delete_ids)
             .await
             .map_err(|err| map_store_error(&err))?;
+        self.streams.clear_workspaces(&removed_workspace_ids);
         catalog.publish_catalog_changed(CatalogChangedNotification::WorkspacesRemoved {
             removed_workspace_ids: removed_workspace_ids.clone(),
             detached_child_ids: detached_child_ids.clone(),

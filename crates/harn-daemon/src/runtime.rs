@@ -6,6 +6,7 @@ mod projection_hub;
 mod providers;
 mod queue;
 mod quotas;
+mod stream_hub;
 mod thread_runtime;
 mod threads;
 mod turn;
@@ -17,7 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger};
-use harn_protocol::{ApprovalId, EventPayload, ProviderInstanceId, RpcErrorObject, WorkspaceId};
+use harn_protocol::{
+    ApprovalId, EventPayload, ProviderInstanceId, RpcErrorObject, ThreadStreamSnapshotNotification,
+    WorkspaceId,
+};
 use harn_store::{Store, StoreError, TursoStore};
 use harn_vcs::WorkspaceVcs;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -32,6 +36,10 @@ use health_cache::HealthProbeCache;
 use mapping::{provider_to_dto, thread_to_dto};
 use projection_hub::{CatalogOrder, ProjectionHub, Publication};
 use quotas::Quotas;
+#[cfg(test)]
+pub(crate) use stream_hub::STREAM_BUS_CAPACITY;
+use stream_hub::StreamHub;
+pub(crate) use stream_hub::{StreamEnvelope, StreamMessage};
 use thread_runtime::ThreadRuntime;
 use turn::{ClaimedTurn, TurnStream};
 
@@ -91,6 +99,8 @@ pub(crate) struct DaemonRuntime {
     /// Owns live turns and session teardown across workspace and daemon shutdown.
     pub(crate) threads: ThreadRuntime,
     projections: Arc<ProjectionHub>,
+    /// Holds live turn content outside the durable event log.
+    pub(crate) streams: StreamHub,
     shutdown_rx: watch::Receiver<bool>,
     cgroup_available: bool,
 }
@@ -133,6 +143,7 @@ impl DaemonRuntime {
             usage_ledger: Mutex::new(UsageLedger::new()),
             threads: ThreadRuntime::new(),
             projections: Arc::new(ProjectionHub::new()),
+            streams: StreamHub::new(),
             shutdown_rx,
             cgroup_available,
         }))
@@ -163,13 +174,40 @@ impl DaemonRuntime {
         self.quotas.availability(instance_id)
     }
 
-    /// Captures all applicable projections and the last bus sequence they supersede.
+    /// Subscribes to live chunks independently of the durable event ring.
+    pub(crate) fn subscribe_streams(&self) -> broadcast::Receiver<StreamEnvelope> {
+        self.streams.subscribe()
+    }
+
+    /// Recovers a slow live receiver without querying storage or locking projections.
+    pub(crate) fn snapshot_streams(
+        &self,
+        filter: Option<&WorkspaceId>,
+    ) -> (u64, Vec<ThreadStreamSnapshotNotification>) {
+        self.streams.snapshot_for_workspace(filter)
+    }
+
+    /// Captures both projections and live turns with their respective sequence cuts.
     pub(crate) async fn snapshot_projections_at_boundary(
         &self,
         workspace_filter: Option<&WorkspaceId>,
-    ) -> Result<(u64, Vec<BroadcastMessage>), StoreError> {
+    ) -> Result<
+        (
+            u64,
+            u64,
+            Vec<BroadcastMessage>,
+            Vec<ThreadStreamSnapshotNotification>,
+        ),
+        StoreError,
+    > {
         self.projections
-            .snapshot(self.store(), &self.threads, &self.quotas, workspace_filter)
+            .snapshot(
+                self.store(),
+                &self.threads,
+                &self.quotas,
+                &self.streams,
+                workspace_filter,
+            )
             .await
     }
 

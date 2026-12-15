@@ -8,7 +8,7 @@ use harn_ledger::QuotaAvailability;
 use harn_protocol::{
     AgentActivityEvent, AssistantMessageEvent, ErrorEvent, EventPayload, PlanUpdatedEvent, Project,
     ProviderInstance, QueuedMessage, QuotaSnapshot, ReasoningEvent, RpcErrorKind, RpcErrorObject,
-    Thread, ThreadEvent, ToolCallEvent, ToolResultEvent, UserMessageEvent, Workspace,
+    StreamDelta, Thread, ThreadEvent, ToolCallEvent, ToolResultEvent, UserMessageEvent, Workspace,
 };
 use harn_store::{
     ProjectRecord, ProviderInstanceRecord, StoreError, StoredEvent, ThreadRecord, WorkspaceRecord,
@@ -235,11 +235,43 @@ pub(super) fn user_message_payload(message: &QueuedMessage) -> EventPayload {
     })
 }
 
-pub(super) fn map_content_driver_event(event: &DriverEvent) -> Option<EventPayload> {
-    map_text_driver_event(event).or_else(|| map_tool_driver_event(event))
+/// Routes incremental output exclusively to live subscribers.
+pub(super) fn map_stream_delta_driver_event(event: &DriverEvent) -> Option<StreamDelta> {
+    match event {
+        DriverEvent::AssistantMessageDelta {
+            item_id,
+            delta,
+            phase,
+            ..
+        } => Some(StreamDelta::AssistantMessage {
+            item_id: item_id.clone(),
+            delta: delta.clone(),
+            phase: *phase,
+        }),
+        DriverEvent::ReasoningDelta {
+            item_id,
+            summary_index,
+            delta,
+            ..
+        } => Some(StreamDelta::Reasoning {
+            item_id: item_id.clone(),
+            summary_index: *summary_index,
+            delta: delta.clone(),
+        }),
+        DriverEvent::ToolCallOutputDelta {
+            tool_call_id,
+            delta,
+            ..
+        } => Some(StreamDelta::ToolOutput {
+            tool_call_id: tool_call_id.clone(),
+            delta: delta.clone(),
+        }),
+        _ => None,
+    }
 }
 
-fn map_text_driver_event(event: &DriverEvent) -> Option<EventPayload> {
+/// Converts immutable content milestones to canonical events.
+pub(super) fn map_durable_content_driver_event(event: &DriverEvent) -> Option<EventPayload> {
     match event {
         DriverEvent::PlanUpdated {
             steps, explanation, ..
@@ -247,54 +279,25 @@ fn map_text_driver_event(event: &DriverEvent) -> Option<EventPayload> {
             steps: steps.clone(),
             explanation: explanation.clone(),
         })),
-        DriverEvent::AssistantMessageDelta {
-            item_id,
-            delta,
-            phase,
-            ..
-        } => Some(EventPayload::AssistantMessage(
-            AssistantMessageEvent::Delta {
-                item_id: item_id.clone(),
-                delta: delta.clone(),
-                phase: *phase,
-            },
-        )),
         DriverEvent::AssistantMessageCompleted {
             item_id,
             text,
             phase,
             ..
-        } => Some(EventPayload::AssistantMessage(
-            AssistantMessageEvent::Completed {
-                item_id: item_id.clone(),
-                text: text.clone(),
-                phase: *phase,
-            },
-        )),
-        DriverEvent::ReasoningDelta {
-            item_id,
-            summary_index,
-            delta,
-            ..
-        } => Some(EventPayload::Reasoning(ReasoningEvent::Delta {
+        } => Some(EventPayload::AssistantMessage(AssistantMessageEvent {
+            incomplete: false,
             item_id: item_id.clone(),
-            summary_index: *summary_index,
-            delta: delta.clone(),
+            text: text.clone(),
+            phase: *phase,
         })),
         DriverEvent::ReasoningCompleted {
             item_id,
             summary_parts,
             ..
-        } => Some(EventPayload::Reasoning(ReasoningEvent::Completed {
+        } => Some(EventPayload::Reasoning(ReasoningEvent {
             item_id: item_id.clone(),
             summary_parts: summary_parts.clone(),
         })),
-        _ => None,
-    }
-}
-
-fn map_tool_driver_event(event: &DriverEvent) -> Option<EventPayload> {
-    match event {
         DriverEvent::ToolCallStarted {
             tool_call_id,
             kind,
@@ -305,20 +308,12 @@ fn map_tool_driver_event(event: &DriverEvent) -> Option<EventPayload> {
             kind: *kind,
             input: input.clone(),
         })),
-        DriverEvent::ToolCallOutputDelta {
-            tool_call_id,
-            delta,
-            ..
-        } => Some(EventPayload::ToolResult(ToolResultEvent::Delta {
-            tool_call_id: tool_call_id.clone(),
-            delta: delta.clone(),
-        })),
         DriverEvent::ToolCallCompleted {
             tool_call_id,
             kind,
             result,
             ..
-        } => Some(EventPayload::ToolResult(ToolResultEvent::Completed {
+        } => Some(EventPayload::ToolResult(ToolResultEvent {
             tool_call_id: tool_call_id.clone(),
             kind: *kind,
             status: result.status,

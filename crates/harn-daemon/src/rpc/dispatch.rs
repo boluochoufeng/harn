@@ -412,6 +412,7 @@ async fn handle_system_subscribe_events(req: RpcRequest, runtime: &DaemonRuntime
     // Subscribe to the live broadcast channel BEFORE querying or replaying persisted history so
     // no live events committed during replay can slip through a gap.
     let rx = runtime.subscribe_broadcast();
+    let stream_rx = runtime.subscribe_streams();
     let latest_event_seq = match runtime.store().latest_event_seq().await {
         Ok(seq) => seq,
         Err(err) => {
@@ -431,6 +432,7 @@ async fn handle_system_subscribe_events(req: RpcRequest, runtime: &DaemonRuntime
     FrameAction::Subscribe {
         response,
         rx,
+        stream_rx,
         after_seq: params.after_seq,
         workspace_filter: params.workspace_id,
     }

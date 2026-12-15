@@ -12,6 +12,7 @@ use harn_store::{NewEvent, Store, StoreError, ThreadTransitionCommit};
 
 use super::DaemonRuntime;
 use super::mapping::map_store_error;
+use super::projection_hub::{EventOrder, Publication};
 use crate::ids::now_unix_ms;
 
 pub(super) use launch::ClaimedTurn;
@@ -61,6 +62,9 @@ impl DaemonRuntime {
             return Ok(());
         }
 
+        self.flush_partial_in_flight_locked(thread_id, workspace_id, turn_id)
+            .await;
+
         // Atomically commit `-> Idle` + `TurnCancelled` in one SQLite transaction, then broadcast.
         if let Err(err) = self
             .transition_status_with_event_and_broadcast(
@@ -102,6 +106,8 @@ impl DaemonRuntime {
             return;
         }
 
+        self.flush_partial_in_flight_locked(thread_id, workspace_id, turn_id)
+            .await;
         let _ = self
             .transition_status_with_event_and_broadcast(
                 thread_id,
@@ -173,11 +179,10 @@ impl DaemonRuntime {
             QueueMutation::Replace(queue) => Some(queue),
             QueueMutation::Pause => self.queue_to_pause(thread_id).await?,
         };
-        let turn_id = Some(turn_id);
         let created_at_ms = now_unix_ms();
         let new_event = NewEvent {
             thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
+            turn_id: Some(turn_id.clone()),
             payload: payload.clone(),
             created_at_ms,
         };
@@ -199,41 +204,71 @@ impl DaemonRuntime {
         publication
             .publish_status_and_focus(self.store(), thread_id, workspace_id, next)
             .await;
+        if matches!(payload, EventPayload::TurnCompleted(_)) {
+            self.streams.clear_turn(thread_id, &turn_id);
+        }
         publication.publish_event(EventAppendedNotification {
             seq,
             thread_id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
-            turn_id,
+            turn_id: Some(turn_id),
             payload,
             created_at_ms,
         });
         Ok(seq)
     }
 
+    async fn flush_partial_in_flight_locked(
+        &self,
+        thread_id: &ThreadId,
+        workspace_id: &WorkspaceId,
+        turn_id: &TurnId,
+    ) {
+        // Exclude resync snapshots from the interval between removing and committing the text.
+        let publication = self.projections.append().await;
+        for payload in self.streams.take_partial_milestones(thread_id, turn_id) {
+            if let Err(err) = self
+                .append_under_publication(&publication, thread_id, workspace_id, turn_id, payload)
+                .await
+            {
+                tracing::warn!(%thread_id, %turn_id, error = %err, "failed to persist unfinished turn content");
+            }
+        }
+    }
+
     async fn append_and_broadcast_event(
         &self,
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
-        turn_id: Option<TurnId>,
+        turn_id: &TurnId,
+        payload: EventPayload,
+    ) -> Result<EventSeq, StoreError> {
+        let publication = self.projections.append().await;
+        self.append_under_publication(&publication, thread_id, workspace_id, turn_id, payload)
+            .await
+    }
+
+    async fn append_under_publication(
+        &self,
+        publication: &Publication<'_, EventOrder<'_>>,
+        thread_id: &ThreadId,
+        workspace_id: &WorkspaceId,
+        turn_id: &TurnId,
         payload: EventPayload,
     ) -> Result<EventSeq, StoreError> {
         let created_at_ms = now_unix_ms();
         let new_event = NewEvent {
             thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
+            turn_id: Some(turn_id.clone()),
             payload: payload.clone(),
             created_at_ms,
         };
-
-        // Hold `event_append_lock` across DB commit + broadcast send so `EventAppended` frames
-        // always enter the broadcast ring in strictly ascending global `EventSeq` order.
-        let publication = self.projections.append().await;
         let seq = self.store.append_event(new_event).await?;
         publication.publish_event(EventAppendedNotification {
             seq,
             thread_id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
-            turn_id,
+            turn_id: Some(turn_id.clone()),
             payload,
             created_at_ms,
         });

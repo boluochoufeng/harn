@@ -7,14 +7,16 @@ use harn_agent::{DriverError, DriverEvent, EventStream, TurnFailureKind};
 use harn_protocol::{
     ApprovalId, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent, DriverKind,
     EventAppendedNotification, EventPayload, ProviderInstanceId, QuestionAskedEvent, ThreadId,
-    ThreadStatus, TurnCompletedEvent, TurnId, UsageReportedEvent, WorkspaceId,
+    ThreadStatus, ThreadStreamDeltaNotification, TurnCompletedEvent, TurnId, UsageReportedEvent,
+    WorkspaceId,
 };
 use harn_store::{NewEvent, Store};
 
 use super::{QueueMutation, TurnEventContext, TurnTransition};
 use crate::ids::now_unix_ms;
 use crate::runtime::mapping::{
-    classify_driver_error_code, classify_turn_failure, map_content_driver_event, next_stream_item,
+    classify_driver_error_code, classify_turn_failure, map_durable_content_driver_event,
+    map_stream_delta_driver_event, next_stream_item,
 };
 use crate::runtime::quotas::QuotaCommitOrder;
 use crate::runtime::thread_runtime::{
@@ -103,7 +105,11 @@ impl DaemonRuntime {
             }
         }
 
-        if !terminal_reached && !*shutdown_rx.borrow() {
+        if !terminal_reached && *shutdown_rx.borrow() {
+            let _thread_guard = self.threads.lock_thread(&thread_id).await;
+            self.flush_partial_in_flight_locked(&thread_id, &workspace_id, &turn_id)
+                .await;
+        } else if !terminal_reached {
             // Unexpected premature EOF without terminal event: evict and close the broken session
             // BEFORE exposing `Error` / `Idle` so retries start a clean resumed session.
             if let Some(old_session) = take_slot_if_generation(&slot, session_generation).await {
@@ -157,19 +163,48 @@ impl DaemonRuntime {
         if !self.threads.is_streaming(ctx.thread_id, ctx.turn_id).await {
             return true;
         }
+        if let Some(delta) = map_stream_delta_driver_event(&event) {
+            self.streams.push_delta(ThreadStreamDeltaNotification {
+                thread_id: ctx.thread_id.clone(),
+                workspace_id: ctx.workspace_id.clone(),
+                turn_id: ctx.turn_id.clone(),
+                delta,
+                created_at_ms: now_unix_ms(),
+            });
+            return false;
+        }
         // A resumed provider session can replay a prior turn's plan.
         if matches!(&event, DriverEvent::PlanUpdated { turn_id, .. } if turn_id != ctx.turn_id) {
             return false;
         }
-        if let Some(payload) = map_content_driver_event(&event) {
-            let _ = self
-                .append_and_broadcast_event(
+        if let Some(payload) = map_durable_content_driver_event(&event) {
+            let publication = self.projections.append().await;
+            match self
+                .append_under_publication(
+                    &publication,
                     ctx.thread_id,
                     ctx.workspace_id,
-                    Some(ctx.turn_id.clone()),
+                    ctx.turn_id,
                     payload,
                 )
-                .await;
+                .await
+            {
+                Ok(_) => match event {
+                    DriverEvent::AssistantMessageCompleted { item_id, .. } => self
+                        .streams
+                        .clear_assistant_item(ctx.thread_id, ctx.turn_id, &item_id),
+                    DriverEvent::ReasoningCompleted { item_id, .. } => self
+                        .streams
+                        .clear_reasoning_item(ctx.thread_id, ctx.turn_id, &item_id),
+                    DriverEvent::ToolCallCompleted { tool_call_id, .. } => self
+                        .streams
+                        .clear_tool_output(ctx.thread_id, ctx.turn_id, &tool_call_id),
+                    _ => {}
+                },
+                Err(err) => {
+                    tracing::warn!(thread_id = %ctx.thread_id, error = %err, "failed to append turn content")
+                }
+            }
             return false;
         }
 
@@ -508,12 +543,7 @@ impl DaemonRuntime {
 
         if !is_blocking {
             let _ = self
-                .append_and_broadcast_event(
-                    ctx.thread_id,
-                    ctx.workspace_id,
-                    Some(ctx.turn_id.clone()),
-                    payload,
-                )
+                .append_and_broadcast_event(ctx.thread_id, ctx.workspace_id, ctx.turn_id, payload)
                 .await;
             return;
         }

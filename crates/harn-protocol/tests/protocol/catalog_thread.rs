@@ -364,12 +364,70 @@ fn notification_dtos_round_trip() {
     let turn_id = TurnId::try_new("trn_1").unwrap();
     let quota = sample_quota_snapshot();
 
+    use harn_protocol::{
+        StreamDelta, StreamSnapshotItem, ThreadStreamDeltaNotification,
+        ThreadStreamSnapshotNotification,
+    };
+    for delta in [
+        StreamDelta::AssistantMessage {
+            item_id: "msg".into(),
+            delta: "hi".into(),
+            phase: None,
+        },
+        StreamDelta::Reasoning {
+            item_id: "reason".into(),
+            summary_index: 1,
+            delta: "why".into(),
+        },
+        StreamDelta::ToolOutput {
+            tool_call_id: "tool".into(),
+            delta: "ok".into(),
+        },
+    ] {
+        let notification = ThreadStreamDeltaNotification {
+            thread_id: thread_id.clone(),
+            workspace_id: workspace_id.clone(),
+            turn_id: turn_id.clone(),
+            delta,
+            created_at_ms: 1_400,
+        };
+        assert_json_round_trip(&notification);
+        let wire = serde_json::to_value(&notification).unwrap();
+        assert!(wire.get("seq").is_none());
+        assert!(wire["delta"].get("phase").is_none());
+    }
+    assert_json_round_trip(&ThreadStreamSnapshotNotification {
+        thread_id: thread_id.clone(),
+        workspace_id: workspace_id.clone(),
+        turn_id: turn_id.clone(),
+        items: vec![
+            StreamSnapshotItem::AssistantMessage {
+                item_id: "msg".into(),
+                text: "hi".into(),
+                phase: Some(AssistantMessagePhase::Commentary),
+                started_at_ms: 1_400,
+            },
+            StreamSnapshotItem::Reasoning {
+                item_id: "reason".into(),
+                summary_parts: vec!["why".into()],
+                started_at_ms: 1_400,
+            },
+            StreamSnapshotItem::ToolOutput {
+                tool_call_id: "tool".into(),
+                output: "ok".into(),
+                updated_at_ms: 1_401,
+            },
+        ],
+        updated_at_ms: 1_401,
+    });
+
     assert_json_round_trip(&EventAppendedNotification {
         seq: EventSeq::new(11),
         thread_id: thread_id.clone(),
         workspace_id: workspace_id.clone(),
         turn_id: Some(turn_id),
-        payload: EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
+        payload: EventPayload::AssistantMessage(AssistantMessageEvent {
+            incomplete: true,
             item_id: "msg_1".to_owned(),
             text: "done".to_owned(),
             phase: Some(AssistantMessagePhase::FinalAnswer),

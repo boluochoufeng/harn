@@ -71,8 +71,10 @@ pub use notifications::{
     FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
     NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
     NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
-    QuotaUpdatedNotification, ThreadModelChangedNotification, ThreadQueueChangedNotification,
-    ThreadStatusChangedNotification,
+    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, QuotaUpdatedNotification, StreamDelta,
+    StreamSnapshotItem, ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
+    ThreadStreamSnapshotNotification,
 };
 pub use project::{
     METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, Project, ProjectAddParams,

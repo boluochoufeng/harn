@@ -7,10 +7,10 @@ use std::sync::atomic::Ordering;
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
     AssistantMessageEvent, EventPayload, HomeIsolation, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCancelTurnParams,
+    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, NOTIF_THREAD_STREAM_DELTA,
+    StreamDelta, SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCancelTurnParams,
     ThreadCancelTurnResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
-    ThreadListResult, ThreadStatus,
+    ThreadListResult, ThreadStatus, ThreadStreamDeltaNotification,
 };
 
 use super::scripted_driver::*;
@@ -47,12 +47,40 @@ async fn run_restart_boot1(
         .provider_session_id
         .expect("provider_session_id must be persisted after first turn");
 
-    // Start an in-flight turn on thread B that stays open across daemon shutdown.
-    let _ = send_message(&mut c1, &thread_b.id, "hold_open").await;
-    let _ = wait_for_thread_status(&mut c1, &ws_id, &thread_b.id, |s| {
-        matches!(s, ThreadStatus::Running { .. })
-    })
-    .await;
+    let _: SystemSubscribeEventsResult = c1.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    for (thread, prompt, expected) in [
+        (&thread_a, "wait_cancel", "Working..."),
+        (&thread_b, "hold_open", "holding"),
+    ] {
+        let sent = send_message(&mut c1, &thread.id, prompt).await;
+        loop {
+            let notif = c1.next_notification().await;
+            if notif.method == NOTIF_THREAD_STREAM_DELTA {
+                let update: ThreadStreamDeltaNotification =
+                    serde_json::from_value(notif.params.expect("stream updates carry a payload"))
+                        .expect("thread.stream_delta must deserialize");
+                assert_eq!(update.turn_id, sent.turn_id);
+                assert!(
+                    matches!(update.delta, StreamDelta::AssistantMessage { delta, .. } if delta == expected)
+                );
+                break;
+            }
+        }
+        if thread.id == thread_a.id {
+            let _: ThreadCancelTurnResult = c1
+                .call(
+                    METHOD_THREAD_CANCEL_TURN,
+                    Some(ThreadCancelTurnParams {
+                        thread_id: thread.id.clone(),
+                    }),
+                )
+                .await;
+            wait_for_thread_status(&mut c1, &ws_id, &thread.id, |s| {
+                matches!(s, ThreadStatus::Idle)
+            })
+            .await;
+        }
+    }
 
     drop(c1);
     server1
@@ -95,11 +123,28 @@ async fn restart_preserves_history_reconciles_interrupted_and_resumes_provider_s
     assert!(
         history_a.events.iter().any(|e| matches!(
             &e.payload,
-            EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+            EventPayload::AssistantMessage(AssistantMessageEvent { text, .. })
                 if text == "Echo: turn one"
         )),
         "history must preserve turn one output"
     );
+
+    assert!(
+        matches!(history_a.events.as_slice(), [.., partial, cancelled]
+        if matches!(&partial.payload, EventPayload::AssistantMessage(msg) if msg.incomplete && msg.text == "Working...")
+            && matches!(cancelled.payload, EventPayload::TurnCancelled(_)))
+    );
+    let history_b: ThreadEventsResult = c2
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: interrupted_thread_id.clone(),
+                after_seq: None,
+                limit: None,
+            }),
+        )
+        .await;
+    assert!(history_b.events.iter().any(|event| matches!(&event.payload, EventPayload::AssistantMessage(msg) if msg.incomplete && msg.text == "holding")));
 
     // 2. Thread B was reconciled on boot from Running -> Error so it isn't permanently wedged.
     let listed: ThreadListResult = c2

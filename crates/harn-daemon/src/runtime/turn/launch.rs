@@ -474,7 +474,7 @@ impl DaemonRuntime {
                 .append_and_broadcast_event(
                     &thread.id,
                     &thread.workspace_id,
-                    Some(turn_id.clone()),
+                    turn_id,
                     user_message_payload(message),
                 )
                 .await
@@ -501,7 +501,7 @@ impl DaemonRuntime {
             .append_and_broadcast_event(
                 &thread.id,
                 &thread.workspace_id,
-                Some(turn_id.clone()),
+                turn_id,
                 EventPayload::TurnStarted(TurnStartedEvent {
                     turn_id: turn_id.clone(),
                 }),

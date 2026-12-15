@@ -40,6 +40,8 @@ export const NOTIF_CATALOG_CHANGED = "catalog.changed";
 export const NOTIF_EVENT_APPENDED = "event.appended";
 export const NOTIF_THREAD_MODEL_CHANGED = "thread.model_changed";
 export const NOTIF_THREAD_QUEUE_CHANGED = "thread.queue_changed";
+export const NOTIF_THREAD_STREAM_DELTA = "thread.stream_delta";
+export const NOTIF_THREAD_STREAM_SNAPSHOT = "thread.stream_snapshot";
 export const NOTIF_THREAD_STATUS_CHANGED = "thread.status_changed";
 export const NOTIF_FOCUS_COUNTS_CHANGED = "focus.counts_changed";
 export const NOTIF_QUOTA_UPDATED = "quota.updated";
@@ -455,33 +457,25 @@ resolution: ApprovalResolution, };
 export type ArtifactId = string;
 
 /**
- * Assistant message payload: either an incremental chunk or a completed message item.
+ * Records the assistant text that replaces a live message.
  */
-export type AssistantMessageEvent = { "stage": "delta",
+export type AssistantMessageEvent = {
 /**
- * Provider-native message item identifier.
- */
-item_id: string,
-/**
- * Incremental text chunk.
- */
-delta: string,
-/**
- * Delivery phase (`commentary` vs `final_answer`), when reported.
- */
-phase?: AssistantMessagePhase, } | { "stage": "completed",
-/**
- * Provider-native message item identifier.
+ * Identifies the provider message replaced by this event.
  */
 item_id: string,
 /**
- * Full assistant message text.
+ * Contains the complete answer or the saved prefix when interrupted.
  */
 text: string,
 /**
- * Delivery phase (`commentary` vs `final_answer`), when reported.
+ * Distinguishes commentary from the final answer when reported.
  */
-phase?: AssistantMessagePhase, };
+phase?: AssistantMessagePhase,
+/**
+ * Marks text saved before completion on cancellation, failure, or graceful shutdown.
+ */
+incomplete?: boolean, };
 
 /**
  * Delivery phase of an assistant message within a turn.
@@ -2009,27 +2003,15 @@ id: string,
 label?: string, };
 
 /**
- * Model reasoning summary payload: either an incremental chunk or completed summary parts.
+ * Records ordered reasoning sections for one provider item.
  */
-export type ReasoningEvent = { "stage": "delta",
+export type ReasoningEvent = {
 /**
- * Provider-native reasoning item identifier.
- */
-item_id: string,
-/**
- * Zero-based index of the reasoning summary section.
- */
-summary_index: number,
-/**
- * Incremental summary text chunk.
- */
-delta: string, } | { "stage": "completed",
-/**
- * Provider-native reasoning item identifier.
+ * Identifies the provider reasoning item.
  */
 item_id: string,
 /**
- * Ordered reasoning summary sections.
+ * Lists the summary sections in provider order.
  */
 summary_parts: Array<string>, };
 
@@ -2132,6 +2114,88 @@ export type RpcRequest = { jsonrpc: "2.0", id: RequestId, method: string, params
  * `id: None` (for example, parse errors where the request identifier could not be read).
  */
 export type RpcResponse = { jsonrpc: "2.0", id: RequestId, method?: never, params?: never, result: JsonValue, error?: never, } | { jsonrpc: "2.0", id: RequestId | null, method?: never, params?: never, result?: never, error: RpcErrorObject, };
+
+/**
+ * Describes an incremental update to an unfinished provider item.
+ */
+export type StreamDelta = { "kind": "assistant_message",
+/**
+ * Identifies the provider message within the turn.
+ */
+item_id: string,
+/**
+ * Supplies the next text fragment.
+ */
+delta: string,
+/**
+ * Distinguishes commentary from the final answer when reported.
+ */
+phase?: AssistantMessagePhase, } | { "kind": "reasoning",
+/**
+ * Identifies the provider reasoning item.
+ */
+item_id: string,
+/**
+ * Selects the zero-based section to extend.
+ */
+summary_index: number,
+/**
+ * Supplies the next summary fragment.
+ */
+delta: string, } | { "kind": "tool_output",
+/**
+ * Links the output to its invocation.
+ */
+tool_call_id: string,
+/**
+ * Supplies the next stdout or stderr fragment.
+ */
+delta: string, };
+
+/**
+ * Supplies the buffered content of an unfinished item at a stream boundary.
+ */
+export type StreamSnapshotItem = { "kind": "assistant_message",
+/**
+ * Identifies the provider message within the turn.
+ */
+item_id: string,
+/**
+ * Contains the buffered message prefix.
+ */
+text: string,
+/**
+ * Distinguishes commentary from the final answer when reported.
+ */
+phase?: AssistantMessagePhase,
+/**
+ * Records the first chunk in Unix epoch milliseconds.
+ */
+started_at_ms: number, } | { "kind": "reasoning",
+/**
+ * Identifies the provider reasoning item.
+ */
+item_id: string,
+/**
+ * Lists buffered sections by zero-based summary index.
+ */
+summary_parts: Array<string>,
+/**
+ * Records the first chunk in Unix epoch milliseconds.
+ */
+started_at_ms: number, } | { "kind": "tool_output",
+/**
+ * Links the output to its invocation.
+ */
+tool_call_id: string,
+/**
+ * Contains a bounded tail of stdout and stderr.
+ */
+output: string,
+/**
+ * Records the latest chunk in Unix epoch milliseconds.
+ */
+updated_at_ms: number, };
 
 /**
  * Lifecycle transition reported for a sub-agent activity marker.
@@ -2626,6 +2690,56 @@ workspace_id: WorkspaceId,
 status: ThreadStatus, };
 
 /**
+ * Delivers a live update through [`NOTIF_THREAD_STREAM_DELTA`].
+ */
+export type ThreadStreamDeltaNotification = {
+/**
+ * Identifies the conversation receiving the update.
+ */
+thread_id: ThreadId,
+/**
+ * Routes the update to workspace subscribers.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Scopes item identifiers to the active turn.
+ */
+turn_id: TurnId,
+/**
+ * Extends the corresponding live item.
+ */
+delta: StreamDelta,
+/**
+ * Records receipt in Unix epoch milliseconds.
+ */
+created_at_ms: number, };
+
+/**
+ * Replaces one turn's live content through [`NOTIF_THREAD_STREAM_SNAPSHOT`].
+ */
+export type ThreadStreamSnapshotNotification = {
+/**
+ * Identifies the conversation receiving the replacement.
+ */
+thread_id: ThreadId,
+/**
+ * Routes the snapshot to workspace subscribers.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Scopes the replacement to one turn.
+ */
+turn_id: TurnId,
+/**
+ * Lists items in first-seen order or clears the turn when empty.
+ */
+items: Array<StreamSnapshotItem>,
+/**
+ * Records the last update in Unix epoch milliseconds.
+ */
+updated_at_ms: number, };
+
+/**
  * Provider-reported review of a tool invocation, independent of execution status.
  */
 export type ToolAutoReview = { "decision": "approved",
@@ -2719,51 +2833,43 @@ export type ToolCallKind = "command_execution" | "file_change" | "read" | "searc
 export type ToolCallStatus = "completed" | "declined" | "failed" | "cancelled";
 
 /**
- * Tool execution output: either a streaming output chunk or terminal completion metadata.
+ * Records the terminal execution outcome for a tool call.
  */
-export type ToolResultEvent = { "stage": "delta",
+export type ToolResultEvent = {
 /**
- * Opaque provider-native tool call identifier.
- */
-tool_call_id: string,
-/**
- * Incremental output text chunk.
- */
-delta: string, } | { "stage": "completed",
-/**
- * Opaque provider-native tool call identifier.
+ * Links the result to its provider invocation.
  */
 tool_call_id: string,
 /**
- * High-level tool category.
+ * Identifies the category of tool that ran.
  */
 kind: ToolCallKind,
 /**
- * Terminal execution status.
+ * Reports how the tool call ended.
  */
 status: ToolCallStatus,
 /**
- * Aggregated textual output, if reported.
+ * Preserves the aggregated output supplied by the provider.
  */
 output?: string,
 /**
- * Subprocess exit code for command executions, if reported.
+ * Reports the subprocess exit code for command executions when available.
  */
 exit_code?: number,
 /**
- * Execution duration in milliseconds, if reported.
+ * Records the execution duration in milliseconds when reported.
  */
 duration_ms?: number,
 /**
- * Applied file changes for file-change tool calls.
+ * Lists the edits applied by a file-change tool.
  */
 file_changes?: Array<FileChangeEntry>,
 /**
- * Refined invocation details when completion supplies richer metadata than start.
+ * Supplies refined invocation details reported at completion.
  */
 input?: ToolCallInput,
 /**
- * Provider automatic review recorded independently of execution status.
+ * Records the provider review independently of execution status.
  */
 auto_review?: ToolAutoReview, };
 

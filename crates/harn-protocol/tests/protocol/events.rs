@@ -25,10 +25,9 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
     let turn_id = TurnId::try_new("trn_ev_1").unwrap();
     let approval_id = ApprovalId::try_new("apr_ev_1").unwrap();
 
-    let cases: Vec<(EventKind, bool, EventPayload)> = vec![
+    let cases: Vec<(EventKind, EventPayload)> = vec![
         (
             EventKind::UserMessage,
-            false,
             EventPayload::UserMessage(UserMessageEvent {
                 text: "hello".to_owned(),
                 context: Some(PromptContext {
@@ -39,17 +38,8 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::AssistantMessage,
-            true,
-            EventPayload::AssistantMessage(AssistantMessageEvent::Delta {
-                item_id: "msg_1".to_owned(),
-                delta: "hel".to_owned(),
-                phase: Some(AssistantMessagePhase::Commentary),
-            }),
-        ),
-        (
-            EventKind::AssistantMessage,
-            false,
-            EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
+            EventPayload::AssistantMessage(AssistantMessageEvent {
+                incomplete: false,
                 item_id: "msg_1".to_owned(),
                 text: "hello".to_owned(),
                 phase: Some(AssistantMessagePhase::FinalAnswer),
@@ -57,24 +47,13 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::Reasoning,
-            true,
-            EventPayload::Reasoning(ReasoningEvent::Delta {
-                item_id: "rsn_1".to_owned(),
-                summary_index: 0,
-                delta: "thinking".to_owned(),
-            }),
-        ),
-        (
-            EventKind::Reasoning,
-            false,
-            EventPayload::Reasoning(ReasoningEvent::Completed {
+            EventPayload::Reasoning(ReasoningEvent {
                 item_id: "rsn_1".to_owned(),
                 summary_parts: vec!["step 1".to_owned()],
             }),
         ),
         (
             EventKind::PlanUpdated,
-            false,
             EventPayload::PlanUpdated(PlanUpdatedEvent {
                 steps: vec![PlanStep {
                     step: "audit".to_owned(),
@@ -85,7 +64,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::AgentActivity,
-            false,
             EventPayload::AgentActivity(AgentActivityEvent {
                 activity_id: "act_1".to_owned(),
                 activity: AgentActivity::ContextCompaction {
@@ -95,7 +73,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::AgentActivity,
-            false,
             EventPayload::AgentActivity(AgentActivityEvent {
                 activity_id: "act_2".to_owned(),
                 activity: AgentActivity::SubAgent {
@@ -109,7 +86,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::ToolCall,
-            false,
             EventPayload::ToolCall(ToolCallEvent {
                 tool_call_id: "tc_1".to_owned(),
                 kind: ToolCallKind::CommandExecution,
@@ -141,16 +117,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::ToolResult,
-            true,
-            EventPayload::ToolResult(ToolResultEvent::Delta {
-                tool_call_id: "tc_1".to_owned(),
-                delta: "ok\n".to_owned(),
-            }),
-        ),
-        (
-            EventKind::ToolResult,
-            false,
-            EventPayload::ToolResult(ToolResultEvent::Completed {
+            EventPayload::ToolResult(ToolResultEvent {
                 tool_call_id: "tc_1".to_owned(),
                 kind: ToolCallKind::FileChange,
                 status: ToolCallStatus::Completed,
@@ -176,7 +143,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::ApprovalRequested,
-            false,
             EventPayload::ApprovalRequested(ApprovalRequestedEvent {
                 approval_id: approval_id.clone(),
                 tool_call_id: Some("tc_1".to_owned()),
@@ -199,7 +165,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::ApprovalResolved,
-            false,
             EventPayload::ApprovalResolved(ApprovalResolvedEvent {
                 approval_id: approval_id.clone(),
                 resolution: ApprovalResolution::User {
@@ -209,7 +174,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::ApprovalResolved,
-            false,
             EventPayload::ApprovalResolved(ApprovalResolvedEvent {
                 approval_id: approval_id.clone(),
                 resolution: ApprovalResolution::Provider,
@@ -217,7 +181,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::QuestionAsked,
-            false,
             EventPayload::QuestionAsked(QuestionAskedEvent {
                 approval_id: approval_id.clone(),
                 tool_call_id: Some("tc_q".to_owned()),
@@ -234,7 +197,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::QuestionAnswered,
-            false,
             EventPayload::QuestionAnswered(QuestionAnsweredEvent {
                 approval_id: approval_id.clone(),
                 answers: BTreeMap::from([("q1".to_owned(), vec!["yes".to_owned()])]),
@@ -242,14 +204,12 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::TurnStarted,
-            false,
             EventPayload::TurnStarted(TurnStartedEvent {
                 turn_id: turn_id.clone(),
             }),
         ),
         (
             EventKind::TurnCompleted,
-            false,
             EventPayload::TurnCompleted(TurnCompletedEvent {
                 turn_id: turn_id.clone(),
                 duration_ms: Some(1_234),
@@ -257,7 +217,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::TurnCancelled,
-            false,
             EventPayload::TurnCancelled(TurnCancelledEvent {
                 turn_id: turn_id.clone(),
                 duration_ms: None,
@@ -265,7 +224,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::HandoffIn,
-            false,
             EventPayload::HandoffIn(HandoffInEvent {
                 source_thread_title: Some("Original".to_owned()),
                 snapshot_path: Some("/tmp/snap.md".to_owned()),
@@ -275,7 +233,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::UsageReported,
-            false,
             EventPayload::UsageReported(UsageReportedEvent {
                 provider_session_id: Some("sess_1".to_owned()),
                 usage: UsageReport {
@@ -290,7 +247,6 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
         (
             EventKind::Error,
-            false,
             EventPayload::Error(ErrorEvent {
                 code: "rate_limited".to_owned(),
                 message: "quota exceeded".to_owned(),
@@ -303,15 +259,16 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         ),
     ];
 
-    for (idx, (expected_kind, expected_delta, payload)) in cases.into_iter().enumerate() {
+    for (idx, (expected_kind, payload)) in cases.into_iter().enumerate() {
         let idx = i64::try_from(idx).unwrap();
         assert_eq!(payload.kind(), expected_kind);
-        assert_eq!(payload.is_delta(), expected_delta);
 
         // Direct EventPayload wire round-trip
         let wire_val = serde_json::to_value(&payload).unwrap();
         assert_eq!(wire_val["kind"], json!(expected_kind.as_str()));
         assert!(wire_val.get("payload").is_some());
+        assert!(wire_val["payload"].get("stage").is_none());
+        assert!(wire_val["payload"].get("incomplete").is_none());
         assert_eq!(
             serde_json::from_value::<EventPayload>(wire_val).unwrap(),
             payload

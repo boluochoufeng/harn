@@ -350,6 +350,12 @@ async fn collect_ws_notifications(
                     saw_second_complete = true;
                 }
             }
+            harn_protocol::NOTIF_THREAD_STREAM_DELTA => {
+                let update: harn_protocol::ThreadStreamDeltaNotification =
+                    serde_json::from_value(params).expect("thread.stream_delta must deserialize");
+                assert_eq!(&update.workspace_id, ws1_id);
+                assert_eq!(&update.turn_id, second_turn_id);
+            }
             NOTIF_THREAD_STATUS_CHANGED => {
                 let st: ThreadStatusChangedNotification =
                     serde_json::from_value(params).expect("thread.status_changed must deserialize");

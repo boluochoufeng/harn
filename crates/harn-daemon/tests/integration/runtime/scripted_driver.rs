@@ -52,6 +52,9 @@ pub(super) struct FakeDriverTelemetry {
     pub(super) closed_sessions: AtomicUsize,
 }
 
+/// Sets the number of chunks of each kind sent before the reconnect checkpoint.
+pub(super) const STREAM_CHUNKS: usize = 32;
+
 /// Scripted fake Codex driver that reacts deterministically to prompt directives:
 /// - `"approval_and_question"`: emits tool call + `ApprovalRequested` -> waits for resolve ->
 ///   emits echoed `ApprovalResolved` + `QuestionAsked` -> waits for answer -> emits cumulative usage
@@ -59,6 +62,7 @@ pub(super) struct FakeDriverTelemetry {
 /// - `"two_approvals"`: emits two simultaneous `ApprovalRequested` prompts back-to-back and waits
 ///   for both to be resolved before completing.
 /// - `"deny_approval"`: emits `ApprovalRequested` -> waits for resolve -> completes cleanly.
+/// - `"stream_chunks"`: pauses after streaming three item kinds until the test releases completion.
 /// - `"wait_cancel"`: emits assistant delta and waits until `cancel_turn` is called -> `TurnInterrupted`.
 /// - `"wait_cancel_in_approval"`: emits `ApprovalRequested` and waits until `cancel_turn` -> `TurnInterrupted`.
 /// - `"rate_limit"`: emits `QuotaUpdated` + `TurnFailed(RateLimited)`.
@@ -376,6 +380,66 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
         }
         "two_approvals" => script_two_approvals(&tx, turn_id, &signals.approval).await,
         "deny_approval" => script_deny_approval(&tx, turn_id, &signals.approval).await,
+        "stream_chunks" => {
+            for i in 0..STREAM_CHUNKS {
+                let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
+                    turn_id: turn_id.clone(),
+                    item_id: "msg".into(),
+                    delta: format!("{i} "),
+                    phase: None,
+                }));
+                let _ = tx.send(Ok(DriverEvent::ReasoningDelta {
+                    turn_id: turn_id.clone(),
+                    item_id: "reason".into(),
+                    summary_index: 0,
+                    delta: "r".into(),
+                }));
+                let _ = tx.send(Ok(DriverEvent::ToolCallOutputDelta {
+                    turn_id: turn_id.clone(),
+                    tool_call_id: "tool".into(),
+                    delta: "t".into(),
+                }));
+            }
+            signals.finish.notified().await;
+            let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
+                turn_id: turn_id.clone(),
+                item_id: "msg".into(),
+                delta: "done".into(),
+                phase: None,
+            }));
+            let _ = tx.send(Ok(DriverEvent::AssistantMessageCompleted {
+                turn_id: turn_id.clone(),
+                item_id: "msg".into(),
+                text: (0..STREAM_CHUNKS)
+                    .map(|i| format!("{i} "))
+                    .chain(["done".into()])
+                    .collect(),
+                phase: None,
+            }));
+            let _ = tx.send(Ok(DriverEvent::ReasoningCompleted {
+                turn_id: turn_id.clone(),
+                item_id: "reason".into(),
+                summary_parts: vec!["r".repeat(STREAM_CHUNKS)],
+            }));
+            let _ = tx.send(Ok(DriverEvent::ToolCallCompleted {
+                turn_id: turn_id.clone(),
+                tool_call_id: "tool".into(),
+                kind: ToolCallKind::CommandExecution,
+                result: ToolCallResult {
+                    status: ToolCallStatus::Completed,
+                    output: Some("t".repeat(STREAM_CHUNKS)),
+                    exit_code: Some(0),
+                    final_input: None,
+                    auto_review: None,
+                    duration_ms: None,
+                    file_changes: Vec::new(),
+                },
+            }));
+            let _ = tx.send(Ok(DriverEvent::TurnCompleted {
+                turn_id,
+                duration_ms: None,
+            }));
+        }
         "wait_complete" => {
             signals.finish.notified().await;
             script_echo(&tx, turn_id, &prompt);
@@ -415,6 +479,12 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
         }
         "rate_limit" => script_rate_limit(&tx, turn_id),
         "stream_rate_limit_err" => {
+            let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
+                turn_id,
+                item_id: "interrupted".into(),
+                delta: "before error".into(),
+                phase: None,
+            }));
             let _ = tx.send(Err(DriverError::RateLimited {
                 message: "stream rate limit error".to_owned(),
                 reset_at_ms: Some(4_102_444_800_000),
@@ -652,10 +722,10 @@ fn script_lag_fill(tx: &EventTx, turn_id: TurnId) {
 
 fn script_lag_evict(tx: &EventTx, turn_id: TurnId) {
     for idx in 0..1_100 {
-        let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
+        let _ = tx.send(Ok(DriverEvent::AssistantMessageCompleted {
             turn_id: turn_id.clone(),
-            item_id: "msg_evict".to_owned(),
-            delta: format!("{idx} "),
+            item_id: format!("msg_evict_{idx}"),
+            text: format!("{idx} "),
             phase: Some(AssistantMessagePhase::FinalAnswer),
         }));
     }

@@ -17,15 +17,17 @@ use harn_protocol::{
     METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CANCEL_TURN,
     METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_REGISTER_LOCAL,
-    NOTIF_EVENT_APPENDED, PlanStepStatus, ProbeFreshness, ProjectAddParams, ProjectAddResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    RPC_CODE_INVALID_STATE_TRANSITION, SystemStatusResult, SystemSubscribeEventsParams,
+    NOTIF_EVENT_APPENDED, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, PlanStepStatus,
+    ProbeFreshness, ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderHealthStatus, ProviderListInstancesResult,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, RPC_CODE_INVALID_STATE_TRANSITION,
+    StreamDelta, StreamSnapshotItem, SystemStatusResult, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, ThreadCancelTurnParams, ThreadCancelTurnResult,
     ThreadCreateParams, ThreadCreateResult, ThreadEventsParams, ThreadEventsResult,
     ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
     ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ToolResultEvent, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, ToolResultEvent,
+    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
 };
 use tokio::time;
 
@@ -454,12 +456,12 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
     )));
     assert!(events.events.iter().any(|event| matches!(
         &event.payload,
-        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. })
+        EventPayload::AssistantMessage(AssistantMessageEvent { text, .. })
             if text == "done"
     )));
     assert!(events.events.iter().any(|event| matches!(
         &event.payload,
-        EventPayload::ToolResult(ToolResultEvent::Completed {
+        EventPayload::ToolResult(ToolResultEvent {
             status: ToolCallStatus::Declined,
             ..
         })
@@ -700,18 +702,17 @@ async fn simultaneous_approvals_queue_in_order_with_strict_chronology() {
         if notif.method == NOTIF_EVENT_APPENDED {
             let ev: EventAppendedNotification =
                 serde_json::from_value(notif.params.unwrap()).unwrap();
-            match &ev.payload {
-                EventPayload::ApprovalRequested(req) => {
-                    assert_eq!(req.approval_id.as_str(), "apr_par_1");
-                    saw_apr_1 = true;
-                }
-                EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. })
-                    if delta == "queued_both" =>
-                {
-                    saw_queued_marker = true;
-                }
-                _ => {}
+            if let EventPayload::ApprovalRequested(req) = ev.payload {
+                assert_eq!(req.approval_id.as_str(), "apr_par_1");
+                saw_apr_1 = true;
             }
+        } else if notif.method == NOTIF_THREAD_STREAM_DELTA {
+            let update: ThreadStreamDeltaNotification =
+                serde_json::from_value(notif.params.unwrap()).unwrap();
+            assert!(
+                matches!(update.delta, StreamDelta::AssistantMessage { delta, .. } if delta == "queued_both")
+            );
+            saw_queued_marker = true;
         }
     }
     resolve_approval_once(&mut client, &thr.id, "apr_par_1").await;
@@ -849,6 +850,20 @@ async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path
     })
     .await;
     assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+
+    let history: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thr.id.clone(),
+                after_seq: None,
+                limit: None,
+            }),
+        )
+        .await;
+    assert!(matches!(history.events.as_slice(), [.., partial, error]
+        if matches!(&partial.payload, EventPayload::AssistantMessage(msg) if msg.incomplete && msg.text == "before error")
+            && matches!(error.payload, EventPayload::Error(_))));
 
     assert_eq!(next_model(&mut sub).await, None);
     let _ = send_message(&mut client, &thr.id, "retry cleanly").await;
@@ -1098,5 +1113,146 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
     );
 
     drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_chunks_resume_from_snapshot_and_only_milestones_consume_event_sequences() {
+    let temp = ShortTempDir::new("chunks");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = driver.telemetry();
+    let server =
+        DaemonServer::start_with_drivers(&config, DriverRegistry::empty().with_driver(driver))
+            .await
+            .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (_, ws, provider) = seed_project_ws_provider(
+        &mut client,
+        &temp.make_dir("repo"),
+        HomeIsolation::HostDefault,
+    )
+    .await;
+    let thread = create_thread(&mut client, &ws, &provider.id, None).await;
+    let mut live = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult =
+        live.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    let sent = send_message(&mut client, &thread.id, "stream_chunks").await;
+    let mut text = String::new();
+    for i in 0..3 * STREAM_CHUNKS {
+        let update = loop {
+            let notification = live.next_notification().await;
+            if notification.method == NOTIF_THREAD_STREAM_DELTA {
+                break serde_json::from_value::<ThreadStreamDeltaNotification>(
+                    notification.params.unwrap(),
+                )
+                .unwrap();
+            }
+        };
+        assert_eq!(update.turn_id, sent.turn_id);
+        match (i % 3, update.delta) {
+            (0, StreamDelta::AssistantMessage { delta, .. }) => {
+                assert_eq!(delta, format!("{} ", i / 3));
+                text.push_str(&delta);
+            }
+            (1, StreamDelta::Reasoning { delta, .. }) => assert_eq!(delta, "r"),
+            (2, StreamDelta::ToolOutput { delta, .. }) => assert_eq!(delta, "t"),
+            other => panic!("unexpected stream update {other:?}"),
+        }
+    }
+    drop(live);
+
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let subscribed: SystemSubscribeEventsResult = sub
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: EventSeq::ZERO,
+                workspace_id: Some(ws.clone()),
+            }),
+        )
+        .await;
+    assert_eq!(
+        subscribed.latest_event_seq.as_i64(),
+        sent.event_seq.as_i64() + 1
+    );
+    let mut replayed = Vec::new();
+    let snapshot = loop {
+        let notif = sub.next_notification().await;
+        match notif.method.as_str() {
+            NOTIF_EVENT_APPENDED => {
+                let event: EventAppendedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                replayed.push(event.kind());
+            }
+            NOTIF_THREAD_STREAM_SNAPSHOT => {
+                break serde_json::from_value::<ThreadStreamSnapshotNotification>(
+                    notif.params.unwrap(),
+                )
+                .unwrap();
+            }
+            NOTIF_THREAD_STREAM_DELTA => panic!("replayed live chunk before snapshot"),
+            _ => {}
+        }
+    };
+    assert_eq!(replayed, [EventKind::UserMessage, EventKind::TurnStarted]);
+    assert_eq!(snapshot.turn_id, sent.turn_id);
+    let [
+        StreamSnapshotItem::AssistantMessage { text: prefix, .. },
+        StreamSnapshotItem::Reasoning { summary_parts, .. },
+        StreamSnapshotItem::ToolOutput { output, .. },
+    ] = snapshot.items.as_slice()
+    else {
+        panic!("missing or reordered live items")
+    };
+    assert_eq!(prefix, &text);
+    assert_eq!(summary_parts, &["r".repeat(STREAM_CHUNKS)]);
+    assert_eq!(output, &"t".repeat(STREAM_CHUNKS));
+
+    telemetry.finish.notify_one();
+    loop {
+        let notif = sub.next_notification().await;
+        if notif.method == NOTIF_THREAD_STREAM_DELTA {
+            let update: ThreadStreamDeltaNotification =
+                serde_json::from_value(notif.params.unwrap()).unwrap();
+            assert_eq!(update.turn_id, sent.turn_id);
+            assert!(
+                matches!(update.delta, StreamDelta::AssistantMessage {item_id, delta, ..} if item_id == "msg" && delta == "done")
+            );
+            break;
+        }
+    }
+    wait_for_thread_status(&mut client, &ws, &thread.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    let history: ThreadEventsResult = client
+        .call(
+            METHOD_THREAD_EVENTS,
+            Some(ThreadEventsParams {
+                thread_id: thread.id,
+                after_seq: None,
+                limit: Some(200),
+            }),
+        )
+        .await;
+    assert_eq!(
+        history.events.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+        [
+            EventKind::UserMessage,
+            EventKind::TurnStarted,
+            EventKind::AssistantMessage,
+            EventKind::Reasoning,
+            EventKind::ToolResult,
+            EventKind::TurnCompleted,
+        ]
+    );
+    for (offset, event) in history.events.iter().enumerate() {
+        assert_eq!(event.seq.as_i64(), sent.event_seq.as_i64() + offset as i64);
+    }
+    assert!(
+        matches!(&history.events[2].payload, EventPayload::AssistantMessage(message) if !message.incomplete && message.text == format!("{prefix}done"))
+    );
+    drop((client, sub));
     server.shutdown().await.unwrap();
 }

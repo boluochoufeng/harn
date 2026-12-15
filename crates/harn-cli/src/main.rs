@@ -4,17 +4,19 @@ mod cli;
 mod client;
 mod format;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
-    AssistantMessageEvent, EventAppendedNotification, EventPayload, EventSeq, HomeIsolation,
-    NOTIF_EVENT_APPENDED, ProbeFreshness, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
-    ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
-    ThreadAnswerQuestionParams, ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams,
-    ThreadId, ThreadListParams, ThreadMarkReadParams, ThreadResolveApprovalParams,
-    ThreadSendMessageParams, TurnId, WorkspaceCreateParams, WorkspaceListParams,
-    WorkspaceRegisterLocalParams, WorkspaceRemoveParams,
+    EventAppendedNotification, EventPayload, EventSeq, HomeIsolation, NOTIF_EVENT_APPENDED,
+    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, ProbeFreshness, ProjectAddParams,
+    ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
+    ProviderRefreshQuotaParams, StreamDelta, StreamSnapshotItem, ThreadAnswerQuestionParams,
+    ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadId, ThreadListParams,
+    ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
+    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, WorkspaceCreateParams,
+    WorkspaceListParams, WorkspaceRegisterLocalParams, WorkspaceRemoveParams,
 };
 
 use crate::cli::{
@@ -382,7 +384,7 @@ async fn follow_turn(
     let replay_after = EventSeq::new(user_event_seq.as_i64().saturating_sub(1));
     let _ = client.subscribe_events(replay_after, None).await?;
 
-    let mut streamed_assistant_delta = false;
+    let mut output = HumanFollow::default();
     let mut stdout = std::io::stdout();
 
     loop {
@@ -393,14 +395,38 @@ async fn follow_turn(
         let Some(notif) = notif else {
             anyhow::bail!("harnd closed event stream before turn {turn_id} finished");
         };
-        if notif.method != NOTIF_EVENT_APPENDED {
-            continue;
-        }
         let Some(params) = notif.params else {
             continue;
         };
-        let event: EventAppendedNotification =
-            serde_json::from_value(params).context("failed to decode event.appended payload")?;
+        let event: EventAppendedNotification = match notif.method.as_str() {
+            NOTIF_THREAD_STREAM_DELTA if format == OutputFormat::Human => {
+                let update: ThreadStreamDeltaNotification = serde_json::from_value(params)?;
+                if &update.thread_id == thread_id
+                    && &update.turn_id == turn_id
+                    && let StreamDelta::AssistantMessage { item_id, delta, .. } = update.delta
+                {
+                    output.stream(&mut stdout, item_id, &delta)?;
+                }
+                continue;
+            }
+            NOTIF_THREAD_STREAM_SNAPSHOT if format == OutputFormat::Human => {
+                let snapshot: ThreadStreamSnapshotNotification = serde_json::from_value(params)?;
+                if &snapshot.thread_id == thread_id && &snapshot.turn_id == turn_id {
+                    for item in snapshot.items {
+                        if let StreamSnapshotItem::AssistantMessage { item_id, text, .. } = item
+                            && !output.streamed_items.contains(&item_id)
+                        {
+                            output.stream(&mut stdout, item_id, &text)?;
+                        }
+                    }
+                }
+                continue;
+            }
+            NOTIF_EVENT_APPENDED => {
+                serde_json::from_value(params).context("failed to decode event.appended payload")?
+            }
+            _ => continue,
+        };
         if &event.thread_id != thread_id || event.turn_id.as_ref() != Some(turn_id) {
             continue;
         }
@@ -413,7 +439,7 @@ async fn follow_turn(
                 );
             }
             OutputFormat::Human => {
-                render_human_follow_event(&mut stdout, &event, &mut streamed_assistant_delta)?;
+                output.render_event(&mut stdout, &event)?;
             }
         }
 
@@ -436,80 +462,99 @@ enum FollowStop {
     Failed { code: String, message: String },
 }
 
-fn render_human_follow_event<W: std::io::Write>(
-    stdout: &mut W,
-    event: &EventAppendedNotification,
-    streamed_assistant_delta: &mut bool,
-) -> Result<()> {
-    let flush_delta_newline = |out: &mut W, streamed: &mut bool| -> std::io::Result<()> {
-        if *streamed {
-            writeln!(out)?;
-            *streamed = false;
+#[derive(Default)]
+struct HumanFollow {
+    streamed_items: HashSet<String>,
+    completed_items: HashSet<String>,
+    line_open: bool,
+}
+
+impl HumanFollow {
+    fn stream(
+        &mut self,
+        stdout: &mut impl std::io::Write,
+        item_id: String,
+        text: &str,
+    ) -> std::io::Result<()> {
+        if !text.is_empty() && !self.completed_items.contains(&item_id) {
+            self.streamed_items.insert(item_id);
+            write!(stdout, "{text}")?;
+            stdout.flush()?;
+            self.line_open = true;
         }
         Ok(())
-    };
-
-    match &event.payload {
-        EventPayload::AssistantMessage(AssistantMessageEvent::Delta { delta, .. }) => {
-            write!(stdout, "{delta}")?;
-            stdout.flush()?;
-            *streamed_assistant_delta = true;
-        }
-        EventPayload::AssistantMessage(AssistantMessageEvent::Completed { text, .. }) => {
-            if *streamed_assistant_delta {
-                writeln!(stdout)?;
-                *streamed_assistant_delta = false;
-            } else {
-                writeln!(stdout, "{text}")?;
-            }
-        }
-        EventPayload::ToolCall(tc) => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(stdout, "[tool] {}", format_tool_call_summary(tc))?;
-        }
-        EventPayload::AgentActivity(act) => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(
-                stdout,
-                "[activity] {}",
-                format_agent_activity_detail(&act.activity)
-            )?;
-        }
-        EventPayload::ApprovalRequested(req) => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(
-                stdout,
-                "[needs_decision] approval_id={} {}",
-                req.approval_id,
-                format_approval_action_summary(&req.action)
-            )?;
-        }
-        EventPayload::QuestionAsked(q) => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            let label = if q.is_blocking {
-                "[needs_decision] question"
-            } else {
-                "[question]"
-            };
-            writeln!(
-                stdout,
-                "{label} approval_id={} {}",
-                q.approval_id,
-                format_questions_summary(&q.questions)
-            )?;
-        }
-        EventPayload::Error(err) => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(stdout, "[error] {}: {}", err.code, err.message)?;
-        }
-        EventPayload::TurnCompleted(_) => flush_delta_newline(stdout, streamed_assistant_delta)?,
-        EventPayload::TurnCancelled(_) => {
-            flush_delta_newline(stdout, streamed_assistant_delta)?;
-            writeln!(stdout, "[turn cancelled]")?;
-        }
-        _ => {}
     }
-    Ok(())
+
+    fn finish_line(&mut self, stdout: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.line_open {
+            writeln!(stdout)?;
+            self.line_open = false;
+        }
+        Ok(())
+    }
+
+    fn render_event(
+        &mut self,
+        stdout: &mut impl std::io::Write,
+        event: &EventAppendedNotification,
+    ) -> Result<()> {
+        match &event.payload {
+            EventPayload::AssistantMessage(message) => {
+                if self.completed_items.insert(message.item_id.clone()) {
+                    self.finish_line(stdout)?;
+                    if !self.streamed_items.remove(&message.item_id) {
+                        writeln!(stdout, "{}", message.text)?;
+                    }
+                }
+            }
+            EventPayload::ToolCall(tc) => {
+                self.finish_line(stdout)?;
+                writeln!(stdout, "[tool] {}", format_tool_call_summary(tc))?;
+            }
+            EventPayload::AgentActivity(act) => {
+                self.finish_line(stdout)?;
+                writeln!(
+                    stdout,
+                    "[activity] {}",
+                    format_agent_activity_detail(&act.activity)
+                )?;
+            }
+            EventPayload::ApprovalRequested(req) => {
+                self.finish_line(stdout)?;
+                writeln!(
+                    stdout,
+                    "[needs_decision] approval_id={} {}",
+                    req.approval_id,
+                    format_approval_action_summary(&req.action)
+                )?;
+            }
+            EventPayload::QuestionAsked(q) => {
+                self.finish_line(stdout)?;
+                let label = if q.is_blocking {
+                    "[needs_decision] question"
+                } else {
+                    "[question]"
+                };
+                writeln!(
+                    stdout,
+                    "{label} approval_id={} {}",
+                    q.approval_id,
+                    format_questions_summary(&q.questions)
+                )?;
+            }
+            EventPayload::Error(err) => {
+                self.finish_line(stdout)?;
+                writeln!(stdout, "[error] {}: {}", err.code, err.message)?;
+            }
+            EventPayload::TurnCompleted(_) => self.finish_line(stdout)?,
+            EventPayload::TurnCancelled(_) => {
+                self.finish_line(stdout)?;
+                writeln!(stdout, "[turn cancelled]")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 fn follow_stop_outcome(event: &EventAppendedNotification) -> FollowStop {
@@ -649,21 +694,39 @@ mod tests {
             duration_ms: None,
         }));
         assert_eq!(follow_stop_outcome(&cancelled), FollowStop::Done);
+    }
 
-        let delta = sample_notif(EventPayload::AssistantMessage(
-            AssistantMessageEvent::Delta {
-                item_id: "msg_1".to_owned(),
-                delta: "hi".to_owned(),
-                phase: None,
-            },
-        ));
-        assert_eq!(follow_stop_outcome(&delta), FollowStop::Continue);
+    #[test]
+    fn follow_tracks_completed_and_streamed_messages_separately() {
+        let mut output = HumanFollow::default();
+        let mut buf = Vec::new();
+        let completed = |id: &str, text: &str| {
+            sample_notif(EventPayload::AssistantMessage(
+                harn_protocol::AssistantMessageEvent {
+                    item_id: id.into(),
+                    text: text.into(),
+                    phase: None,
+                    incomplete: false,
+                },
+            ))
+        };
+        output.stream(&mut buf, "a".into(), "hi").unwrap();
+        output.stream(&mut buf, "a".into(), "!").unwrap();
+        output
+            .render_event(&mut buf, &completed("a", "hi!"))
+            .unwrap();
+        output.stream(&mut buf, "a".into(), "late").unwrap();
+        output
+            .render_event(&mut buf, &completed("b", "second"))
+            .unwrap();
+        output.stream(&mut buf, "b".into(), "late").unwrap();
+        assert_eq!(buf, b"hi!\nsecond\n");
     }
 
     #[test]
     fn render_human_follow_event_formats_typed_events_without_raw_json() {
         let mut buf = Vec::new();
-        let mut streamed = false;
+        let mut output = HumanFollow::default();
 
         let tool_ev = sample_notif(EventPayload::ToolCall(ToolCallEvent {
             tool_call_id: "tc_1".to_owned(),
@@ -675,7 +738,7 @@ mod tests {
                 actions: vec![],
             },
         }));
-        render_human_follow_event(&mut buf, &tool_ev, &mut streamed).unwrap();
+        output.render_event(&mut buf, &tool_ev).unwrap();
 
         let act_ev = sample_notif(EventPayload::AgentActivity(AgentActivityEvent {
             activity_id: "act_1".to_owned(),
@@ -683,7 +746,7 @@ mod tests {
                 phase: ContextCompactionPhase::Active,
             },
         }));
-        render_human_follow_event(&mut buf, &act_ev, &mut streamed).unwrap();
+        output.render_event(&mut buf, &act_ev).unwrap();
 
         let apr_ev = sample_notif(EventPayload::ApprovalRequested(ApprovalRequestedEvent {
             approval_id: ApprovalId::try_new("apr_1").unwrap(),
@@ -696,7 +759,7 @@ mod tests {
             options: vec![],
             auto_review: None,
         }));
-        render_human_follow_event(&mut buf, &apr_ev, &mut streamed).unwrap();
+        output.render_event(&mut buf, &apr_ev).unwrap();
 
         let q_ev = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
             approval_id: ApprovalId::try_new("apr_q").unwrap(),
@@ -720,7 +783,7 @@ mod tests {
                 is_secret: false,
             }],
         }));
-        render_human_follow_event(&mut buf, &q_ev, &mut streamed).unwrap();
+        output.render_event(&mut buf, &q_ev).unwrap();
 
         let out = String::from_utf8(buf).unwrap();
         assert_eq!(

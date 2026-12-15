@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use harn_protocol::{
     ClientKind, EventAppendedNotification, EventSeq, MAX_FRAME_BYTES, NOTIF_EVENT_APPENDED,
-    RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse, WorkspaceId, decode_frame,
+    RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
+    ThreadStreamSnapshotNotification, WorkspaceId, decode_frame,
 };
 use harn_store::Store;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -17,7 +18,7 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::framing::{BoundedLineReader, FramingError, map_protocol_error, write_rpc_frame};
-use crate::runtime::{DaemonRuntime, stored_event_to_dto};
+use crate::runtime::{DaemonRuntime, StreamEnvelope, StreamMessage, stored_event_to_dto};
 use dispatch::{dispatch_frame, execute_request};
 
 /// Page size used when replaying historical events after `after_seq` or broadcast lag.
@@ -35,10 +36,13 @@ enum ConnectionPhase {
 
 struct ConnectionSubscription {
     rx: broadcast::Receiver<BroadcastEnvelope>,
+    stream_rx: broadcast::Receiver<StreamEnvelope>,
     workspace_filter: Option<WorkspaceId>,
     last_sent_seq: EventSeq,
     /// Last bus sequence superseded by the latest non-event projection snapshot.
     min_projection_bus_seq: u64,
+    /// Last live update included in the most recent stream snapshot.
+    min_stream_seq: u64,
 }
 
 impl ConnectionSubscription {
@@ -61,7 +65,53 @@ impl ConnectionSubscription {
         } else if envelope.bus_seq <= self.min_projection_bus_seq {
             return true;
         }
-        send_broadcast_message(transport, &envelope.message).await
+        send_notification(transport, envelope.message.to_notification()).await
+    }
+
+    async fn handle_stream(
+        &mut self,
+        result: Result<StreamEnvelope, broadcast::error::RecvError>,
+        transport: &mut impl RpcFrameTransport,
+        runtime: &DaemonRuntime,
+    ) -> bool {
+        match result {
+            Ok(env) => {
+                if env.stream_seq <= self.min_stream_seq
+                    || !env
+                        .message
+                        .matches_workspace(self.workspace_filter.as_ref())
+                {
+                    return true;
+                }
+                send_notification(transport, env.message.to_notification()).await
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                self.stream_rx = runtime.subscribe_streams();
+                let (cut, snapshots) = runtime.snapshot_streams(self.workspace_filter.as_ref());
+                self.send_stream_snapshots(transport, cut, snapshots).await
+            }
+            Err(broadcast::error::RecvError::Closed) => false,
+        }
+    }
+
+    async fn send_stream_snapshots(
+        &mut self,
+        transport: &mut impl RpcFrameTransport,
+        cut: u64,
+        snapshots: Vec<ThreadStreamSnapshotNotification>,
+    ) -> bool {
+        for snapshot in snapshots {
+            if !send_notification(
+                transport,
+                StreamMessage::Snapshot(snapshot).to_notification(),
+            )
+            .await
+            {
+                return false;
+            }
+        }
+        self.min_stream_seq = cut;
+        true
     }
 
     async fn drain_ready(
@@ -97,6 +147,7 @@ enum FrameAction {
     Subscribe {
         response: RpcResponse,
         rx: broadcast::Receiver<BroadcastEnvelope>,
+        stream_rx: broadcast::Receiver<StreamEnvelope>,
         after_seq: EventSeq,
         workspace_filter: Option<WorkspaceId>,
     },
@@ -105,6 +156,7 @@ enum FrameAction {
 enum ConnLoopEvent {
     Frame(Result<IncomingFrame, FrameReadError>),
     Broadcast(Result<BroadcastEnvelope, broadcast::error::RecvError>),
+    Stream(Result<StreamEnvelope, broadcast::error::RecvError>),
     TaskDone(Result<RpcResponse, JoinError>),
     Shutdown,
 }
@@ -233,12 +285,17 @@ pub(crate) async fn serve_transport<T>(
             break;
         }
 
+        let (rx, stream_rx) = match subscription.as_mut() {
+            Some(sub) => (Some(&mut sub.rx), Some(&mut sub.stream_rx)),
+            None => (None, None),
+        };
         let loop_event = tokio::select! {
             res = transport.next_frame(), if tasks.len() < MAX_IN_FLIGHT_REQUESTS_PER_CONN => {
                 ConnLoopEvent::Frame(res)
             }
             Some(res) = tasks.join_next(), if !tasks.is_empty() => ConnLoopEvent::TaskDone(res),
-            msg = recv_optional_broadcast(subscription.as_mut()) => ConnLoopEvent::Broadcast(msg),
+            msg = recv_optional(rx) => ConnLoopEvent::Broadcast(msg),
+            msg = recv_optional(stream_rx) => ConnLoopEvent::Stream(msg),
             _ = shutdown_rx.changed() => ConnLoopEvent::Shutdown,
         };
 
@@ -263,6 +320,14 @@ pub(crate) async fn serve_transport<T>(
             }
             ConnLoopEvent::Broadcast(res) => {
                 if !handle_broadcast_event(res, &mut subscription, &mut transport, &runtime).await {
+                    break;
+                }
+            }
+            ConnLoopEvent::Stream(res) => {
+                let sub = subscription
+                    .as_mut()
+                    .expect("only a subscribed stream can receive updates");
+                if !sub.handle_stream(res, &mut transport, &runtime).await {
                     break;
                 }
             }
@@ -307,11 +372,15 @@ async fn send_response(
     true
 }
 
-async fn recv_optional_broadcast(
-    subscription: Option<&mut ConnectionSubscription>,
-) -> Result<BroadcastEnvelope, broadcast::error::RecvError> {
-    match subscription {
-        Some(sub) => sub.rx.recv().await,
+/// Waits for the next broadcast when a receiver exists.
+///
+/// # Cancel safety
+/// Dropping this future leaves an unread message in the broadcast ring.
+async fn recv_optional<T: Clone>(
+    receiver: Option<&mut broadcast::Receiver<T>>,
+) -> Result<T, broadcast::error::RecvError> {
+    match receiver {
+        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -347,11 +416,14 @@ where
     }
 }
 
-async fn send_broadcast_message<T>(transport: &mut T, msg: &BroadcastMessage) -> bool
+async fn send_notification<T>(
+    transport: &mut T,
+    notification: Result<RpcNotification, serde_json::Error>,
+) -> bool
 where
     T: RpcFrameTransport,
 {
-    match msg.to_notification() {
+    match notification {
         Ok(notif) => {
             if let Err(io_err) = transport.send_frame(&RpcFrame::Notification(notif)).await {
                 log_connection_io_error("write", &io_err);
@@ -385,6 +457,7 @@ where
     // Subscribe fresh BEFORE replaying/snapshotting so no live updates committed during recovery
     // are lost, and stale pre-lag projection frames are discarded.
     sub.rx = runtime.subscribe_broadcast();
+    sub.stream_rx = runtime.subscribe_streams();
 
     sync_events_and_projections(sub, transport, runtime).await
 }
@@ -423,7 +496,7 @@ where
         }
     }
 
-    let (cut_bus_seq, projections) = match runtime
+    let (cut_bus_seq, cut_stream_seq, projections, stream_snapshots) = match runtime
         .snapshot_projections_at_boundary(sub.workspace_filter.as_ref())
         .await
     {
@@ -435,7 +508,7 @@ where
     };
 
     for msg in projections {
-        if !send_broadcast_message(transport, &msg).await {
+        if !send_notification(transport, msg.to_notification()).await {
             return false;
         }
     }
@@ -443,7 +516,8 @@ where
         sub.min_projection_bus_seq = cut_bus_seq;
     }
 
-    true
+    sub.send_stream_snapshots(transport, cut_stream_seq, stream_snapshots)
+        .await
 }
 
 /// Processes a single incoming transport frame; returns `false` if the connection must close.
@@ -548,11 +622,14 @@ where
         FrameAction::Subscribe {
             response,
             rx,
+            stream_rx,
             after_seq,
             workspace_filter,
         } => {
             let mut sub = ConnectionSubscription {
                 rx,
+                stream_rx,
+                min_stream_seq: 0,
                 workspace_filter,
                 last_sent_seq: after_seq,
                 min_projection_bus_seq: 0,
@@ -644,6 +721,128 @@ mod tests {
     use harn_protocol::ThreadId;
 
     #[tokio::test]
+    async fn stream_lag_recovers_in_memory_without_consuming_pending_decisions() {
+        use crate::drivers::DriverRegistry;
+        use crate::events::EventBus;
+        use futures_util::FutureExt;
+        use harn_protocol::{
+            ApprovalAction, ApprovalId, ApprovalRequestedEvent, EventPayload,
+            NOTIF_THREAD_STATUS_CHANGED, NOTIF_THREAD_STREAM_SNAPSHOT, StreamDelta,
+            StreamSnapshotItem, ThreadStatus, ThreadStatusChangedNotification,
+            ThreadStreamDeltaNotification, TurnId,
+        };
+
+        let store = Arc::new(harn_store::TursoStore::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let runtime = DaemonRuntime::initialize(
+            Arc::clone(&store),
+            DriverRegistry::empty(),
+            Arc::new(harn_vcs::GitVcs::new()),
+            harn_ledger::AccountHomes::new(std::env::temp_dir()),
+            std::env::temp_dir(),
+            watch::channel(false).1,
+            false,
+        )
+        .await
+        .unwrap();
+        let ws = WorkspaceId::try_new("ws_lag").unwrap();
+        let thread = ThreadId::try_new("thr_lag").unwrap();
+        let turn = TurnId::try_new("trn_lag").unwrap();
+        let approval = ApprovalId::try_new("apr_lag").unwrap();
+        let bus = EventBus::new();
+        let mut sub = ConnectionSubscription {
+            rx: bus.subscribe(),
+            stream_rx: runtime.subscribe_streams(),
+            workspace_filter: Some(ws.clone()),
+            last_sent_seq: EventSeq::ZERO,
+            min_projection_bus_seq: 0,
+            min_stream_seq: 0,
+        };
+        bus.publish_thread_status(ThreadStatusChangedNotification {
+            thread_id: thread.clone(),
+            workspace_id: ws.clone(),
+            status: ThreadStatus::NeedsDecision {
+                turn_id: turn.clone(),
+                approval_id: approval.clone(),
+            },
+        });
+        bus.publish_event(EventAppendedNotification {
+            seq: EventSeq::new(1),
+            thread_id: thread.clone(),
+            workspace_id: ws.clone(),
+            turn_id: Some(turn.clone()),
+            created_at_ms: 1,
+            payload: EventPayload::ApprovalRequested(ApprovalRequestedEvent {
+                approval_id: approval,
+                tool_call_id: None,
+                auto_review: None,
+                action: ApprovalAction::CommandExecution {
+                    command: "cargo test".into(),
+                    cwd: None,
+                    reason: None,
+                },
+                options: Vec::new(),
+            }),
+        });
+        let chunk = ThreadStreamDeltaNotification {
+            thread_id: thread,
+            workspace_id: ws,
+            turn_id: turn,
+            created_at_ms: 2,
+            delta: StreamDelta::ToolOutput {
+                tool_call_id: "tool".into(),
+                delta: "x".into(),
+            },
+        };
+        let count = crate::runtime::STREAM_BUS_CAPACITY + 1;
+        for _ in 0..count {
+            runtime.streams.push_delta(chunk.clone());
+        }
+        let lag = sub.stream_rx.recv().await;
+        assert!(matches!(lag, Err(broadcast::error::RecvError::Lagged(_))));
+        let stale = sub.stream_rx.try_recv().unwrap();
+        let mut transport = NdjsonTransport::new(tokio::io::empty(), Vec::<u8>::new());
+        // A projection resync would block behind this guard. In-memory recovery needs no yield.
+        let catalog = runtime.lock_catalog_mutation().await;
+        assert_eq!(
+            sub.handle_stream(lag, &mut transport, &runtime)
+                .now_or_never(),
+            Some(true)
+        );
+        drop(catalog);
+        assert_eq!(sub.min_stream_seq, count as u64);
+        assert!(sub.handle_stream(Ok(stale), &mut transport, &runtime).await);
+        assert_eq!(sub.last_sent_seq, EventSeq::ZERO);
+        assert!(sub.drain_ready(&mut transport, &runtime).await);
+        runtime.streams.push_delta(chunk);
+        let next = sub.stream_rx.try_recv().unwrap();
+        assert_eq!(next.stream_seq, sub.min_stream_seq + 1);
+        assert!(sub.handle_stream(Ok(next), &mut transport, &runtime).await);
+        let frames: Vec<RpcNotification> = String::from_utf8(transport.writer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            frames.iter().map(|f| f.method.as_str()).collect::<Vec<_>>(),
+            [
+                NOTIF_THREAD_STREAM_SNAPSHOT,
+                NOTIF_THREAD_STATUS_CHANGED,
+                NOTIF_EVENT_APPENDED,
+                harn_protocol::NOTIF_THREAD_STREAM_DELTA,
+            ]
+        );
+        let snapshot: ThreadStreamSnapshotNotification =
+            serde_json::from_value(frames[0].params.clone().unwrap()).unwrap();
+        assert!(
+            matches!(snapshot.items.as_slice(), [StreamSnapshotItem::ToolOutput {output,..}] if output == &"x".repeat(count))
+        );
+        runtime.shutdown().await.unwrap();
+        drop(runtime);
+        Arc::try_unwrap(store).unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn projection_cut_skips_stale_queued_projections_and_delivers_newer_ones() {
         use crate::events::EventBus;
         use harn_protocol::{
@@ -707,6 +906,8 @@ mod tests {
         let mut transport = NdjsonTransport::new(tokio::io::empty(), Vec::<u8>::new());
         let mut sub = ConnectionSubscription {
             rx,
+            stream_rx: broadcast::channel(1).1,
+            min_stream_seq: 0,
             workspace_filter: None,
             last_sent_seq: EventSeq::new(9),
             min_projection_bus_seq: cut_bus_seq,

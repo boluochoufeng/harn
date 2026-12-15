@@ -55,6 +55,8 @@ import type {
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_THREAD_STREAM_DELTA,
+  NOTIF_THREAD_STREAM_SNAPSHOT,
   ProjectAddParams,
   ProjectAddResult,
   ProjectListParams,
@@ -102,6 +104,8 @@ import type {
   ThreadSendMessageParams,
   ThreadSendMessageResult,
   ThreadStatusChangedNotification,
+  ThreadStreamDeltaNotification,
+  ThreadStreamSnapshotNotification,
   Workspace,
   WorkspaceCreateParams,
   WorkspaceCreateResult,
@@ -194,6 +198,8 @@ export type RpcNotificationEvent =
   | { method: typeof NOTIF_EVENT_APPENDED; params: EventAppendedNotification }
   | { method: typeof NOTIF_THREAD_MODEL_CHANGED; params: ThreadModelChangedNotification }
   | { method: typeof NOTIF_THREAD_QUEUE_CHANGED; params: ThreadQueueChangedNotification }
+  | { method: typeof NOTIF_THREAD_STREAM_DELTA; params: ThreadStreamDeltaNotification }
+  | { method: typeof NOTIF_THREAD_STREAM_SNAPSHOT; params: ThreadStreamSnapshotNotification }
   | { method: typeof NOTIF_THREAD_STATUS_CHANGED; params: ThreadStatusChangedNotification }
   | { method: typeof NOTIF_FOCUS_COUNTS_CHANGED; params: FocusCountsChangedNotification }
   | { method: typeof NOTIF_QUOTA_UPDATED; params: QuotaUpdatedNotification };

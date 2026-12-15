@@ -27,6 +27,7 @@ import {
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_THREAD_STREAM_DELTA,
   PROTOCOL_VERSION,
   RPC_CODE_ANNOTATION_DETACHED,
   RPC_CODE_BRANCH_IN_USE,
@@ -34,7 +35,9 @@ import {
   RPC_CODE_INVALID_PARAMS,
   RPC_CODE_INVALID_STATE_TRANSITION,
   RPC_CODE_NOT_FOUND,
+  type StreamDelta,
   type ThreadEvent,
+  type ThreadStreamSnapshotNotification,
   type Workspace,
 } from "@/generated/protocol";
 import { orderProjectWorkspaces } from "@/components/sidebar/SpatialSidebar";
@@ -58,6 +61,7 @@ import {
   projectThreadTimelineIncremental,
   TimelineProjectionCache,
 } from "@/state/timelineProjection";
+import { WorkbenchController } from "@/state/workbenchController";
 import { mergeEventsBatch } from "@/state/workbenchStore";
 
 describe("MockTransport Gate 1 state machine invariants", () => {
@@ -118,6 +122,30 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const doneThread = threadsAfter.threads.find((t) => t.id === "thr_auth_codex");
     expect(doneThread?.status.state).toBe("ready");
 
+    transport.close();
+  });
+
+  it("streams mock chunks separately from replayable milestones", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const chunks: StreamDelta[] = [];
+    const done = new Promise<void>((resolve) => {
+      transport.onNotification((event) => {
+        if (event.method === NOTIF_THREAD_STREAM_DELTA) chunks.push(event.params.delta);
+        if (event.method === NOTIF_EVENT_APPENDED && event.params.kind === "turn_completed") resolve();
+      });
+    });
+    const thread_id = "thr_chore_docs";
+    const { turn_id } = await transport.call(METHOD_THREAD_SEND_MESSAGE, { thread_id, text: "Review docs" });
+    await done;
+    expect(chunks.map((chunk) => chunk.kind)).toEqual(["reasoning", "assistant_message", "assistant_message"]);
+    const history = await transport.call(METHOD_THREAD_EVENTS, { thread_id });
+    const items = history.events.filter((ev) =>
+      ev.turn_id === turn_id && (ev.kind === "reasoning" || ev.kind === "assistant_message"),
+    );
+    expect(items).toMatchObject([
+      { kind: "reasoning", payload: { summary_parts: expect.any(Array) } },
+      { kind: "assistant_message", payload: { text: expect.any(String) } },
+    ]);
     transport.close();
   });
 
@@ -754,6 +782,130 @@ describe("daemon quota availability", () => {
   });
 });
 
+describe("dual-channel thread streams", () => {
+  const base = { thread_id: "thread", workspace_id: "ws", turn_id: "turn", created_at_ms: 10 };
+  const status = { state: "running", turn_id: base.turn_id } as const;
+  const snapshot: ThreadStreamSnapshotNotification = {
+    ...base,
+    updated_at_ms: 20,
+    items: [
+      { kind: "reasoning", item_id: "r", summary_parts: ["Plan"], started_at_ms: 11 },
+      { kind: "tool_output", tool_call_id: "c", output: "line", updated_at_ms: 15 },
+      { kind: "assistant_message", item_id: "a", text: "Hello", started_at_ms: 18 },
+    ],
+  };
+
+  it("shows Updating you while the assistant streams commentary", () => {
+    const projection = projectThreadTimeline([], status, {
+      liveStream: {
+        turnId: base.turn_id,
+        updatedAtMs: 20,
+        items: [{
+          kind: "assistant_message",
+          item_id: "a",
+          phase: "commentary",
+          text: "Checking the build",
+          started_at_ms: 18,
+        }],
+      },
+    });
+    expect(projection.activeTurnLive).toMatchObject({ kind: "updating", label: "Updating you" });
+  });
+
+  it("batches live items by thread and atomically replaces them with durable milestones", () => {
+    const store = new WorkbenchController(new MockTransport()).threadStream;
+    const history = () => store.getThreadEventsSnapshot(base.thread_id);
+    const live = () => store.getThreadLiveStreamSnapshot(base.thread_id);
+    const cache = new TimelineProjectionCache();
+    const project = () => projectThreadTimelineIncremental(cache, history(), status, { liveStream: live() });
+    store.ingestNotificationEvent({
+      ...base, seq: 1, kind: "tool_call",
+      payload: { tool_call_id: "c", kind: "command_execution", input: { kind: "command", command: "ls" } },
+    });
+    const durable = history();
+    const observed: [number, number][] = [];
+    store.subscribeThreadEvents("thread", () => observed.push([history().length, live()?.items.length ?? 0]));
+    store.subscribeThreadEvents("other", () => { throw new Error("unrelated subscriber notified"); });
+
+    const deltas: StreamDelta[] = [
+      { kind: "reasoning", item_id: "r", summary_index: 1, delta: "Second" },
+      { kind: "reasoning", item_id: "r", summary_index: 0, delta: "First" },
+      { kind: "tool_output", tool_call_id: "c", delta: "line" },
+      { kind: "assistant_message", item_id: "a", delta: "Hello" },
+    ];
+    for (const delta of deltas) store.ingestStreamDelta({ ...base, delta });
+    expect(observed).toEqual([]);
+    store.flushPendingDeltas();
+    expect(history()).toBe(durable);
+    const streamed = project();
+    expect(streamed.activeTurnLive?.kind).toBe("running_tool");
+    expect(streamed.turns[0]?.items).toMatchObject([
+      { kind: "work_rail", steps: [
+        { kind: "tool", status: "running", output: "line", lastOutputAtMs: 10 },
+        { kind: "reasoning", streaming: true, summaryParts: ["First", "Second"] },
+      ] },
+      { kind: "assistant", text: "Hello", streaming: true, phase: "final_answer" },
+    ]);
+
+    for (const delta of deltas) store.ingestStreamDelta({ ...base, delta });
+    store.ingestNotificationEvent({
+      ...base, seq: 2, kind: "assistant_message", payload: { item_id: "a", text: "Saved", incomplete: true },
+    });
+    store.ingestNotificationEvent({
+      ...base, seq: 3, kind: "tool_result",
+      payload: { tool_call_id: "c", kind: "command_execution", status: "completed", output: "result" },
+    });
+    expect(project().activeTurnLive?.kind).toBe("thinking");
+    store.ingestNotificationEvent({
+      ...base, seq: 4, kind: "reasoning", payload: { item_id: "r", summary_parts: ["Done"] },
+    });
+    store.flushPendingDeltas();
+    expect(live()).toBeNull();
+    expect(project().turns[0]?.items).toMatchObject([
+      { steps: [{ kind: "tool", status: "completed", output: "result" }] },
+      { kind: "assistant", text: "Saved", streaming: false, incomplete: true },
+      { steps: [{ kind: "reasoning", streaming: false, text: "Done" }] },
+    ]);
+    for (const delta of deltas) store.ingestStreamDelta({ ...base, delta });
+    store.ingestStreamSnapshot(snapshot);
+    store.flushPendingDeltas();
+    expect(live()).toBeNull();
+    expect(observed).toEqual([[1, 3], [2, 2], [3, 1], [4, 0]]);
+  });
+
+  it("restores unfinished items before replay and rejects queued or late updates after termination", () => {
+    const store = new WorkbenchController(new MockTransport()).threadStream;
+    const live = () => store.getThreadLiveStreamSnapshot(base.thread_id);
+    const chunk = { ...base, delta: { kind: "assistant_message", item_id: "a", delta: "!" } } as const;
+    store.ingestStreamDelta(chunk);
+    store.ingestStreamSnapshot(snapshot);
+    store.flushPendingDeltas();
+    expect(live()?.items).toEqual(snapshot.items);
+    const projected = projectThreadTimeline([], status, { liveStream: live() });
+    expect(projected.turns[0]?.items).toMatchObject([
+      { steps: [
+        { kind: "reasoning", streaming: true, text: "Plan" },
+        { kind: "tool", toolKind: "generic", output: "line", lastOutputAtMs: 15 },
+      ] },
+      { kind: "assistant", streaming: true, text: "Hello" },
+    ]);
+    store.ingestStreamDelta(chunk);
+    store.flushPendingDeltas();
+    expect(live()?.items[2]).toMatchObject({ text: "Hello!" });
+    store.ingestStreamSnapshot({ ...snapshot, items: [] });
+    expect(live()).toBeNull();
+
+    store.ingestStreamSnapshot(snapshot);
+    store.ingestStreamDelta(chunk);
+    store.ingestNotificationEvent({ ...base, seq: 1, kind: "turn_completed", payload: { turn_id: "turn" } });
+    expect(live()).toBeNull();
+    store.ingestStreamSnapshot(snapshot);
+    store.ingestStreamDelta(chunk);
+    store.flushPendingDeltas();
+    expect(live()).toBeNull();
+  });
+});
+
 describe("projectThreadTimeline delta merging and phase projection", () => {
   it.each([
     ["deny_always", "reject_always", "Reject always", "denied"],
@@ -797,10 +949,10 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
     const events: ThreadEvent[] = [
       { ...base, seq: 1, kind: "user_message", payload: { text: "test" } },
       { ...base, seq: 2, kind: "tool_result", payload: {
-        stage: "completed", tool_call_id: "read", kind: "read", status: "completed",
+        tool_call_id: "read", kind: "read", status: "completed",
       } },
       { ...base, seq: 3, kind: "tool_result", payload: {
-        stage: "completed", tool_call_id: "edit", kind: "file_change", status: "completed", auto_review: approved,
+        tool_call_id: "edit", kind: "file_change", status: "completed", auto_review: approved,
       } },
       { ...base, seq: 4, kind: "tool_call", payload: {
         tool_call_id: "run", kind: "command_execution", input: { kind: "command", command: "echo ok" },
@@ -830,7 +982,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 7,
         kind: "tool_result",
         payload: {
-          stage: "completed",
           tool_call_id: "run",
           kind: "command_execution",
           status: "declined",
@@ -846,7 +997,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
     expect(rail?.steps[2]).toMatchObject({ id: "run", autoReview: escalated, status: "declined" });
   });
 
-  it("merges assistant_message and reasoning deltas by item_id and pairs active approval", async () => {
+  it("projects durable messages and pairs active approval", async () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
     const res = await transport.call(METHOD_THREAD_EVENTS, { thread_id: "thr_auth_codex" });
     const projected = projectThreadTimeline(res.events, {
@@ -895,15 +1046,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "reasoning" as const,
-        payload: { stage: "delta", item_id: "r1", summary_index: 0, delta: "First part" },
-        created_at_ms: now + 20,
-      },
-      {
-        seq: 4,
-        thread_id: "thr_1",
-        turn_id: "turn_1",
-        kind: "reasoning" as const,
-        payload: { stage: "delta", item_id: "r1", summary_index: 1, delta: "Second part" },
+        payload: { item_id: "r1", summary_parts: ["First part", "Second part"] },
         created_at_ms: now + 30,
       },
       {
@@ -911,7 +1054,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "reasoning" as const,
-        payload: { stage: "completed", item_id: "r_empty", summary_parts: [] },
+        payload: { item_id: "r_empty", summary_parts: [] },
         created_at_ms: now + 40,
       },
       {
@@ -931,7 +1074,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_1",
         turn_id: "turn_1",
         kind: "assistant_message" as const,
-        payload: { stage: "delta", item_id: "a1", delta: "Done.", phase: "final_answer" },
+        payload: { item_id: "a1", text: "Done.", phase: "final_answer" },
         created_at_ms: now + 60,
       },
       {
@@ -968,7 +1111,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
       }
     }
 
-    // Lingering streaming assistant item was cleared by turn_completed.
     const assistant1 = settledTurn1.items.find((i) => i.kind === "assistant");
     expect(assistant1?.kind === "assistant" && assistant1.streaming).toBe(false);
 
@@ -1003,22 +1145,22 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         payload: { turn_id: "turn_2" },
         created_at_ms: now + 2100,
       },
-      {
-        seq: 11,
-        thread_id: "thr_1",
-        turn_id: "turn_2",
-        kind: "assistant_message" as const,
-        payload: { stage: "delta", item_id: "a2", delta: "Working", phase: "final_answer" },
-        created_at_ms: now + 2200,
-      },
     ];
-    const projWriting = projectThreadTimelineIncremental(
-      cache,
-      withTurn2Streaming,
-      { state: "running", turn_id: "turn_2" },
-    );
-    expect(projWriting.turns[0]).toBe(settledTurn1);
-    expect(projWriting.activeTurnLive?.label).toBe("Writing response");
+    for (const text of ["Work", "Working"]) {
+      const projWriting = projectThreadTimelineIncremental(
+        cache,
+        withTurn2Streaming,
+        { state: "running", turn_id: "turn_2" },
+        { liveStream: {
+          turnId: "turn_2",
+          items: [{ kind: "assistant_message", item_id: "a2", text, started_at_ms: now + 2200 }],
+          updatedAtMs: now + 2200,
+        } },
+      );
+      expect(projWriting.turns[0]).toBe(settledTurn1);
+      expect(projWriting.turns[1]?.items[0]).toMatchObject({ text, streaming: true });
+      expect(projWriting.activeTurnLive?.label).toBe("Writing response");
+    }
   });
 
   it("merges events with O(k) tail-append fast path and deduplicates out-of-order overlaps", () => {
@@ -1027,7 +1169,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
       thread_id: "thr_1",
       turn_id: "t1",
       kind: "assistant_message",
-      payload: { stage: "delta", item_id: "a1", delta: `${seq}` },
+      payload: { item_id: "a1", text: `${seq}` },
       created_at_ms: seq,
     });
 
@@ -1140,7 +1282,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "assistant_message",
-        payload: { stage: "completed", item_id: "c1", text: "Checking repository layout.", phase: "commentary" },
+        payload: { item_id: "c1", text: "Checking repository layout.", phase: "commentary" },
         created_at_ms: now + 10,
       },
       {
@@ -1156,24 +1298,28 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         created_at_ms: now + 20,
       },
     ];
-    let seq = 4;
+    const store = new WorkbenchController(new MockTransport()).threadStream;
+    const base = { thread_id: "thr_perf", workspace_id: "ws", turn_id: "trn_1" };
+    for (const ev of allEvents) store.ingestNotificationEvent({ ...ev, workspace_id: "ws" });
     for (let i = 0; i < 400; i += 1) {
-      allEvents.push({
-        seq: seq++,
-        thread_id: "thr_perf",
-        turn_id: "trn_1",
-        kind: "tool_result",
-        payload: { stage: "delta", tool_call_id: "tc_1", delta: `line ${i}\n` },
+      store.ingestStreamDelta({
+        ...base,
+        delta: { kind: "tool_output", tool_call_id: "tc_1", delta: "line " + i + "\n" },
         created_at_ms: now + 20 + i,
       });
     }
+    store.flushPendingDeltas();
+    expect(store.getThreadLiveStreamSnapshot("thr_perf")?.items[0]).toMatchObject({
+      output: expect.stringContaining("line 399\n"),
+    });
+    let seq = 4;
     allEvents.push(
       {
         seq: seq++,
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "tool_result",
-        payload: { stage: "completed", tool_call_id: "tc_1", kind: "command_execution", status: "completed", output: "ok", duration_ms: 420 },
+        payload: { tool_call_id: "tc_1", kind: "command_execution", status: "completed", output: "ok", duration_ms: 420 },
         created_at_ms: now + 500,
       },
       {
@@ -1181,13 +1327,14 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         thread_id: "thr_perf",
         turn_id: "trn_1",
         kind: "reasoning",
-        payload: { stage: "completed", item_id: "rs_empty", summary_parts: [] },
+        payload: { item_id: "rs_empty", summary_parts: [] },
         created_at_ms: now + 510,
       },
     );
 
     const statusRunning = { state: "running" as const, turn_id: "trn_1" };
-    let streamed = allEvents.slice();
+    for (const ev of allEvents.slice(3)) store.ingestNotificationEvent({ ...ev, workspace_id: "ws" });
+    const streamed = store.getThreadEventsSnapshot("thr_perf");
     const beforeAnswer = projectThreadTimelineIncremental(cache, streamed, statusRunning);
     const commentaryBefore = beforeAnswer.turns[0]!.items[0];
     const railBefore = beforeAnswer.turns[0]!.items[1];
@@ -1196,26 +1343,25 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
 
     // Stream 600 final-answer deltas incrementally; untouched commentary & WorkRail keep exact identity!
     for (let i = 0; i < 600; i += 1) {
-      streamed = [
-        ...streamed,
-        {
-          seq: seq++,
-          thread_id: "thr_perf",
-          turn_id: "trn_1",
-          kind: "assistant_message",
-          payload: { stage: "delta", item_id: "final_1", delta: "ok ", phase: "final_answer" },
-          created_at_ms: now + 600 + i,
-        },
-      ];
+      store.ingestStreamDelta({
+        ...base,
+        delta: { kind: "assistant_message", item_id: "final_1", delta: "ok " },
+        created_at_ms: now + 600 + i,
+      });
       if (i % 20 === 0 || i === 599) {
-        const proj = projectThreadTimelineIncremental(cache, streamed, statusRunning);
+        store.flushPendingDeltas();
+        expect(store.getThreadEventsSnapshot("thr_perf")).toBe(streamed);
+        const liveStream = store.getThreadLiveStreamSnapshot("thr_perf");
+        const proj = projectThreadTimelineIncremental(cache, streamed, statusRunning, { liveStream });
         expect(proj.turns[0]!.items[0]).toBe(commentaryBefore);
         expect(proj.turns[0]!.items[1]).toBe(railBefore);
       }
     }
 
-    const incrementalFinal = projectThreadTimelineIncremental(cache, streamed, statusRunning);
-    const scratchFinal = projectThreadTimeline(streamed, statusRunning);
+    const liveStream = store.getThreadLiveStreamSnapshot("thr_perf");
+    expect(liveStream?.items[0]).toMatchObject({ text: "ok ".repeat(600) });
+    const incrementalFinal = projectThreadTimelineIncremental(cache, streamed, statusRunning, { liveStream });
+    const scratchFinal = projectThreadTimeline(streamed, statusRunning, { liveStream });
     expect(incrementalFinal).toEqual(scratchFinal);
   });
 
@@ -1380,7 +1526,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 4,
         kind: "tool_result",
         payload: {
-          stage: "completed",
           tool_call_id: "ws_1",
           kind: "fetch",
           input: {
@@ -1459,17 +1604,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
       },
       {
         ...base,
-        seq: 9,
-        kind: "tool_result",
-        payload: {
-          stage: "delta",
-          tool_call_id: "mcp_1",
-          delta: "Fetching docs...\n",
-        },
-        created_at_ms: now + 5_000,
-      },
-      {
-        ...base,
         seq: 10,
         kind: "approval_requested",
         payload: {
@@ -1493,7 +1627,15 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         created_at_ms: now + 5_200,
       },
     ];
-    const projMcpRunning = projectThreadTimeline(mcpProgressEvents, statusRunning);
+    const projMcpRunning = projectThreadTimeline(mcpProgressEvents, statusRunning, {
+      liveStream: {
+        turnId: base.turn_id,
+        updatedAtMs: now + 5_000,
+        items: [{
+          kind: "tool_output", tool_call_id: "mcp_1", output: "Fetching docs...\n", updated_at_ms: now + 5_000,
+        }],
+      },
+    });
     expect(projMcpRunning.activeTurnLive).toMatchObject({
       kind: "running_tool",
       label: "Tool context7/query-docs",
@@ -1510,7 +1652,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 12,
         kind: "tool_result",
         payload: {
-          stage: "completed",
           tool_call_id: "mcp_1",
           kind: "generic",
           status: "declined",
@@ -1528,7 +1669,6 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         seq: 13,
         kind: "tool_result",
         payload: {
-          stage: "completed",
           tool_call_id: "img_1",
           kind: "image_generation",
           input: {

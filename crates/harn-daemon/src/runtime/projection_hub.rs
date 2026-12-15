@@ -4,7 +4,7 @@ use harn_protocol::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
     FocusCountsChangedNotification, QuotaUpdatedNotification, ThreadId,
     ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification, ThreadStatus,
-    ThreadStatusChangedNotification, WorkspaceId,
+    ThreadStatusChangedNotification, ThreadStreamSnapshotNotification, WorkspaceId,
 };
 use harn_store::{Store, StoreError};
 use tokio::sync::{
@@ -12,16 +12,18 @@ use tokio::sync::{
 };
 
 use super::{
-    project_to_dto, provider_to_dto, quotas::Quotas, thread_runtime::ThreadRuntime, thread_to_dto,
-    workspace_to_dto,
+    project_to_dto, provider_to_dto, quotas::Quotas, stream_hub::StreamHub,
+    thread_runtime::ThreadRuntime, thread_to_dto, workspace_to_dto,
 };
 use crate::events::{BroadcastEnvelope, BroadcastMessage, EventBus};
 
 /// Coordinates database commits with the corresponding subscriber notifications.
 ///
 /// Lock order: `projection_barrier` -> `event_append_lock` / `catalog_publish_lock` ->
-/// `focus_publish_lock`. While holding `projection_barrier.write()`, `snapshot` also acquires
-/// `ThreadRuntime::sessions`, `SessionSlot::read`, and `Quotas::quota_tracker`.
+/// `focus_publish_lock` / `in_flight_lock`. Live deltas take only the synchronous
+/// `in_flight_lock`, which never spans an await. While holding `projection_barrier.write()`,
+/// `snapshot` also acquires `ThreadRuntime::sessions`, `SessionSlot::read`, and
+/// `Quotas::quota_tracker`.
 pub(super) struct ProjectionHub {
     /// Serializes `store.append_event` + `event_bus.publish_event` so subscribers always observe
     /// `EventAppended` notifications in strictly increasing global `EventSeq` order.
@@ -118,8 +120,17 @@ impl ProjectionHub {
         store: &dyn Store,
         runtime: &ThreadRuntime,
         quotas: &Quotas,
+        streams: &StreamHub,
         workspace_filter: Option<&WorkspaceId>,
-    ) -> Result<(u64, Vec<BroadcastMessage>), StoreError> {
+    ) -> Result<
+        (
+            u64,
+            u64,
+            Vec<BroadcastMessage>,
+            Vec<ThreadStreamSnapshotNotification>,
+        ),
+        StoreError,
+    > {
         let _barrier = self.snapshot_boundary().await;
         let mut out = Vec::new();
         let threads = store.list_threads(workspace_filter).await?;
@@ -186,7 +197,8 @@ impl ProjectionHub {
                 .map(BroadcastMessage::QuotaUpdated),
         );
         let cut_bus_seq = self.event_bus.current_seq();
-        Ok((cut_bus_seq, out))
+        let (cut_stream_seq, snapshots) = streams.snapshot_for_workspace(workspace_filter);
+        Ok((cut_bus_seq, cut_stream_seq, out, snapshots))
     }
 }
 

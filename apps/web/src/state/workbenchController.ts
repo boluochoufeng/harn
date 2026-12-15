@@ -25,6 +25,8 @@ import {
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_THREAD_STREAM_DELTA,
+  NOTIF_THREAD_STREAM_SNAPSHOT,
   PROTOCOL_VERSION,
   type AnnotationId,
   type AnnotationSendBatchResult,
@@ -1150,6 +1152,7 @@ export class WorkbenchController {
       this.batch(() => {
         this.connectionState = "error";
         this.connectionError = reason;
+        this.threadStream.clearLiveStreams();
         if (!sessionTransport.extensions) {
           this.environments = [synthesizeLocalEnvironment(this.hello, "disconnected")];
         }
@@ -1320,6 +1323,14 @@ export class WorkbenchController {
           break;
         }
 
+        case NOTIF_THREAD_STREAM_DELTA:
+          this.threadStream.ingestStreamDelta(notif.params);
+          break;
+
+        case NOTIF_THREAD_STREAM_SNAPSHOT:
+          this.threadStream.ingestStreamSnapshot(notif.params);
+          break;
+
         case NOTIF_EVENT_APPENDED:
           this.threadStream.ingestNotificationEvent(notif.params);
           break;
@@ -1340,7 +1351,9 @@ export class WorkbenchController {
 
         case NOTIF_THREAD_STATUS_CHANGED: {
           const { thread_id, workspace_id, status } = notif.params;
-          this.threadStream.flushPendingDeltas(thread_id);
+          if (status.state !== "running" && status.state !== "needs_decision") {
+            this.threadStream.clearLiveStream(thread_id);
+          }
           const prevThread = this.catalog.threads.find((t) => t.id === thread_id);
           const transitionedToReady =
             status.state === "ready" &&

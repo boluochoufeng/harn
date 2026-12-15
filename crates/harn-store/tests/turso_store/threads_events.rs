@@ -662,7 +662,8 @@ async fn concurrent_single_writer_and_eight_readers_zero_busy() {
                     .append_event(NewEvent {
                         thread_id: thread_id.clone(),
                         turn_id: None,
-                        payload: EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
+                        payload: EventPayload::AssistantMessage(AssistantMessageEvent {
+                            incomplete: false,
                             item_id: format!("w{worker}_i{i}"),
                             text: format!("worker {worker} idx {i}"),
                             phase: None,
@@ -724,7 +725,7 @@ async fn lossy_utf8_and_typed_payload_round_trip() {
     // 1. Raw command bytes sanitized with from_utf8_lossy inside typed ToolResult round-trip cleanly.
     let raw_cmd_output = b"stderr: \xff\x00\n\"quoted\"";
     let sanitized_cmd = String::from_utf8_lossy(raw_cmd_output).into_owned();
-    let expected_payload = EventPayload::ToolResult(ToolResultEvent::Completed {
+    let expected_payload = EventPayload::ToolResult(ToolResultEvent {
         tool_call_id: "tc_utf8".to_owned(),
         kind: ToolCallKind::CommandExecution,
         status: ToolCallStatus::Completed,
@@ -875,13 +876,12 @@ async fn append_text_event(
             text: text.to_owned(),
             context: None,
         }),
-        EventKind::AssistantMessage => {
-            EventPayload::AssistantMessage(AssistantMessageEvent::Completed {
-                item_id: format!("msg_{created_at_ms}"),
-                text: text.to_owned(),
-                phase: None,
-            })
-        }
+        EventKind::AssistantMessage => EventPayload::AssistantMessage(AssistantMessageEvent {
+            incomplete: false,
+            item_id: format!("msg_{created_at_ms}"),
+            text: text.to_owned(),
+            phase: None,
+        }),
         other => panic!("unsupported test text event kind: {other:?}"),
     };
     store

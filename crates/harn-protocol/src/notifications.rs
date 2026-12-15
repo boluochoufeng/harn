@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::agent::{ModelInfo, QuotaSnapshot};
+use crate::agent::{AssistantMessagePhase, ModelInfo, QuotaSnapshot};
 use crate::domain::{EventKind, FocusCounts, ThreadStatus};
 use crate::event::EventPayload;
 use crate::ids::{EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
@@ -81,6 +81,114 @@ pub enum CatalogChangedNotification {
 
 /// Server push notification emitted whenever a canonical event is appended (or replayed).
 pub const NOTIF_EVENT_APPENDED: &str = "event.appended";
+
+/// Appends one live chunk without advancing the durable event cursor.
+pub const NOTIF_THREAD_STREAM_DELTA: &str = "thread.stream_delta";
+
+/// Replaces a turn's live items on subscription, lag recovery, or cleanup.
+pub const NOTIF_THREAD_STREAM_SNAPSHOT: &str = "thread.stream_snapshot";
+
+/// Describes an incremental update to an unfinished provider item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StreamDelta {
+    /// Appends assistant text in delivery order.
+    AssistantMessage {
+        /// Identifies the provider message within the turn.
+        item_id: String,
+        /// Supplies the next text fragment.
+        delta: String,
+        /// Distinguishes commentary from the final answer when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        phase: Option<AssistantMessagePhase>,
+    },
+    /// Extends a section of the reasoning summary.
+    Reasoning {
+        /// Identifies the provider reasoning item.
+        item_id: String,
+        /// Selects the zero-based section to extend.
+        summary_index: u32,
+        /// Supplies the next summary fragment.
+        delta: String,
+    },
+    /// Appends output from a running tool.
+    ToolOutput {
+        /// Links the output to its invocation.
+        tool_call_id: String,
+        /// Supplies the next stdout or stderr fragment.
+        delta: String,
+    },
+}
+
+/// Delivers a live update through [`NOTIF_THREAD_STREAM_DELTA`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadStreamDeltaNotification {
+    /// Identifies the conversation receiving the update.
+    pub thread_id: ThreadId,
+    /// Routes the update to workspace subscribers.
+    pub workspace_id: WorkspaceId,
+    /// Scopes item identifiers to the active turn.
+    pub turn_id: TurnId,
+    /// Extends the corresponding live item.
+    pub delta: StreamDelta,
+    /// Records receipt in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Supplies the buffered content of an unfinished item at a stream boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StreamSnapshotItem {
+    /// Restores an unfinished assistant message.
+    AssistantMessage {
+        /// Identifies the provider message within the turn.
+        item_id: String,
+        /// Contains the buffered message prefix.
+        text: String,
+        /// Distinguishes commentary from the final answer when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        phase: Option<AssistantMessagePhase>,
+        /// Records the first chunk in Unix epoch milliseconds.
+        started_at_ms: i64,
+    },
+    /// Restores the reasoning sections of an unfinished item.
+    Reasoning {
+        /// Identifies the provider reasoning item.
+        item_id: String,
+        /// Lists buffered sections by zero-based summary index.
+        summary_parts: Vec<String>,
+        /// Records the first chunk in Unix epoch milliseconds.
+        started_at_ms: i64,
+    },
+    /// Restores recent output from a running tool.
+    ToolOutput {
+        /// Links the output to its invocation.
+        tool_call_id: String,
+        /// Contains a bounded tail of stdout and stderr.
+        output: String,
+        /// Records the latest chunk in Unix epoch milliseconds.
+        updated_at_ms: i64,
+    },
+}
+
+/// Replaces one turn's live content through [`NOTIF_THREAD_STREAM_SNAPSHOT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadStreamSnapshotNotification {
+    /// Identifies the conversation receiving the replacement.
+    pub thread_id: ThreadId,
+    /// Routes the snapshot to workspace subscribers.
+    pub workspace_id: WorkspaceId,
+    /// Scopes the replacement to one turn.
+    pub turn_id: TurnId,
+    /// Lists items in first-seen order or clears the turn when empty.
+    pub items: Vec<StreamSnapshotItem>,
+    /// Records the last update in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+}
 
 /// Reports the session's latest model-specific configuration.
 pub const NOTIF_THREAD_MODEL_CHANGED: &str = "thread.model_changed";

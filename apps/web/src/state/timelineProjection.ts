@@ -23,6 +23,7 @@ import type {
 import { isDenial } from "@/lib/approval";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizeToolStep } from "@/lib/toolSummary";
+import type { LiveThreadStream } from "./threadStreamStore";
 
 export type ToolStepStatus =
   | "running"
@@ -108,6 +109,7 @@ export type TimelineItem =
       itemId: string;
       text: string;
       phase: AssistantMessagePhase;
+      incomplete: boolean;
       streaming: boolean;
       createdAtMs: number;
     }
@@ -229,6 +231,7 @@ export interface ProjectedTimeline {
 }
 
 export interface ProjectTimelineOptions {
+  liveStream?: LiveThreadStream | null;
   /** Driver display label for cold-start live status (e.g. "Codex", "Gemini CLI"). */
   driverLabel?: string;
   /** Fallback timestamp when status is `running` before any turn events arrive. */
@@ -236,6 +239,7 @@ export interface ProjectTimelineOptions {
 }
 
 interface CachedTurnEntry {
+  liveStream: LiveThreadStream | null;
   firstSeq: EventSeq;
   lastSeq: EventSeq;
   count: number;
@@ -274,11 +278,7 @@ interface TurnReducerState {
   latestUsageInTurn: UsageReport | null;
   lastActivityAtMs: number;
   assistantIndexByItemId: Map<string, number>;
-  streamingReasoningIds: Set<string>;
-  reasoningLocByItemId: Map<
-    string,
-    { railIndex: number; stepIndex: number; partsByIndex: Map<number, string> }
-  >;
+  completedReasoningIds: Set<string>;
   toolLocByCallId: Map<string, { railIndex: number; stepIndex: number }>;
   activityLocById: Map<string, { railIndex: number; stepIndex: number }>;
   requestedApprovals: Map<
@@ -473,15 +473,9 @@ function cloneAndCloseLingeringStreamingState(
 ): TimelineItem[] {
   let changed = false;
   const out = items.map((item) => {
-    if (item.kind === "assistant") {
-      if (!item.streaming) return item;
-      changed = true;
-      return { ...item, streaming: false };
-    }
     if (item.kind === "work_rail") {
       const hasOpenStep = item.steps.some(
         (step) =>
-          (step.kind === "reasoning" && step.streaming) ||
           (step.kind === "tool" && step.status === "running") ||
           isActiveCompactionStep(step),
       );
@@ -492,9 +486,6 @@ function cloneAndCloseLingeringStreamingState(
         isCompleted: true,
         steps: hasOpenStep
           ? item.steps.map((step) => {
-              if (step.kind === "reasoning" && step.streaming) {
-                return { ...step, streaming: false };
-              }
               if (step.kind === "tool" && step.status === "running") {
                 return { ...step, status: danglingToolStatus };
               }
@@ -512,41 +503,6 @@ function cloneAndCloseLingeringStreamingState(
     return item;
   });
   return changed ? out : (items as TimelineItem[]);
-}
-
-function pruneEmptyWorkRails(items: readonly TimelineItem[]): TimelineItem[] {
-  let needsPrune = false;
-  for (const item of items) {
-    if (
-      item.kind === "work_rail" &&
-      (item.steps.length === 0 ||
-        item.steps.some(
-          (step) => step.kind === "reasoning" && step.text.trim().length === 0,
-        ))
-    ) {
-      needsPrune = true;
-      break;
-    }
-  }
-  if (!needsPrune) return items as TimelineItem[];
-
-  const out: TimelineItem[] = [];
-  for (const item of items) {
-    if (item.kind !== "work_rail") {
-      out.push(item);
-      continue;
-    }
-    const filteredSteps = item.steps.filter((step) => {
-      if (step.kind === "reasoning" && step.text.trim().length === 0) {
-        return false;
-      }
-      return true;
-    });
-    if (filteredSteps.length > 0) {
-      out.push(filteredSteps.length === item.steps.length ? item : { ...item, steps: filteredSteps });
-    }
-  }
-  return out;
 }
 
 interface TurnBucket {
@@ -626,8 +582,7 @@ function createTurnReducerState(bucket: TurnBucket): TurnReducerState {
     latestUsageInTurn: null,
     lastActivityAtMs: firstEv?.created_at_ms ?? 0,
     assistantIndexByItemId: new Map(),
-    streamingReasoningIds: new Set(),
-    reasoningLocByItemId: new Map(),
+    completedReasoningIds: new Set(),
     toolLocByCallId: new Map(),
     activityLocById: new Map(),
     requestedApprovals: new Map(),
@@ -635,11 +590,7 @@ function createTurnReducerState(bucket: TurnBucket): TurnReducerState {
   };
 }
 
-/**
- * Incrementally folds `events[startIndex..]` into `state` using copy-on-write per touched item,
- * so untouched `WorkRail`s and settled `commentary` messages keep identical object references
- * across streaming ticks (`O(k)` per delta batch instead of `O(N)`).
- */
+/** Folds new durable events into the reducer, copying only touched rails and steps. */
 function applyTurnEvents(
   state: TurnReducerState,
   events: readonly ThreadEvent[],
@@ -650,21 +601,15 @@ function applyTurnEvents(
   const clonedBodyIndices = new Set<number>();
   const clonedStepKeys = new Set<string>();
 
-  const ensureMutableBodyItem = <T extends TimelineItem>(idx: number): T => {
-    if (!clonedBodyIndices.has(idx)) {
-      const orig = state.bodyItems[idx]!;
-      const cloned =
-        orig.kind === "work_rail"
-          ? ({ ...orig, steps: orig.steps.slice() } as TimelineItem)
-          : ({ ...orig } as TimelineItem);
-      state.bodyItems[idx] = cloned;
-      clonedBodyIndices.add(idx);
-    }
-    return state.bodyItems[idx]! as T;
+  const ensureMutableRail = (idx: number) => {
+    const rail = state.bodyItems[idx] as Extract<TimelineItem, { kind: "work_rail" }>;
+    if (clonedBodyIndices.has(idx)) return rail;
+    clonedBodyIndices.add(idx);
+    return (state.bodyItems[idx] = { ...rail, steps: rail.steps.slice() });
   };
 
   const ensureMutableStep = <T extends WorkRailStep>(railIndex: number, stepIndex: number): T => {
-    const rail = ensureMutableBodyItem<Extract<TimelineItem, { kind: "work_rail" }>>(railIndex);
+    const rail = ensureMutableRail(railIndex);
     const key = `${railIndex}:${stepIndex}`;
     if (!clonedStepKeys.has(key)) {
       rail.steps[stepIndex] = { ...rail.steps[stepIndex]! };
@@ -676,7 +621,7 @@ function applyTurnEvents(
   const ensureWorkRailIndex = (seq: EventSeq): number => {
     const lastIdx = state.bodyItems.length - 1;
     if (lastIdx >= 0 && state.bodyItems[lastIdx]!.kind === "work_rail") {
-      ensureMutableBodyItem<Extract<TimelineItem, { kind: "work_rail" }>>(lastIdx);
+      ensureMutableRail(lastIdx);
       return lastIdx;
     }
     const rail: Extract<TimelineItem, { kind: "work_rail" }> = {
@@ -696,26 +641,18 @@ function applyTurnEvents(
   ) => {
     for (let idx = 0; idx < state.bodyItems.length; idx += 1) {
       const item = state.bodyItems[idx]!;
-      if (item.kind === "assistant" && item.streaming) {
-        ensureMutableBodyItem<Extract<TimelineItem, { kind: "assistant" }>>(idx).streaming = false;
-      } else if (item.kind === "work_rail") {
+      if (item.kind === "work_rail") {
         const hasOpen = item.steps.some(
           (step) =>
-            (step.kind === "reasoning" && step.streaming) ||
             (step.kind === "tool" && step.status === "running") ||
             isActiveCompactionStep(step),
         );
         if (!item.isCompleted || hasOpen) {
-          const rail = ensureMutableBodyItem<Extract<TimelineItem, { kind: "work_rail" }>>(idx);
+          const rail = ensureMutableRail(idx);
           rail.isCompleted = true;
           for (let sIdx = 0; sIdx < rail.steps.length; sIdx += 1) {
             const step = rail.steps[sIdx]!;
-            if (step.kind === "reasoning" && step.streaming) {
-              ensureMutableStep<Extract<WorkRailStep, { kind: "reasoning" }>>(
-                idx,
-                sIdx,
-              ).streaming = false;
-            } else if (step.kind === "tool" && step.status === "running") {
+            if (step.kind === "tool" && step.status === "running") {
               ensureMutableStep<Extract<WorkRailStep, { kind: "tool" }>>(idx, sIdx).status =
                 danglingToolStatus;
             } else if (isActiveCompactionStep(step)) {
@@ -739,22 +676,6 @@ function applyTurnEvents(
     state.lastSeq = ev.seq;
     state.processedCount = i + 1;
     state.lastActivityAtMs = Math.max(state.lastActivityAtMs, ev.created_at_ms);
-
-    // Some drivers switch directly from a summary delta to the next action.
-    if (state.streamingReasoningIds.size && (
-      ev.kind === "tool_call" || ev.kind === "assistant_message" || ev.kind === "approval_requested" ||
-      ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "question_asked"
-    )) {
-      for (const id of state.streamingReasoningIds) {
-        const loc = state.reasoningLocByItemId.get(id)!;
-        const step = ensureMutableStep<Extract<WorkRailStep, { kind: "reasoning" }>>(
-          loc.railIndex, loc.stepIndex,
-        );
-        step.streaming = false;
-        step.completedAtMs = ev.created_at_ms;
-      }
-      state.streamingReasoningIds.clear();
-    }
 
     switch (ev.kind) {
       case "user_message": {
@@ -828,66 +749,22 @@ function applyTurnEvents(
       }
 
       case "reasoning": {
-        const payload = ev.payload;
-        const itemId = payload.item_id;
-        let loc = state.reasoningLocByItemId.get(itemId);
-        // Skip empty non-delta ReasoningCompleted markers (e.g. Codex `summary_parts: []`)
-        // without creating an empty rail entry that would churn downstream items.
-        if (!loc && payload.stage === "completed") {
-          const nonEmpty = payload.summary_parts
-            .map((part) => part.trim())
-            .filter((part) => part.length > 0);
-          if (nonEmpty.length === 0) {
-            break;
-          }
-        }
-        if (!loc) {
-          const railIndex = ensureWorkRailIndex(ev.seq);
-          const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
-          const step: Extract<WorkRailStep, { kind: "reasoning" }> = {
-            kind: "reasoning",
-            id: itemId,
-            seq: ev.seq,
-            text: "",
-            summaryParts: [],
-            streaming: payload.stage === "delta",
-            startedAtMs: ev.created_at_ms,
-          };
-          const stepIndex = rail.steps.length;
-          rail.steps.push(step);
-          clonedStepKeys.add(`${railIndex}:${stepIndex}`);
-          loc = { railIndex, stepIndex, partsByIndex: new Map<number, string>() };
-          state.reasoningLocByItemId.set(itemId, loc);
-        }
-
-        const step = ensureMutableStep<Extract<WorkRailStep, { kind: "reasoning" }>>(
-          loc.railIndex,
-          loc.stepIndex,
-        );
-        if (payload.stage === "delta") {
-          const partIdx = payload.summary_index;
-          const prevPart = loc.partsByIndex.get(partIdx) ?? "";
-          loc.partsByIndex.set(partIdx, prevPart + payload.delta);
-          const orderedParts = [...loc.partsByIndex.entries()]
-            .sort((a, b) => a[0] - b[0])
-            .map(([, val]) => val)
-            .filter((val) => val.length > 0);
-          step.summaryParts = orderedParts;
-          step.text = orderedParts.join("\n\n");
-          step.streaming = true;
-          state.streamingReasoningIds.add(itemId);
-        } else {
-          const nonEmpty = payload.summary_parts
-            .map((part) => part.trim())
-            .filter((part) => part.length > 0);
-          if (nonEmpty.length > 0) {
-            step.summaryParts = nonEmpty;
-            step.text = nonEmpty.join("\n\n");
-          }
-          step.streaming = false;
-          step.completedAtMs ??= ev.created_at_ms;
-          state.streamingReasoningIds.delete(itemId);
-        }
+        const { item_id, summary_parts } = ev.payload;
+        state.completedReasoningIds.add(item_id);
+        const parts = summary_parts.map((part) => part.trim()).filter(Boolean);
+        if (!parts.length) break;
+        const railIndex = ensureWorkRailIndex(ev.seq);
+        const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
+        rail.steps.push({
+          kind: "reasoning",
+          id: item_id,
+          seq: ev.seq,
+          text: parts.join("\n\n"),
+          summaryParts: parts,
+          streaming: false,
+          startedAtMs: ev.created_at_ms,
+          completedAtMs: ev.created_at_ms,
+        });
         break;
       }
 
@@ -941,14 +818,11 @@ function applyTurnEvents(
         const payload = ev.payload;
         const toolCallId = payload.tool_call_id;
         let loc = state.toolLocByCallId.get(toolCallId);
-        const completedInputFields =
-          payload.stage === "completed" && payload.input
-            ? extractToolInputFields(payload.input)
-            : null;
+        const completedInputFields = payload.input ? extractToolInputFields(payload.input) : null;
         if (!loc) {
           const railIndex = ensureWorkRailIndex(ev.seq);
           const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
-          const toolKind = payload.stage === "completed" ? payload.kind : "generic";
+          const toolKind = payload.kind;
           const step: Extract<WorkRailStep, { kind: "tool" }> = {
             kind: "tool",
             id: toolCallId,
@@ -978,39 +852,35 @@ function applyTurnEvents(
           loc.stepIndex,
         );
         step.lastOutputAtMs = ev.created_at_ms;
-        if (payload.stage === "delta") {
-          step.output += payload.delta;
-        } else {
-          step.toolKind = payload.kind;
-          if (completedInputFields) {
-            step.title = formatToolStepTitle(step.toolKind, completedInputFields);
-            if (completedInputFields.command) step.command = completedInputFields.command;
-            if (completedInputFields.cwd !== undefined) step.cwd = completedInputFields.cwd;
-            if (completedInputFields.description) step.description = completedInputFields.description;
-            if (completedInputFields.actions) step.actions = completedInputFields.actions;
-            if (completedInputFields.arguments !== undefined) {
-              step.arguments = completedInputFields.arguments;
-            }
+        step.toolKind = payload.kind;
+        if (completedInputFields) {
+          step.title = formatToolStepTitle(step.toolKind, completedInputFields);
+          if (completedInputFields.command) step.command = completedInputFields.command;
+          if (completedInputFields.cwd !== undefined) step.cwd = completedInputFields.cwd;
+          if (completedInputFields.description) step.description = completedInputFields.description;
+          if (completedInputFields.actions) step.actions = completedInputFields.actions;
+          if (completedInputFields.arguments !== undefined) {
+            step.arguments = completedInputFields.arguments;
           }
-          if (payload.auto_review) step.autoReview = payload.auto_review;
-          if (payload.output !== undefined) {
-            step.output = payload.output;
+        }
+        if (payload.auto_review) step.autoReview = payload.auto_review;
+        if (payload.output !== undefined) {
+          step.output = payload.output;
+        }
+        step.status = payload.status;
+        step.exitCode = payload.exit_code ?? null;
+        step.durationMs = payload.duration_ms ?? null;
+        if (payload.file_changes && payload.file_changes.length > 0) {
+          step.fileChanges = payload.file_changes;
+          // A proposal alone never contributes to the turn's captured patch.
+          if (payload.status === "completed") {
+            state.confirmedChanges = state.confirmedChanges.concat(payload.file_changes);
           }
-          step.status = payload.status;
-          step.exitCode = payload.exit_code ?? null;
-          step.durationMs = payload.duration_ms ?? null;
-          if (payload.file_changes && payload.file_changes.length > 0) {
-            step.fileChanges = payload.file_changes;
-            // A proposal alone never contributes to the turn's captured patch.
-            if (payload.status === "completed") {
-              state.confirmedChanges = state.confirmedChanges.concat(payload.file_changes);
-            }
-            const diffs = payload.file_changes
-              .map((fc) => fc.diff)
-              .filter((d): d is string => Boolean(d));
-            if (diffs.length > 0) {
-              step.output = diffs.join("\n\n");
-            }
+          const diffs = payload.file_changes
+            .map((fc) => fc.diff)
+            .filter((d): d is string => Boolean(d));
+          if (diffs.length > 0) {
+            step.output = diffs.join("\n\n");
           }
         }
         break;
@@ -1018,33 +888,18 @@ function applyTurnEvents(
 
       case "assistant_message": {
         const payload = ev.payload;
-        let idx = state.assistantIndexByItemId.get(payload.item_id);
-        if (idx === undefined) {
-          const msg: Extract<TimelineItem, { kind: "assistant" }> = {
-            kind: "assistant",
-            seq: ev.seq,
-            itemId: payload.item_id,
-            text: "",
-            phase: payload.phase ?? "final_answer",
-            streaming: payload.stage === "delta",
-            createdAtMs: ev.created_at_ms,
-          };
-          idx = state.bodyItems.length;
-          state.bodyItems.push(msg);
-          clonedBodyIndices.add(idx);
-          state.assistantIndexByItemId.set(payload.item_id, idx);
-        }
-        const msg = ensureMutableBodyItem<Extract<TimelineItem, { kind: "assistant" }>>(idx);
-        if (payload.phase) {
-          msg.phase = payload.phase;
-        }
-        if (payload.stage === "delta") {
-          msg.text += payload.delta;
-          msg.streaming = true;
-        } else {
-          msg.text = payload.text;
-          msg.streaming = false;
-        }
+        const idx = state.assistantIndexByItemId.get(payload.item_id) ?? state.bodyItems.length;
+        state.assistantIndexByItemId.set(payload.item_id, idx);
+        state.bodyItems[idx] = {
+          kind: "assistant",
+          seq: ev.seq,
+          itemId: payload.item_id,
+          text: payload.text,
+          phase: payload.phase ?? "final_answer",
+          streaming: false,
+          incomplete: Boolean(payload.incomplete),
+          createdAtMs: ev.created_at_ms,
+        };
         break;
       }
 
@@ -1177,11 +1032,92 @@ function applyTurnEvents(
   }
 }
 
+/** Overlays a fresh body slice, copying only the durable rails touched by live items. */
+function overlayLiveItems(
+  state: TurnReducerState,
+  items: TimelineItem[],
+  live: LiveThreadStream,
+): void {
+  type Rail = Extract<TimelineItem, { kind: "work_rail" }>;
+  const mutableRail = (index: number): Rail => {
+    const rail = items[index] as Rail;
+    if (rail !== state.bodyItems[index]) return rail;
+    return (items[index] = { ...rail, steps: rail.steps.slice() });
+  };
+
+  for (const [index, item] of live.items.entries()) {
+    // Negative view-local keys cannot collide with durable event sequences.
+    const seq = -(index + 1);
+    if (item.kind === "assistant_message") {
+      if (state.assistantIndexByItemId.has(item.item_id)) continue;
+      items.push({
+        kind: "assistant",
+        seq,
+        itemId: item.item_id,
+        phase: item.phase ?? "final_answer",
+        text: item.text,
+        streaming: true,
+        incomplete: false,
+        createdAtMs: item.started_at_ms,
+      });
+      continue;
+    }
+
+    let step: WorkRailStep;
+    if (item.kind === "reasoning") {
+      if (state.completedReasoningIds.has(item.item_id)) continue;
+      const parts = item.summary_parts.filter(Boolean);
+      const text = parts.join("\n\n");
+      if (!text.trim()) continue;
+      step = {
+        kind: "reasoning",
+        id: item.item_id,
+        seq,
+        text,
+        summaryParts: parts,
+        streaming: true,
+        startedAtMs: item.started_at_ms,
+      };
+    } else {
+      const loc = state.toolLocByCallId.get(item.tool_call_id);
+      if (loc) {
+        const rail = items[loc.railIndex] as Rail;
+        const tool = rail.steps[loc.stepIndex]!;
+        if (tool.kind === "tool" && tool.status === "running") {
+          mutableRail(loc.railIndex).steps[loc.stepIndex] = {
+            ...tool,
+            output: item.output,
+            lastOutputAtMs: item.updated_at_ms,
+          };
+        }
+        continue;
+      }
+      step = {
+        kind: "tool",
+        id: item.tool_call_id,
+        seq,
+        toolKind: "generic",
+        title: "Tool output",
+        output: item.output,
+        status: "running",
+        startedAtMs: item.updated_at_ms,
+        lastOutputAtMs: item.updated_at_ms,
+      };
+    }
+    if (items.at(-1)?.kind === "work_rail") {
+      mutableRail(items.length - 1).steps.push(step);
+    } else {
+      items.push({ kind: "work_rail", seq, steps: [step], isCompleted: false });
+    }
+  }
+}
+
 function snapshotTurnFromState(
   state: TurnReducerState,
   index: number,
   status: ThreadStatus,
   isActiveTurnBucket: boolean,
+  liveStream: LiveThreadStream | null,
 ): {
   turn: ProjectedTurn;
   latestUsageInTurn: UsageReport | null;
@@ -1219,7 +1155,7 @@ function snapshotTurnFromState(
         )
       : state.bodyItems.slice();
 
-  const cleanedBodyItems = pruneEmptyWorkRails(finalizedItems);
+  if (liveStream && !state.terminalOutcome) overlayLiveItems(state, finalizedItems, liveStream);
 
   let outcome: TurnOutcome;
   if (isActiveTurnBucket && status.state === "needs_decision") {
@@ -1247,8 +1183,8 @@ function snapshotTurnFromState(
     index,
     userItem: state.userItem,
     plan: state.plan,
-    items: cleanedBodyItems,
-    startedAtMs: state.startedAtMs,
+    items: finalizedItems,
+    startedAtMs: state.processedCount ? state.startedAtMs : liveStream?.updatedAtMs ?? 0,
     completedAtMs: state.completedAtMs,
     durationMs: computedDurationMs,
     hasTurnStarted: state.hasTurnStarted,
@@ -1260,7 +1196,7 @@ function snapshotTurnFromState(
     usageDeltaOutput: state.usageDeltaOutput,
     firstSeq: state.firstSeq,
     lastSeq: state.lastSeq,
-    lastActivityAtMs: state.lastActivityAtMs,
+    lastActivityAtMs: Math.max(state.lastActivityAtMs, liveStream?.updatedAtMs ?? 0),
   };
 
   return { turn, latestUsageInTurn: state.latestUsageInTurn };
@@ -1362,19 +1298,10 @@ function deriveActiveTurnLive(
   }
 
   if (streamingAssistant) {
-    if (streamingAssistant.phase === "commentary") {
-      return {
-        kind: "updating",
-        label: "Updating you",
-        startedAtMs: activeTurn.startedAtMs,
-        lastActivityAtMs: activeTurn.lastActivityAtMs,
-        isToolOutputQuietCandidate: false,
-        turnId: status.turn_id,
-      };
-    }
+    const isCommentary = streamingAssistant.phase === "commentary";
     return {
-      kind: "writing",
-      label: "Writing response",
+      kind: isCommentary ? "updating" : "writing",
+      label: isCommentary ? "Updating you" : "Writing response",
       startedAtMs: activeTurn.startedAtMs,
       lastActivityAtMs: activeTurn.lastActivityAtMs,
       isToolOutputQuietCandidate: false,
@@ -1502,6 +1429,15 @@ export function projectThreadTimelineIncremental(
   const activeTurnId =
     status.state === "running" || status.state === "needs_decision" ? status.turn_id : null;
 
+  const live = opts?.liveStream?.turnId === activeTurnId ? opts.liveStream : null;
+  const hasLiveBucket = live && (cache?.partition
+    ? cache.partition.bucketByKey.has(`turn:${live.turnId}`)
+    : buckets.some((bucket) => bucket.turnId === live.turnId));
+  if (live && !hasLiveBucket) {
+    // A snapshot may precede history replay. Keep the temporary bucket out of the partition.
+    buckets = [...buckets, { turnKey: `turn:${live.turnId}`, turnId: live.turnId, events: [] }];
+  }
+
   const validKeys = new Set<string>();
   const turns: ProjectedTurn[] = [];
   let latestUsage: UsageReport | null = null;
@@ -1530,9 +1466,11 @@ export function projectThreadTimelineIncremental(
     const lastSeq = bucket.events[bucket.events.length - 1]?.seq ?? 0;
     const count = bucket.events.length;
 
+    const liveStream = live?.turnId === bucket.turnId ? live : null;
     const cached = cache?.get(bucket.turnKey);
     if (
       cached &&
+      cached.liveStream === liveStream &&
       cached.firstSeq === firstSeq &&
       cached.lastSeq === lastSeq &&
       cached.count === count &&
@@ -1564,8 +1502,9 @@ export function projectThreadTimelineIncremental(
       applyTurnEvents(reducer, bucket.events, reducer.processedCount);
     }
 
-    const projected = snapshotTurnFromState(reducer, turnIndex, status, isActiveTurnBucket);
+    const projected = snapshotTurnFromState(reducer, turnIndex, status, isActiveTurnBucket, liveStream);
     cache?.set(bucket.turnKey, {
+      liveStream,
       firstSeq,
       lastSeq,
       count,
