@@ -1752,6 +1752,7 @@ export class MockTransport implements RpcTransport {
           summary_parts: [
             "Inspected workspace files and Gate 1 protocol types. Verified zero hand-written protocol drift.",
           ],
+          duration_ms: d > 0 ? d : undefined,
         },
       });
     });

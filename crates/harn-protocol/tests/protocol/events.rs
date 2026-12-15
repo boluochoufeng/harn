@@ -50,6 +50,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
             EventPayload::Reasoning(ReasoningEvent {
                 item_id: "rsn_1".to_owned(),
                 summary_parts: vec!["step 1".to_owned()],
+                duration_ms: Some(1_500),
             }),
         ),
         (
@@ -326,5 +327,24 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
     // Mismatched kind/payload is rejected.
     assert!(
         EventPayload::from_kind_and_json(EventKind::TurnStarted, r#"{"text":"wrong"}"#).is_err()
+    );
+    // `ReasoningEvent.duration_ms` defaults to `None` when absent and is omitted on wire.
+    let no_duration = EventPayload::from_kind_and_json(
+        EventKind::Reasoning,
+        r#"{"item_id":"rsn_legacy","summary_parts":["step"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        no_duration,
+        EventPayload::Reasoning(ReasoningEvent {
+            item_id: "rsn_legacy".to_owned(),
+            summary_parts: vec!["step".to_owned()],
+            duration_ms: None,
+        })
+    );
+    assert!(
+        !serde_json::to_string(&no_duration)
+            .unwrap()
+            .contains("duration_ms")
     );
 }

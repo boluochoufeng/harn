@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use harn_protocol::{
     AssistantMessageEvent, EventPayload, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT,
@@ -72,6 +73,7 @@ struct BufferedItem {
     snapshot: StreamSnapshotItem,
     // Counts incoming bytes across all sections, including a character split by the cap.
     remaining: usize,
+    started_at: Instant,
 }
 
 #[derive(PartialEq, Eq)]
@@ -118,6 +120,7 @@ impl InFlightTurn {
         self.items.push_mut(BufferedItem {
             snapshot,
             remaining: MAX_LIVE_TEXT_BYTES,
+            started_at: Instant::now(),
         })
     }
 }
@@ -193,6 +196,22 @@ impl StreamHub {
         self.clear_item(thread_id, turn_id, ItemKey::Assistant(item_id));
     }
 
+    /// Returns elapsed milliseconds since the first live delta for a reasoning item, if buffered.
+    pub(crate) fn reasoning_duration_ms(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &str,
+    ) -> Option<u64> {
+        let state = self.lock();
+        let turn = state.turns.get(&(thread_id.clone(), turn_id.clone()))?;
+        let item = turn
+            .items
+            .iter()
+            .find(|item| item.key() == ItemKey::Reasoning(item_id))?;
+        Some(elapsed_ms(item.started_at))
+    }
+
     /// Removes the sections replaced by a committed reasoning summary.
     pub(crate) fn clear_reasoning_item(
         &self,
@@ -248,10 +267,13 @@ impl StreamHub {
                     ..
                 } => {
                     summary_parts.retain(|part| !part.is_empty());
-                    (!summary_parts.is_empty()).then_some(EventPayload::Reasoning(ReasoningEvent {
-                        item_id,
-                        summary_parts,
-                    }))
+                    (!summary_parts.is_empty()).then(|| {
+                        EventPayload::Reasoning(ReasoningEvent {
+                            item_id,
+                            summary_parts,
+                            duration_ms: Some(elapsed_ms(item.started_at)),
+                        })
+                    })
                 }
                 _ => None,
             })
@@ -310,6 +332,10 @@ impl StreamHub {
             .collect();
         (state.stream_seq, snapshots)
     }
+}
+
+fn elapsed_ms(started_at: Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn append_prefix(text: &mut String, remaining: &mut usize, delta: &str) {
@@ -381,7 +407,32 @@ fn apply_delta(turn: &mut InFlightTurn, delta: &StreamDelta, now: i64) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    fn backdate_reasoning(
+        hub: &StreamHub,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &str,
+        age: Duration,
+    ) {
+        let mut state = hub.lock();
+        let turn = state
+            .turns
+            .get_mut(&(thread_id.clone(), turn_id.clone()))
+            .unwrap();
+        let item = turn
+            .items
+            .iter_mut()
+            .find(|item| item.key() == ItemKey::Reasoning(item_id))
+            .unwrap();
+        item.started_at = item
+            .started_at
+            .checked_sub(age)
+            .expect("test host monotonic clock must exceed backdated reasoning duration");
+    }
 
     fn update(delta: StreamDelta) -> ThreadStreamDeltaNotification {
         ThreadStreamDeltaNotification {
@@ -405,6 +456,13 @@ mod tests {
         };
         let first = reasoning(2, "last");
         hub.push_delta(first.clone());
+        backdate_reasoning(
+            &hub,
+            &first.thread_id,
+            &first.turn_id,
+            "shared",
+            Duration::from_millis(1_500),
+        );
         hub.push_delta(update(StreamDelta::ToolOutput {
             tool_call_id: "shared".into(),
             delta: "out".into(),
@@ -419,7 +477,10 @@ mod tests {
         let partials = hub.take_partial_milestones(&first.thread_id, &first.turn_id);
         assert!(matches!(partials.as_slice(),
             [EventPayload::Reasoning(reason), EventPayload::AssistantMessage(message)]
-                if reason.summary_parts == ["first!", "last"] && message.incomplete && message.text == "draft"
+                if reason.summary_parts == ["first!", "last"]
+                    && reason.duration_ms.is_some_and(|ms| ms >= 1_500)
+                    && message.incomplete
+                    && message.text == "draft"
         ));
         assert_eq!(hub.snapshot_for_workspace(None), (5, vec![]));
     }
@@ -476,5 +537,37 @@ mod tests {
         hub.push_delta(chunk.clone());
         hub.clear_workspaces(&[chunk.workspace_id]);
         assert!(hub.snapshot_for_workspace(None).1.is_empty());
+
+        let thought = update(StreamDelta::Reasoning {
+            item_id: "r1".into(),
+            summary_index: 0,
+            delta: "plan".into(),
+        });
+        assert_eq!(
+            hub.reasoning_duration_ms(&thought.thread_id, &thought.turn_id, "r1"),
+            None
+        );
+        hub.push_delta(thought.clone());
+        backdate_reasoning(
+            &hub,
+            &thought.thread_id,
+            &thought.turn_id,
+            "r1",
+            Duration::from_millis(1_500),
+        );
+        hub.push_delta(update(StreamDelta::Reasoning {
+            item_id: "r1".into(),
+            summary_index: 0,
+            delta: " more".into(),
+        }));
+        assert!(
+            hub.reasoning_duration_ms(&thought.thread_id, &thought.turn_id, "r1")
+                .is_some_and(|ms| ms >= 1_500)
+        );
+        hub.clear_reasoning_item(&thought.thread_id, &thought.turn_id, "r1");
+        assert_eq!(
+            hub.reasoning_duration_ms(&thought.thread_id, &thought.turn_id, "r1"),
+            None
+        );
     }
 }

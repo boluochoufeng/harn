@@ -857,14 +857,14 @@ describe("dual-channel thread streams", () => {
     });
     expect(project().activeTurnLive?.kind).toBe("thinking");
     store.ingestNotificationEvent({
-      ...base, seq: 4, kind: "reasoning", payload: { item_id: "r", summary_parts: ["Done"] },
+      ...base, seq: 4, kind: "reasoning", payload: { item_id: "r", summary_parts: ["Done"], duration_ms: 1500 },
     });
     store.flushPendingDeltas();
     expect(live()).toBeNull();
     expect(project().turns[0]?.items).toMatchObject([
       { steps: [{ kind: "tool", status: "completed", output: "result" }] },
       { kind: "assistant", text: "Saved", streaming: false, incomplete: true },
-      { steps: [{ kind: "reasoning", streaming: false, text: "Done" }] },
+      { steps: [{ kind: "reasoning", streaming: false, text: "Done", durationMs: 1500 }] },
     ]);
     for (const delta of deltas) store.ingestStreamDelta({ ...base, delta });
     store.ingestStreamSnapshot(snapshot);

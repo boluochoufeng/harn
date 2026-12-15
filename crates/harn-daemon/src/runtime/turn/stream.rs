@@ -177,7 +177,14 @@ impl DaemonRuntime {
         if matches!(&event, DriverEvent::PlanUpdated { turn_id, .. } if turn_id != ctx.turn_id) {
             return false;
         }
-        if let Some(payload) = map_durable_content_driver_event(&event) {
+        if let Some(mut payload) = map_durable_content_driver_event(&event) {
+            if let EventPayload::Reasoning(reasoning) = &mut payload {
+                reasoning.duration_ms = self.streams.reasoning_duration_ms(
+                    ctx.thread_id,
+                    ctx.turn_id,
+                    &reasoning.item_id,
+                );
+            }
             let publication = self.projections.append().await;
             match self
                 .append_under_publication(

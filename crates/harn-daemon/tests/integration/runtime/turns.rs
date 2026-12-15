@@ -1253,6 +1253,9 @@ async fn live_chunks_resume_from_snapshot_and_only_milestones_consume_event_sequ
     assert!(
         matches!(&history.events[2].payload, EventPayload::AssistantMessage(message) if !message.incomplete && message.text == format!("{prefix}done"))
     );
+    assert!(
+        matches!(&history.events[3].payload, EventPayload::Reasoning(reasoning) if reasoning.duration_ms.is_some())
+    );
     drop((client, sub));
     server.shutdown().await.unwrap();
 }

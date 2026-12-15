@@ -2013,7 +2013,11 @@ item_id: string,
 /**
  * Lists the summary sections in provider order.
  */
-summary_parts: Array<string>, };
+summary_parts: Array<string>,
+/**
+ * Records elapsed reasoning duration in milliseconds when measured from live deltas.
+ */
+duration_ms?: number, };
 
 /**
  * Workspace removal safety policy.

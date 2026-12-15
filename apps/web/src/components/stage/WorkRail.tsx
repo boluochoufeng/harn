@@ -216,7 +216,7 @@ const WorkStep = memo(function WorkStep({
     const [first, ...body] = step.text.trim().split("\n");
     const heading = first!.replace(/^\*\*|\*\*$/g, "");
     const preview = body.join("\n").trim() || (heading.length > 72 ? heading : "");
-    const duration = step.completedAtMs === undefined ? 0 : step.completedAtMs - step.startedAtMs;
+    const duration = step.durationMs ?? 0;
     return (
       <div
         data-trace-seq={step.seq}

@@ -2146,7 +2146,7 @@ describe("Phase 2 conversation traces", () => {
     await screen.findByText("Check the layout");
     act(() => {
       transport.emitEvent({ ...base, created_at_ms: now + 1500, kind: "reasoning",
-        payload: { item_id: "thought", summary_parts: [summary] } });
+        payload: { item_id: "thought", summary_parts: [summary], duration_ms: 1500 } });
       for (const id of ["alpha", "beta"]) {
         transport.emitEvent({ ...base, created_at_ms: now + 1500, kind: "tool_call",
           payload: { tool_call_id: id, kind: "command_execution", input: { kind: "command", command: id } } });
@@ -2159,7 +2159,7 @@ describe("Phase 2 conversation traces", () => {
         });
       }
     });
-    await screen.findByText("Inspect files");
+    await screen.findByText("1.5s");
     expect(screen.queryByText("Check the layout")).toBeNull();
     expect((await screen.findByText(/beta 100%/)).textContent).toBe("a\nb\nc\nbeta 100%");
     expect(screen.queryByText(/alpha 100%/)).toBeNull();

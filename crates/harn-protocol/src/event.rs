@@ -50,6 +50,10 @@ pub struct ReasoningEvent {
     pub item_id: String,
     /// Lists the summary sections in provider order.
     pub summary_parts: Vec<String>,
+    /// Records elapsed reasoning duration in milliseconds when measured from live deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub duration_ms: Option<u64>,
 }
 
 /// Full replacement snapshot of the structured plan for the active turn.

@@ -41,8 +41,7 @@ export type WorkRailStep =
       text: string;
       summaryParts: string[];
       streaming: boolean;
-      startedAtMs: number;
-      completedAtMs?: number;
+      durationMs?: number;
     }
   | {
       kind: "tool";
@@ -749,7 +748,7 @@ function applyTurnEvents(
       }
 
       case "reasoning": {
-        const { item_id, summary_parts } = ev.payload;
+        const { item_id, summary_parts, duration_ms } = ev.payload;
         state.completedReasoningIds.add(item_id);
         const parts = summary_parts.map((part) => part.trim()).filter(Boolean);
         if (!parts.length) break;
@@ -762,8 +761,7 @@ function applyTurnEvents(
           text: parts.join("\n\n"),
           summaryParts: parts,
           streaming: false,
-          startedAtMs: ev.created_at_ms,
-          completedAtMs: ev.created_at_ms,
+          durationMs: duration_ms,
         });
         break;
       }
@@ -1076,7 +1074,6 @@ function overlayLiveItems(
         text,
         summaryParts: parts,
         streaming: true,
-        startedAtMs: item.started_at_ms,
       };
     } else {
       const loc = state.toolLocByCallId.get(item.tool_call_id);

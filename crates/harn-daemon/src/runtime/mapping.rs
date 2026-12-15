@@ -297,6 +297,7 @@ pub(super) fn map_durable_content_driver_event(event: &DriverEvent) -> Option<Ev
         } => Some(EventPayload::Reasoning(ReasoningEvent {
             item_id: item_id.clone(),
             summary_parts: summary_parts.clone(),
+            duration_ms: None,
         })),
         DriverEvent::ToolCallStarted {
             tool_call_id,
