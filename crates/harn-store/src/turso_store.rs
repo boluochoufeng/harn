@@ -66,8 +66,10 @@ impl TursoStore {
     ///
     /// On Unix systems, missing parent directories are created with mode `0o700` and the
     /// database file is locked down to mode `0o600`. Both the writer connection and every read
-    /// connection execute `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`, with
-    /// `PRAGMA journal_mode = WAL` enabled on open.
+    /// connection execute `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`.
+    /// For file-backed databases the writer enables `PRAGMA journal_mode = WAL` and
+    /// `PRAGMA synchronous = NORMAL`. A power loss may discard recent commits before
+    /// the next WAL sync.
     ///
     /// # Errors
     ///
@@ -96,6 +98,10 @@ impl TursoStore {
         if is_file_backed {
             write_conn
                 .pragma_update("journal_mode", "WAL")
+                .await
+                .map_err(map_turso_error)?;
+            write_conn
+                .pragma_update("synchronous", "NORMAL")
                 .await
                 .map_err(map_turso_error)?;
         }

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Waker};
 
 use harn_protocol::{
     ApprovalId, AssistantMessageEvent, ErrorEvent, EventPayload, EventSeq, FocusCounts, ThreadId,
@@ -9,8 +10,8 @@ use harn_protocol::{
     UsageReport, UsageReportedEvent, UsageScope, UserMessageEvent, WorkspaceId,
 };
 use harn_store::{
-    EventKind, NewEvent, NewThread, NewWorkspace, Store, StoreError, ThreadTransitionCommit,
-    TursoStore, VcsKind,
+    BoxFuture, EventKind, NewEvent, NewThread, NewWorkspace, Store, StoreError,
+    ThreadTransitionCommit, TursoStore, VcsKind,
 };
 
 use crate::common::*;
@@ -255,6 +256,140 @@ async fn concurrent_cas_race_allows_exactly_one_winner() {
 
     let owned_store = Arc::into_inner(store).expect("no other Arc clones exist");
     owned_store.close().await.unwrap();
+}
+
+fn message_event(thread_id: &ThreadId, created_at_ms: i64) -> NewEvent {
+    NewEvent {
+        thread_id: thread_id.clone(),
+        turn_id: None,
+        payload: EventPayload::UserMessage(UserMessageEvent {
+            text: format!("message {created_at_ms}"),
+            context: None,
+        }),
+        created_at_ms,
+    }
+}
+
+fn enqueue_append(
+    store: &TursoStore,
+    event: NewEvent,
+) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
+    // A single poll queues the command without yielding to the current-thread writer.
+    let mut write = store.append_event(event);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(write.as_mut().poll(&mut cx).is_pending());
+    write
+}
+
+#[tokio::test]
+async fn file_writer_uses_normal_sync_and_batches_contiguous_appends() {
+    /// SQLite reports NORMAL as 1 on the connection executing the trigger.
+    const SYNCHRONOUS_NORMAL: i64 = 1;
+    let temp = TempDbDir::new("append-batch");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+
+    // The pragma is connection-local, so sample it on the writer with each counter update.
+    let (_db, conn) = open_raw_turso(&temp.db_path()).await;
+    conn.execute_batch(
+        "CREATE TABLE writes (last_seq INTEGER, sync_mode INTEGER);
+         CREATE TRIGGER observe_writes AFTER UPDATE ON event_seq_state BEGIN
+             INSERT INTO writes SELECT NEW.last_seq, synchronous FROM pragma_synchronous;
+         END;",
+    )
+    .await
+    .unwrap();
+
+    // Queue one more than a full batch to exercise the limit.
+    let writes: Vec<_> = (1..=33)
+        .map(|i| enqueue_append(&store, message_event(&seed.thread, i)))
+        .collect();
+    for (expected, write) in (1..).zip(writes) {
+        assert_eq!(write.await.unwrap(), EventSeq::new(expected));
+    }
+    let events = store.list_events_after(EventSeq::ZERO, 34).await.unwrap();
+    assert_eq!(events.len(), 33);
+    for (expected, event) in (1..).zip(events) {
+        assert_eq!(event.seq, EventSeq::new(expected));
+        assert_eq!(event.created_at_ms, expected);
+    }
+
+    let mut rows = conn
+        .query(
+            "SELECT last_seq, sync_mode FROM writes ORDER BY last_seq",
+            (),
+        )
+        .await
+        .unwrap();
+    for expected in [32, 33] {
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(1).unwrap(), SYNCHRONOUS_NORMAL);
+        assert_eq!(row.get::<i64>(0).unwrap(), expected);
+    }
+    assert!(rows.next().await.unwrap().is_none());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn append_batch_isolates_foreign_key_failure_in_memory() {
+    let store = TursoStore::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+    let missing = ThreadId::try_new("thr_missing").unwrap();
+    let (first, invalid, last) = tokio::join!(
+        biased;
+        store.append_event(message_event(&seed.thread, 1)),
+        store.append_event(message_event(&missing, 2)),
+        store.append_event(message_event(&seed.thread, 3)),
+    );
+    assert_eq!(first.unwrap(), EventSeq::new(1));
+    assert!(matches!(
+        invalid,
+        Err(StoreError::ConstraintViolation { .. })
+    ));
+    assert_eq!(last.unwrap(), EventSeq::new(2));
+    assert_eq!(store.latest_event_seq().await.unwrap(), EventSeq::new(2));
+    let events = store.list_events_after(EventSeq::ZERO, 3).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.created_at_ms).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn append_batches_preserve_transition_and_shutdown_order() {
+    let temp = TempDbDir::new("append-fifo");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+    let event = |i| message_event(&seed.thread, i);
+    let (first, second, transition, after) = tokio::join!(
+        biased;
+        store.append_event(event(1)),
+        store.append_event(event(2)),
+        store.transition_thread_status_with_event(ThreadTransitionCommit {
+            thread_id: seed.thread.clone(),
+            expected: ThreadStatus::Idle,
+            next: ThreadStatus::Running { turn_id: TurnId::try_new("trn_fifo").unwrap() },
+            event: event(3),
+            queue: None,
+        }),
+        store.append_event(event(4)),
+    );
+    assert_eq!(first.unwrap(), EventSeq::new(1));
+    assert_eq!(second.unwrap(), EventSeq::new(2));
+    assert_eq!(transition.unwrap(), EventSeq::new(3));
+    assert_eq!(after.unwrap(), EventSeq::new(4));
+
+    // Drop the reply futures after enqueueing so close can take ownership immediately.
+    drop(enqueue_append(&store, event(5)));
+    drop(enqueue_append(&store, event(6)));
+    store.close().await.unwrap();
+    let reopened = TursoStore::open(temp.db_path()).await.unwrap();
+    assert_eq!(reopened.latest_event_seq().await.unwrap(), EventSeq::new(6));
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]

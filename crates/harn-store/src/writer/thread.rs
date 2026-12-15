@@ -8,8 +8,7 @@ use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Value};
 
 use crate::codec::{
-    decode_thread_status_at, map_turso_error, opt_str_value, opt_string_value, opt_text, req_i64,
-    req_text,
+    decode_thread_status_at, map_turso_error, opt_str_value, opt_text, req_i64, req_text,
 };
 use crate::error::StoreError;
 use crate::models::{
@@ -146,7 +145,7 @@ pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite)
                 .send(exec_reconcile_interrupted_threads(conn, &error_code, &error_message).await);
         }
         ThreadWrite::AppendEvent { event, reply } => {
-            let _ = reply.send(exec_append_event(conn, event).await);
+            let _ = reply.send(exec_append_events(conn, &[event]).await);
         }
     }
 }
@@ -372,7 +371,7 @@ async fn exec_transition_thread_status_with_event(
         if let Some(queue) = queue {
             exec_save_thread_queue(&tx, &thread_id, &queue).await?;
         }
-        append_event_in_tx(&tx, event).await
+        append_events_in_tx(&tx, &[event]).await
     }
     .await;
 
@@ -503,7 +502,7 @@ async fn exec_record_thread_usage_with_event(
         if delta_input > 0 || delta_output > 0 {
             exec_add_thread_token_usage(&tx, thread_id, delta_input, delta_output).await?;
         }
-        append_event_in_tx(&tx, event).await
+        append_events_in_tx(&tx, &[event]).await
     }
     .await;
 
@@ -627,7 +626,7 @@ async fn reconcile_interrupted_threads_in_tx(
             payload: payload.clone(),
             created_at_ms: now,
         };
-        let error_event_seq = append_event_in_tx(tx, event).await?;
+        let error_event_seq = append_events_in_tx(tx, &[event]).await?;
         reconciled.push(ReconciledThread {
             thread_id,
             workspace_id,
@@ -638,27 +637,31 @@ async fn reconcile_interrupted_threads_in_tx(
     Ok(reconciled)
 }
 
-async fn exec_append_event(conn: &mut Connection, event: NewEvent) -> Result<EventSeq, StoreError> {
+/// Commits a nonempty run of events and returns its first sequence number.
+pub(super) async fn exec_append_events(
+    conn: &mut Connection,
+    events: &[NewEvent],
+) -> Result<EventSeq, StoreError> {
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)
         .await
         .map_err(map_turso_error)?;
 
-    match append_event_in_tx(&tx, event).await {
+    match append_events_in_tx(&tx, events).await {
         Ok(seq) => {
             tx.commit().await.map_err(map_turso_error)?;
             Ok(seq)
         }
         Err(err) => {
-            // Roll back explicitly so failed writes never leave a dangling transaction on the writer connection.
             let _ = tx.rollback().await;
             Err(err)
         }
     }
 }
 
-async fn append_event_in_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<EventSeq, StoreError> {
-    let (kind, payload_json) = event.payload.to_kind_and_json()?;
-
+async fn append_events_in_tx(
+    tx: &Transaction<'_>,
+    events: &[NewEvent],
+) -> Result<EventSeq, StoreError> {
     let mut seq_rows = tx
         .query("SELECT last_seq FROM event_seq_state WHERE id = 1", ())
         .await
@@ -675,31 +678,38 @@ async fn append_event_in_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<Eve
     drop(seq_rows);
 
     let current_seq = req_i64(&seq_row, 0, "event_seq_state.last_seq")?;
-    let next_seq = current_seq
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Database("event sequence counter overflow".to_owned()))?;
+    let mut last_seq = current_seq;
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO events (seq, thread_id, turn_id, kind, payload_json, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .await
+        .map_err(map_turso_error)?;
+    for event in events {
+        last_seq = last_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Database("event sequence counter overflow".to_owned()))?;
+        let (kind, payload_json) = event.payload.to_kind_and_json()?;
+        insert
+            .execute((
+                last_seq,
+                event.thread_id.as_str(),
+                event.turn_id.as_ref().map(TurnId::as_str),
+                kind.as_str(),
+                payload_json,
+                event.created_at_ms,
+            ))
+            .await
+            .map_err(map_turso_error)?;
+    }
 
     tx.execute(
         "UPDATE event_seq_state SET last_seq = ?1 WHERE id = 1",
-        [Value::Integer(next_seq)],
+        [Value::Integer(last_seq)],
     )
     .await
     .map_err(map_turso_error)?;
 
-    tx.execute(
-        "INSERT INTO events (seq, thread_id, turn_id, kind, payload_json, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        vec![
-            Value::Integer(next_seq),
-            Value::Text(event.thread_id.into_inner()),
-            opt_string_value(event.turn_id.map(TurnId::into_inner)),
-            Value::Text(kind.as_str().to_owned()),
-            Value::Text(payload_json),
-            Value::Integer(event.created_at_ms),
-        ],
-    )
-    .await
-    .map_err(map_turso_error)?;
-
-    Ok(EventSeq::new(next_seq))
+    Ok(EventSeq::new(current_seq + 1))
 }

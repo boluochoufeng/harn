@@ -6,7 +6,7 @@ mod thread;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harn_protocol::EnvironmentId;
+use harn_protocol::{EnvironmentId, EventSeq};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, trace};
 use turso::transaction::TransactionBehavior;
@@ -22,7 +22,10 @@ pub(crate) use thread::ThreadWrite;
 
 use annotation::dispatch_annotation;
 use catalog::dispatch_catalog;
-use thread::dispatch_thread;
+use thread::{dispatch_thread, exec_append_events};
+
+/// Caps each group commit at 32 queued appends to bound time spent ahead of other writes.
+const MAX_APPEND_EVENT_BATCH: usize = 32;
 
 /// Embedded DDL for initial schema migration `0001_init`.
 const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
@@ -51,12 +54,46 @@ pub(crate) enum WriteCommand {
 
 /// Runs the single-writer actor loop until `Shutdown` is received or all senders drop.
 pub(crate) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCommand>) {
-    while let Some(command) = rx.recv().await {
+    let mut pending: Option<WriteCommand> = rx.recv().await;
+    let mut events = Vec::new();
+    let mut replies = Vec::new();
+    while let Some(command) = pending.take() {
         match command {
             WriteCommand::Migrate { reply } => {
                 let _ = reply.send(exec_migrate(&mut conn).await);
             }
             WriteCommand::Catalog(write) => dispatch_catalog(&mut conn, write).await,
+            WriteCommand::Thread(ThreadWrite::AppendEvent { event, reply }) => {
+                events.push(event);
+                replies.push(reply);
+                while events.len() < MAX_APPEND_EVENT_BATCH {
+                    match rx.try_recv() {
+                        Ok(WriteCommand::Thread(ThreadWrite::AppendEvent { event, reply })) => {
+                            events.push(event);
+                            replies.push(reply);
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if events.len() > 1
+                    && let Ok(first) = exec_append_events(&mut conn, &events).await
+                {
+                    events.clear();
+                    for (offset, reply) in (0..).zip(replies.drain(..)) {
+                        let _ = reply.send(Ok(EventSeq::new(first.as_i64() + offset)));
+                    }
+                } else {
+                    // Replay failed batches in order so each caller gets its own result.
+                    for (event, reply) in events.drain(..).zip(replies.drain(..)) {
+                        dispatch_thread(&mut conn, ThreadWrite::AppendEvent { event, reply }).await;
+                    }
+                }
+            }
             WriteCommand::Thread(write) => dispatch_thread(&mut conn, write).await,
             WriteCommand::Annotation(write) => dispatch_annotation(&mut conn, write).await,
             WriteCommand::Shutdown { reply } => {
@@ -64,6 +101,9 @@ pub(crate) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver
                 let _ = reply.send(conn.cacheflush().map_err(map_turso_error));
                 break;
             }
+        }
+        if pending.is_none() {
+            pending = rx.recv().await;
         }
     }
     trace!("turso single-writer actor exited");
