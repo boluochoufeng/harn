@@ -2,6 +2,8 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
+import { SpatialSidebar } from "@/components/sidebar/SpatialSidebar";
+import { WorkspaceStage } from "@/components/stage/WorkspaceStage";
 import { useThreadEvents, useThreadLiveStream, useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
 import { WorkbenchController, type WorkbenchSnapshot } from "@/state/workbenchController";
 import {
@@ -150,7 +152,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   private dirtyFilesByWs: Record<string, number>;
   private conflictTrailingSlash: boolean;
   private healthOverrides: Record<string, ProviderHealthStatus>;
-  private virtualDirs: { path: string; isGitRepo: boolean }[];
+  private virtualDirs: { path: string; isGitRepo: boolean; branch?: string }[];
   private deferredEventGates = new Map<string, Promise<void>>();
   private deferredDiffGates = new Map<string, Promise<void>>();
   private deferredAnnListGates = new Map<string, Promise<void>>();
@@ -182,7 +184,7 @@ class FakeGate1LiveTransport implements RpcTransport {
       dirtyFilesByWs?: Record<string, number>;
       conflictTrailingSlash?: boolean;
       healthOverrides?: Record<string, ProviderHealthStatus>;
-      virtualDirs?: { path: string; isGitRepo: boolean }[];
+      virtualDirs?: { path: string; isGitRepo: boolean; branch?: string }[];
       diffByWsScope?: Record<string, Partial<Record<DiffScope, WorkspaceDiffResult>>>;
       diffErrorByWs?: Record<string, HarnRpcError>;
       annotations?: DiffAnnotation[];
@@ -213,8 +215,8 @@ class FakeGate1LiveTransport implements RpcTransport {
           { path: "/home/demo/.hidden-dir", isGitRepo: false },
           { path: "/home/demo/Code", isGitRepo: false },
           { path: "/home/demo/Code/Rust", isGitRepo: false },
-          { path: "/home/demo/Code/Rust/harn", isGitRepo: true },
-          { path: "/home/demo/Code/Rust/picked-repo", isGitRepo: true },
+          { path: "/home/demo/Code/Rust/harn", isGitRepo: true, branch: "main" },
+          { path: "/home/demo/Code/Rust/picked-repo", isGitRepo: true, branch: "master" },
           { path: "/tmp", isGitRepo: false },
           { path: "/tmp/picked-local-ws", isGitRepo: false },
         ];
@@ -763,6 +765,8 @@ class FakeGate1LiveTransport implements RpcTransport {
       }
       case METHOD_WORKSPACE_REGISTER_LOCAL: {
         const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REGISTER_LOCAL]["params"];
+        const project = this.projects.find((pr) => pr.id === p.project_id);
+        const directory = this.virtualDirs.find((d) => d.path === p.path);
         const workspace: Workspace = {
           id: `ws_${this.workspaces.length + 1}`,
           project_id: p.project_id,
@@ -770,8 +774,8 @@ class FakeGate1LiveTransport implements RpcTransport {
           name: p.name ?? p.path.split("/").filter(Boolean).pop() ?? "workspace",
           vcs_kind: "git_branch",
           path: p.path,
-          branch_or_change: p.branch_or_change ?? "local",
-          base_ref: p.base_ref ?? "main",
+          branch_or_change: p.branch_or_change ?? directory?.branch ?? "local",
+          base_ref: p.base_ref ?? project?.default_base_ref ?? "main",
           preview_port: null,
           memory_limit_mb: null,
           sort_order: this.workspaces.length,
@@ -2158,6 +2162,30 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
   });
 
+  it("shows the checked-out branch in the sidebar and stage header while retaining the project base", async () => {
+    const transport = new FakeGate1LiveTransport({
+      virtualDirs: [{ path: "/repo", isGitRepo: true, branch: "feature/review" }],
+    });
+    const { result } = renderHook(() => useWorkbench(), {
+      wrapper: ({ children }) => (
+        <WorkbenchProvider transport={transport}>
+          <SpatialSidebar />
+          <WorkspaceStage />
+          {children}
+        </WorkbenchProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.booted).toBe(true));
+    await act(() => result.current.addProject("local", "/repo"));
+    expect(result.current.activeWorkspace?.base_ref).toBe("main");
+    const sidebar = screen.getByLabelText("Spatial Sidebar");
+    expect(within(sidebar).getByText("feature/review")).toBeInTheDocument();
+
+    act(() => result.current.toggleSidebar());
+    const showSidebar = screen.getByRole("button", { name: "Show sidebar" });
+    expect(showSidebar.closest("header")).toHaveTextContent("feature/review");
+  });
+
   it("auto-detects project default_base_ref, creates multi-level worktrees via workspace.create, handles existing_branch, register_local, and branch_in_use conflicts in live mode", async () => {
     const { now, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
@@ -2174,7 +2202,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
     });
 
-    // 1. Add project leaving Base ref empty -> passes default_base_ref: null, auto-registers "master"
+    // 1. Leave the base ref empty to detect "master" while checked out on "main".
     fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
     fireEvent.change(screen.getByLabelText("Repository root path"), {
       target: { value: "/home/demo/Code/Rust/harn" },
@@ -2183,7 +2211,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
 
     await waitFor(() => {
-      expectWorkspaceBrief("master");
+      expectWorkspaceBrief("main");
     });
     expect(transport.projectAddParams).toEqual([
       {
@@ -2288,7 +2316,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
     }));
     expect(sidebarRows).toEqual([
-      { depth: 0, branch: "master" },
+      { depth: 0, branch: "main" },
       { depth: 0, branch: "feat/parent" },
       { depth: 1, branch: "feat/child" },
       { depth: 2, branch: "feat/grandchild" },
@@ -2335,9 +2363,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.change(screen.getByLabelText("Local directory path"), {
       target: { value: "/tmp/extra-dir" },
     });
+    fireEvent.change(screen.getByLabelText("Branch or label (optional)"), {
+      target: { value: "custom label" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Register workspace" }));
     await waitFor(() => {
-      expectWorkspaceBrief("local");
+      expectWorkspaceBrief("custom label");
     });
 
     // 8. existing_branch succeeds on a project without a registered root workspace
@@ -2539,6 +2570,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect((screen.getByLabelText("Local directory path") as HTMLInputElement).value).toBe(
       "/tmp/picked-local-ws",
     );
+    expect(screen.getByLabelText("Branch or label (optional)")).toHaveValue("");
     fireEvent.click(screen.getByRole("button", { name: "Register workspace" }));
     await waitFor(() => {
       expectWorkspaceBrief("local");
