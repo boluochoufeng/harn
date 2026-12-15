@@ -40,12 +40,16 @@ impl AcpDriver {
         let launch = self.config.resolve(self.agent);
         let workspace = tempfile::tempdir()
             .map_err(|err| runtime(format!("could not create ACP probe directory: {err}")))?;
+        let cwd = workspace
+            .path()
+            .canonicalize()
+            .map_err(|err| runtime(format!("could not canonicalize ACP probe directory: {err}")))?;
         let preset = AcpVendorPreset::for_agent(self.agent);
         let mut connection = Connection::spawn(
             self.kind(),
             &launch,
             &self.config,
-            workspace.path(),
+            &cwd,
             spec.isolated_home_dir.as_deref(),
             SecretRedactor::default(),
         )?;
@@ -54,7 +58,7 @@ impl AcpDriver {
             let init = initialize(&mut connection, &mut state).await?;
             let name = agent_name(&init, preset.display_name);
             let response = connection
-                .call(acp::NewSessionRequest::new(workspace.path()), &mut state)
+                .call(acp::NewSessionRequest::new(cwd), &mut state)
                 .await;
             let mut tier = None;
             let auth = match response {

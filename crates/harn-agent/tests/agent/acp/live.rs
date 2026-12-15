@@ -80,6 +80,8 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
     );
     assert!(!Path::new(rec["cwd"].as_str().unwrap()).exists());
     let frames = rec["inbound"].as_array().unwrap();
+    #[cfg(unix)]
+    assert_eq!(frames[1]["params"]["cwd"], rec["cwd"]);
     assert_eq!(frames.last().unwrap()["method"], "session/close");
 
     let (driver, _) = mock(root.path(), AcpAgent::Qwen, "no-info");
@@ -308,6 +310,59 @@ async fn rejects_invalid_remote_mcp_before_spawning_even_without_transport_suppo
     assert!(!record.exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn session_preserves_symlinked_workspace_cwd() {
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&workspace, &link).unwrap();
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "basic");
+    let spec = session_spec(&link, "interactive");
+    let session = driver.start_session(spec).await.unwrap();
+    session.close().await.unwrap();
+
+    let rec = recorded(&record);
+    assert_eq!(rec["inbound"][1]["params"]["cwd"], link.to_str().unwrap());
+}
+
+#[test]
+fn mock_rejects_mismatched_and_relative_cwd() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("workspace");
+    let other = root.path().join("other");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let launch = mock_config(vec![]).launch_override.unwrap();
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}
+    });
+    for cwd in [other.to_str().unwrap(), "."] {
+        let mut child = Command::new(&launch.executable)
+            .args(&launch.args)
+            .current_dir(&workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.as_mut().unwrap();
+        let session = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": []}
+        });
+        writeln!(stdin, "{init}\n{session}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "mock accepted cwd {cwd:?}");
+        assert!(stderr.contains("AssertionError"), "cwd {cwd:?}: {stderr}");
+    }
+}
+
 #[tokio::test]
 async fn session_enforces_mode_model_and_mcp_capabilities() {
     let root = TempDir::new().unwrap();
@@ -343,7 +398,10 @@ async fn session_enforces_mode_model_and_mcp_capabilities() {
     assert_eq!(session.provider_session_id(), Some("mock-session"));
     session.close().await.unwrap();
     let rec = recorded(&record);
-    assert_eq!(rec["cwd"], root.path().to_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(rec["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(root.path()).unwrap()
+    );
     let frames = rec["inbound"].as_array().unwrap();
     assert_eq!(
         frames[1]["params"]["mcpServers"].as_array().unwrap().len(),
