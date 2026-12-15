@@ -7,7 +7,7 @@ use harn_protocol::{
     AnnotationId, AnnotationStatus, EnvironmentId, EventSeq, FocusCounts, ProjectId,
     ProviderInstanceId, ThreadId, ThreadQueue, WorkspaceId,
 };
-use turso::Value;
+use turso::{IntoParams, Rows, Value};
 
 use crate::codec::{
     ANNOTATION_SELECT_COLUMNS, decode_annotation_row, decode_environment_row, decode_event_row,
@@ -23,6 +23,22 @@ use crate::models::{
 use crate::store::BoxFuture;
 
 use super::TursoStore;
+use super::pool::PooledReadConn;
+
+impl PooledReadConn<'_> {
+    // Only fixed SQL belongs in the per-connection statement cache.
+    async fn query_cached(
+        &self,
+        sql: &'static str,
+        params: impl IntoParams,
+    ) -> turso::Result<Rows> {
+        self.connection()
+            .prepare_cached(sql)
+            .await?
+            .query(params)
+            .await
+    }
+}
 
 impl TursoStore {
     pub(super) fn list_environments_read(
@@ -31,8 +47,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT id, kind, label, ssh_alias, ssh_target, remote_arch, harnd_version, \
                             created_at_ms, updated_at_ms \
                      FROM environments \
@@ -60,8 +75,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT id, environment_id, name, root_path, default_base_ref, \
                             shared_config_json, created_at_ms, updated_at_ms \
                      FROM projects \
@@ -91,8 +105,7 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = match env_filter {
                 Some(env_id) => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, environment_id, name, root_path, default_base_ref, \
                                 shared_config_json, created_at_ms, updated_at_ms \
                          FROM projects \
@@ -103,8 +116,7 @@ impl TursoStore {
                     .await
                     .map_err(map_turso_error)?,
                 None => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, environment_id, name, root_path, default_base_ref, \
                                 shared_config_json, created_at_ms, updated_at_ms \
                          FROM projects \
@@ -133,8 +145,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT id, project_id, parent_workspace_id, name, vcs_kind, path, \
                             branch_or_change, base_ref, preview_port, memory_limit_mb, \
                             sort_order, created_at_ms, updated_at_ms \
@@ -165,8 +176,7 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = match project_filter {
                 Some(pid) => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, project_id, parent_workspace_id, name, vcs_kind, path, \
                                 branch_or_change, base_ref, preview_port, memory_limit_mb, \
                                 sort_order, created_at_ms, updated_at_ms \
@@ -178,8 +188,7 @@ impl TursoStore {
                     .await
                     .map_err(map_turso_error)?,
                 None => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, project_id, parent_workspace_id, name, vcs_kind, path, \
                                 branch_or_change, base_ref, preview_port, memory_limit_mb, \
                                 sort_order, created_at_ms, updated_at_ms \
@@ -214,8 +223,7 @@ impl TursoStore {
 
             while let Some(parent_id) = queue.pop_front() {
                 let mut rows = guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, project_id, parent_workspace_id, name, vcs_kind, path, \
                                 branch_or_change, base_ref, preview_port, memory_limit_mb, \
                                 sort_order, created_at_ms, updated_at_ms \
@@ -250,8 +258,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT id, driver_kind, label, isolated_home_dir, \
                             quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append \
                      FROM provider_instances \
@@ -278,8 +285,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT id, driver_kind, label, isolated_home_dir, \
                             quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append \
                      FROM provider_instances \
@@ -307,8 +313,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT id, workspace_id, parent_thread_id, provider_instance_id, model_id, \
                             permission_mode, provider_session_id, title, status, active_turn_id, \
                             pending_approval_id, error_code, error_message, total_input_tokens, \
@@ -340,8 +345,7 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = match ws_filter {
                 Some(wid) => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, workspace_id, parent_thread_id, provider_instance_id, model_id, \
                                 permission_mode, provider_session_id, title, status, active_turn_id, \
                                 pending_approval_id, error_code, error_message, total_input_tokens, \
@@ -354,8 +358,7 @@ impl TursoStore {
                     .await
                     .map_err(map_turso_error)?,
                 None => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT id, workspace_id, parent_thread_id, provider_instance_id, model_id, \
                                 permission_mode, provider_session_id, title, status, active_turn_id, \
                                 pending_approval_id, error_code, error_message, total_input_tokens, \
@@ -386,11 +389,11 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = match id {
-                Some(id) => guard.connection().query(
+                Some(id) => guard.query_cached(
                     "SELECT thread_id, revision, paused, items_json FROM thread_queues WHERE thread_id = ?1",
                     [id.as_str()],
                 ).await,
-                None => guard.connection().query(
+                None => guard.query_cached(
                     "SELECT thread_id, revision, paused, items_json FROM thread_queues", (),
                 ).await,
             }.map_err(map_turso_error)?;
@@ -429,8 +432,7 @@ impl TursoStore {
             let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT seq, thread_id, turn_id, kind, payload_json, created_at_ms \
                      FROM events \
                      WHERE seq > ?1 \
@@ -467,8 +469,7 @@ impl TursoStore {
             let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT seq, thread_id, turn_id, kind, payload_json, created_at_ms \
                      FROM events \
                      WHERE thread_id = ?1 AND seq > ?2 \
@@ -509,8 +510,7 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = match ws_filter {
                 Some(wid) => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT e.seq, e.thread_id, t.workspace_id, e.turn_id, e.kind, \
                                 e.payload_json, e.created_at_ms \
                          FROM events e \
@@ -527,8 +527,7 @@ impl TursoStore {
                     .await
                     .map_err(map_turso_error)?,
                 None => guard
-                    .connection()
-                    .query(
+                    .query_cached(
                         "SELECT e.seq, e.thread_id, t.workspace_id, e.turn_id, e.kind, \
                                 e.payload_json, e.created_at_ms \
                          FROM events e \
@@ -556,8 +555,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query("SELECT last_seq FROM event_seq_state WHERE id = 1", ())
+                .query_cached("SELECT last_seq FROM event_seq_state WHERE id = 1", ())
                 .await
                 .map_err(map_turso_error)?;
 
@@ -576,8 +574,7 @@ impl TursoStore {
         Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
-                .connection()
-                .query(
+                .query_cached(
                     "SELECT status, COUNT(*) \
                      FROM threads \
                      WHERE status IN ('needs_decision', 'ready', 'error') \

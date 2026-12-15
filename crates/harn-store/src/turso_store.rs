@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::thread;
 
 use harn_protocol::{
     AnnotationId, AnnotationStatus, EnvironmentId, EventSeq, FocusCounts, ProjectId,
     ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 use turso::Builder;
 
 use crate::codec::map_turso_error;
@@ -36,21 +36,24 @@ const BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Bounded command queue depth for the single-writer actor.
 const WRITER_CHANNEL_CAPACITY: usize = 256;
 
+/// Identifies the dedicated Turso writer in OS diagnostics.
+const WRITER_THREAD_NAME: &str = "harn-store-writer";
+
 /// Maximum number of idle PRAGMA-initialized read connections retained in the pool.
 const MAX_POOLED_READ_CONNECTIONS: usize = 8;
 
 /// Special Turso path denoting an in-memory database without filesystem persistence.
 const IN_MEMORY_PATH: &str = ":memory:";
 
-/// Embedded Turso-backed [`Store`] using a single-writer actor and pooled read connections.
+/// Embedded Turso-backed [`Store`] with a dedicated writer thread and pooled read connections.
 ///
-/// Dropping [`TursoStore`] drops the writer channel sender without blocking or panicking,
-/// causing the background writer task to exit once pending work finishes. Call
-/// [`TursoStore::close`] for deterministic cache flush and task teardown.
+/// Dropping [`TursoStore`] closes the channel and detaches the writer without blocking.
+/// The thread drains queued writes before exiting. Call [`TursoStore::close`] to flush
+/// the writer's cache and wait for the thread to exit.
 pub struct TursoStore {
     read_pool: ReadPool,
     writer_tx: mpsc::Sender<WriteCommand>,
-    writer_handle: JoinHandle<()>,
+    writer_thread: thread::JoinHandle<()>,
 }
 
 impl fmt::Debug for TursoStore {
@@ -62,18 +65,19 @@ impl fmt::Debug for TursoStore {
 }
 
 impl TursoStore {
-    /// Opens or creates a local Turso database at `path` and spawns the single-writer actor.
+    /// Opens or creates a local Turso database at `path` and starts a dedicated writer thread.
     ///
     /// On Unix systems, missing parent directories are created with mode `0o700` and the
     /// database file is locked down to mode `0o600`. Both the writer connection and every read
-    /// connection execute `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`.
+    /// connection execute `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, and
+    /// `PRAGMA temp_store = MEMORY` to keep temporary tables and sorters in memory.
     /// For file-backed databases the writer enables `PRAGMA journal_mode = WAL` and
     /// `PRAGMA synchronous = NORMAL`. A power loss may discard recent commits before
     /// the next WAL sync.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Io`] if directory creation or permission setup fails, or
+    /// Returns [`StoreError::Io`] if path setup, runtime creation, or thread startup fails, or
     /// [`StoreError::Database`] if Turso fails to open or configure the database.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -112,44 +116,39 @@ impl TursoStore {
         }
 
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
-        let writer_handle = tokio::spawn(run_writer_loop(write_conn, writer_rx));
+        // Turso's synchronous file I/O must not block Tokio workers or compete with hot read loops.
+        let writer_rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let writer_thread = thread::Builder::new()
+            .name(WRITER_THREAD_NAME.to_owned())
+            .spawn(move || writer_rt.block_on(run_writer_loop(write_conn, writer_rx)))?;
 
         Ok(Self {
             read_pool: ReadPool::new(db),
             writer_tx,
-            writer_handle,
+            writer_thread,
         })
     }
 
-    /// Flushes dirty WAL pages, shuts down the single-writer actor, and awaits clean teardown.
+    /// Drains queued writes, flushes the writer's cache, and joins its thread off the async executor.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if flushing the writer connection fails or the writer task panicked.
+    /// Propagates flush errors and returns [`StoreError::Database`] if the writer panics or
+    /// the blocking join task fails.
     pub async fn close(self) -> Result<(), StoreError> {
+        let flush_result = self
+            .send_write(|reply| WriteCommand::Shutdown { reply })
+            .await;
         let Self {
             read_pool,
             writer_tx,
-            writer_handle,
+            writer_thread,
         } = self;
-
-        let mut flush_result = Ok(());
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if writer_tx
-            .send(WriteCommand::Shutdown { reply: reply_tx })
-            .await
-            .is_ok()
-            && let Ok(res) = reply_rx.await
-        {
-            flush_result = res;
-        }
         drop(writer_tx);
-
-        if let Err(join_err) = writer_handle.await {
-            return Err(StoreError::Database(format!(
-                "writer actor failed during shutdown: {join_err}"
-            )));
-        }
+        tokio::task::spawn_blocking(move || writer_thread.join())
+            .await
+            .map_err(|err| StoreError::Database(format!("writer join task failed: {err}")))?
+            .map_err(|_| StoreError::Database("writer thread panicked".to_owned()))?;
 
         read_pool.clear();
         flush_result

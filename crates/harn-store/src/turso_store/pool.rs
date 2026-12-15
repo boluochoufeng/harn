@@ -25,7 +25,7 @@ impl ReadPool {
 
     pub(super) async fn acquire(&self) -> Result<PooledReadConn<'_>, StoreError> {
         // Turso futures are runtime-agnostic and complete synchronously on cache hits;
-        // participate in Tokio's cooperative budget so tight read loops never starve the writer.
+        // participate in Tokio's cooperative budget so tight read loops yield to other tasks.
         tokio::task::coop::consume_budget().await;
 
         let cached = {
@@ -78,6 +78,9 @@ pub(super) async fn configure_connection(conn: &Connection) -> Result<(), StoreE
         .await
         .map_err(map_turso_error)?;
     conn.pragma_update("busy_timeout", BUSY_TIMEOUT_MS)
+        .await
+        .map_err(map_turso_error)?;
+    conn.pragma_update("temp_store", "MEMORY")
         .await
         .map_err(map_turso_error)?;
     Ok(())

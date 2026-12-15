@@ -154,3 +154,166 @@ async fn exec_migrate(conn: &mut Connection) -> Result<(), StoreError> {
         .map_err(map_turso_error)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    //! Exercises the actor with a full command sequence queued before its first receive.
+
+    use harn_protocol::{EventPayload, ThreadId, ThreadStatus, TurnId, UserMessageEvent};
+
+    use super::*;
+    use crate::models::{NewEvent, ThreadTransitionCommit};
+
+    async fn seeded_connection() -> Connection {
+        let db = turso::Builder::new_local(":memory:").build().await.unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.pragma_update("foreign_keys", "ON").await.unwrap();
+        exec_migrate(&mut conn).await.unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, environment_id, name, root_path, default_base_ref,
+                                   created_at_ms, updated_at_ms)
+             VALUES ('prj_1', 'local', 'test', '/repo', 'main', 0, 0);
+             INSERT INTO workspaces (id, project_id, name, vcs_kind, path, branch_or_change,
+                                     base_ref, sort_order, created_at_ms, updated_at_ms)
+             VALUES ('ws_1', 'prj_1', 'main', 'git_branch', '/repo', 'main', 'main', 0, 0, 0);
+             INSERT INTO provider_instances (id, driver_kind, label, created_at_ms, updated_at_ms)
+             VALUES ('prv_1', 'codex', 'test', 0, 0);
+             INSERT INTO threads (id, workspace_id, provider_instance_id, title, status,
+                                  created_at_ms, updated_at_ms)
+             VALUES ('thr_1', 'ws_1', 'prv_1', 'test', 'idle', 0, 0);
+             CREATE TABLE writes (last_seq INTEGER);
+             CREATE TRIGGER observe_writes AFTER UPDATE ON event_seq_state BEGIN
+                 INSERT INTO writes VALUES (NEW.last_seq);
+             END;",
+        )
+        .await
+        .unwrap();
+        conn
+    }
+
+    fn event(created_at_ms: i64) -> NewEvent {
+        NewEvent {
+            thread_id: ThreadId::try_new("thr_1").unwrap(),
+            turn_id: None,
+            payload: EventPayload::UserMessage(UserMessageEvent {
+                text: format!("message {created_at_ms}"),
+                context: None,
+            }),
+            created_at_ms,
+        }
+    }
+
+    fn enqueue_append(
+        tx: &mpsc::Sender<WriteCommand>,
+        event: NewEvent,
+    ) -> oneshot::Receiver<Result<EventSeq, StoreError>> {
+        let (reply, rx) = oneshot::channel();
+        tx.try_send(WriteCommand::Thread(ThreadWrite::AppendEvent {
+            event,
+            reply,
+        }))
+        .unwrap();
+        rx
+    }
+
+    async fn assert_appends(conn: &Connection, boundaries: &[i64], timestamps: &[i64]) {
+        let mut writes = conn
+            .query("SELECT last_seq FROM writes ORDER BY rowid", ())
+            .await
+            .unwrap();
+        for &expected in boundaries {
+            let row = writes.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<i64>(0).unwrap(), expected);
+        }
+        assert!(writes.next().await.unwrap().is_none());
+        drop(writes);
+
+        let mut events = conn
+            .query("SELECT seq, created_at_ms FROM events ORDER BY seq", ())
+            .await
+            .unwrap();
+        for (seq, &timestamp) in (1..).zip(timestamps) {
+            let row = events.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<i64>(0).unwrap(), seq);
+            assert_eq!(row.get::<i64>(1).unwrap(), timestamp);
+        }
+        assert!(events.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn contiguous_appends_split_after_32_events() {
+        let conn = seeded_connection().await;
+        let (tx, rx) = mpsc::channel(33);
+        let replies: Vec<_> = (1..=33).map(|i| enqueue_append(&tx, event(i))).collect();
+        drop(tx);
+        run_writer_loop(conn.clone(), rx).await;
+
+        for (expected, reply) in (1..).zip(replies) {
+            assert_eq!(reply.await.unwrap().unwrap(), EventSeq::new(expected));
+        }
+        assert_appends(&conn, &[32, 33], &(1..=33).collect::<Vec<_>>()).await;
+    }
+
+    #[tokio::test]
+    async fn failed_batch_rolls_back_before_replaying_individual_appends() {
+        let conn = seeded_connection().await;
+        let (tx, rx) = mpsc::channel(3);
+        let first = enqueue_append(&tx, event(1));
+        let missing = enqueue_append(
+            &tx,
+            NewEvent {
+                thread_id: ThreadId::try_new("thr_missing").unwrap(),
+                ..event(2)
+            },
+        );
+        let last = enqueue_append(&tx, event(3));
+        drop(tx);
+        run_writer_loop(conn.clone(), rx).await;
+
+        assert_eq!(first.await.unwrap().unwrap(), EventSeq::new(1));
+        assert!(matches!(
+            missing.await.unwrap(),
+            Err(StoreError::ConstraintViolation { .. })
+        ));
+        assert_eq!(last.await.unwrap().unwrap(), EventSeq::new(2));
+        assert_appends(&conn, &[1, 2], &[1, 3]).await;
+    }
+
+    #[tokio::test]
+    async fn transition_and_shutdown_preserve_fifo_with_dropped_replies() {
+        let conn = seeded_connection().await;
+        let (tx, rx) = mpsc::channel(7);
+        let first = enqueue_append(&tx, event(1));
+        let second = enqueue_append(&tx, event(2));
+        let (reply, transition) = oneshot::channel();
+        let commit = ThreadTransitionCommit {
+            thread_id: ThreadId::try_new("thr_1").unwrap(),
+            expected: ThreadStatus::Idle,
+            next: ThreadStatus::Running {
+                turn_id: TurnId::try_new("trn_fifo").unwrap(),
+            },
+            event: event(3),
+            queue: None,
+        };
+        tx.try_send(WriteCommand::Thread(
+            ThreadWrite::TransitionThreadStatusWithEvent {
+                commit: Box::new(commit),
+                reply,
+            },
+        ))
+        .unwrap();
+        let after = enqueue_append(&tx, event(4));
+        drop(enqueue_append(&tx, event(5)));
+        drop(enqueue_append(&tx, event(6)));
+        let (reply, shutdown) = oneshot::channel();
+        tx.try_send(WriteCommand::Shutdown { reply }).unwrap();
+        drop(tx);
+        run_writer_loop(conn.clone(), rx).await;
+
+        for (expected, reply) in (1..).zip([first, second, transition, after]) {
+            assert_eq!(reply.await.unwrap().unwrap(), EventSeq::new(expected));
+        }
+        shutdown.await.unwrap().unwrap();
+        assert_appends(&conn, &[2, 3, 6], &[1, 2, 3, 4, 5, 6]).await;
+    }
+}

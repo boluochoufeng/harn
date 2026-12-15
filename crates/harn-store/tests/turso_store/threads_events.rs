@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Waker};
 
 use harn_protocol::{
     ApprovalId, AssistantMessageEvent, ErrorEvent, EventPayload, EventSeq, FocusCounts, ThreadId,
@@ -10,8 +9,8 @@ use harn_protocol::{
     UsageReport, UsageReportedEvent, UsageScope, UserMessageEvent, WorkspaceId,
 };
 use harn_store::{
-    BoxFuture, EventKind, NewEvent, NewThread, NewWorkspace, Store, StoreError,
-    ThreadTransitionCommit, TursoStore, VcsKind,
+    EventKind, NewEvent, NewThread, NewWorkspace, Store, StoreError, ThreadTransitionCommit,
+    TursoStore, VcsKind,
 };
 
 use crate::common::*;
@@ -270,69 +269,62 @@ fn message_event(thread_id: &ThreadId, created_at_ms: i64) -> NewEvent {
     }
 }
 
-fn enqueue_append(
-    store: &TursoStore,
-    event: NewEvent,
-) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
-    // A single poll queues the command without yielding to the current-thread writer.
-    let mut write = store.append_event(event);
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(write.as_mut().poll(&mut cx).is_pending());
-    write
-}
-
 #[tokio::test]
-async fn file_writer_uses_normal_sync_and_batches_contiguous_appends() {
+async fn file_writer_uses_normal_sync_and_memory_temp_store() {
     /// SQLite reports NORMAL as 1 on the connection executing the trigger.
     const SYNCHRONOUS_NORMAL: i64 = 1;
-    let temp = TempDbDir::new("append-batch");
+    /// SQLite reports MEMORY as 2 for temporary storage.
+    const TEMP_STORE_MEMORY: i64 = 2;
+    let temp = TempDbDir::new("writer-pragmas");
     let store = TursoStore::open(temp.db_path()).await.unwrap();
     store.migrate().await.unwrap();
     let seed = seed_minimal_chain(&store).await;
 
-    // The pragma is connection-local, so sample it on the writer with each counter update.
+    // Both settings are connection-local, so sample them inside the writer's transaction.
     let (_db, conn) = open_raw_turso(&temp.db_path()).await;
     conn.execute_batch(
-        "CREATE TABLE writes (last_seq INTEGER, sync_mode INTEGER);
+        "CREATE TABLE writes (sync_mode INTEGER, temp_mode INTEGER);
          CREATE TRIGGER observe_writes AFTER UPDATE ON event_seq_state BEGIN
-             INSERT INTO writes SELECT NEW.last_seq, synchronous FROM pragma_synchronous;
+             INSERT INTO writes SELECT synchronous, temp_store
+             FROM pragma_synchronous CROSS JOIN pragma_temp_store;
          END;",
     )
     .await
     .unwrap();
-
-    // Queue one more than a full batch to exercise the limit.
-    let writes: Vec<_> = (1..=33)
-        .map(|i| enqueue_append(&store, message_event(&seed.thread, i)))
-        .collect();
-    for (expected, write) in (1..).zip(writes) {
-        assert_eq!(write.await.unwrap(), EventSeq::new(expected));
-    }
-    let events = store.list_events_after(EventSeq::ZERO, 34).await.unwrap();
-    assert_eq!(events.len(), 33);
-    for (expected, event) in (1..).zip(events) {
-        assert_eq!(event.seq, EventSeq::new(expected));
-        assert_eq!(event.created_at_ms, expected);
-    }
-
-    let mut rows = conn
-        .query(
-            "SELECT last_seq, sync_mode FROM writes ORDER BY last_seq",
-            (),
-        )
+    store
+        .append_event(message_event(&seed.thread, 1))
         .await
         .unwrap();
-    for expected in [32, 33] {
-        let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(1).unwrap(), SYNCHRONOUS_NORMAL);
-        assert_eq!(row.get::<i64>(0).unwrap(), expected);
-    }
+
+    let mut rows = conn
+        .query("SELECT sync_mode, temp_mode FROM writes", ())
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), SYNCHRONOUS_NORMAL);
+    assert_eq!(row.get::<i64>(1).unwrap(), TEMP_STORE_MEMORY);
     assert!(rows.next().await.unwrap().is_none());
     store.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn append_batch_isolates_foreign_key_failure_in_memory() {
+async fn file_reader_uses_memory_temp_store() {
+    let temp = TempDbDir::new("reader-pragmas");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    let (_db, conn) = open_raw_turso(&temp.db_path()).await;
+    // The view exposes one ready thread only when the querying connection uses MEMORY (2).
+    conn.execute_batch(
+        "CREATE VIEW threads AS
+         SELECT 'ready' AS status FROM pragma_temp_store WHERE temp_store = 2",
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.focus_counts().await.unwrap().ready, 1);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_appends_isolate_foreign_key_failure_in_memory() {
     let store = TursoStore::open(":memory:").await.unwrap();
     store.migrate().await.unwrap();
     let seed = seed_minimal_chain(&store).await;
@@ -359,7 +351,7 @@ async fn append_batch_isolates_foreign_key_failure_in_memory() {
 }
 
 #[tokio::test]
-async fn append_batches_preserve_transition_and_shutdown_order() {
+async fn concurrent_appends_preserve_transition_and_shutdown_order() {
     let temp = TempDbDir::new("append-fifo");
     let store = TursoStore::open(temp.db_path()).await.unwrap();
     store.migrate().await.unwrap();
@@ -383,12 +375,22 @@ async fn append_batches_preserve_transition_and_shutdown_order() {
     assert_eq!(transition.unwrap(), EventSeq::new(3));
     assert_eq!(after.unwrap(), EventSeq::new(4));
 
-    // Drop the reply futures after enqueueing so close can take ownership immediately.
-    drop(enqueue_append(&store, event(5)));
-    drop(enqueue_append(&store, event(6)));
+    // With spare channel capacity, the first poll queues the write. The reply may already be ready.
+    for i in [5, 6] {
+        tokio::select! {
+            biased;
+            result = store.append_event(event(i)) => assert_eq!(result.unwrap(), EventSeq::new(i)),
+            () = std::future::ready(()) => {}
+        }
+    }
     store.close().await.unwrap();
     let reopened = TursoStore::open(temp.db_path()).await.unwrap();
     assert_eq!(reopened.latest_event_seq().await.unwrap(), EventSeq::new(6));
+    let events = reopened.list_events_after(EventSeq::ZERO, 7).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.created_at_ms).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
     reopened.close().await.unwrap();
 }
 

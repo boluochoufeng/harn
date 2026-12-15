@@ -663,7 +663,10 @@ async fn append_events_in_tx(
     events: &[NewEvent],
 ) -> Result<EventSeq, StoreError> {
     let mut seq_rows = tx
-        .query("SELECT last_seq FROM event_seq_state WHERE id = 1", ())
+        .prepare_cached("SELECT last_seq FROM event_seq_state WHERE id = 1")
+        .await
+        .map_err(map_turso_error)?
+        .query(())
         .await
         .map_err(map_turso_error)?;
     let seq_row = seq_rows
@@ -680,7 +683,7 @@ async fn append_events_in_tx(
     let current_seq = req_i64(&seq_row, 0, "event_seq_state.last_seq")?;
     let mut last_seq = current_seq;
     let mut insert = tx
-        .prepare(
+        .prepare_cached(
             "INSERT INTO events (seq, thread_id, turn_id, kind, payload_json, created_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
@@ -704,12 +707,12 @@ async fn append_events_in_tx(
             .map_err(map_turso_error)?;
     }
 
-    tx.execute(
-        "UPDATE event_seq_state SET last_seq = ?1 WHERE id = 1",
-        [Value::Integer(last_seq)],
-    )
-    .await
-    .map_err(map_turso_error)?;
+    tx.prepare_cached("UPDATE event_seq_state SET last_seq = ?1 WHERE id = 1")
+        .await
+        .map_err(map_turso_error)?
+        .execute([Value::Integer(last_seq)])
+        .await
+        .map_err(map_turso_error)?;
 
     Ok(EventSeq::new(current_seq + 1))
 }
