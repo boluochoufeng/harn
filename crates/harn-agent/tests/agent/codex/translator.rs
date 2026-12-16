@@ -9,7 +9,9 @@ use harn_agent::codex::{
     build_thread_resume_request, build_thread_start_request, outbound_frame_to_value,
 };
 use harn_agent::{DriverError, DriverEvent, TurnFailureKind};
-use harn_protocol::{ApprovalAction, ApprovalDecision, RPC_CODE_METHOD_NOT_FOUND, TurnId};
+use harn_protocol::{
+    ApprovalAction, ApprovalDecision, ApprovalOptionKind, RPC_CODE_METHOD_NOT_FOUND, TurnId,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -131,6 +133,109 @@ fn codex_translator_handles_permissions_user_input_output_delta_and_error_varian
         ),
         Err(DriverError::InvalidApproval { .. })
     ));
+}
+
+#[test]
+fn replays_mcp_tool_call_without_item_and_honors_only_advertised_scopes() {
+    use ApprovalOptionKind::{AllowAlways, AllowOnce, AllowSession, CancelTurn, DenyOnce};
+
+    let mut translator = CodexTranslator::new();
+    translator
+        .feed_inbound_line(r#"{"method":"turn/started","params":{"turn":{"id":"t1"}}}"#)
+        .unwrap();
+    let mut request = json!({
+        "method": "mcpServer/elicitation/request", "id": 0,
+        "params": {
+            "threadId": "thr", "turnId": "t1", "environmentId": null,
+            "serverName": "harn_workers", "mode": "form",
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call", "tool_name": "worker_cancel",
+                "tool_params": {"run_id":"run_1_1"}, "persist": ["session", "always"]
+            },
+            "message": "Cancel the worker?",
+            "requestedSchema": {"type":"object", "properties":{}}
+        }
+    });
+    let events = translator.feed_inbound_line(&request.to_string()).unwrap();
+    let [
+        DriverEvent::ApprovalRequested {
+            approval_id,
+            tool_call_id: None,
+            options,
+            action: ApprovalAction::ToolCall {
+                title, raw_input, ..
+            },
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("expected an unlinked MCP tool approval: {events:?}")
+    };
+    assert!(
+        title.contains("harn_workers")
+            && title.contains("worker_cancel")
+            && title.contains("Cancel the worker?")
+    );
+    assert_eq!(*raw_input, Some(json!({"run_id": "run_1_1"})));
+    assert_eq!(
+        options.iter().map(|option| option.kind).collect::<Vec<_>>(),
+        [AllowOnce, AllowSession, AllowAlways, DenyOnce, CancelTurn]
+    );
+    for (option, expected) in options.iter().zip([
+        json!({"action":"accept","content":{}}),
+        json!({"action":"accept","content":{},"_meta":{"persist":"session"}}),
+        json!({"action":"accept","content":{},"_meta":{"persist":"always"}}),
+        json!({"action":"decline","content":null}),
+        json!({"action":"cancel","content":null}),
+    ]) {
+        let decision = ApprovalDecision::SelectOption {
+            option_id: option.option_id.clone(),
+        };
+        let frame = translator
+            .encode_approval_response(approval_id, &decision)
+            .unwrap();
+        assert_eq!(
+            outbound_frame_to_value(&frame).unwrap(),
+            json!({"id":0, "result":expected})
+        );
+    }
+
+    request["params"]["turnId"] = Value::Null;
+    for (id, persist, allowed) in [
+        (1, json!("always"), AllowAlways),
+        (2, json!(["session"]), AllowSession),
+    ] {
+        request["id"] = json!(id);
+        request["params"]["_meta"]["persist"] = persist;
+        let events = translator.feed_inbound_line(&request.to_string()).unwrap();
+        let [
+            DriverEvent::ApprovalRequested {
+                approval_id,
+                options,
+                turn_id,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected scoped approval")
+        };
+        assert_eq!(turn_id.as_str(), "t1");
+        assert_eq!(
+            options.iter().map(|option| option.kind).collect::<Vec<_>>(),
+            [AllowOnce, allowed, DenyOnce, CancelTurn]
+        );
+        let invalid = if allowed == AllowAlways {
+            ApprovalDecision::AllowSession
+        } else {
+            ApprovalDecision::SelectOption {
+                option_id: "accept_always".into(),
+            }
+        };
+        assert!(matches!(
+            translator.encode_approval_response(approval_id, &invalid),
+            Err(DriverError::InvalidApproval { .. })
+        ));
+    }
 }
 
 #[test]

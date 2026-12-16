@@ -86,6 +86,7 @@ fn build_session_start_spec(
         system_prompt_append: provider.system_prompt_append.clone(),
         existing_session_id,
         shared_mcp_servers: shared_mcp_servers.clone(),
+        worker_bridge: None,
         sandbox_scope: SandboxLaunchPolicy::Direct,
     }
 }

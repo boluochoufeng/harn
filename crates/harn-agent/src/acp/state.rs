@@ -5,7 +5,9 @@ use harn_protocol::{
     McpServerSpec, ModelInfo, PermissionModeOption, ReasoningEffortCatalog, ReasoningEffortOption,
 };
 
-use crate::DriverError;
+use crate::{
+    DriverError, SessionStartSpec, WORKER_BRIDGE_BOOTSTRAP_ENV, WORKER_BRIDGE_SERVER_NAME,
+};
 
 use super::transport::Connection;
 
@@ -284,7 +286,7 @@ fn is_auto_approve_mode(mode: &str) -> bool {
 }
 
 pub(super) fn mcp_servers(
-    servers: &[McpServerSpec],
+    spec: &SessionStartSpec,
     capabilities: &acp::McpCapabilities,
 ) -> Vec<acp::McpServer> {
     let headers = |headers: &[harn_protocol::HttpHeader]| {
@@ -293,7 +295,8 @@ pub(super) fn mcp_servers(
             .map(|header| acp::HttpHeader::new(&header.name, &header.value))
             .collect()
     };
-    servers
+    let mut servers: Vec<_> = spec
+        .shared_mcp_servers
         .iter()
         .filter_map(|server| match server {
             McpServerSpec::Stdio {
@@ -337,7 +340,18 @@ pub(super) fn mcp_servers(
                 None
             }
         })
-        .collect()
+        .collect();
+    if let Some(bridge) = &spec.worker_bridge {
+        servers.push(acp::McpServer::Stdio(
+            acp::McpServerStdio::new(WORKER_BRIDGE_SERVER_NAME, &bridge.command)
+                .args(bridge.args.clone())
+                .env(vec![acp::EnvVariable::new(
+                    WORKER_BRIDGE_BOOTSTRAP_ENV,
+                    &bridge.bootstrap_token,
+                )]),
+        ));
+    }
+    servers
 }
 
 #[cfg(test)]

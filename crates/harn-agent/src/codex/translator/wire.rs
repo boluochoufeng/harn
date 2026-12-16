@@ -341,6 +341,24 @@ impl RawCommandApprovalParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct RawMcpElicitationParams {
+    pub(super) turn_id: Option<String>,
+    pub(super) server_name: String,
+    pub(super) message: String,
+    #[serde(rename = "_meta")]
+    pub(super) meta: RawMcpApprovalMeta,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RawMcpApprovalMeta {
+    pub(super) tool_name: String,
+    pub(super) tool_params: Option<Value>,
+    #[serde(default)]
+    pub(super) persist: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct RawFileChangeApprovalParams {
     pub(super) turn_id: String,
     pub(super) item_id: String,

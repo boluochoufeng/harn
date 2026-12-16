@@ -92,7 +92,7 @@ impl CodexDriver {
         label: &str,
         read: impl AsyncFnOnce(&mut SpawnedCodex, CodexInitializeResult) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
-        let launch_args = CodexLaunchArgs::build(&self.config, isolated_home, &[])?;
+        let launch_args = CodexLaunchArgs::build(&self.config, isolated_home, &[], None)?;
         let mut proc = spawn_codex_process(&self.config, &launch_args)?;
 
         let probe_res = tokio::time::timeout(self.config.handshake_timeout(), async {
@@ -140,12 +140,14 @@ impl CodexDriver {
         }
 
         let target_mode = CodexPermissionMode::resolve_for_session(spec.permission_mode.as_deref());
-        let redactor = SecretRedactor::from_mcp_servers(&spec.shared_mcp_servers);
+        let worker_bridge = spec.worker_bridge.as_ref();
         let launch_args = CodexLaunchArgs::build(
             &self.config,
             spec.isolated_home_dir.as_deref(),
             &spec.shared_mcp_servers,
+            worker_bridge,
         )?;
+        let redactor = SecretRedactor::for_session(&spec.shared_mcp_servers, worker_bridge, None);
 
         let mut proc = spawn_codex_process(&self.config, &launch_args)?;
 

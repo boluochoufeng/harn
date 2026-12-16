@@ -12,6 +12,7 @@ use harn_protocol::{DriverKind, McpServerSpec};
 use crate::codex::protocol::CodexClientInfo;
 use crate::error::DriverError;
 pub(crate) use crate::redaction::SecretRedactor;
+use crate::{WORKER_BRIDGE_BOOTSTRAP_ENV, WORKER_BRIDGE_SERVER_NAME, WorkerBridgeSpec};
 
 /// Default Codex CLI executable name resolved via `PATH`.
 pub const DEFAULT_CODEX_EXECUTABLE: &str = "codex";
@@ -154,6 +155,7 @@ impl CodexLaunchArgs {
         config: &CodexDriverConfig,
         isolated_home: Option<&Path>,
         shared_mcp_servers: &[McpServerSpec],
+        worker_bridge: Option<&WorkerBridgeSpec>,
     ) -> Result<Self, DriverError> {
         if config.extra_args().iter().any(|arg| {
             arg == ANALYTICS_DEFAULT_ENABLED_FLAG || arg.starts_with("--analytics-default-enabled=")
@@ -170,7 +172,8 @@ impl CodexLaunchArgs {
         // final CLI precedence (Codex resolves duplicate `-c key=value` flags last-wins).
         args.extend(config.extra_args().iter().cloned());
 
-        if let Some(mcp_override) = encode_mcp_servers_override(shared_mcp_servers)? {
+        if let Some(mcp_override) = encode_mcp_servers_override(shared_mcp_servers, worker_bridge)?
+        {
             args.push("-c".to_owned());
             redacted_indices.insert(args.len());
             args.push(mcp_override);
@@ -183,6 +186,12 @@ impl CodexLaunchArgs {
         }
 
         let mut mcp_env = BTreeMap::new();
+        if let Some(bridge) = worker_bridge {
+            mcp_env.insert(
+                WORKER_BRIDGE_BOOTSTRAP_ENV.to_owned(),
+                bridge.bootstrap_token.clone(),
+            );
+        }
         for server in shared_mcp_servers {
             if let McpServerSpec::Stdio { env, .. } = server {
                 for var in env {
@@ -230,7 +239,7 @@ impl fmt::Debug for CodexLaunchArgs {
     }
 }
 
-/// Encodes shared [`McpServerSpec`] entries into a single Codex `-c` TOML overlay expression
+/// Encodes shared [`McpServerSpec`] entries and the optional worker bridge into a Codex TOML overlay
 /// (`mcp_servers={...}`) that merges per-field with existing `config.toml` servers without
 /// mutating disk. Stdio environment names reference values supplied by the child environment.
 ///
@@ -245,15 +254,17 @@ impl fmt::Debug for CodexLaunchArgs {
 ///
 /// Returns [`DriverError::Protocol`] if any server uses unsupported legacy SSE transport, if any
 /// server name, command, URL, env var name, or header name is empty or duplicated, or if an
-/// unrecognized [`McpServerSpec`] variant is supplied.
+/// unrecognized [`McpServerSpec`] variant is supplied, or if the bridge is invalid or conflicts
+/// with a shared server.
 pub fn encode_mcp_servers_override(
     servers: &[McpServerSpec],
+    worker_bridge: Option<&WorkerBridgeSpec>,
 ) -> Result<Option<String>, DriverError> {
-    if servers.is_empty() {
+    if servers.is_empty() && worker_bridge.is_none() {
         return Ok(None);
     }
 
-    crate::mcp::validate_mcp_servers(servers)?;
+    crate::mcp::validate_mcp_servers(servers, worker_bridge)?;
     let mut out = String::from("mcp_servers={");
 
     for (idx, server) in servers.iter().enumerate() {
@@ -265,9 +276,40 @@ pub fn encode_mcp_servers_override(
         out.push('=');
         write_mcp_server_entry(&mut out, server)?;
     }
+    if let Some(bridge) = worker_bridge {
+        let command = bridge
+            .command
+            .to_str()
+            .ok_or_else(|| DriverError::protocol("Codex requires a UTF-8 worker bridge command"))?;
+        if !servers.is_empty() {
+            out.push_str(", ");
+        }
+        write_toml_basic_string(&mut out, WORKER_BRIDGE_SERVER_NAME);
+        out.push('=');
+        write_stdio_command(&mut out, command, Some(&bridge.args));
+        out.push_str(", env_vars=[");
+        write_toml_basic_string(&mut out, WORKER_BRIDGE_BOOTSTRAP_ENV);
+        // Codex must connect to the bridge during startup to redeem the bootstrap token.
+        out.push_str(r#"], required=true, startup_readiness="connection"}"#);
+    }
 
     out.push('}');
     Ok(Some(out))
+}
+
+fn write_stdio_command(out: &mut String, command: &str, args: Option<&[String]>) {
+    out.push_str("{command=");
+    write_toml_basic_string(out, command);
+    if let Some(args) = args {
+        out.push_str(", args=[");
+        for (idx, arg) in args.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            write_toml_basic_string(out, arg);
+        }
+        out.push(']');
+    }
 }
 
 fn write_mcp_server_entry(out: &mut String, server: &McpServerSpec) -> Result<(), DriverError> {
@@ -275,18 +317,7 @@ fn write_mcp_server_entry(out: &mut String, server: &McpServerSpec) -> Result<()
         McpServerSpec::Stdio {
             command, args, env, ..
         } => {
-            out.push_str("{command=");
-            write_toml_basic_string(out, command);
-            if !args.is_empty() {
-                out.push_str(", args=[");
-                for (idx, arg) in args.iter().enumerate() {
-                    if idx > 0 {
-                        out.push_str(", ");
-                    }
-                    write_toml_basic_string(out, arg);
-                }
-                out.push(']');
-            }
+            write_stdio_command(out, command, (!args.is_empty()).then_some(args));
             if !env.is_empty() {
                 out.push_str(", env_vars=[");
                 for (idx, var) in env.iter().enumerate() {
@@ -366,6 +397,106 @@ mod tests {
 
     use super::*;
 
+    fn worker_bridge() -> WorkerBridgeSpec {
+        WorkerBridgeSpec {
+            command: "/opt/harnd".into(),
+            args: vec![
+                "mcp-worker-bridge".into(),
+                "--socket".into(),
+                "/tmp/harn.sock".into(),
+            ],
+            bootstrap_token: "test-bootstrap-secret".into(),
+        }
+    }
+
+    #[test]
+    fn worker_bridge_uses_only_child_env_and_redacts_diagnostics() {
+        let bridge = worker_bridge();
+        let debug = format!("{bridge:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(&bridge.bootstrap_token));
+        let shared = [McpServerSpec::Stdio {
+            name: "local".into(),
+            command: "echo".into(),
+            args: vec![],
+            env: vec![],
+        }];
+        for (servers, prefix) in [
+            (&[][..], ""),
+            (&shared[..], r#""local"={command="echo"}, "#),
+        ] {
+            let launch =
+                CodexLaunchArgs::build(&CodexDriverConfig::new(), None, servers, Some(&bridge))
+                    .unwrap();
+            let entry = r#""harn_workers"={command="/opt/harnd", args=["mcp-worker-bridge", "--socket", "/tmp/harn.sock"], env_vars=["HARN_WORKER_BOOTSTRAP"], required=true, startup_readiness="connection"}"#;
+            assert_eq!(launch.as_slice()[2], "-c");
+            assert_eq!(
+                launch.as_slice()[3],
+                format!("mcp_servers={{{prefix}{entry}}}")
+            );
+            assert_eq!(
+                launch.mcp_env["HARN_WORKER_BOOTSTRAP"],
+                bridge.bootstrap_token
+            );
+            assert!(
+                !launch
+                    .as_slice()
+                    .iter()
+                    .any(|arg| arg.contains(&bridge.bootstrap_token))
+            );
+            let debug = format!("{launch:?}");
+            assert!(debug.contains("[REDACTED_MCP_CONFIG]"));
+            assert!(!debug.contains(&bridge.bootstrap_token));
+        }
+        for append in [None, Some("private instructions")] {
+            let redactor = SecretRedactor::for_session(&[], Some(&bridge), append);
+            assert_eq!(
+                redactor.redact_str("echo test-bootstrap-secret"),
+                "echo [REDACTED]"
+            );
+            let source = serde_json::from_value::<u32>(serde_json::json!(bridge.bootstrap_token))
+                .unwrap_err();
+            let err =
+                redactor.redact_error(DriverError::protocol_json(&bridge.bootstrap_token, source));
+            assert!(!format!("{err:?}").contains(&bridge.bootstrap_token));
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_conflicting_worker_bridge_settings() {
+        let config = CodexDriverConfig::new();
+        let bridge = worker_bridge();
+        for (name, key) in [("harn_workers", "KEY"), ("shared", "HARN_WORKER_BOOTSTRAP")] {
+            let server = McpServerSpec::Stdio {
+                name: name.into(),
+                command: "echo".into(),
+                args: vec![],
+                env: vec![EnvVar {
+                    name: key.into(),
+                    value: bridge.bootstrap_token.clone(),
+                }],
+            };
+            let err = CodexLaunchArgs::build(&config, None, &[server], Some(&bridge)).unwrap_err();
+            assert!(matches!(err, DriverError::Protocol { .. }));
+            assert!(!format!("{err:?}").contains(&bridge.bootstrap_token));
+        }
+        for invalid in [
+            WorkerBridgeSpec {
+                command: PathBuf::new(),
+                ..worker_bridge()
+            },
+            WorkerBridgeSpec {
+                bootstrap_token: String::new(),
+                ..worker_bridge()
+            },
+        ] {
+            assert!(matches!(
+                CodexLaunchArgs::build(&config, None, &[], Some(&invalid)),
+                Err(DriverError::Protocol { .. })
+            ));
+        }
+    }
+
     #[test]
     fn encodes_stdio_and_http_mcp_servers_redacts_debug_and_places_file_store_last() {
         let servers = vec![
@@ -388,7 +519,9 @@ mod tests {
             },
         ];
 
-        let encoded = encode_mcp_servers_override(&servers).unwrap().unwrap();
+        let encoded = encode_mcp_servers_override(&servers, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             encoded,
             concat!(
@@ -402,7 +535,8 @@ mod tests {
             "cli_auth_credentials_store=\"keyring\"".to_owned(),
         ]);
         let launch =
-            CodexLaunchArgs::build(&cfg, Some(Path::new("/tmp/codex-home")), &servers).unwrap();
+            CodexLaunchArgs::build(&cfg, Some(Path::new("/tmp/codex-home")), &servers, None)
+                .unwrap();
         assert_eq!(launch.mcp_env["API_TOKEN"], "super-secret-env-token");
         let slice = launch.as_slice();
         assert!(
@@ -421,7 +555,7 @@ mod tests {
         assert!(!debug_str.contains("super-secret-header"));
         assert!(debug_str.contains("[REDACTED_MCP_CONFIG]"));
 
-        let redactor = SecretRedactor::from_mcp_servers(&servers);
+        let redactor = SecretRedactor::for_session(&servers, None, None);
         let scrubbed = redactor.redact_str(
             "stderr failed: Bearer super-secret-header and super-secret-env-token leaked",
         );
@@ -444,15 +578,16 @@ mod tests {
         let config = CodexDriverConfig::new();
         let shared = server("first", "KEY", "secret-a");
         let same = server("second", "KEY", "secret-a");
-        let args = CodexLaunchArgs::build(&config, None, &[shared.clone(), same]).unwrap();
+        let args = CodexLaunchArgs::build(&config, None, &[shared.clone(), same], None).unwrap();
         assert_eq!(args.mcp_env.len(), 1);
         let different = server("second", "KEY", "secret-b");
-        let conflict = CodexLaunchArgs::build(&config, None, &[shared, different]).unwrap_err();
+        let conflict =
+            CodexLaunchArgs::build(&config, None, &[shared, different], None).unwrap_err();
         assert!(matches!(conflict, DriverError::Protocol { .. }));
         assert!(!conflict.to_string().contains("secret"));
         let servers = [server("home", ENV_CODEX_HOME, "secret")];
         for home in [None, Some(Path::new("account"))] {
-            let conflict = CodexLaunchArgs::build(&config, home, &servers).unwrap_err();
+            let conflict = CodexLaunchArgs::build(&config, home, &servers, None).unwrap_err();
             assert!(matches!(conflict, DriverError::Protocol { .. }));
             assert!(conflict.to_string().contains(ENV_CODEX_HOME));
             assert!(!conflict.to_string().contains("secret"));
@@ -466,7 +601,7 @@ mod tests {
             url: "https://example.com/sse".to_owned(),
             headers: Vec::new(),
         }];
-        let sse_err = encode_mcp_servers_override(&sse).unwrap_err();
+        let sse_err = encode_mcp_servers_override(&sse, None).unwrap_err();
         assert!(sse_err.to_string().contains("legacy SSE"));
 
         let dup_env = vec![McpServerSpec::Stdio {
@@ -484,7 +619,7 @@ mod tests {
                 },
             ],
         }];
-        let err = encode_mcp_servers_override(&dup_env).unwrap_err();
+        let err = encode_mcp_servers_override(&dup_env, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("TOKEN"));
         assert!(!msg.contains("secret-a"));
@@ -492,6 +627,6 @@ mod tests {
 
         let bad_cfg = CodexDriverConfig::new()
             .with_extra_args(vec![ANALYTICS_DEFAULT_ENABLED_FLAG.to_owned()]);
-        assert!(CodexLaunchArgs::build(&bad_cfg, None, &[]).is_err());
+        assert!(CodexLaunchArgs::build(&bad_cfg, None, &[], None).is_err());
     }
 }

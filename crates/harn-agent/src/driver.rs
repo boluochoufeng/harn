@@ -1,6 +1,7 @@
 //! Object-safe [`AgentDriver`] and [`AgentSession`] traits and session configuration types.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -81,6 +82,33 @@ pub struct DriverHealth {
     pub quota: Option<QuotaSnapshot>,
 }
 
+/// Identifies the daemon's stdio worker bridge in provider MCP configurations.
+pub const WORKER_BRIDGE_SERVER_NAME: &str = "harn_workers";
+
+/// Passes the one-shot bootstrap credential to the worker bridge outside its arguments.
+pub const WORKER_BRIDGE_BOOTSTRAP_ENV: &str = "HARN_WORKER_BOOTSTRAP";
+
+/// Launches the daemon's worker bridge for a single agent session.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkerBridgeSpec {
+    /// Points to the executable hosting the stdio bridge.
+    pub command: PathBuf,
+    /// Selects the bridge subcommand and daemon socket.
+    pub args: Vec<String>,
+    /// Authenticates the bridge at startup via [`WORKER_BRIDGE_BOOTSTRAP_ENV`].
+    pub bootstrap_token: String,
+}
+
+impl fmt::Debug for WorkerBridgeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerBridgeSpec")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("bootstrap_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Configuration required to start or resume an [`AgentSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStartSpec {
@@ -101,6 +129,8 @@ pub struct SessionStartSpec {
     pub existing_session_id: Option<String>,
     /// Shared MCP servers overlaid at launch time without mutating host global config.
     pub shared_mcp_servers: Vec<McpServerSpec>,
+    /// Enables worker dispatch through a session-specific stdio MCP server.
+    pub worker_bridge: Option<WorkerBridgeSpec>,
     /// Process isolation policy for the spawned runtime.
     pub sandbox_scope: SandboxLaunchPolicy,
 }

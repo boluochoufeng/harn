@@ -126,7 +126,7 @@ impl AcpDriver {
     }
 
     async fn start(&self, spec: SessionStartSpec) -> Result<AcpSession, DriverError> {
-        crate::mcp::validate_mcp_servers(&spec.shared_mcp_servers)?;
+        crate::mcp::validate_mcp_servers(&spec.shared_mcp_servers, spec.worker_bridge.as_ref())?;
         let launch = self.config.resolve(self.agent);
         let preset = AcpVendorPreset::for_agent(self.agent);
         let mut connection = Connection::spawn(
@@ -135,7 +135,11 @@ impl AcpDriver {
             &self.config,
             &spec.workspace_path,
             spec.isolated_home_dir.as_deref(),
-            SecretRedactor::from_mcp_servers(&spec.shared_mcp_servers),
+            SecretRedactor::for_session(
+                &spec.shared_mcp_servers,
+                spec.worker_bridge.as_ref(),
+                None,
+            ),
         )?;
         connection.accounting = preset.prompt_accounting;
         let mut state = SessionState::default();
@@ -295,11 +299,12 @@ async fn setup_session(
     capabilities: &acp::AgentCapabilities,
     accepts_system_prompt_append: bool,
 ) -> Result<(acp::SessionId, SessionStartKind), DriverError> {
-    let servers = mcp_servers(&spec.shared_mcp_servers, &capabilities.mcp_capabilities);
+    let servers = mcp_servers(spec, &capabilities.mcp_capabilities);
     let meta = super::agy::session_meta(spec, capabilities, accepts_system_prompt_append);
     if meta.is_some() {
         connection.redactor = SecretRedactor::for_session(
             &spec.shared_mcp_servers,
+            spec.worker_bridge.as_ref(),
             spec.system_prompt_append.as_deref(),
         );
     }

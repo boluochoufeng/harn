@@ -147,6 +147,8 @@ pub struct CodexTranslator {
 
 #[derive(Debug, Default)]
 struct TurnTranslationState {
+    // MCP elicitations may omit turnId even during a live turn.
+    active_id: Option<TurnId>,
     in_flight_file_changes: HashMap<String, Vec<FileChangeEntry>>,
     in_flight_agent_phases: HashMap<String, AssistantMessagePhase>,
     in_flight_tool_items: HashMap<String, (ToolCallKind, String, Option<Value>)>,
@@ -525,6 +527,7 @@ impl CodexTranslator {
             }
             PendingClientRequest::TurnStart { turn_id } => {
                 let provider_turn_id = parse_turn_start_result(result)?;
+                self.turn.active_id = Some(turn_id.clone());
                 self.bind_turn_ids(provider_turn_id, turn_id);
                 Ok(Vec::new())
             }
@@ -636,6 +639,7 @@ impl CodexTranslator {
         }
         let provider_turn_id = parsed.turn.id;
         let turn_id = self.resolve_or_bind_turn_start(&provider_turn_id)?;
+        self.turn.active_id = Some(turn_id.clone());
         Ok(vec![DriverEvent::TurnStarted {
             turn_id,
             provider_turn_id: Some(provider_turn_id),

@@ -49,6 +49,7 @@ pub fn session_spec(root: &Path, mode: &str) -> SessionStartSpec {
         system_prompt_append: None,
         existing_session_id: None,
         shared_mcp_servers: Vec::new(),
+        worker_bridge: None,
         sandbox_scope: SandboxLaunchPolicy::Direct,
     }
 }

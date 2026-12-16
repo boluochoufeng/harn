@@ -5,10 +5,9 @@ use std::fmt;
 
 use harn_protocol::McpServerSpec;
 
-use crate::error::DriverError;
+use crate::{DriverError, WorkerBridgeSpec};
 
-/// Scrubs known MCP credential literals (`EnvVar.value` and `HttpHeader.value`) from diagnostic
-/// text and errors returned across the subprocess boundary.
+/// Scrubs session credentials and instructions from provider diagnostics.
 #[derive(Clone, Default)]
 pub(crate) struct SecretRedactor {
     secrets: Vec<String>,
@@ -16,13 +15,16 @@ pub(crate) struct SecretRedactor {
 }
 
 impl SecretRedactor {
-    pub(crate) fn from_mcp_servers(servers: &[McpServerSpec]) -> Self {
-        Self::for_session(servers, None)
-    }
-
-    /// Includes the configured instructions if a provider echoes them in an error.
-    pub(crate) fn for_session(servers: &[McpServerSpec], append: Option<&str>) -> Self {
+    /// Scrubs shared credentials, the worker bootstrap token and any instructions sent.
+    pub(crate) fn for_session(
+        servers: &[McpServerSpec],
+        worker_bridge: Option<&WorkerBridgeSpec>,
+        append: Option<&str>,
+    ) -> Self {
         let mut unique = BTreeSet::new();
+        if let Some(bridge) = worker_bridge {
+            unique.insert(bridge.bootstrap_token.clone());
+        }
         let mut standalone_instruction = None;
         if let Some(append) = append.filter(|s| !s.trim().is_empty()) {
             let quoted = serde_json::to_string(append)
@@ -97,7 +99,11 @@ impl SecretRedactor {
             },
             DriverError::Protocol { message, source } => DriverError::Protocol {
                 message: self.redact_str(&message),
-                source,
+                // Serde type errors can quote the offending value in the source chain.
+                source: source.filter(|err| {
+                    let detail = err.to_string();
+                    self.redact_str(&detail) == detail
+                }),
             },
             DriverError::Unauthenticated {
                 driver,
@@ -106,8 +112,14 @@ impl SecretRedactor {
             } => DriverError::Unauthenticated {
                 driver,
                 detail: self.redact_str(&detail),
-                login_hint,
+                login_hint: login_hint.map(|hint| self.redact_str(&hint)),
             },
+            DriverError::UnsupportedPermissionMode { mode, reason } => {
+                DriverError::UnsupportedPermissionMode {
+                    mode,
+                    reason: self.redact_str(&reason),
+                }
+            }
             other => other,
         }
     }

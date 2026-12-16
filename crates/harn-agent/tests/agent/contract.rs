@@ -231,6 +231,7 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
             args: Vec::new(),
             env: Vec::new(),
         }],
+        worker_bridge: None,
         sandbox_scope: SandboxLaunchPolicy::Direct,
     };
 
