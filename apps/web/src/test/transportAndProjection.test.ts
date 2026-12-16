@@ -57,6 +57,7 @@ import {
 import { formatToolArguments, stripShellWrapper, summarizeToolStep } from "@/lib/toolSummary";
 import { workWindow } from "@/lib/workTrace";
 import {
+  overlayLiveTurn,
   projectThreadTimeline,
   projectThreadTimelineIncremental,
   TimelineProjectionCache,
@@ -794,6 +795,49 @@ describe("dual-channel thread streams", () => {
       { kind: "assistant_message", item_id: "a", text: "Hello", started_at_ms: 18 },
     ],
   };
+
+  it("anchors synthetic activity to status and keeps the driver label for blank reasoning", () => {
+    const opts = { driverLabel: "Codex", statusUpdatedAtMs: 10 };
+    const before = projectThreadTimeline([], status, { ...opts, liveTurnId: "turn" });
+    expect(before.turns[0]).toMatchObject({ startedAtMs: 10, lastActivityAtMs: 10 });
+    expect(before.activeTurnLive?.lastActivityAtMs).toBe(10);
+    const projected = projectThreadTimeline([], status, {
+      ...opts,
+      liveStream: {
+        turnId: "turn", updatedAtMs: 20,
+        items: [{ kind: "reasoning", item_id: "r", summary_parts: ["  "], started_at_ms: 11 }],
+      },
+    });
+    expect(projected.activeTurnLive).toMatchObject({
+      label: "Starting Codex…", startedAtMs: 10, lastActivityAtMs: 20,
+    });
+  });
+
+  it("keeps earlier active indexes immutable across durable appends and anchors snapshot time", () => {
+    const cache = new TimelineProjectionCache();
+    const live = { turnId: "turn", items: snapshot.items, updatedAtMs: 20 };
+    const before = projectThreadTimelineIncremental(cache, [], status, {
+      liveTurnId: "turn", statusUpdatedAtMs: 10,
+    });
+    const after = projectThreadTimelineIncremental(cache, [
+      { ...base, seq: 1, kind: "assistant_message", payload: { item_id: "a", text: "Saved", incomplete: false } },
+      { ...base, seq: 2, kind: "reasoning", payload: { item_id: "r", summary_parts: ["Done"] } },
+      { ...base, seq: 3, kind: "tool_call", payload: {
+        tool_call_id: "c", kind: "command_execution", input: { kind: "command", command: "ls" },
+      } },
+    ], status);
+    expect(overlayLiveTurn(after, live, status)?.activeTurn.items).toMatchObject([
+      { text: "Saved" },
+      { steps: [{ text: "Done" }, { output: "line" }] },
+    ]);
+    const old = overlayLiveTurn(before, { ...live, updatedAtMs: 30 }, status);
+    expect(old?.activeTurnLive).toMatchObject({ startedAtMs: 10 });
+    expect(old?.activeTurn.items).toMatchObject([
+      { steps: [{ text: "Plan" }, { title: "Tool output", output: "line" }] },
+      { text: "Hello" },
+    ]);
+    expect(before.turns[0]?.items).toEqual([]);
+  });
 
   it("shows Updating you while the assistant streams commentary", () => {
     const projection = projectThreadTimeline([], status, {

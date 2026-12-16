@@ -245,6 +245,10 @@
   padding-left: 1.35rem;
 }
 
+.harn-md > [data-list-continues] {
+  margin-bottom: 0;
+}
+
 .harn-md ul {
   list-style-type: disc;
 }

@@ -221,7 +221,16 @@ export interface ActiveTurnLiveState {
   turnId: string | null;
 }
 
+interface ActiveTurnIndexes {
+  readonly index: number;
+  readonly terminal: boolean;
+  readonly assistantIndexByItemId: ReadonlyMap<string, number>;
+  readonly completedReasoningIds: ReadonlySet<string>;
+  readonly toolLocByCallId: ReadonlyMap<string, { readonly railIndex: number; readonly stepIndex: number }>;
+}
+
 export interface ProjectedTimeline {
+  activeIndexes: ActiveTurnIndexes | null;
   preambleItems: TimelineItem[];
   turns: ProjectedTurn[];
   activeDecision: ActiveDecision | null;
@@ -231,6 +240,8 @@ export interface ProjectedTimeline {
 
 export interface ProjectTimelineOptions {
   liveStream?: LiveThreadStream | null;
+  /** Live turn observed before its durable history arrives. */
+  liveTurnId?: string | null;
   /** Driver display label for cold-start live status (e.g. "Codex", "Gemini CLI"). */
   driverLabel?: string;
   /** Fallback timestamp when status is `running` before any turn events arrive. */
@@ -238,7 +249,7 @@ export interface ProjectTimelineOptions {
 }
 
 interface CachedTurnEntry {
-  liveStream: LiveThreadStream | null;
+  activeIndexes: ActiveTurnIndexes | null;
   firstSeq: EventSeq;
   lastSeq: EventSeq;
   count: number;
@@ -1032,14 +1043,15 @@ function applyTurnEvents(
 
 /** Overlays a fresh body slice, copying only the durable rails touched by live items. */
 function overlayLiveItems(
-  state: TurnReducerState,
-  items: TimelineItem[],
+  state: ActiveTurnIndexes,
+  bodyItems: TimelineItem[],
   live: LiveThreadStream,
-): void {
+): TimelineItem[] {
+  const items = bodyItems.slice();
   type Rail = Extract<TimelineItem, { kind: "work_rail" }>;
   const mutableRail = (index: number): Rail => {
     const rail = items[index] as Rail;
-    if (rail !== state.bodyItems[index]) return rail;
+    if (rail !== bodyItems[index]) return rail;
     return (items[index] = { ...rail, steps: rail.steps.slice() });
   };
 
@@ -1107,6 +1119,28 @@ function overlayLiveItems(
       items.push({ kind: "work_rail", seq, steps: [step], isCompleted: false });
     }
   }
+  return items;
+}
+
+/** Resolves only the active turn, independent of the number of historical turns. */
+export function overlayLiveTurn(
+  projection: ProjectedTimeline,
+  live: LiveThreadStream | null,
+  status: ThreadStatus,
+  driverLabel?: string,
+) {
+  const indexes = projection.activeIndexes;
+  if (!live || !indexes || indexes.terminal) return null;
+  const turn = projection.turns[indexes.index]!;
+  if (turn.turnId !== live.turnId) return null;
+  const activeTurn = {
+    ...turn,
+    items: overlayLiveItems(indexes, turn.items, live),
+    lastActivityAtMs: Math.max(turn.lastActivityAtMs, live.updatedAtMs),
+  };
+  const activeTurnLive = deriveActiveTurnLive(status, activeTurn, projection.activeDecision, { driverLabel });
+  if (activeTurnLive && activeTurn.plan) activeTurnLive.plan = activeTurn.plan;
+  return { activeTurn, activeTurnLive };
 }
 
 function snapshotTurnFromState(
@@ -1114,7 +1148,6 @@ function snapshotTurnFromState(
   index: number,
   status: ThreadStatus,
   isActiveTurnBucket: boolean,
-  liveStream: LiveThreadStream | null,
 ): {
   turn: ProjectedTurn;
   latestUsageInTurn: UsageReport | null;
@@ -1152,8 +1185,6 @@ function snapshotTurnFromState(
         )
       : state.bodyItems.slice();
 
-  if (liveStream && !state.terminalOutcome) overlayLiveItems(state, finalizedItems, liveStream);
-
   let outcome: TurnOutcome;
   if (isActiveTurnBucket && status.state === "needs_decision") {
     outcome = "needs_decision";
@@ -1181,7 +1212,7 @@ function snapshotTurnFromState(
     userItem: state.userItem,
     plan: state.plan,
     items: finalizedItems,
-    startedAtMs: state.processedCount ? state.startedAtMs : liveStream?.updatedAtMs ?? 0,
+    startedAtMs: state.startedAtMs,
     completedAtMs: state.completedAtMs,
     durationMs: computedDurationMs,
     hasTurnStarted: state.hasTurnStarted,
@@ -1193,7 +1224,7 @@ function snapshotTurnFromState(
     usageDeltaOutput: state.usageDeltaOutput,
     firstSeq: state.firstSeq,
     lastSeq: state.lastSeq,
-    lastActivityAtMs: Math.max(state.lastActivityAtMs, liveStream?.updatedAtMs ?? 0),
+    lastActivityAtMs: state.lastActivityAtMs,
   };
 
   return { turn, latestUsageInTurn: state.latestUsageInTurn };
@@ -1206,7 +1237,7 @@ function deriveActiveTurnLive(
   opts?: ProjectTimelineOptions,
 ): ActiveTurnLiveState | null {
   const driverLabel = opts?.driverLabel || "agent";
-  const fallbackStart = opts?.statusUpdatedAtMs ?? Date.now();
+  const fallbackStart = activeTurn?.startedAtMs ?? opts?.statusUpdatedAtMs ?? Date.now();
 
   if (status.state === "needs_decision") {
     const isQuestion = activeDecision?.kind === "question";
@@ -1214,7 +1245,7 @@ function deriveActiveTurnLive(
       kind: "needs_decision",
       label: isQuestion ? "Clarification needed" : "Approval needed",
       detail: "Review",
-      startedAtMs: activeTurn?.startedAtMs ?? fallbackStart,
+      startedAtMs: fallbackStart,
       lastActivityAtMs: activeTurn?.lastActivityAtMs ?? fallbackStart,
       isToolOutputQuietCandidate: false,
       turnId: status.turn_id,
@@ -1426,20 +1457,22 @@ export function projectThreadTimelineIncremental(
   const activeTurnId =
     status.state === "running" || status.state === "needs_decision" ? status.turn_id : null;
 
-  const live = opts?.liveStream?.turnId === activeTurnId ? opts.liveStream : null;
-  const hasLiveBucket = live && (cache?.partition
-    ? cache.partition.bucketByKey.has(`turn:${live.turnId}`)
-    : buckets.some((bucket) => bucket.turnId === live.turnId));
-  if (live && !hasLiveBucket) {
+  const liveTurnId = opts?.liveTurnId ?? opts?.liveStream?.turnId;
+  if (
+    activeTurnId && liveTurnId === activeTurnId &&
+    !(cache?.partition
+      ? cache.partition.bucketByKey.has(`turn:${activeTurnId}`)
+      : buckets.some((bucket) => bucket.turnId === activeTurnId))
+  ) {
     // A snapshot may precede history replay. Keep the temporary bucket out of the partition.
-    buckets = [...buckets, { turnKey: `turn:${live.turnId}`, turnId: live.turnId, events: [] }];
+    buckets = [...buckets, { turnKey: `turn:${activeTurnId}`, turnId: activeTurnId, events: [] }];
   }
 
   const validKeys = new Set<string>();
   const turns: ProjectedTurn[] = [];
   let latestUsage: UsageReport | null = null;
   let activeDecision: ActiveDecision | null = null;
-  let activeTurn: ProjectedTurn | null = null;
+  let activeIndexes: ActiveTurnIndexes | null = null;
 
   for (let i = 0; i < buckets.length; i += 1) {
     const bucket = buckets[i]!;
@@ -1463,11 +1496,9 @@ export function projectThreadTimelineIncremental(
     const lastSeq = bucket.events[bucket.events.length - 1]?.seq ?? 0;
     const count = bucket.events.length;
 
-    const liveStream = live?.turnId === bucket.turnId ? live : null;
     const cached = cache?.get(bucket.turnKey);
     if (
       cached &&
-      cached.liveStream === liveStream &&
       cached.firstSeq === firstSeq &&
       cached.lastSeq === lastSeq &&
       cached.count === count &&
@@ -1479,7 +1510,7 @@ export function projectThreadTimelineIncremental(
         latestUsage = mergeUsageReport(latestUsage, cached.latestUsageInTurn);
       }
       if (cached.turn.activeDecision) activeDecision = cached.turn.activeDecision;
-      if (isActiveTurnBucket) activeTurn = cached.turn;
+      if (cached.activeIndexes) activeIndexes = cached.activeIndexes;
       continue;
     }
 
@@ -1493,15 +1524,27 @@ export function projectThreadTimelineIncremental(
 
     if (!canResumeReducer || !reducer) {
       reducer = createTurnReducerState(bucket);
+      if (count === 0) {
+        reducer.startedAtMs = reducer.lastActivityAtMs = opts?.statusUpdatedAtMs ?? Date.now();
+      }
       applyTurnEvents(reducer, bucket.events, 0);
       cache?.setReducer(bucket.turnKey, reducer);
     } else if (reducer.processedCount < bucket.events.length) {
       applyTurnEvents(reducer, bucket.events, reducer.processedCount);
     }
 
-    const projected = snapshotTurnFromState(reducer, turnIndex, status, isActiveTurnBucket, liveStream);
+    const projected = snapshotTurnFromState(reducer, turnIndex, status, isActiveTurnBucket);
+    // A later reduction may run while the viewport still holds the previous snapshot.
+    const indexes = isActiveTurnBucket ? {
+      index: i,
+      terminal: reducer.terminalOutcome !== null,
+      assistantIndexByItemId: new Map(reducer.assistantIndexByItemId),
+      completedReasoningIds: new Set(reducer.completedReasoningIds),
+      toolLocByCallId: new Map(reducer.toolLocByCallId),
+    } : null;
+    if (indexes) activeIndexes = indexes;
     cache?.set(bucket.turnKey, {
-      liveStream,
+      activeIndexes: indexes,
       firstSeq,
       lastSeq,
       count,
@@ -1516,7 +1559,6 @@ export function projectThreadTimelineIncremental(
       latestUsage = mergeUsageReport(latestUsage, projected.latestUsageInTurn);
     }
     if (projected.turn.activeDecision) activeDecision = projected.turn.activeDecision;
-    if (isActiveTurnBucket) activeTurn = projected.turn;
   }
 
   cache?.prune(validKeys);
@@ -1557,16 +1599,19 @@ export function projectThreadTimelineIncremental(
     }
   }
 
+  const activeTurn = activeIndexes ? turns[activeIndexes.index]! : null;
   const activeTurnLive = deriveActiveTurnLive(status, activeTurn, activeDecision, opts);
   if (activeTurnLive && activeTurn?.plan) activeTurnLive.plan = activeTurn.plan;
 
-  return {
-    preambleItems,
-    turns,
-    activeDecision,
-    latestUsage,
-    activeTurnLive,
-  };
+  const projection = { activeIndexes, preambleItems, turns, activeDecision, latestUsage, activeTurnLive };
+  if (opts?.liveStream) {
+    const overlay = overlayLiveTurn(projection, opts.liveStream, status, opts.driverLabel);
+    if (overlay) {
+      turns[overlay.activeTurn.index - 1] = overlay.activeTurn;
+      projection.activeTurnLive = overlay.activeTurnLive;
+    }
+  }
+  return projection;
 }
 
 /**

@@ -211,6 +211,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
     ],
   );
 
+  const setSelectedEffort = useCallback((value: string) => setEffortChoice({ value }), []);
   const clearSentEffort = useCallback(() => {
     if (sessionScopedEffort && effortChoice) {
       // A later pick, even of the same level, belongs to the next message.
@@ -241,7 +242,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
       retryEfforts,
       reasoningEfforts,
       selectedEffort: effectiveEffort ?? "",
-      setSelectedEffort: (value: string) => setEffortChoice({ value }),
+      setSelectedEffort,
       configLocked,
       isRunning,
       isBlocked,
