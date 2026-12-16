@@ -4,6 +4,8 @@ import {
   NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_PROJECTION_SNAPSHOT_END,
+  NOTIF_WORKER_BATCH_CHANGED,
   NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
@@ -20,6 +22,8 @@ import {
   type RpcFrame,
   type RpcRequest,
   type ThreadModelChangedNotification,
+  type WorkerBatchChangedNotification,
+  type ProjectionSnapshotEndNotification,
   type ThreadQueueChangedNotification,
   type ThreadStatusChangedNotification,
   type ThreadStreamDeltaNotification,
@@ -289,6 +293,10 @@ export class WebSocketRpcTransport implements RpcTransport {
       event = { method, params: params as EventAppendedNotification };
     } else if (method === NOTIF_THREAD_MODEL_CHANGED) {
       event = { method, params: params as ThreadModelChangedNotification };
+    } else if (method === NOTIF_WORKER_BATCH_CHANGED) {
+      event = { method, params: params as WorkerBatchChangedNotification };
+    } else if (method === NOTIF_PROJECTION_SNAPSHOT_END) {
+      event = { method, params: params as ProjectionSnapshotEndNotification };
     } else if (method === NOTIF_THREAD_QUEUE_CHANGED) {
       event = { method, params: params as ThreadQueueChangedNotification };
     } else if (method === NOTIF_THREAD_STREAM_DELTA) {

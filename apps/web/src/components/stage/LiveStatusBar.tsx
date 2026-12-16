@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, useTransition } from "react";
 import {
   ArrowDown,
   Brain,
@@ -8,6 +8,10 @@ import {
   Terminal,
   WifiOff,
 } from "lucide-react";
+import type { Thread } from "@/generated/protocol";
+import { summarizeAutoWorkers } from "@/lib/workerThreads";
+import { useWorkbench } from "@/state/workbenchStore";
+import { workerActionClass } from "./WorkerBatchCard";
 import type { ActiveTurnLiveState } from "@/state/timelineProjection";
 
 /** Silence duration before surfacing honest quiet-output / last-update notice (spec §4.2). */
@@ -175,3 +179,42 @@ export const LiveStatusBar = memo(function LiveStatusBar({
     </div>
   );
 });
+
+export function WorkerStatusBar({ thread, readOnly }: { thread: Thread; readOnly: boolean }) {
+  const wb = useWorkbench();
+  const [busy, start] = useTransition();
+  const summary = summarizeAutoWorkers(wb.workerBatches[thread.id]);
+  if (!summary.hasWaitingAutoWorkers) return null;
+
+  const { runningCount, settledInActiveCount, totalInActiveCount, pendingCount, uncertainTurnIds } = summary;
+  const retryParentTurnId = uncertainTurnIds[0];
+  const label = runningCount
+    ? `Waiting for workers (${settledInActiveCount}/${totalInActiveCount})${thread.hold_auto_wake ? " · auto-wake held" : ""}`
+    : retryParentTurnId
+      ? "Worker wake needs retry"
+      : `Workers ready (${pendingCount}${thread.hold_auto_wake ? " · held" : ""})`;
+
+  return (
+    <div role="status" className="sticky bottom-0 z-10 flex flex-wrap items-center gap-1 bg-[var(--harn-canvas)] px-1 text-[12px] text-[var(--harn-fg-2)]">
+      {runningCount > 0 && <Loader2 size={13} className="animate-spin text-[var(--harn-running)]" />}
+      <span className="mr-auto font-medium tabular-nums">{label}</span>
+      {retryParentTurnId && (
+        <span className="text-[var(--harn-decision-fg)]">Delivery unconfirmed. Retrying may resend results.</span>
+      )}
+      {(retryParentTurnId || pendingCount > 0) && (
+        <button type="button" className={workerActionClass} disabled={readOnly || busy}
+          onClick={() => start(async () => {
+            await wb.wakeWorkers(thread.id, retryParentTurnId ? { retryParentTurnId } : undefined);
+          })}>
+          {retryParentTurnId ? "Retry wake" : "Wake now"}
+        </button>
+      )}
+      {runningCount > 0 && (
+        <button type="button" className={workerActionClass} disabled={readOnly || busy}
+          onClick={() => start(async () => { await wb.stopAllWorkers(thread.id); })}>
+          Stop all
+        </button>
+      )}
+    </div>
+  );
+}

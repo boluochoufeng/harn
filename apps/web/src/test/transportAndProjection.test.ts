@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   METHOD_ANNOTATION_CREATE,
   METHOD_ANNOTATION_DELETE,
@@ -9,6 +9,12 @@ import {
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_LIST,
   METHOD_PROJECT_REMOVE,
+  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_WORKER_CANCEL,
+  METHOD_WORKER_LIST_TARGETS,
+  METHOD_WORKER_STATUS,
+  METHOD_WORKER_STOP_ALL,
+  METHOD_WORKER_WAKE_NOW,
   METHOD_SYSTEM_HELLO,
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
   METHOD_THREAD_ANSWER_QUESTION,
@@ -22,6 +28,7 @@ import {
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
+  NOTIF_PROJECTION_SNAPSHOT_END,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
@@ -36,10 +43,13 @@ import {
   RPC_CODE_INVALID_STATE_TRANSITION,
   RPC_CODE_NOT_FOUND,
   type StreamDelta,
+  type Thread,
   type ThreadEvent,
   type ThreadStreamSnapshotNotification,
   type Workspace,
 } from "@/generated/protocol";
+import { brief, dispatched, wake, workerBatch } from "./workerFixtures";
+import { orderWorkspaceThreads, summarizeAutoWorkers } from "@/lib/workerThreads";
 import { orderProjectWorkspaces } from "@/components/sidebar/SpatialSidebar";
 import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
 import { applyQuotaUpdated, createInitialCatalogState } from "@/state/catalogReducer";
@@ -87,7 +97,76 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     expect(snapshotIdx).toBeGreaterThanOrEqual(0);
     expect(firstStatusIdx).toBeGreaterThan(snapshotIdx);
     expect(focusIdx).toBeGreaterThan(snapshotIdx);
+    expect(pushed.at(-1)).toEqual({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
 
+    transport.close();
+  });
+
+  it("lists only enabled worker targets and publishes cancellation, stop and wake results", async () => {
+    const parent = { parent_thread_id: "thr_main" };
+    const batch = { ...workerBatch(parent.parent_thread_id), workspace_id: "ws_main" };
+    const transport = new MockTransport({
+      workerBatches: [{ ...batch, runs: [...batch.runs, { ...batch.runs[0]!, run_id: "second" }] }],
+    });
+    const pushed: RpcNotificationEvent[] = [];
+    transport.onNotification((event) => pushed.push(event));
+    const { targets } = await transport.call(METHOD_WORKER_LIST_TARGETS, {});
+    const { provider_instance_id } = targets[0]!;
+    await transport.call(METHOD_PROVIDER_SET_WORKER_ACCESS, { provider_instance_id, access: "disabled" });
+    expect(pushed.at(-1)).toMatchObject({
+      method: NOTIF_CATALOG_CHANGED,
+      params: { kind: "provider_worker_access_updated", instance_id: provider_instance_id, allow_as_worker: false },
+    });
+    expect((await transport.call(METHOD_WORKER_LIST_TARGETS, {})).targets)
+      .toEqual(targets.filter((t) => t.provider_instance_id !== provider_instance_id));
+    const { run } = await transport.call(METHOD_WORKER_CANCEL, { ...parent, run_id: "run" });
+    expect(run.status).toMatchObject({ outcome: { kind: "cancelled", reason: "worker_cancel" } });
+    expect(await transport.call(METHOD_WORKER_STOP_ALL, parent)).toEqual({ run_ids: ["second"] });
+    const { parent_turn_id } = await transport.call(METHOD_WORKER_WAKE_NOW, parent);
+    const { batches } = await transport.call(METHOD_WORKER_STATUS, { ...parent, batch_id: batch.batch_id });
+    expect(batches[0]?.runs).toHaveLength(2);
+    for (const result of batches[0]!.runs) {
+      expect(result.status).toMatchObject({ delivery: { state: "submitted", parent_turn_id } });
+    }
+    expect(pushed).toContainEqual(expect.objectContaining({
+      method: NOTIF_EVENT_APPENDED, params: expect.objectContaining({ kind: "worker_wake", turn_id: parent_turn_id }),
+    }));
+    transport.close();
+  });
+
+  it("deduplicates concurrent history requests for one worker batch", async () => {
+    const batch = { ...workerBatch("thr_main"), workspace_id: "ws_main" };
+    const transport = new MockTransport({ workerBatches: [batch] });
+    const controller = new WorkbenchController(transport);
+    controller.connect(transport);
+    try {
+      await vi.waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      const call = vi.spyOn(transport, "call");
+      const first = controller.loadWorkerBatch("thr_main", "batch");
+      const second = controller.loadWorkerBatch("thr_main", "batch");
+      expect(first).toBe(second);
+      expect(await first).toEqual(batch);
+      expect(call.mock.calls.filter(([method]) => method === METHOD_WORKER_STATUS)).toHaveLength(1);
+    } finally {
+      controller.disconnect();
+      transport.close();
+    }
+  });
+
+  it("limits manual delivery to the specified batch and requires the exact uncertain attempt", async () => {
+    const parent = { parent_thread_id: "thr_main" };
+    const batch = workerBatch(parent.parent_thread_id, {
+      state: "settled", settled_at_ms: 9, delivery: { state: "uncertain_delivery", parent_turn_id: "attempt" },
+      outcome: { kind: "completed", summary: { kind: "text", text: "Done", truncated: false }, usage: null },
+    });
+    const transport = new MockTransport({
+      workerBatches: [{ ...batch, workspace_id: "ws_main", wake_mode: "manual" }],
+    });
+    const retry = { ...parent, retry_parent_turn_id: "attempt" };
+    await expect(transport.call(METHOD_WORKER_WAKE_NOW, retry)).rejects.toThrow();
+    await expect(transport.call(METHOD_WORKER_WAKE_NOW, { ...parent, batch_id: batch.batch_id })).rejects.toThrow();
+    await expect(transport.call(METHOD_WORKER_WAKE_NOW, { ...retry, batch_id: batch.batch_id }))
+      .resolves.toHaveProperty("parent_turn_id");
     transport.close();
   });
 
@@ -1808,5 +1887,53 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
       id: "cmp_cancel",
       activity: { kind: "context_compaction", phase: "interrupted" },
     });
+  });
+});
+
+describe("worker projections", () => {
+  it("keeps dispatch, assignments and wakes outside work rails and gives explicit dispatch its own turn", () => {
+    const base = { thread_id: "trace", turn_id: "parent-turn", created_at_ms: 1 };
+    const { turns } = projectThreadTimeline([
+      { ...base, seq: 1, kind: "reasoning", payload: { item_id: "r", summary_parts: ["thought"] } },
+      dispatched,
+      { ...base, seq: 4, kind: "turn_completed", payload: { turn_id: "parent-turn" } },
+      { ...dispatched, turn_id: null, seq: 6 },
+      wake,
+    ], { state: "idle" });
+    expect(turns.map((turn) => turn.items.map((item) => item.kind))).toEqual([
+      ["work_rail", "worker_dispatched"], ["worker_dispatched"], ["worker_wake"],
+    ]);
+    expect(turns[1]?.turnKey).toBe("seq:6");
+    expect(turns[2]?.startedAtMs).toBe(wake.created_at_ms);
+    const worker = projectThreadTimeline([brief, {
+      ...base, thread_id: "child", turn_id: "child-turn", seq: 6, created_at_ms: 9,
+      kind: "turn_started", payload: { turn_id: "child-turn" },
+    }], { state: "idle" });
+    expect(worker.turns[0]).toMatchObject({
+      startedAtMs: brief.created_at_ms, items: [{ kind: "worker_brief", paths: ["src/lib.rs"] }],
+    });
+  });
+
+  it("attaches workers in sibling order and leaves handoffs and orphans at top level", async () => {
+    const transport = new MockTransport();
+    const parent = (await transport.call(METHOD_THREAD_LIST, {})).threads[0]!;
+    const worker: Thread = {
+      ...parent, id: "worker", parent_thread_id: parent.id, role: { kind: "worker", dispatch_depth: 1 },
+    };
+    const handoff = { ...parent, id: "handoff", parent_thread_id: parent.id };
+    const orphan = { ...worker, id: "orphan", parent_thread_id: "removed" };
+    const sibling = { ...worker, id: "second" };
+    expect(orderWorkspaceThreads([worker, parent, handoff, orphan, sibling]))
+      .toEqual([parent, worker, sibling, handoff, orphan]);
+    transport.close();
+  });
+
+  it("excludes manual reviews and submitted history from queue holds", () => {
+    const delivered = workerBatch("trace", {
+      state: "settled", delivery: { state: "submitted", parent_turn_id: "wake" }, settled_at_ms: 10,
+      outcome: { kind: "completed", summary: { kind: "empty" }, usage: null },
+    });
+    expect(summarizeAutoWorkers([{ ...workerBatch("trace"), wake_mode: "manual" }, delivered]))
+      .toMatchObject({ hasWaitingAutoWorkers: false, runningCount: 0, totalInActiveCount: 0 });
   });
 });

@@ -14,6 +14,7 @@ import type {
   ThreadQueue,
   ThreadQueueChangedNotification,
   ThreadStatusChangedNotification,
+  WorkerBatchSummary,
   Workspace,
   WorkspaceId,
 } from "@/generated/protocol";
@@ -25,6 +26,7 @@ export interface CatalogState {
   providerInstances: ProviderInstance[];
   focusCounts: FocusCounts;
   sessionModels: Record<ThreadId, ModelInfo | null>;
+  workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   queues: Record<ThreadId, ThreadQueue>;
 }
 
@@ -37,6 +39,7 @@ export function createInitialCatalogState(): CatalogState {
     focusCounts: { needs_decision: 0, ready: 0, error: 0 },
     sessionModels: {},
     queues: {},
+    workerBatches: {},
   };
 }
 
@@ -119,6 +122,7 @@ export function applyCatalogSnapshot(
       focusCounts: computeFocusCounts(threads),
       sessionModels: {},
       queues: {},
+      workerBatches: {},
     },
     removed: {
       projectIds: removedIds(prevState.projects, snapshot.projects),
@@ -208,6 +212,7 @@ export function applyCatalogChanged(
           workspaces,
           threads,
           sessionModels: omitKeys(state.sessionModels, threadIds),
+          workerBatches: omitKeys(state.workerBatches, threadIds),
           queues: omitKeys(state.queues, threadIds),
         },
         removed: { projectIds, workspaceIds, threadIds, preferredProjectId },
@@ -291,4 +296,19 @@ export function applyLocalThreadConfig(
   const threads = state.threads.slice();
   threads[idx] = { ...threads[idx]!, ...patch };
   return { ...state, threads };
+}
+
+export function mergeWorkerBatch(state: CatalogState, batch: WorkerBatchSummary): CatalogState {
+  const parent = batch.parent_thread_id;
+  const batches = state.workerBatches[parent] ?? [];
+  const index = batches.findIndex((b) => b.batch_id === batch.batch_id);
+  const previous = batches[index];
+  if (previous === batch || (previous && JSON.stringify(previous) === JSON.stringify(batch))) {
+    return state;
+  }
+  const next = batches.slice();
+  if (index < 0) next.push(batch);
+  else next[index] = batch;
+  next.sort((a, b) => a.created_at_ms - b.created_at_ms);
+  return { ...state, workerBatches: { ...state.workerBatches, [parent]: next } };
 }

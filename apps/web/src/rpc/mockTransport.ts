@@ -25,6 +25,12 @@ import {
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
   METHOD_THREAD_SEND_MESSAGE,
+  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_WORKER_LIST_TARGETS,
+  METHOD_WORKER_STATUS,
+  METHOD_WORKER_CANCEL,
+  METHOD_WORKER_WAKE_NOW,
+  METHOD_WORKER_STOP_ALL,
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
@@ -34,6 +40,8 @@ import {
   NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_PROJECTION_SNAPSHOT_END,
+  NOTIF_WORKER_BATCH_CHANGED,
   NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
@@ -71,12 +79,16 @@ import {
   type ThreadQueue,
   type ThreadStatus,
   type TurnId,
+  type WorkerBatchSummary,
+  type WorkerRunSummary,
+  type WorkerWakeItem,
   type Workspace,
   type WorkspaceId,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
-import { driverDisplayName } from "@/lib/driver";
+import { driverDisplayName, driverWorkerProtectionNote } from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
+import { summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
 import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
 import {
   HarnRpcError,
@@ -256,6 +268,7 @@ function findOldSideDeletedAnchor(
 export interface MockTransportOptions {
   /** Stream delay per chunk in milliseconds (default 140ms; set 0 in fast unit tests). */
   streamDelayMs?: number;
+  workerBatches?: WorkerBatchSummary[];
 }
 
 /**
@@ -284,12 +297,14 @@ export class MockTransport implements RpcTransport {
   private readonly threads: Thread[];
   private readonly events: ThreadEvent[];
   private readonly pendingDecisions: Map<ThreadId, QueuedDecision[]>;
+  private readonly workerBatches: WorkerBatchSummary[];
   private readonly queues = new Map<ThreadId, ThreadQueue>();
   private readonly activeTurnTimers = new Map<ThreadId, Set<ReturnType<typeof setTimeout>>>();
   private readonly annotations: DiffAnnotation[];
   private readonly detachOnNextSendIds = new Set<AnnotationId>();
 
   constructor(options: MockTransportOptions = {}) {
+    this.workerBatches = options.workerBatches?.slice() ?? [];
     this.streamDelayMs = options.streamDelayMs ?? 140;
     const seed = createInitialMockState();
     this.environments = seed.environments;
@@ -429,6 +444,10 @@ export class MockTransport implements RpcTransport {
           }
         }
 
+        for (const batch of this.workerBatches) {
+          if (!wsFilter || batch.workspace_id === wsFilter) this.publishWorkerBatch(batch);
+        }
+        this.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
         return {
           subscribed: true,
           latest_event_seq: this.latestSeq(),
@@ -1202,6 +1221,142 @@ export class MockTransport implements RpcTransport {
         return { instance: inst } as RpcMethodMap[M]["result"];
       }
 
+      case METHOD_PROVIDER_SET_WORKER_ACCESS: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_WORKER_ACCESS]["params"];
+        const inst = this.providerInstances.find((i) => i.id === p.provider_instance_id);
+        if (!inst) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Provider not found" });
+        inst.allow_as_worker = p.access === "enabled";
+        inst.updated_at_ms = Date.now();
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: {
+            kind: "provider_worker_access_updated",
+            instance_id: inst.id,
+            allow_as_worker: inst.allow_as_worker,
+            updated_at_ms: inst.updated_at_ms,
+          },
+        });
+        return { updated_at_ms: inst.updated_at_ms } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKER_LIST_TARGETS: {
+        const targets = this.providerInstances.flatMap((inst) => {
+          const health = this.providerHealth.get(inst.id);
+          if (!inst.allow_as_worker || health?.state !== "healthy" || health.auth.state === "unauthenticated") return [];
+          return [{
+            provider_instance_id: inst.id,
+            label: inst.label,
+            driver_kind: inst.driver_kind,
+            protection_note: driverWorkerProtectionNote(inst.driver_kind),
+            models: health.models,
+            quota_availability: inst.quota_availability,
+          }];
+        });
+        return { targets } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKER_STATUS: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKER_STATUS]["params"];
+        this.requireThread(p.parent_thread_id);
+        const batches = this.workerBatches.filter((b) =>
+          b.parent_thread_id === p.parent_thread_id && (!p.batch_id || b.batch_id === p.batch_id),
+        );
+        if (p.batch_id && !batches.length) {
+          throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Worker batch not found" });
+        }
+        return { batches } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKER_CANCEL:
+      case METHOD_WORKER_STOP_ALL: {
+        const { parent_thread_id } = params as RpcMethodMap[typeof METHOD_WORKER_STOP_ALL]["params"];
+        const runId = method === METHOD_WORKER_CANCEL
+          ? (params as RpcMethodMap[typeof METHOD_WORKER_CANCEL]["params"]).run_id
+          : null;
+        const parent = this.requireThread(parent_thread_id);
+        if (!runId) {
+          const batches = this.workerBatches.filter((b) => b.parent_thread_id === parent_thread_id);
+          if (summarizeAutoWorkers(batches).hasWaitingAutoWorkers) this.setWorkerHold(parent, true);
+          const queue = this.queues.get(parent.id);
+          if (queue?.items.length && !queue.paused) {
+            this.publishQueue(parent, { ...queue, revision: queue.revision + 1, paused: true });
+          }
+          if ("turn_id" in parent.status) this.cancelMockTurn(parent, parent.status.turn_id);
+        }
+        const results: WorkerRunSummary[] = [];
+        this.updateWorkerRuns(parent_thread_id, (run) => {
+          if (runId && run.run_id !== runId) return run;
+          if (run.status.state !== "running") {
+            if (runId) results.push(run);
+            return run;
+          }
+          const updated: WorkerRunSummary = {
+            ...run,
+            status: {
+              state: "settled",
+              settled_at_ms: Date.now(),
+              outcome: { kind: "cancelled", reason: runId ? "worker_cancel" : "user_stop_all" },
+              delivery: { state: "pending" },
+            },
+          };
+          results.push(updated);
+          const child = this.threads.find((t) => t.id === run.worker_thread_id);
+          if (child && "turn_id" in child.status && child.status.turn_id === run.child_turn_id) {
+            this.cancelMockTurn(child, run.child_turn_id);
+          }
+          return updated;
+        });
+        if (runId) {
+          const [run] = results;
+          if (!run) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Worker not found" });
+          return { run } as RpcMethodMap[M]["result"];
+        }
+        return { run_ids: results.map((run) => run.run_id) } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKER_WAKE_NOW: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKER_WAKE_NOW]["params"];
+        const parent = this.requireThread(p.parent_thread_id);
+        if ("turn_id" in parent.status) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Parent is busy" });
+        }
+        const batches = this.workerBatches.filter((b) => b.parent_thread_id === parent.id &&
+          (p.batch_id ? b.batch_id === p.batch_id : b.wake_mode === "auto"));
+        if (p.retry_parent_turn_id && !summarizeWorkers(batches).uncertainTurnIds.includes(p.retry_parent_turn_id)) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "No matching wake attempt" });
+        }
+        const turnId = this.genId("turn");
+        const runs: WorkerWakeItem[] = [];
+        this.updateWorkerRuns(parent.id, (run, batch) => {
+          if (!batches.includes(batch)) return run;
+          if (run.status.state !== "settled") return run;
+          const { delivery, outcome } = run.status;
+          if (delivery.state !== "pending" && !(delivery.state === "uncertain_delivery" &&
+            delivery.parent_turn_id === p.retry_parent_turn_id)) return run;
+          runs.push({
+            batch_id: batch.batch_id,
+            run_id: run.run_id,
+            worker_thread_id: run.worker_thread_id,
+            child_turn_id: run.child_turn_id,
+            outcome_kind: outcome.kind,
+            summary: outcome.kind === "failed" ? outcome.message : outcome.kind === "cancelled"
+              ? outcome.reason : outcome.summary.kind === "text" ? outcome.summary.text : outcome.summary.kind,
+          });
+          return { ...run, status: { ...run.status, delivery: { state: "submitted", parent_turn_id: turnId } } };
+        });
+        if (!runs.length) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "No worker results to deliver" });
+        }
+        if (parent.hold_auto_wake && batches.some((b) => b.wake_mode === "auto")) {
+          const summary = summarizeAutoWorkers(this.workerBatches.filter((b) => b.parent_thread_id === parent.id));
+          if (!summary.pendingCount && !summary.uncertainTurnIds.length) this.setWorkerHold(parent, false);
+        }
+        this.appendEvent(parent, turnId, { kind: "worker_wake", payload: { runs } });
+        this.appendEvent(parent, turnId, { kind: "turn_completed", payload: { turn_id: turnId } });
+        this.setThreadStatus(parent, { state: "ready" });
+        return { parent_turn_id: turnId } as RpcMethodMap[M]["result"];
+      }
+
       case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
         const index = this.providerInstances.findIndex((item) => item.id === p.instance_id);
@@ -1388,14 +1543,7 @@ export class MockTransport implements RpcTransport {
             data: { kind: "invalid_state_transition" },
           });
         }
-        const turnId = thread.status.turn_id;
-        this.clearThreadTimers(thread.id);
-        this.pendingDecisions.delete(thread.id);
-        this.appendEvent(thread, turnId, {
-          kind: "turn_cancelled",
-          payload: { turn_id: turnId, duration_ms: 420 },
-        });
-        this.setThreadStatus(thread, { state: "idle" });
+        this.cancelMockTurn(thread, thread.status.turn_id);
         return { ok: true } as RpcMethodMap[M]["result"];
       }
 
@@ -1902,6 +2050,49 @@ export class MockTransport implements RpcTransport {
     this.emit({
       method: NOTIF_THREAD_QUEUE_CHANGED,
       params: { thread_id: thread.id, workspace_id: thread.workspace_id, queue },
+    });
+  }
+
+  private cancelMockTurn(thread: Thread, turnId: TurnId) {
+    this.clearThreadTimers(thread.id);
+    this.pendingDecisions.delete(thread.id);
+    this.appendEvent(thread, turnId, {
+      kind: "turn_cancelled",
+      payload: { turn_id: turnId, duration_ms: 420 },
+    });
+    this.setThreadStatus(thread, { state: "idle" });
+  }
+
+  private setWorkerHold(parent: Thread, hold: boolean) {
+    parent.hold_auto_wake = hold;
+    parent.updated_at_ms = Date.now();
+    this.emit({
+      method: NOTIF_CATALOG_CHANGED,
+      params: {
+        kind: "thread_hold_auto_wake_updated", thread_id: parent.id, workspace_id: parent.workspace_id,
+        hold_auto_wake: hold, updated_at_ms: parent.updated_at_ms,
+      },
+    });
+  }
+
+  private updateWorkerRuns(
+    parentId: ThreadId,
+    update: (run: WorkerRunSummary, batch: WorkerBatchSummary) => WorkerRunSummary,
+  ) {
+    this.workerBatches.forEach((batch, index) => {
+      if (batch.parent_thread_id !== parentId) return;
+      const runs = batch.runs.map((run) => update(run, batch));
+      if (runs.every((run, i) => run === batch.runs[i])) return;
+      const updated = { ...batch, runs };
+      this.workerBatches[index] = updated;
+      this.publishWorkerBatch(updated);
+    });
+  }
+
+  private publishWorkerBatch(batch: WorkerBatchSummary) {
+    this.emit({
+      method: NOTIF_WORKER_BATCH_CHANGED,
+      params: { parent_thread_id: batch.parent_thread_id, workspace_id: batch.workspace_id, batch },
     });
   }
 

@@ -18,7 +18,10 @@ import {
   applyThreadQueueChanged,
   applyThreadStatusChanged,
   createInitialCatalogState,
+  mergeWorkerBatch,
 } from "@/state/catalogReducer";
+
+import { workerBatch } from "./workerFixtures";
 
 const NOW = 1_700_000_000_000;
 
@@ -115,6 +118,17 @@ function makeQuota(usedPercent: number): QuotaSnapshot {
 }
 
 describe("catalogReducer", () => {
+  it("keeps worker batches chronological and preserves identical projections", () => {
+    const newer = workerBatch("thr_1");
+    const older = { ...newer, batch_id: "older", created_at_ms: 1 };
+    let state = mergeWorkerBatch(createInitialCatalogState(), newer);
+    state = mergeWorkerBatch(state, older);
+    expect(state.workerBatches.thr_1).toEqual([older, newer]);
+    expect(mergeWorkerBatch(state, structuredClone(older))).toBe(state);
+    const updated = { ...older, wake_mode: "manual" as const };
+    expect(mergeWorkerBatch(state, updated).workerBatches.thr_1).toEqual([updated, newer]);
+  });
+
   it("replaces catalog arrays, recomputes focusCounts, and resets sessionModels/queues on snapshot", () => {
     const model: ModelInfo = { id: "gpt-5.4", display_name: "GPT-5.4", is_default: true, reasoning_efforts: { state: "unsupported" } };
     const queue: ThreadQueue = { revision: 3, paused: false, items: [] };
@@ -127,6 +141,7 @@ describe("catalogReducer", () => {
     });
     state = applyThreadQueueChanged(state, { thread_id: "thr_stale", queue });
 
+    state = mergeWorkerBatch(state, workerBatch("thr_1"));
     const p1 = makeProject("prj_1");
     const w1 = makeWorkspace("ws_1", "prj_1");
     const t1 = makeThread("thr_1", "ws_1", {
@@ -168,6 +183,7 @@ describe("catalogReducer", () => {
     expect(next.focusCounts).toEqual({ needs_decision: 1, ready: 1, error: 1 });
     expect(next.sessionModels).toEqual({});
     expect(next.queues).toEqual({});
+    expect(next.workerBatches).toEqual({});
   });
 
   it("shares the empty removal sets across upserts", () => {
@@ -269,6 +285,21 @@ describe("catalogReducer", () => {
       updated_at_ms: NOW + 100,
     });
 
+    state = applyCatalogChanged(state, {
+      kind: "provider_worker_access_updated", instance_id: "prv_1", allow_as_worker: false,
+      updated_at_ms: NOW + 101,
+    }).state;
+    expect(state.providerInstances[0]).toMatchObject({
+      allow_as_worker: false, updated_at_ms: NOW + 101, system_prompt_append: "Be concise.",
+    });
+    state = applyCatalogChanged(state, {
+      kind: "thread_hold_auto_wake_updated", workspace_id: "ws_1", thread_id: "thr_1",
+      hold_auto_wake: true, updated_at_ms: NOW + 102,
+    }).state;
+    expect(state.threads[0]).toMatchObject({ hold_auto_wake: true, updated_at_ms: NOW + 102 });
+    state = mergeWorkerBatch(state, workerBatch("thr_1"));
+    state = mergeWorkerBatch(state, { ...workerBatch("thr_3"), workspace_id: "ws_3" });
+
     // 6. workspaces_removed (removes ws_1, detaches child ws_2, removes thr_1 + its model/queue)
     const workspaceRemoval = applyCatalogChanged(state, {
       kind: "workspaces_removed",
@@ -287,6 +318,7 @@ describe("catalogReducer", () => {
     expect(state.threads.map((t) => t.id)).toEqual(["thr_2", "thr_3"]);
     expect(state.sessionModels["thr_1"]).toBeUndefined();
     expect(state.queues["thr_1"]).toBeUndefined();
+    expect(Object.keys(state.workerBatches)).toEqual(["thr_3"]);
 
     // 7. project_removed (removes prj_2, ws_3, thr_3 + its sessionModel)
     const projectRemoval = applyCatalogChanged(state, {
@@ -305,6 +337,7 @@ describe("catalogReducer", () => {
     expect(state.workspaces.map((w) => w.id)).toEqual(["ws_2"]);
     expect(state.threads.map((t) => t.id)).toEqual(["thr_2"]);
     expect(state.sessionModels["thr_3"]).toBeUndefined();
+    expect(state.workerBatches).toEqual({});
   });
 
   it("keeps provider_system_prompt_updated and quota.updated strictly disjoint in both orders", () => {

@@ -42,6 +42,13 @@ import type {
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
   METHOD_THREAD_SEND_MESSAGE,
+  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_WORKER_LIST_TARGETS,
+  METHOD_WORKER_DISPATCH,
+  METHOD_WORKER_STATUS,
+  METHOD_WORKER_CANCEL,
+  METHOD_WORKER_WAKE_NOW,
+  METHOD_WORKER_STOP_ALL,
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
@@ -51,6 +58,8 @@ import type {
   NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_PROJECTION_SNAPSHOT_END,
+  NOTIF_WORKER_BATCH_CHANGED,
   NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
@@ -66,6 +75,20 @@ import type {
   ProviderAddInstanceParams,
   ProviderAddInstanceResult,
   ProviderInstance,
+  ProviderSetWorkerAccessParams,
+  ProviderSetWorkerAccessResult,
+  WorkerListTargetsParams,
+  WorkerListTargetsResult,
+  WorkerDispatchParams,
+  WorkerDispatchResult,
+  WorkerStatusParams,
+  WorkerStatusResult,
+  WorkerCancelParams,
+  WorkerCancelResult,
+  WorkerWakeNowParams,
+  WorkerWakeNowResult,
+  WorkerStopAllParams,
+  WorkerStopAllResult,
   ProviderSetSystemPromptParams,
   ProviderInstanceId,
   ProviderListInstancesResult,
@@ -84,6 +107,8 @@ import type {
   Thread,
   ThreadQueue,
   ThreadModelChangedNotification,
+  WorkerBatchChangedNotification,
+  ProjectionSnapshotEndNotification,
   ThreadQueueChangedNotification,
   ThreadQueueParams,
   ThreadAnswerQuestionParams,
@@ -155,6 +180,34 @@ export interface RpcMethodMap {
     params: ProviderAddInstanceParams;
     result: ProviderAddInstanceResult;
   };
+  [METHOD_PROVIDER_SET_WORKER_ACCESS]: {
+    params: ProviderSetWorkerAccessParams;
+    result: ProviderSetWorkerAccessResult;
+  };
+  [METHOD_WORKER_LIST_TARGETS]: {
+    params: WorkerListTargetsParams;
+    result: WorkerListTargetsResult;
+  };
+  [METHOD_WORKER_DISPATCH]: {
+    params: WorkerDispatchParams;
+    result: WorkerDispatchResult;
+  };
+  [METHOD_WORKER_STATUS]: {
+    params: WorkerStatusParams;
+    result: WorkerStatusResult;
+  };
+  [METHOD_WORKER_CANCEL]: {
+    params: WorkerCancelParams;
+    result: WorkerCancelResult;
+  };
+  [METHOD_WORKER_WAKE_NOW]: {
+    params: WorkerWakeNowParams;
+    result: WorkerWakeNowResult;
+  };
+  [METHOD_WORKER_STOP_ALL]: {
+    params: WorkerStopAllParams;
+    result: WorkerStopAllResult;
+  };
   [METHOD_PROVIDER_SET_SYSTEM_PROMPT]: {
     params: ProviderSetSystemPromptParams;
     result: ProviderInstance;
@@ -197,6 +250,8 @@ export type RpcNotificationEvent =
   | { method: typeof NOTIF_CATALOG_CHANGED; params: CatalogChangedNotification }
   | { method: typeof NOTIF_EVENT_APPENDED; params: EventAppendedNotification }
   | { method: typeof NOTIF_THREAD_MODEL_CHANGED; params: ThreadModelChangedNotification }
+  | { method: typeof NOTIF_WORKER_BATCH_CHANGED; params: WorkerBatchChangedNotification }
+  | { method: typeof NOTIF_PROJECTION_SNAPSHOT_END; params: ProjectionSnapshotEndNotification }
   | { method: typeof NOTIF_THREAD_QUEUE_CHANGED; params: ThreadQueueChangedNotification }
   | { method: typeof NOTIF_THREAD_STREAM_DELTA; params: ThreadStreamDeltaNotification }
   | { method: typeof NOTIF_THREAD_STREAM_SNAPSHOT; params: ThreadStreamSnapshotNotification }

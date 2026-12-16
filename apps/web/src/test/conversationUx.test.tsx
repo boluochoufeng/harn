@@ -1,10 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as contextRing from "@/components/stage/ContextRing";
 import * as stageHeader from "@/components/stage/StageHeader";
 import * as stageConfig from "@/components/stage/useStageComposerConfig";
 import * as feedback from "@/hooks/useCopyFeedback";
 import App from "@/App";
+import { brief, dispatched, wake, workerBatch } from "./workerFixtures";
 import { MarkdownContent } from "@/components/ui/MarkdownContent";
 import {
   METHOD_ANNOTATION_LIST,
@@ -21,12 +22,18 @@ import {
   METHOD_THREAD_LIST,
   METHOD_THREAD_MARK_READ,
   METHOD_THREAD_SEND_MESSAGE,
+  METHOD_WORKER_CANCEL,
+  METHOD_WORKER_STATUS,
+  METHOD_WORKER_STOP_ALL,
+  METHOD_WORKER_WAKE_NOW,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
+  NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
+  NOTIF_WORKER_BATCH_CHANGED,
   NOTIF_THREAD_STREAM_DELTA,
   NOTIF_THREAD_STREAM_SNAPSHOT,
   RPC_CODE_INTERNAL_ERROR,
@@ -41,6 +48,7 @@ import {
   type ToolCallInput,
   type ToolCallKind,
   type TurnId,
+  type WorkerBatchSummary,
   type Workspace,
   type WorkspaceDiffResult,
 } from "@/generated/protocol";
@@ -59,6 +67,7 @@ class Phase1TestTransport implements RpcTransport {
   readonly sentMessages: { thread_id: string; text: string }[] = [];
   readonly markReadThreadIds: string[] = [];
 
+  historicalBatches: WorkerBatchSummary[] = [];
   private projects: Project[];
   private workspaces: Workspace[];
   private instances: ProviderInstance[];
@@ -268,6 +277,12 @@ class Phase1TestTransport implements RpcTransport {
             },
           })),
         } as RpcMethodMap[M]["result"];
+      case METHOD_WORKER_STATUS:
+        return { batches: this.historicalBatches } as RpcMethodMap[M]["result"];
+      case METHOD_WORKER_CANCEL:
+      case METHOD_WORKER_STOP_ALL:
+      case METHOD_WORKER_WAKE_NOW:
+        return {} as RpcMethodMap[M]["result"];
       case METHOD_THREAD_LIST:
         return { threads: [...this.threads] } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_EVENTS: {
@@ -2088,6 +2103,200 @@ describe("Phase 2 conversation traces", () => {
     };
     return { ...seed, thread };
   }
+
+  it("keeps the worker batch visible after WorkRail collapse and jumps to the exact approval turn", async () => {
+    const { project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const child: Thread = {
+      ...thread, id: "child", title: "Review thread", parent_thread_id: thread.id,
+      role: { kind: "worker", dispatch_depth: 1 }, status: { state: "running", turn_id: "child-turn" },
+    };
+    const base = { thread_id: thread.id, turn_id: "parent-turn", created_at_ms: 1 };
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance],
+      threads: [child, thread, { ...thread, id: "handoff", title: "Handoff", parent_thread_id: thread.id }],
+      events: [
+        { ...base, seq: 1, kind: "user_message", payload: { text: "Dispatch a review" } },
+        { ...base, seq: 2, kind: "reasoning", payload: { item_id: "r", summary_parts: ["Hidden work"] } },
+        dispatched,
+        { ...base, seq: 4, kind: "turn_completed", payload: { turn_id: "parent-turn" } },
+        brief,
+      ],
+    });
+    transport.historicalBatches = [workerBatch(thread.id)];
+    const call = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    const card = within(await screen.findByRole("region", { name: "Worker batch" }));
+    expect(await card.findByText("Running")).toBeVisible();
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_STATUS, { parent_thread_id: thread.id, batch_id: "batch" });
+    expect(screen.getByRole("button", { name: /Work details/ })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Hidden work")).toBeNull();
+    expect(card.getByText("Reviewer")).toBeVisible();
+    expect(card.getByText("Check the diff")).toBeVisible();
+    fireEvent.click(card.getByRole("button", { name: "Cancel" }));
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_CANCEL, { parent_thread_id: thread.id, run_id: "run" });
+    act(() => transport.pushThreadStatus("child", {
+      state: "needs_decision", turn_id: "child-turn", approval_id: "approval",
+    }));
+    fireEvent.click(await card.findByRole("button", { name: /Needs approval → Open worker/ }));
+    const task = await screen.findByText("Review the diff carefully");
+    await waitFor(() => expect(task.closest("article")).toHaveAttribute("data-turn-jump-highlight", "true"));
+    expect(task.closest("article")).toHaveAttribute("data-turn-id", "child-turn");
+    expect(screen.getByText("src/lib.rs")).toBeVisible();
+    expect(screen.getByText("Read-only")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Back to parent" }));
+    const batch = workerBatch(thread.id, {
+      state: "settled", settled_at_ms: 9, delivery: { state: "pending" },
+      outcome: { kind: "completed", summary: { kind: "empty_after_denial", denied_tool_count: 1 }, usage: null },
+    });
+    act(() => transport.emit({ method: NOTIF_WORKER_BATCH_CHANGED, params: {
+      workspace_id: workspace.id, parent_thread_id: thread.id, batch,
+    } }));
+    expect(await screen.findByText("No output · approval denied")).toBeVisible();
+    expect(screen.getByTitle(/Review thread .*right-click/)).toHaveTextContent("2");
+    fireEvent.keyDown(window, { key: "2", ctrlKey: true });
+    expect(await screen.findByText("Review the diff carefully")).toBeVisible();
+    fireEvent.keyDown(window, { key: "3", ctrlKey: true });
+    expect(await screen.findByLabelText("Thread Handoff")).toBeInTheDocument();
+  });
+
+  it("reloads an unavailable historical worker batch after reconnecting", async () => {
+    const { project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
+      events: [dispatched],
+    });
+    const call = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    expect(await screen.findByText("Status unavailable")).toBeVisible();
+    act(() => transport.simulateDisconnect());
+    transport.historicalBatches = [workerBatch(thread.id)];
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("0/1 settled")).toBeVisible();
+    expect(call.mock.calls.filter(([method]) => method === METHOD_WORKER_STATUS)).toHaveLength(2);
+  });
+
+  it("wakes a partial manual review and prioritizes retry over newly pending siblings", async () => {
+    const { project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const sibling = { run_id: "second", worker_thread_id: "other", child_turn_id: "other-turn" };
+    const runs = [...dispatched.payload.runs, { ...dispatched.payload.runs[0]!, ...sibling }];
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
+      events: [{ ...dispatched, turn_id: null, payload: { ...dispatched.payload, wake_mode: "manual", runs } }],
+    });
+    const settled = {
+      state: "settled", settled_at_ms: 9,
+      outcome: { kind: "completed", summary: { kind: "text", text: "Reviewed", truncated: false }, usage: null },
+    } as const;
+    const pending = workerBatch(thread.id, { ...settled, delivery: { state: "pending" } });
+    transport.historicalBatches = [{
+      ...pending, wake_mode: "manual",
+      runs: [...pending.runs, { ...workerBatch(thread.id).runs[0]!, ...sibling }],
+    }];
+    const call = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    const wakeBatch = await screen.findByRole("button", { name: "Wake batch" });
+    expect(screen.getByText("Manual review")).toBeVisible();
+    expect(screen.getByText("1/2 settled")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Wake now" })).toBeNull();
+    const request = { parent_thread_id: thread.id, batch_id: "batch" };
+    fireEvent.click(wakeBatch);
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_WAKE_NOW, request);
+    const uncertain = workerBatch(thread.id, {
+      ...settled, delivery: { state: "uncertain_delivery", parent_turn_id: "manual-attempt" },
+    });
+    act(() => transport.emit({
+      method: NOTIF_WORKER_BATCH_CHANGED, params: {
+        workspace_id: workspace.id, parent_thread_id: thread.id,
+        batch: { ...uncertain, wake_mode: "manual", runs: [...uncertain.runs, { ...pending.runs[0]!, ...sibling }] },
+      },
+    }));
+    expect(screen.queryByRole("button", { name: "Wake batch" })).toBeNull();
+    const retry = screen.getByRole("button", { name: "Retry wake" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    fireEvent.click(retry);
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_WAKE_NOW, { ...request, retry_parent_turn_id: "manual-attempt" });
+    await waitFor(() => expect(retry).toBeEnabled());
+  });
+
+  it("expands delivered results, finds their summaries and follows the child link", async () => {
+    const { project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], events: [brief, wake],
+      threads: [thread, {
+        ...thread, id: "child", title: "Review thread", parent_thread_id: thread.id,
+        role: { kind: "worker", dispatch_depth: 1 },
+      }],
+    });
+    render(<App transport={transport} />);
+    const toggle = await screen.findByRole("button", { name: "1 worker result delivered" });
+    expect(screen.queryByText("Verified the patch")).toBeNull();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    fireEvent.change(screen.getByLabelText("Find in thread"), { target: { value: "Verified" } });
+    expect(screen.getByText("Verified the patch")).toBeVisible();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(toggle);
+    expect(screen.getByText("Verified the patch")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /Review thread completed/ }));
+    expect(await screen.findByText("Review the diff carefully")).toBeVisible();
+  });
+
+  it("holds the queue for auto workers, sends stop and wake actions and retries only the uncertain attempt", async () => {
+    const { project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
+      events: [{ thread_id: thread.id, turn_id: "parent-turn", created_at_ms: 1, seq: 1,
+        kind: "user_message", payload: { text: "Review this" } }],
+    });
+    const call = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    await screen.findByText("Review this");
+    const parent = { parent_thread_id: thread.id };
+    const push = (batch: WorkerBatchSummary) => act(() => transport.emit({
+      method: NOTIF_WORKER_BATCH_CHANGED, params: { ...parent, workspace_id: workspace.id, batch },
+    }));
+    act(() => transport.emit({
+      method: NOTIF_THREAD_QUEUE_CHANGED,
+      params: { thread_id: thread.id, workspace_id: workspace.id,
+        queue: { revision: 1, paused: false, items: [{ text: "Next" }] } },
+    }));
+    const running = workerBatch(thread.id);
+    push({ ...running, wake_mode: "manual" });
+    expect(screen.getByText("Next after this turn · 1")).toBeVisible();
+    const settled = {
+      state: "settled", settled_at_ms: 9,
+      outcome: { kind: "completed", summary: { kind: "empty" }, usage: null },
+    } as const;
+    const pending = workerBatch(thread.id, { ...settled, delivery: { state: "pending" } });
+    push({ ...pending, runs: [...pending.runs, { ...running.runs[0]!, run_id: "second" }] });
+    expect(screen.getByText("Waiting for workers (1/2)")).toBeVisible();
+    expect(screen.getByText("After workers · 1")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Stop all" }));
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_STOP_ALL, parent);
+    push(pending);
+    expect(screen.getByText("Workers ready (1)")).toBeVisible();
+    act(() => transport.emit({
+      method: NOTIF_CATALOG_CHANGED,
+      params: {
+        kind: "thread_hold_auto_wake_updated", thread_id: thread.id, workspace_id: workspace.id,
+        hold_auto_wake: true, updated_at_ms: Date.now(),
+      },
+    }));
+    expect(screen.getByText("Workers ready (1 · held)")).toBeVisible();
+    const wakeNow = screen.getByRole("button", { name: "Wake now" });
+    await waitFor(() => expect(wakeNow).toBeEnabled());
+    fireEvent.click(wakeNow);
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_WAKE_NOW, parent);
+    push(workerBatch(thread.id, {
+      ...settled, delivery: { state: "uncertain_delivery", parent_turn_id: "attempt" },
+    }));
+    expect(screen.getByText("Worker wake needs retry")).toBeVisible();
+    expect(screen.getByText("Delivery unconfirmed. Retrying may resend results.")).toBeVisible();
+    const retry = screen.getByRole("button", { name: "Retry wake" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    fireEvent.click(retry);
+    expect(call).toHaveBeenCalledWith(METHOD_WORKER_WAKE_NOW, { ...parent, retry_parent_turn_id: "attempt" });
+    await waitFor(() => expect(retry).toBeEnabled());
+  });
 
   it("replays structured attachments and replaces or clears the turn plan without placeholder steps", async () => {
     const { now, project, workspace, instance, thread } = traceSeed({ state: "running", turn_id: "t" });

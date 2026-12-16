@@ -10,7 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
-import { driverDisplayName, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
+import { driverDisplayName, driverWorkerProtectionNote, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ModelQuotaGroups } from "@/components/ModelQuotaGroups";
@@ -62,6 +62,45 @@ function buildXdgIsolatedEnvPrefix(isolatedHomeDir: string): string {
 
 function hasIndependentQuota(health: ProviderHealthStatus | undefined) {
   return health?.state === "healthy" && health.quota_support === "independent";
+}
+
+function WorkerAccessSwitch({ inst }: { inst: ProviderInstance }) {
+  const { setProviderWorkerAccess } = useWorkbench();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function toggle() {
+    setSaving(true);
+    setError(null);
+    try {
+      await setProviderWorkerAccess(inst.id, inst.allow_as_worker ? "disabled" : "enabled");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update worker access");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="flex items-center justify-between gap-3 border-t border-[var(--harn-border)] pt-3">
+      <div>
+        <div className="text-[13px] font-medium">Allow as worker</div>
+        <div className="text-[12px] text-[var(--harn-fg-muted)]">{driverWorkerProtectionNote(inst.driver_kind)}</div>
+        {error && <div role="alert" className="text-[12px] text-[var(--harn-error)]">{error}</div>}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-label={`Allow as worker for ${inst.label}`}
+        aria-checked={inst.allow_as_worker}
+        disabled={saving}
+        onClick={toggle}
+        className="flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full bg-[var(--harn-fg-muted)] p-0.5 transition-colors aria-checked:bg-[var(--harn-running)] disabled:opacity-50"
+      >
+        <span className={`size-4 rounded-full bg-white shadow-sm transition-transform ${inst.allow_as_worker ? "translate-x-4" : ""}`} />
+      </button>
+    </div>
+  );
 }
 
 function ProviderInstructions({ instance }: { instance: ProviderInstance }) {
@@ -594,6 +633,8 @@ export function ProvidersSettingsSection({
                 {!!inst.quota_snapshot?.model_groups?.length && (
                   <ModelQuotaGroups groups={inst.quota_snapshot.model_groups} />
                 )}
+
+                <WorkerAccessSwitch inst={inst} />
 
                 {((health?.state === "healthy" && health.supports_system_prompt_append != null) ||
                   Boolean(inst.system_prompt_append)) && (
