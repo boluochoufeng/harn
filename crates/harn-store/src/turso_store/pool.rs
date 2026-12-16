@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use turso::{Connection, Database};
 
+use super::codec::map_turso_error;
 use super::{BUSY_TIMEOUT_MS, MAX_POOLED_READ_CONNECTIONS};
-use crate::codec::map_turso_error;
 use crate::error::StoreError;
 
 /// Lightweight pool of PRAGMA-initialized read connections isolated from the single writer.

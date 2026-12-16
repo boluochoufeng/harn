@@ -1,5 +1,6 @@
 //! Daemon runtime coordinating drivers, deterministic thread state machine, ledger, and events.
 
+mod events;
 mod health_cache;
 mod mapping;
 mod projection_hub;
@@ -11,7 +12,7 @@ mod thread_runtime;
 mod threads;
 mod turn;
 mod workers;
-pub(crate) use workers::{MAX_WORKERS_PER_BATCH, auth::BridgeIdentity};
+pub(crate) use workers::{BridgeIdentity, MAX_WORKERS_PER_BATCH};
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -32,8 +33,10 @@ use tokio::time;
 
 use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
-use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::workspace::Workspaces;
+#[cfg(test)]
+pub(crate) use events::EventBus;
+pub(crate) use events::{BroadcastEnvelope, BroadcastMessage};
 use health_cache::HealthProbeCache;
 use mapping::{provider_to_dto, thread_to_dto};
 use projection_hub::{CatalogOrder, ProjectionHub, Publication};

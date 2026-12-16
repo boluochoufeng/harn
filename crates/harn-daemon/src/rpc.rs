@@ -1,6 +1,7 @@
 //! Per-connection JSON-RPC 2.0 transport loop, backpressure, event replay, and live push.
 
 mod dispatch;
+mod ws;
 
 use std::future::Future;
 use std::io;
@@ -16,12 +17,13 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinError, JoinSet};
 
-use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::framing::{BoundedLineReader, FramingError, map_protocol_error, write_rpc_frame};
 use crate::runtime::{
-    BridgeIdentity, DaemonRuntime, StreamEnvelope, StreamMessage, stored_event_to_dto,
+    BridgeIdentity, BroadcastEnvelope, BroadcastMessage, DaemonRuntime, StreamEnvelope,
+    StreamMessage, stored_event_to_dto,
 };
 use dispatch::{dispatch_frame, execute_request, execute_worker_bridge_request};
+pub(crate) use ws::serve_ws_connection;
 
 /// Page size used when replaying historical events after `after_seq` or broadcast lag.
 const REPLAY_BATCH_SIZE: usize = 256;
@@ -32,7 +34,7 @@ const MAX_IN_FLIGHT_REQUESTS_PER_CONN: usize = 64;
 
 /// Limits bridge authentication to the local daemon socket.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransportKind {
+enum TransportKind {
     /// Allows local bridges to redeem a launch token.
     Unix,
     /// Serves ordinary clients through the loopback listener.
@@ -173,7 +175,7 @@ enum ConnLoopEvent {
 }
 
 /// One incoming item produced by a cancel-safe RPC frame transport.
-pub(crate) enum IncomingFrame {
+enum IncomingFrame {
     /// Complete UTF-8 JSON-RPC text frame.
     Text(String),
     /// Transport-level control frame (such as WebSocket Ping/Pong) needing only a flush.
@@ -185,7 +187,7 @@ pub(crate) enum IncomingFrame {
 }
 
 /// Transport-level failure while reading an incoming RPC frame.
-pub(crate) enum FrameReadError {
+enum FrameReadError {
     FrameTooLarge { max: usize },
     InvalidUtf8(String),
     InvalidFrame(String),
@@ -194,7 +196,7 @@ pub(crate) enum FrameReadError {
 }
 
 /// Cancel-safe RPC frame transport shared by Unix NDJSON sockets and loopback `WebSockets`.
-pub(crate) trait RpcFrameTransport: Send {
+trait RpcFrameTransport: Send {
     /// Reads the next incoming frame. Implementations must be cancel-safe across `tokio::select!`.
     fn next_frame(&mut self) -> impl Future<Output = Result<IncomingFrame, FrameReadError>> + Send;
 
@@ -279,7 +281,7 @@ pub(crate) async fn serve_connection<R, W>(
 /// Serves one client connection over any cancel-safe [`RpcFrameTransport`] until EOF, close, or
 /// daemon shutdown, dispatching post-handshake JSON-RPC requests concurrently without head-of-line
 /// blocking while serializing all outbound frames on the connection loop.
-pub(crate) async fn serve_transport<T>(
+async fn serve_transport<T>(
     mut transport: T,
     kind: TransportKind,
     runtime: Arc<DaemonRuntime>,
@@ -746,7 +748,7 @@ mod tests {
     #[tokio::test]
     async fn stream_lag_recovers_in_memory_without_consuming_pending_decisions() {
         use crate::drivers::DriverRegistry;
-        use crate::events::EventBus;
+        use crate::runtime::EventBus;
         use futures_util::FutureExt;
         use harn_protocol::{
             ApprovalAction, ApprovalId, ApprovalRequestedEvent, EventPayload,
@@ -868,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn projection_cut_skips_stale_queued_projections_and_delivers_newer_ones() {
-        use crate::events::EventBus;
+        use crate::runtime::EventBus;
         use harn_protocol::{
             ApprovalId, EventPayload, FocusCounts, NOTIF_THREAD_STATUS_CHANGED, ThreadStatus,
             ThreadStatusChangedNotification, TurnCompletedEvent, TurnId,

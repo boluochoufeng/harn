@@ -2,7 +2,6 @@
 
 mod requests;
 mod responses;
-mod wire;
 
 pub use requests::{
     CodexClientInfo, CodexThreadResumeParams, CodexThreadStartParams, CodexTurnStartParams,
@@ -17,9 +16,6 @@ pub use responses::{
     CodexAccountReadResult, CodexInitializeResult, CodexModelListResult, CodexThreadEnvelopeResult,
     parse_config_requirements, parse_permission_profile_list, parse_quota_snapshot,
     parse_thread_envelope_result, parse_turn_start_result,
-};
-pub(crate) use wire::{
-    RawFileChangeEntry, RawQuestionItem, RawTokenUsage, RawTurnError, parse_message_phase,
 };
 
 /// RPC method for protocol handshake initialization.

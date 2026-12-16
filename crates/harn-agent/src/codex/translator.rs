@@ -5,6 +5,7 @@
 
 mod approvals;
 mod auto_review;
+mod item_decoders;
 mod items;
 mod wire;
 

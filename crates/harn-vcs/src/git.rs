@@ -1,6 +1,7 @@
 //! Git CLI-backed [`WorkspaceVcs`] implementation ([`GitVcs`]).
 
 mod diff;
+mod porcelain;
 mod refs;
 mod worktree;
 
@@ -15,8 +16,8 @@ use tokio::fs;
 use tokio::process::Command;
 use tokio::time;
 
+use crate::bytes_to_pathbuf;
 use crate::error::VcsError;
-use crate::porcelain::bytes_to_pathbuf;
 use crate::vcs::{
     BoxFuture, ChildWorktreeSpec, CreatedWorkspace, VcsDiffScope, WorkspaceCreateSpec,
     WorkspaceDiff, WorkspaceDirtyStatus, WorkspaceVcs, WorktreeInfo,

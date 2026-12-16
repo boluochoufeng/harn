@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Value};
 
-use crate::codec::{
+use super::super::codec::{
     decode_thread_status_at, map_turso_error, opt_str_value, opt_text, req_i64, req_text,
 };
 use crate::error::StoreError;
@@ -19,7 +19,7 @@ use crate::models::{
 use super::now_unix_ms;
 
 /// Serializes thread, usage and event mutations.
-pub(crate) enum ThreadWrite {
+pub(in crate::turso_store) enum ThreadWrite {
     CreateThread {
         thread: NewThread,
         reply: oneshot::Sender<Result<ThreadRecord, StoreError>>,

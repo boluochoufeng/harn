@@ -13,14 +13,14 @@ use tracing::{debug, trace};
 use turso::transaction::TransactionBehavior;
 use turso::{BatchStatement, Connection};
 
-use crate::codec::map_turso_error;
+use super::codec::map_turso_error;
 use crate::error::StoreError;
 use crate::models::EnvironmentKind;
 
-pub(crate) use annotation::AnnotationWrite;
-pub(crate) use catalog::CatalogWrite;
-pub(crate) use thread::ThreadWrite;
-pub(crate) use worker::{DeliveryUpdate, WorkerWrite};
+pub(super) use annotation::AnnotationWrite;
+pub(super) use catalog::CatalogWrite;
+pub(super) use thread::ThreadWrite;
+pub(super) use worker::{DeliveryUpdate, WorkerWrite};
 
 use annotation::dispatch_annotation;
 use catalog::dispatch_catalog;
@@ -30,7 +30,7 @@ use thread::{dispatch_thread, exec_append_events};
 const MAX_APPEND_EVENT_BATCH: usize = 32;
 
 /// Embedded DDL for initial schema migration `0001_init`.
-const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0001_INIT_SQL: &str = include_str!("../../migrations/0001_init.sql");
 
 /// Version number recorded in `schema_migrations` for `0001_init.sql`.
 const MIGRATION_0001_VERSION: i64 = 1;
@@ -42,7 +42,7 @@ const MIGRATION_0001_NAME: &str = "0001_init";
 const LOCAL_ENVIRONMENT_LABEL: &str = "Local";
 
 /// Write command processed sequentially by the single-writer actor.
-pub(crate) enum WriteCommand {
+pub(super) enum WriteCommand {
     Migrate {
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
@@ -56,7 +56,7 @@ pub(crate) enum WriteCommand {
 }
 
 /// Runs the single-writer actor loop until `Shutdown` is received or all senders drop.
-pub(crate) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCommand>) {
+pub(super) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCommand>) {
     let mut pending: Option<WriteCommand> = rx.recv().await;
     let mut events = Vec::new();
     let mut replies = Vec::new();

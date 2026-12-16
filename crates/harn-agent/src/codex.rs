@@ -4,8 +4,6 @@
 mod config;
 mod driver;
 mod frame;
-mod io;
-mod items;
 mod permission;
 mod protocol;
 mod session;

@@ -7,10 +7,12 @@
 //!   client request IDs (`1, 2, ...`). Inbound frames are classified strictly by structure.
 
 use std::fmt;
+use std::time::Duration;
 
 use harn_protocol::MAX_FRAME_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use crate::error::DriverError;
 
@@ -494,4 +496,32 @@ pub fn encode_outbound_line(frame: &CodexOutboundFrame) -> Result<String, Driver
     let mut encoded = encode_outbound_frame(frame)?;
     encoded.push('\n');
     Ok(encoded)
+}
+
+/// Encodes and flushes a single [`CodexOutboundFrame`] line to an async writer within `timeout`.
+pub(super) async fn write_outbound_frame_with_timeout<W>(
+    writer: &mut W,
+    frame: &CodexOutboundFrame,
+    timeout: Duration,
+) -> Result<(), DriverError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let line = encode_outbound_line(frame)?;
+    let write_fut = async {
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|err| DriverError::Runtime {
+                message: format!("failed to write frame to codex stdin: {err}"),
+            })?;
+        writer.flush().await.map_err(|err| DriverError::Runtime {
+            message: format!("failed to flush codex stdin: {err}"),
+        })
+    };
+    tokio::time::timeout(timeout, write_fut)
+        .await
+        .map_err(|_| DriverError::Runtime {
+            message: format!("timed out writing frame to codex stdin after {timeout:?}"),
+        })?
 }

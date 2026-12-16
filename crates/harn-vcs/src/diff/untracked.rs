@@ -12,8 +12,8 @@ use super::{
     MAX_FILE_DIFF_BYTES, SynthesizedUntracked, UntrackedFilePayload, compute_hunk_fingerprint,
     estimated_json_str_bytes, iter_raw_lines, strip_trailing_cr,
 };
+use crate::bytes_to_pathbuf;
 use crate::error::VcsError;
-use crate::porcelain::bytes_to_pathbuf;
 
 /// Loads raw filesystem data for a single untracked repository path without touching `.git/index`
 /// or `.git/objects`, enabling concurrent I/O prior to sequential diff-budget accounting.

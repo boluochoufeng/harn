@@ -50,7 +50,7 @@ import {
 } from "@/generated/protocol";
 import { brief, dispatched, wake, workerBatch } from "./workerFixtures";
 import { orderWorkspaceThreads, summarizeAutoWorkers } from "@/lib/workerThreads";
-import { orderProjectWorkspaces } from "@/components/sidebar/SpatialSidebar";
+import { orderProjectWorkspaces } from "@/lib/workspaceTree";
 import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
 import { applyQuotaUpdated, createInitialCatalogState } from "@/state/catalogReducer";
 import { HarnRpcError, MockTransport, type RpcNotificationEvent } from "@/rpc";
@@ -65,7 +65,7 @@ import {
   splitStreamingMarkdownBlocks,
 } from "@/components/ui/MarkdownContent";
 import { formatToolArguments, stripShellWrapper, summarizeToolStep } from "@/lib/toolSummary";
-import { workWindow } from "@/lib/workTrace";
+import { workWindow } from "@/components/stage/workTrace";
 import {
   overlayLiveTurn,
   projectThreadTimeline,

@@ -31,6 +31,12 @@ Only conventions that `rustfmt`/`clippy` cannot enforce belong here:
 - Every `.expect("reason")` must state the violated invariant, not restate the condition.
 - Keep `Drop` non-blocking and infallible; expose explicit async `close()` for graceful teardown.
 
+## Architecture & Module Boundaries
+
+- **Encapsulation drives placement**: start with the narrowest visibility (`private` → `pub(super)` → `pub(crate)` → `pub`); keep implementation details inside their owning module and place shared abstractions at the lowest common ancestor.
+- **Organize by domain with one canonical path**: group crates, modules, and UI features by domain capability rather than catch-all buckets (`utils`, `helpers`, `common`); keep internal submodules private and re-export explicitly without duplicate public paths.
+- **Evolve boundaries with growth**: keep peer modules flat until a domain develops private subcomponents (nest a submodule) or needs an enforced compile/dependency boundary (split a crate); when introducing a new boundary, pull its private helpers inside it immediately.
+
 ## Comments & Documentation
 
 - Start every module with a single-line `//!` responsibility summary, and document every `pub` item/field with a concise third-person `///` summary sentence (no "This function..." padding) that adds information beyond its name or type.

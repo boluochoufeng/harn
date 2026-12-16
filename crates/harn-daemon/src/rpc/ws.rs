@@ -18,9 +18,7 @@ use tokio_tungstenite::tungstenite::http::{self, StatusCode, header};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
-use crate::rpc::{
-    FrameReadError, IncomingFrame, RpcFrameTransport, TransportKind, serve_transport,
-};
+use super::{FrameReadError, IncomingFrame, RpcFrameTransport, TransportKind, serve_transport};
 use crate::runtime::DaemonRuntime;
 
 /// Maximum time allowed for the HTTP-to-WebSocket upgrade handshake before dropping a stalled peer.
@@ -177,7 +175,7 @@ fn forbidden_origin_response(message: &str) -> ErrorResponse {
 /// Accepts `http(s)://localhost[:port]`, `http(s)://127.0.0.1[:port]`, and
 /// `http(s)://[::1][:port]`. Rejects `null`, non-HTTP(S) schemes, paths, userinfo, and
 /// suffix-spoofed hostnames such as `localhost.evil.com`.
-pub(crate) fn is_allowed_ws_origin(origin: &str) -> bool {
+fn is_allowed_ws_origin(origin: &str) -> bool {
     let Some(authority) = strip_http_scheme(origin) else {
         return false;
     };

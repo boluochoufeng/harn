@@ -12,9 +12,8 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use crate::codex::config::{CodexDriverConfig, CodexLaunchArgs, SecretRedactor};
 use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexRpcError, CodexRpcResponse, CodexWireId,
-    decode_inbound_line,
+    decode_inbound_line, write_outbound_frame_with_timeout,
 };
-use crate::codex::io::{extract_cli_version, write_outbound_frame_with_timeout};
 use crate::codex::permission::{CodexPermissionMode, resolve_allowed_permission_modes};
 use crate::codex::protocol::{
     CodexAccountReadResult, CodexInitializeResult, CodexModelListResult, CodexThreadResumeParams,
@@ -604,7 +603,47 @@ async fn run_session_handshake(
     Ok(())
 }
 
+/// Extracts a concise CLI version token from Codex's `initialize.userAgent` string (for example,
+/// `"harn/0.174.0 (Ubuntu ...)"` -> `"0.174.0"`).
+#[must_use]
+fn extract_cli_version(user_agent: Option<&str>) -> Option<String> {
+    let trimmed = user_agent?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_token = trimmed.split_whitespace().next()?;
+    if let Some((_, version)) = first_token.split_once('/')
+        && !version.is_empty()
+    {
+        return Some(version.to_owned());
+    }
+    Some(trimmed.to_owned())
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<CodexDriver>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::extract_cli_version;
+
+    #[test]
+    fn extracts_cli_version_from_user_agent() {
+        assert_eq!(
+            extract_cli_version(Some("harn/0.174.0 (Ubuntu 26.4.0; x86_64) dumb")),
+            Some("0.174.0".to_owned())
+        );
+        assert_eq!(
+            extract_cli_version(Some("codex-cli/0.173.0")),
+            Some("0.173.0".to_owned())
+        );
+        assert_eq!(
+            extract_cli_version(Some("custom-agent")),
+            Some("custom-agent".to_owned())
+        );
+        assert_eq!(extract_cli_version(Some("   ")), None);
+        assert_eq!(extract_cli_version(None), None);
+    }
+}

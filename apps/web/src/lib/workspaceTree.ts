@@ -35,3 +35,56 @@ export function collectDescendantWorkspaces(
 
   return descendants;
 }
+
+export interface OrderedWorkspace {
+  ws: Workspace;
+  depth: number;
+}
+
+export function orderProjectWorkspaces(projectWorkspaces: Workspace[]): OrderedWorkspace[] {
+  const sorted = [...projectWorkspaces].sort(
+    (a, b) =>
+      a.sort_order - b.sort_order ||
+      a.created_at_ms - b.created_at_ms ||
+      a.id.localeCompare(b.id),
+  );
+  const byId = new Set(sorted.map((w) => w.id));
+  const childrenMap = new Map<string, Workspace[]>();
+  const roots: Workspace[] = [];
+
+  for (const ws of sorted) {
+    const parentId = ws.parent_workspace_id;
+    if (parentId && parentId !== ws.id && byId.has(parentId)) {
+      const list = childrenMap.get(parentId) ?? [];
+      list.push(ws);
+      childrenMap.set(parentId, list);
+    } else {
+      roots.push(ws);
+    }
+  }
+
+  const result: OrderedWorkspace[] = [];
+  const visited = new Set<string>();
+
+  const visit = (ws: Workspace, depth: number) => {
+    if (visited.has(ws.id)) return;
+    visited.add(ws.id);
+    result.push({ ws, depth });
+    for (const child of childrenMap.get(ws.id) ?? []) {
+      visit(child, depth + 1);
+    }
+  };
+
+  for (const root of roots) {
+    visit(root, 0);
+  }
+
+  // Fallback for cyclic parent references so no workspace is ever dropped from the sidebar.
+  for (const ws of sorted) {
+    if (!visited.has(ws.id)) {
+      visit(ws, 0);
+    }
+  }
+
+  return result;
+}

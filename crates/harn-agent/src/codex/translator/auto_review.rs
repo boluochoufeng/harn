@@ -3,11 +3,11 @@
 use harn_protocol::ToolAutoReview;
 use serde_json::Value;
 
-use crate::codex::items::non_empty_trimmed_opt;
 use crate::error::DriverError;
 use crate::event::DriverEvent;
 
 use super::CodexTranslator;
+use super::item_decoders::non_empty_trimmed_opt;
 use super::wire::RawAutoApprovalReviewParams;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

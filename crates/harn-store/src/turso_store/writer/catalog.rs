@@ -5,7 +5,7 @@ use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Value};
 
-use crate::codec::{map_turso_error, opt_i64_value, opt_str_value, opt_string_value};
+use super::super::codec::{map_turso_error, opt_i64_value, opt_str_value, opt_string_value};
 use crate::error::StoreError;
 use crate::models::{
     NewProject, NewProviderInstance, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
@@ -15,7 +15,7 @@ use crate::models::{
 use super::now_unix_ms;
 
 /// Serializes project, workspace and provider mutations.
-pub(crate) enum CatalogWrite {
+pub(in crate::turso_store) enum CatalogWrite {
     CreateProject {
         project: NewProject,
         reply: oneshot::Sender<Result<ProjectRecord, StoreError>>,

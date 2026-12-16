@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Value};
 
-use crate::codec::{
+use super::super::codec::{
     ANNOTATION_SELECT_COLUMNS, decode_annotation_row, map_turso_error, opt_str_value,
 };
 use crate::error::StoreError;
@@ -17,7 +17,7 @@ use crate::models::{
 };
 
 /// Serializes diff annotation mutations.
-pub(crate) enum AnnotationWrite {
+pub(in crate::turso_store) enum AnnotationWrite {
     CreateAnnotation {
         annotation: NewAnnotation,
         reply: oneshot::Sender<Result<AnnotationRecord, StoreError>>,
