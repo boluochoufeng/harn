@@ -1,7 +1,7 @@
 # Harn 架构设计文档（Architecture Design Document）
 
 > **项目名称**：**Harn**（CLI：`harn`｜常驻守护进程：`harnd`｜数据目录：`~/.harn/`）
-> **版本**：v1.1（演进中架构总览 · 2026-12-14；对齐代码基线 `8b69d8b`、一等 `DriverKind`、Web 工作台优先与跨 Agent Worker Dispatch 前置）
+> **版本**：v1.2（演进中架构总览 · 2026-12-15；对齐代码基线 `add78d6`、一等 `DriverKind`、流式增量与持久化里程碑解耦、Web 工作台优先与跨 Agent Worker Dispatch 前置）
 > **关联文档**：[垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 > **开源与隐私宪章**：MIT / Apache-2.0 开源 · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
 
@@ -61,7 +61,7 @@ flowchart TB
 
         subgraph PILLARS["Four Orthogonal Pillars"]
             P1["1. Compute Units (harn-agent): First-Class DriverKind (Native Codex + Shared ACP v1 for Agy/Qwen/Cursor)"]
-            P2["2. Externalized State (harn-store): Embedded Turso 0.8.4 Event Log + Queues + Diff Annotations"]
+            P2["2. Externalized State (harn-store + StreamHub): Embedded Turso 0.8.4 Durable Milestones + In-Memory Live Stream + Queues & Annotations"]
             P3["3. Externalized Runtime (harn-vcs + Planned sandbox/preview/shell): GitVcs (V1 JjVcs) + PGID Cleanup (cgroups v2 Deferred)"]
             P4["4. Deterministic Control (harn-ledger): Honest Permissions + Multi-Account Isolation + Quota & Token HUD"]
         end
@@ -83,7 +83,7 @@ flowchart TB
 
 ## 3. 核心领域模型与 Turso 存储设计
 
-权威状态全部存储于 `harnd` 所在主机的 `~/.harn/state.db`，采用纯 Rust 嵌入式数据库 **Turso（`turso` `0.8.4`，配置 `default-features = false, features = ["pure-rust-crypto"]`，兼容 SQLite `3.50.4` 文件格式与 SQL 方言）**。核心收益：**运行期零外部 `libsqlite3.so` 动态库依赖**（配合低版本 glibc 基线即可产出跨发行版即拷即跑的单文件 `harnd`；构建期仍需 `clang`/`libclang` 支持 `turso_core` 的 `bindgen`/`simsimd`）、原生异步 API 贴合 Tokio、可选行级并发写（MVCC `BEGIN CONCURRENT`），且保持标准 SQLite 文件格式兼容。模型预先埋入父子谱系与解耦的外键，保证从 MVP 演进至 V1 Worker/DAG 与同线程切 Agent 零表结构重构。
+权威状态全部存储于 `harnd` 所在主机的 `~/.harn/state.db`，采用纯 Rust 嵌入式数据库 **Turso（`turso` `0.8.4`，配置 `default-features = false, features = ["pure-rust-crypto"]`，兼容 SQLite `3.50.4` 文件格式与 SQL 方言）**。写路径运行于独立 OS 线程（`harn-store-writer`），文件库启用 `WAL` + `synchronous = NORMAL` 与 `append_event` 32 条上限 group-commit，全连接启用 `temp_store = MEMORY` 与热点查询缓存；实时 token/reasoning/工具输出走内存态 `StreamHub`（`thread.stream_delta` / `thread.stream_snapshot`）而不占用持久化 `EventSeq`，Turso `events` 表仅持久化里程碑事件并配合 commit-first 原子终态收敛。核心收益：**运行期零外部 `libsqlite3.so` 动态库依赖**（配合低版本 glibc 基线即可产出跨发行版即拷即跑的单文件 `harnd`；构建期仍需 `clang`/`libclang` 支持 `turso_core` 的 `bindgen`/`simsimd`）、原生异步 API 贴合 Tokio、可选行级并发写（MVCC `BEGIN CONCURRENT`），且保持标准 SQLite 文件格式兼容。模型预先埋入父子谱系与解耦的外键，保证从 MVP 演进至 V1 Worker/DAG 与同线程切 Agent 零表结构重构。
 
 ```mermaid
 erDiagram
@@ -199,7 +199,7 @@ erDiagram
 
 ### 4.3 执行环境、VCS 抽象与进程树清理（`harn-vcs` + 规划中的 `harn-sandbox`）
 - **`WorkspaceVcs` Trait 抽象**：
-  - 核心方法：`create_workspace`、`create_child_workspace(parent_ref)`、`ensure_workspace_root`、`status_and_diff`、`snapshot_facts`、`remove_workspace`（Checkpoint 回滚按需延后）。
+  - 核心方法：`create_workspace`、`create_child_workspace(parent_ref)`、`ensure_workspace_root`、`current_branch`、`status_and_diff`、`snapshot_facts`、`remove_workspace`（Checkpoint 回滚按需延后）。
   - **已落地实现 `GitVcs`**：支持新建 `git worktree`、直接使用现有分支（轻任务不强建 worktree）、基于父 Worktree 当前分支/Commit 派生子 Worktree，以及结构化 `WorkingTree` / `AgainstBase` Diff 与懒加载 summary diff。
   - **V1 可选实现 `JjVcs`（`jj-lib` `0.47.1`）**：仅对已启用 `.jj` 或用户显式开启的仓库激活（避免在普通 Git 仓库静默制造 detached HEAD 惊吓与 Hook 兼容坑），解锁 `jj op log` 原子撤销与无冲突卡死的多 Worktree 合并/Stacked Diff；同步在 macOS APFS / Linux Btrfs 启用 `reflink-copy`（`0.1.33`）只读依赖克隆（显式避开高并发写的 `cargo target/`）。
 - **进程组回收（已落地）与 Linux `cgroups v2` 内存封顶（按需延后）**：
@@ -258,11 +258,11 @@ harn/
 ├── Cargo.toml                     # Workspace root (edition = "2024")
 ├── crates/
 │   ├── harn-protocol/             # 唯一协议真相源 (SSOT)：Typed RPC 契约、强类型 EventPayload、opt-in framing 与 ts-rs 导出
-│   ├── harn-store/                # 嵌入式纯 Rust Turso 存储 (turso 0.8.4) + 0001_init.sql + Single Writer Actor
+│   ├── harn-store/                # 嵌入式纯 Rust Turso 存储 (turso 0.8.4) + 0001_init.sql + 独立写线程 Actor (WAL NORMAL / group-commit)
 │   ├── harn-vcs/                  # WorkspaceVcs Trait + GitVcs (worktree / branch / diff) [V1: JjVcs]
 │   ├── harn-ledger/               # AccountHomes 私有隔离目录 + QuotaTracker + UsageLedger
 │   ├── harn-agent/                # AgentDriver Trait + 原生 Codex + 共享 ACP v1 (Agy/Qwen/Cursor) + PGID 回收与隔离启动
-│   ├── harn-daemon/               # 常驻守护进程 harnd（Unix Socket + 回环 WS + runtime/workspace/annotations 领域模块）
+│   ├── harn-daemon/               # 常驻守护进程 harnd（Unix Socket + 回环 WS + runtime/{turn,stream_hub}/workspace/annotations 领域模块）
 │   ├── harn-cli/                  # 机器可读 CLI `harn`（status / project / ws / provider / thread，支持 --json）
 │   ├── [harn-shell/]              # 规划中 (A3.1)：独立解耦的附属人类 Shell (portable-pty)
 │   ├── [harn-preview/]            # 规划中 (A3.3)：本地 HTTP 反代 + 注入式 DOM Picker (Design Mode)
@@ -289,11 +289,11 @@ harn/
 ## 6. 分阶段演进路线图与验收标准
 
 ### Phase 0 — MVP（跑通日常高频自用与多 Agent 协作闭环）
-- **已完成交付（基线 `8b69d8b`）**：
-  1. `harn-protocol`（强类型 `EventPayload`、`QuotaAvailability`、`ts-rs` 自动导出）+ `harn-store`（嵌入式 Turso 单写存储）+ `harnd`（Unix Socket + 回环 WS 并发 RPC + Catalog 快照/增量同步）+ `harn --json` CLI。
+- **已完成交付（基线 `add78d6`）**：
+  1. `harn-protocol`（强类型 `EventPayload`、`StreamDelta`/`StreamSnapshotItem`、`QuotaAvailability`、`ts-rs` 自动导出）+ `harn-store`（嵌入式 Turso 独立写线程、`WAL + NORMAL`、group-commit 与热查询缓存）+ `harnd`（Unix Socket + 回环 WS 并发 RPC、Catalog 快照/增量同步、`StreamHub` 实时流与持久化里程碑解耦、commit-first 原子回合收敛）+ `harn --json` CLI。
   2. `harn-agent` 四个一等 `DriverKind`（原生 **Codex** + 共享 ACP v1 **Antigravity / Qwen Code / Cursor Agent**）、`harn-ledger` 多账号隔离与配额/限流追踪、共享 Unix PGID 进程组回收。
-  3. `GitVcs`（worktree / 已有分支 / 子 Worktree / 结构化 Diff）与双侧行级/范围批注持久化、重锚定与批量发送。
-  4. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、可折叠 `WorkRail`、`Queue next` 持久化排队、`Ctrl+F` 检索、Diff 审阅与双向跳转），并完成全栈领域重构 Tier 1/2。
+  3. `GitVcs`（worktree / 已有分支 / 子 Worktree / 当前分支探测 / 结构化 Diff）与双侧行级/范围批注持久化、重锚定与批量发送。
+  4. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、`ReadingViewport` 实时流叠加隔离与 60Hz 平滑 Markdown 揭示、可折叠 `WorkRail`、`Queue next` 持久化排队、`Ctrl+F` 检索、Diff 审阅与双向跳转），并完成全栈领域重构 Tier 1/2 与 Rust 模块/测试结构收口。
 - **下一优先阶段**：
   - **跨 Agent 异步 Worker 派发（`W1` / `W2`，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：1 层跨模型父子 Worker（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI）。
 - **后续 Phase 0 收口**：

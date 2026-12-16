@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-14 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` `8b69d8b`）全部完成
+> **更新日期**：2026-12-15 · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` `8b69d8b`）全部完成，随后完成模块拆分与存储/流式/渲染加固（`d0bed2d`..`add78d6`）
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -10,7 +10,7 @@
 
 ### 1.1 轻量领域建模准则（Rust 风格）
 
-当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent`）、`harn-daemon/src/{runtime,workspace,annotations}/`、`harn-cli` 与 `apps/web` 核心状态/视图模块均已完成地基重构与瘦身（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 4,445→3,551 行 / 25→13 字段、[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155→1,702 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138→1,104 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427→571 行）。
+当前底层能力 crate（`harn-protocol`、`harn-vcs`、`harn-store`、`harn-ledger`、`harn-agent`）、`harn-daemon/src/{runtime,rpc,workspace,annotations}/`、`harn-cli` 与 `apps/web` 核心状态/视图模块均已完成地基重构、模块拆分与瘦身（[runtime.rs](../../crates/harn-daemon/src/runtime.rs) 由 4,445 行 / 25 字段经 Tier 2 收至 3,551 行 / 13 字段，并在 `d0bed2d`..`3df95ae` 拆出 `runtime/turn/` 与 `stream_hub.rs` 后收至 676 行 / 15 字段；[workbenchController.ts](../../apps/web/src/state/workbenchController.ts) 2,155→1,715 行、[DiffPane.tsx](../../apps/web/src/components/panel/DiffPane.tsx) 2,138→1,104 行、[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx) 1,427→571 行后经 `add78d6` 内聚 `ReadingViewport` 为 642 行）。
 
 本次重构遵循 Rust 社区共识的**轻量领域建模**（对齐 *Effective Rust*、*Rust API Guidelines*、*Microsoft Pragmatic Rust Guidelines* 与 [AGENTS.md](../../AGENTS.md)），**拒绝 Java 式的 OOP 抽象膨胀**：
 
@@ -36,7 +36,7 @@
 - **保持 7 个 crate 不增不减**：底层能力 crate 职责清晰且编译快；直到未来引入独立外部子系统（如 `harn-preview` 预览进程管理或独立 SSH 隧道传输）前，不再拆分新 crate。
 - **`harn-protocol` 中的 `project` / `workspace` / `thread` 本质是线协议契约**：供 `harnd`、`harn` CLI 与 `apps/web` 三端共享，天然保持为无 IO 的薄 DTO + 纯值谓词（如 `ThreadStatus` 跃迁、`VcsKind::is_managed_worktree()`）。
 - **核心整改在 `harn-daemon/src/` 内部**：将占 daemon 62% 代码量的 3 个大文件按领域拆成私有封装清晰的子模块：
-  - `runtime/`（`thread_runtime.rs`、`projection_hub.rs`、`quotas.rs`、`health_cache.rs`、`queue.rs`）—— R2 ✅ 已落地；
+  - `runtime/`（`thread_runtime.rs`、`projection_hub.rs`、`quotas.rs`、`health_cache.rs`、`queue.rs`，以及后续 `d0bed2d` / `fe88da6` 拆出/新增的 `mapping.rs`、`providers.rs`、`threads.rs`、`stream_hub.rs`、`turn.rs` 与 `turn/{launch,decisions,stream}.rs`；另 `rpc.rs` 已拆出 `rpc/dispatch.rs`）—— R2 与后续拆分 ✅ 已落地；
   - `workspace/`（`paths.rs`、`removal.rs`、`guards.rs`、`fs.rs` + `workspace.rs`）—— R4 ✅ 已落地（**不单拆 `harn-workspace` crate**，避免跨 `store`/`vcs`/`agent`/`EventBus` 强造回调 Trait）；
   - `annotations/`（`anchor.rs`、`batch_prompt.rs` + `annotations.rs`）—— T2.1 ✅ 已落地。
 - **底层能力 crate 已彻底平级**：T2.3 已将 `IsolatedLaunchSpec` 归位至 [crates/harn-agent/src/isolation.rs](../../crates/harn-agent/src/isolation.rs)，切断了 `harn-agent -> harn-ledger` 单点依赖边，四个底层能力 crate 现仅依赖 `harn-protocol`。
@@ -60,7 +60,7 @@
 
 ### 批次 R2 ✅ · `DaemonRuntime` 核心状态拆解 & `harn-store` 写路径硬化（已完成）
 - **`harn-protocol`**：将 `ThreadStatus` 合法跃迁表及谓词（`as_str`、`is_launchable`、`active_turn_id`、`validate_transition`、`ThreadTransitionError`）提升至 [harn-protocol/src/domain.rs](../../crates/harn-protocol/src/domain.rs) 作为单一真相源。
-- **`harn-store`**：引入 `ThreadTransitionCommit` 统一状态+事件+队列的原子提交接口；将 [writer.rs](../../crates/harn-store/src/writer.rs#L39-L172) 的 `WriteCommand` 拆分为嵌套穷尽子枚举（`CatalogWrite` / `ThreadWrite` / `AnnotationWrite`），零 catch-all 分支。
+- **`harn-store`**：引入 `ThreadTransitionCommit` 统一状态+事件+队列的原子提交接口；将 [writer.rs](../../crates/harn-store/src/writer.rs#L43-L53) 的 `WriteCommand` 拆分为嵌套穷尽子枚举（`CatalogWrite` / `ThreadWrite` / `AnnotationWrite`，后于 `d0bed2d` 进一步拆至 `writer/{catalog,thread,annotation}.rs`），零 catch-all 分支。
 - **`harn-agent`**：新增共享 `CodexDriver::probe` 与轻量 3 帧 `CodexDriver::refresh_quota`（`initialize` → `initialized` → `account/rateLimits/read`）及回归测试。
 - **`harn-daemon`**：
   - 拆分 [thread_runtime.rs](../../crates/harn-daemon/src/runtime/thread_runtime.rs)（`ThreadRuntime` + 强类型 `ActiveTurnPhase::Launching { launch_done } | Streaming { decisions: PendingDecisionQueue }`）、[projection_hub.rs](../../crates/harn-daemon/src/runtime/projection_hub.rs)（`ProjectionHub` + 按持锁类型特化的 `Publication<'a, Order>`）与 [quotas.rs](../../crates/harn-daemon/src/runtime/quotas.rs)（`Quotas` + `join_all` 并发刷新与 ticket 保序）；
@@ -74,8 +74,8 @@
   1. [crates/harn-agent/src/acp/driver.rs](../../crates/harn-agent/src/acp/driver.rs)：优先调用同步确认的 ACP v1 `session/set_config_option(Mode)`（响应缺失 `configOptions` 时 fail-closed），未声明时回退 `session/set_mode`，`SessionStartKind::Resumed`（`resume`/`load`）后无条件重设并验证模式；
   2. [crates/harn-agent/src/acp/turn.rs](../../crates/harn-agent/src/acp/turn.rs#L42-L43)：`ApprovalDecision::AllowSession` 仅匹配 `AllowSession` → `AllowOnce`，绝不提权映射到持久化 `AllowAlways`；
   3. [useStageComposerConfig.ts](../../apps/web/src/components/stage/useStageComposerConfig.ts#L121-L125)（原 `WorkspaceStage.tsx`）与 [HandOffModal.tsx](../../apps/web/src/components/modals/HandOffModal.tsx#L44-L49)：移除前端对 Codex 默认模式硬改 `"ask"` 的覆盖，统一以 driver 声明的 `default_permission_mode` 为准；
-  4. [InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx#L29-L36)、[timelineProjection.ts](../../apps/web/src/state/timelineProjection.ts#L383-L388)、[WorkRail.tsx](../../apps/web/src/components/stage/WorkRail.tsx#L587) 与 [approval.ts](../../apps/web/src/lib/approval.ts)：`deny_always` / `cancel_turn` 保留原 `option_id`，依据 `ApprovalOption.kind` + `label` 归类审计结果与拒绝提示（跨分页缺失原请求时诚实显示 `unknown`）；
-  5. [threadAttention.ts](../../apps/web/src/lib/threadAttention.ts) 与 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts#L468-L475)：抽离纯函数 `nextAttentionThread` 修复 `Mod+J` 仅在 2 个线程间乒乓循环的 Bug。
+  4. [InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx#L29-L36)、[timelineProjection.ts](../../apps/web/src/state/timelineProjection.ts#L380-L405)、[WorkRail.tsx](../../apps/web/src/components/stage/WorkRail.tsx#L587) 与 [approval.ts](../../apps/web/src/lib/approval.ts)：`deny_always` / `cancel_turn` 保留原 `option_id`，依据 `ApprovalOption.kind` + `label` 归类审计结果与拒绝提示（跨分页缺失原请求时诚实显示 `unknown`）；
+  5. [threadAttention.ts](../../apps/web/src/lib/threadAttention.ts) 与 [workbenchController.ts](../../apps/web/src/state/workbenchController.ts#L470-L477)：抽离纯函数 `nextAttentionThread` 修复 `Mod+J` 仅在 2 个线程间乒乓循环的 Bug。
 - **进程组、Translator 与 MCP 凭据硬化**：
   - 将 `ProcessGroupChild`（`WNOWAIT` PGID 锁定 + 子孙进程清扫）提升至 [crates/harn-agent/src/io.rs](../../crates/harn-agent/src/io.rs) 并由 ACP [transport.rs](../../crates/harn-agent/src/acp/transport.rs) 复用（补齐 Linux 子进程清扫测试）；
   - 将 `CodexTranslator` 9 个单回合字段归组为 `TurnTranslationState`（随 `turn/completed` 重置，保留会话级 `synthetic_compaction_seq`）；
@@ -89,7 +89,7 @@
 
 ### 批次 R4 ✅ · `Workspace` 领域模块收口（已完成）
 - **`harn-protocol`**：在 [domain.rs](../../crates/harn-protocol/src/domain.rs#L74-L81) 新增 `VcsKind::is_managed_worktree()`，清零 `harn-daemon` 中散落的 `== VcsKind::GitWorktree` 判断。
-- **`harn-vcs`**：在 [vcs.rs](../../crates/harn-vcs/src/vcs.rs#L248-L251) 与 [git.rs](../../crates/harn-vcs/src/git.rs#L1450-L1466) 新增 `WorkspaceVcs::ensure_workspace_root`，彻底消除 daemon 层直接探测 `.git` 目录布局的越界耦合。
+- **`harn-vcs`**：在 [vcs.rs](../../crates/harn-vcs/src/vcs.rs#L248-L251) 与 [git.rs](../../crates/harn-vcs/src/git.rs#L210-L226) 新增 `WorkspaceVcs::ensure_workspace_root`，彻底消除 daemon 层直接探测 `.git` 目录布局的越界耦合。
 - **`harn-daemon/src/workspace/`（替代已删除的 `workspace_lifecycle.rs`）**：
   - [workspace/paths.rs](../../crates/harn-daemon/src/workspace/paths.rs)（`WorktreePaths`）：私有封装 `worktrees_dir`、路径安全分段校验与 branch slug 化，复用 [config.rs](../../crates/harn-daemon/src/config.rs#L225-L253) 的 `0o700` 目录创建/加固，并在 `workspace.remove`、失败创建与 DB 回滚路径补齐空项目目录回收；
   - [workspace/removal.rs](../../crates/harn-daemon/src/workspace/removal.rs)（`WorkspaceRemovalPlan`）：纯值对象 + Kahn 叶子优先拓扑排序（含防环兜底），分离 RPC 响应顺序与叶子优先删除顺序，修复 `project.remove` 删除多级子 worktree 时的顺序 Bug，同时保留 `project.remove` 的单条 `delete_project` 原子级联删除；
@@ -111,7 +111,7 @@
 1. **T2.1 ✅ · 批注模块收口（已完成）**：
    - 删除 `diff_annotations.rs`，拆为 [annotations.rs](../../crates/harn-daemon/src/annotations.rs)（659 行）+ [annotations/anchor.rs](../../crates/harn-daemon/src/annotations/anchor.rs)（`ReconcileCache<'a>` 直接持 `&dyn WorkspaceVcs` 脱离 `DaemonRuntime`）+ [annotations/batch_prompt.rs](../../crates/harn-daemon/src/annotations/batch_prompt.rs)（158 行）；
    - 引入 `LineRange` / `RepoRelativePath` / `AnchorTarget` 与具名 `OldSideCandidate`，全库清零 `#[expect(clippy::too_many_arguments)]` 与 5 元组，并删除只写不读的 `AnnotationAnchor.scope`；
-   - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L44-L137) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [writer.rs](../../crates/harn-store/src/writer.rs#L1325-L1369) 事务内兜底校验。
+   - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L44-L133) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [writer/annotation.rs](../../crates/harn-store/src/writer/annotation.rs#L196-L213) 事务内兜底校验。
 2. **T2.2 ✅ · 协议 DTO 强类型化 & 配额可用性 SSOT（已完成）**：
    - `ModelInfo` 三个松散 effort 字段收口为 `ReasoningEffortCatalog::{RequiresModelProbe, Unsupported, Supported { supported, default }}`，同步删除冗余布尔 `supports_per_model_effort_probe`；
    - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`（同步 `0001_init.sql` 不可为空串的 `CHECK` 约束、`harn-store`、`SessionStartSpec`、`harn-cli` 与 `apps/web`），ACP 在 agent 未声明任何权限模式时对显式 `permission_mode: Some(...)` fail-closed 拒绝；
@@ -133,11 +133,11 @@
 
 ### 4.1 现状良好，直接保留并作为模板
 - `crates/harn-protocol/{event.rs, framing.rs}`（强类型 `EventPayload` 与 opt-in `tokio/io-util` cancel-safe `BoundedLineReader`）
-- `crates/harn-vcs`（`WorkspaceVcs` / `GitVcs` / `porcelain.rs` / `diff.rs`）
+- `crates/harn-vcs`（`WorkspaceVcs` / `GitVcs` / `porcelain.rs` / `git/{refs,worktree,diff}.rs` / `diff/{fingerprint,numstat,unified,untracked}.rs`）
 - `crates/harn-ledger`（`QuotaTracker` / `UsageLedger` / `AccountHomes` 路径 containment）
-- `crates/harn-agent` 核心边界（object-safe `AgentDriver` / `AgentSession`、`AcpAgent` / `AcpVendorPreset`、`DriverInstanceProfile`、共享 `ProcessGroupChild` 与 `validate_mcp_servers`、`CodexPermissionMode` / `CodexExpectedPermissions`、`TurnTranslationState`、`ToolAutoReview`、`ApprovalOption`、`SecretRedactor`、`StderrDrainer`、`watch::Receiver` 模型推送）
-- `crates/harn-daemon` 现有小结构体（`ThreadRuntime`、`ProjectionHub`、`Quotas`、`Workspaces` / `WorktreePaths` / `WorkspaceRemovalPlan` / `WorkspaceGuards` / `WorkspaceFs`、`HealthProbeCache` + `ProbeFlightToken`、`DriverRegistry`、`EventBus`、`ConnectionSubscription`、`ConnectionPhase`、`DaemonConfig`、`fs_browse.rs`）
-- `crates/harn-store`（SQL 派生 `FocusCounts`、5 态 `ThreadStatus` 与 5 列编解码、`New*`/`*Record` 与 DTO 分离）
+- `crates/harn-agent` 核心边界（object-safe `AgentDriver` / `AgentSession`、`AcpAgent` / `AcpVendorPreset`、`DriverInstanceProfile`、共享 `ProcessGroupChild` 与 `validate_mcp_servers`、`CodexPermissionMode` / `CodexExpectedPermissions`、`codex/{protocol,translator}/`、`TurnTranslationState`、`ToolAutoReview`、`ApprovalOption`、`SecretRedactor`、`StderrDrainer`、`watch::Receiver` 模型推送）
+- `crates/harn-daemon` 现有小结构体与子模块（`ThreadRuntime`、`ProjectionHub`、`StreamHub`、`Quotas`、`runtime/turn/{launch,decisions,stream}.rs`、`rpc/dispatch.rs`、`Workspaces` / `WorktreePaths` / `WorkspaceRemovalPlan` / `WorkspaceGuards` / `WorkspaceFs`、`HealthProbeCache` + `ProbeFlightToken`、`DriverRegistry`、`EventBus`、`ConnectionSubscription`、`ConnectionPhase`、`DaemonConfig`、`fs_browse.rs`）
+- `crates/harn-store`（独立写线程 + group-commit + `turso_store/{pool,reads}.rs` + `writer/{catalog,thread,annotation}.rs`、SQL 派生 `FocusCounts`、5 态 `ThreadStatus` 与 5 列编解码、`New*`/`*Record` 与 DTO 分离）
 - `crates/harn-cli`（具体 `DaemonClient`、超时分层、clap newtype 参数、强类型 `format.rs`）
 - `apps/web`（`catalogReducer.ts`、`providerHealthStore.ts`、`driver.ts`、`threadAttention.ts`、`approval.ts`、`useSidePanes.ts`、`wsTransport.ts`、`TimelineProjectionCache` CoW、`toolSummary.ts`、`workTrace.ts`、`capturedPatch.ts`、`diffTarget.ts`、`ToolReviewNote.tsx`、`LiveStatusBar.tsx`）
 

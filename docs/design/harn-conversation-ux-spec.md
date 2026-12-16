@@ -1,7 +1,7 @@
 # Harn 对话交互与页面展示规格书（Conversation UX Spec）
 
 > **关联规格**：[harn-mvp-spec.md](harn-mvp-spec.md) · [harn-architecture.md](harn-architecture.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md)
-> **版本**：v2.0（定稿 · 2026-12-12；Phase 1 / 2 / 3A 已落地 · 2026-12-13）
+> **版本**：v2.0（定稿 · 2026-12-12；Phase 1 / 2 / 3A 已落地 · 2026-12-13；流式隔离与渲染细节对齐基线 `add78d6` · 2026-12-15）
 > **读者**：前端/桌面开发、Rust 后端开发与辅助开发 Agent
 
 ---
@@ -55,7 +55,7 @@ Review these changes       Run project tests       Trace a symbol…
 ```
 
 - **真实上下文感知**：展示当前分支/变更名、远程 host 与当前比较范围的真实统计；仅在确认有变更时提供 `Review these changes`，干净工作区则换为 `Map this repository`；有未发批注时显示 `Review N notes`。快捷意图仅填入可编辑草稿，绝不自动发送。
-- **零白屏首轮过渡**：提交后下一帧 Brief 淡出（80ms）、同一左边缘淡入本地待确认提问块（140ms）并在下方立刻出现活跃状态条（`Creating thread…` / `Sending…`），清空输入框并保留焦点。结合 [runtime.rs](../../crates/harn-daemon/src/runtime.rs) 先广播 `running`、再启动会话并持久化 `user_message` + `turn_started` 的生命周期：
+- **零白屏首轮过渡**：提交后下一帧 Brief 淡出（80ms）、同一左边缘淡入本地待确认提问块（140ms）并在下方立刻出现活跃状态条（`Creating thread…` / `Sending…`），清空输入框并保留焦点。结合 [runtime/turn/launch.rs](../../crates/harn-daemon/src/runtime/turn/launch.rs) 人工直发先置 `running`、再启动会话并持久化 `user_message` + `turn_started`（队列出队路径则在单事务中原子提交 `running` + `user_message` + 队列变更）的生命周期：
   - 按 `turn_id` / `event_seq`（及可选客户端请求 ID）原地对账防重复气泡；
   - 冷启动持久化前失败 → 保留并恢复草稿；持久化后启动失败 → 落为一条失败 Turn，绝不重复回填草稿。
 
@@ -83,7 +83,7 @@ Review these changes       Run project tests       Trace a symbol…
 
 ### 4.3 思考与工具多轮交替（`WorkRail`）规则
 - **条件式 Plan 标题**：仅当驱动提供真实 Plan 快照时，用 **`Plan · 2/5 done · <当前步>`** 替换通用 `Work` 标题（点击展开只读步骤清单）；无 Plan 数据时零占位，回退标准 WorkRail。Codex 与 ACP 的 `plan_updated` 快照按轮次整体替换，清空或移除时隐藏标题。纯 Markdown 计划只展示原文，不估算进度。
-- **思考（Reasoning）**：按 `summary_index` 累积并在完成后以 `summary_parts` 为准；仅在**活跃思考时**展示粗体小标题 + 下方 2 行滚动摘要预览 + `2.4s` 轻透明度扫光；一旦切入工具调用，该段思考**立刻自动缩为单行标题 + 真实时长**；无内容时不渲染空壳行。
+- **思考（Reasoning）**：实时阶段经 `StreamHub` 按 `summary_index` 累积，完成后在持久化 `reasoning` 事件中以 `summary_parts` 与实测 `duration_ms` 为准；仅在**活跃思考时**展示粗体小标题 + 下方 2 行滚动摘要预览 + `2.4s` 轻透明度扫光；一旦切入工具调用，该段思考**立刻自动缩为单行标题 + 真实时长**；无内容时不渲染空壳行。
 - **工具（Shell / File / Read·Search / Generic / Decision Audit）**：
   - 审批前标 `Proposed`，有执行证据后标 `Running`；仅当前主命令展示 4 行实时尾部输出，展开为最高 `220px` 独立滚动抽屉（过滤终端控制符、处理 `\r`、禁 HTML 注入、Copy 纯命令/输出）；并发工具按首次出现顺序就地更新，保留 1 条主尾流 + 2 条紧凑同行。
   - 工具调用按发生顺序逐条展示，连续读取或搜索也各占一行，可分别查看输出；驱动提供 `auto_review` 元数据时，独立标注 `Auto-approved` / `Sent for review`、模式与触发原因（缺失时不虚构来源）。
@@ -97,7 +97,7 @@ Review these changes       Run project tests       Trace a symbol…
 ### 4.4 最终答复、Markdown、本轮改动条与页脚
 - **Markdown 与代码**：`react-markdown` + `remark-gfm`（禁用原始 HTML、自动外链媒体、危险协议），完整支持 GFM 标题层级（`18/16/14px`）、嵌套列表、只读任务清单、引用块、可横滚 `13px` 表格与安全外链。
 - **代码块与语法高亮**：独立 `--harn-code-bg` 表面 + `28px` 顶栏（语言/可选文件名 + Copy `1.2s` 对勾反馈 + Wrap）+ 按需懒加载轻量语法高亮（**仅代码表面内使用低饱和 4 语义色：关键字、类型、函数、字符串 + 中性斜体注释**，双主题对比度 ≥ 4.5:1，与 UI 5 态语义色清晰隔离）。
-- **流式防闪烁**：已闭合前置 Markdown 块按偏移锚定 key + memo 缓存，仅重解析末尾活跃块；出现开围栏立即建外壳流式填纯文本，闭合或节流后补高亮；按帧（rAF）最多提交一次渲染。
+- **流式防闪烁**：已闭合前置 Markdown 块按偏移锚定 key + memo 缓存，仅重解析末尾活跃块；出现开围栏立即建外壳流式填纯文本，闭合或节流后补高亮；流式正文在叶子节点使用上限 60Hz 的时间比例平滑揭示（`prefers-reduced-motion`、落定、历史快照与检索命中即时展示），并对流式简单长列表按批分组、对超长不可拆尾块节流，落定后还原完整结构。
 - **本轮改动条（`Reported edits`）**：移除旧版挂在对话流最底部的全局 `N files changed` 卡片；仅在本轮工具确认改文件时，在页脚上方渲染单行汇总条：
 
 ```text
@@ -118,9 +118,9 @@ Review these changes       Run project tests       Trace a symbol…
 - 保留驱动原生选项语义（`Allow once` 为主按钮，`Deny` + 可选理由并列，不混淆 `Deny always`/`Cancel turn`）；仅在焦点位于具体按钮时由 `Space`/`Enter` 激活，**绝不做全局盲按 Enter 批准**；完成后原地收缩为审计行，`is_secret` 标记的回答仅向驱动传递原值，写入历史和推送给订阅者前替换为 `[REDACTED]`，同组普通回答保留。
 
 ### 5.2 多任务注意力与长会话定位
-- **Focus Bar 往返闭环**：按 `Needs decision > Error > Ready` 优先级跳转（`Mod+J` 聚焦中性标题）；`Mod+[` 原路恢复来源标签页、草稿、滚动锚点与 Inspector 行号；`Ready` 标记延迟到新结果实际进入聚焦视口后再触发 `mark_read`。
+- **注意力跳转往返闭环**：按 `Needs decision > Error > Ready` 优先级跳转（`Mod+J` 聚焦中性标题，`Mod+K` 置顶检索待处理线程，不设顶部 Focus Bar 导航栏）；`Mod+[` 原路恢复来源标签页、草稿、滚动锚点与 Inspector 行号；`Ready` 标记延迟到新结果实际进入聚焦视口后再触发 `mark_read`。
 - **Diff ↔ 对话精确往返与过期锚点保护**：
-  - 从 `Captured patch` 或 `diff_note` 进入右侧 Diff 时记录来源上下文（线程、Turn、滚动位置与未发送草稿），Diff 面板提供 `Back to <Thread>` 原路返回并恢复草稿（跨线程跳转不覆盖原来源）；已发送批注通过 `sent_turn_id` 持久化接收轮次（迁移 `0004_annotation_sent_turn.sql`），刷新或重启后仍可从批注卡片点击 `View message` 直达精确接收 Turn。
+  - 从 `Captured patch` 或 `diff_note` 进入右侧 Diff 时记录来源上下文（线程、Turn、滚动位置与未发送草稿），Diff 面板提供 `Back to <Thread>` 原路返回并恢复草稿（跨线程跳转不覆盖原来源）；已发送批注通过 `sent_turn_id` 持久化接收轮次（已合入 [0001_init.sql](../../crates/harn-store/migrations/0001_init.sql)），刷新或重启后仍可从批注卡片点击 `View message` 直达精确接收 Turn。
   - Diff 定位基于当前 `workspace.diff` 的目标行与前后最多 2 行上下文做严格匹配，仅在唯一确认时执行行号平移重定位；遇到改写、歧义、比较范围不符、文件缺失、二进制/截断或断连时绝不误高亮且不改写批注状态，保留历史快照/备注与明确原因；重连进入 `connected` 时同步清空断连前缓存 diff 避免闪现旧行；`annotation.send_batch` 在入队发送前重新校验锚点并拒绝已漂移、歧义或失效项（`-32012`）。
 - **长会话三件套**：
   1. 按需弹出的 **`Turn X of Y ▾`** 索引（首行提问 + 时间 + 状态图标）；
@@ -161,8 +161,8 @@ Review these changes       Run project tests       Trace a symbol…
   - 按压 `70ms` / 悬停 `100ms`；首轮 Brief `80ms` 淡出 + 提问 `+4px / 140ms` 淡入；状态文案固定槽位 `100ms` 淡切；新步骤 `+2px / 120ms` 仅入场一次；
   - 活跃思考小标签 `2.4s` 轻透明度扫光；流式正文 `2px` 尾光标 `1.1s` 缓闪；短抽屉 `160ms` 高度+透明度过渡（长轨迹仅淡入）；Copy `1.2s` 对勾反馈；Diff 目标 `600ms` 边框渐隐；
   - 历史回放、逐 token 输出、拖拽分栏一律不做入场动画；`prefers-reduced-motion` 关闭所有脉冲、扫光、位移与平滑滚动。
-- **滚动所有权**：挂在真实滚动容器上，按线程记录 `following` / `reading history`，通过 `ResizeObserver` 按帧直接对齐底部（不排队叠加 `scrollIntoView({ behavior: "smooth" })`）；用户任何主动上滚立即脱离并在输入区上方 8px 浮现 `Jump to latest ↓`（有待审批时优先 `Review approval ↓`）。
-- **高频流式性能底线**：`events` 尾追加 O(1) 快路径、rAF 单帧合并、按 `turn_id` 增量投影与 `React.memo` 隔离（已落定 Turn 与 Markdown 块零重算）、计时器状态隔离在 `26px` 活跃状态条内部。
+- **滚动所有权**：挂在真实滚动容器上，按线程记录 `following` / `reading history`，通过 `ResizeObserver` 按帧直接对齐底部（不排队叠加 `scrollIntoView({ behavior: "smooth" })`）；跟随态采用从末尾逆向遍历可见 Turn（`O(visible turns)`）并过滤浏览器容器收缩造成的 bottom shrink-clamp 假回滚，同时保留用户任何主动上滚立即脱离并在输入区上方 8px 浮现 `Jump to latest ↓`（有待审批时优先 `Review approval ↓`）。
+- **高频流式性能底线**：后端通过 `StreamHub` 将 `thread.stream_delta`/`thread.stream_snapshot` 实时增量与持久化 `events` 里程碑解耦；前端 `WorkspaceStage` 仅订阅持久化事件，实时增量下沉至 `ReadingViewport` 内通过纯 `overlayLiveTurn` 做 O(1) 活跃 Turn 叠加，配合 `React.memo` 隔离已落定 Turn 与 Markdown 块，计时器状态隔离在 `26px` 活跃状态条内部。
 
 ---
 

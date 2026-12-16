@@ -1,7 +1,7 @@
 # Harn Phase 0 双轨垂直切片实施计划
 
 > **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md) · [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md) · [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) · [harn-protocol-and-schema.md](harn-protocol-and-schema.md)（v0 初始参考草图） · 根工程校验与 Rust 品味见 [AGENTS.md](../../AGENTS.md)
-> **版本**：v1.9（已完成 Spike 1–4、Slice 0、`A1.1`–`A1.3`、`A2.1`（含 Agy ACP A1–A4 与一等 `DriverKind` 收口）、`A2.2a`–`A2.2c` Gate 2a、`A2.3` Gate 2b Diff/双侧批注、Codex/ACP PGID 进程树回收、Web 端 `B1`/`B2`/`B3`/`B4.1`、对话 UX Phase 1/2/3A、Catalog 同步与纯 TS 外部 Store，以及 [Domain Refactor Plan](harn-domain-refactor-plan.md) Tier 1 `R1`–`R4` & Tier 2 `T2.1`–`T2.4`；Checkpoint、`A2.4` cgroups v2 与 Tauri 桌面壳延后；下一优先阶段为 **Worker Dispatch（`W1`/`W2`，Slice 1/2）**，其后推进 `A3.1`–`A3.3`/`B4.2`、对话 Phase 3B+ 及 `A4`/`B5`/`C1` · 2026-12-14）
+> **版本**：v1.10（已完成 Spike 1–4、Slice 0、`A1.1`–`A1.3`、`A2.1`（含 Agy ACP A1–A4 与一等 `DriverKind` 收口）、`A2.2a`–`A2.2c` Gate 2a、`A2.3` Gate 2b Diff/双侧批注、Codex/ACP PGID 进程树回收、Web 端 `B1`/`B2`/`B3`/`B4.1`、对话 UX Phase 1/2/3A、Catalog 同步与纯 TS 外部 Store、[Domain Refactor Plan](harn-domain-refactor-plan.md) Tier 1 `R1`–`R4` & Tier 2 `T2.1`–`T2.4`，以及基线 `add78d6` 的模块拆分、Turso 存储性能、实时流式解耦、commit-first 回合收敛与 Web 流式渲染优化；Checkpoint、`A2.4` cgroups v2 与 Tauri 桌面壳延后；下一优先阶段为 **Worker Dispatch（`W1`/`W2`，Slice 1/2）**，其后推进 `A3.1`–`A3.3`/`B4.2`、对话 Phase 3B+ 及 `A4`/`B5`/`C1` · 2026-12-15）
 
 ---
 
@@ -37,7 +37,7 @@
             A2.2c harn ws create/rm & project rm CLI                                        │
             A2.3 GitVcs Diff/snapshot + 双侧批注后端  ══════ [Gate 2b: diff/ann] ═▶ B4.1 Diff 审阅 + 双侧行级批注 UI
             A2.4 Codex/ACP PGID 回收✅ (cgroups v2 延后)                                    │
-            ─── Catalog 同步 + 领域重构 Tier 1 (R1–R4) & Tier 2 (T2.1–T2.4) ✅ ─────────────┤
+            ─── Catalog 同步 + 领域重构 Tier 1/2 + 存储/流式解耦与渲染加固 ✅ ──────────────┤
             W1 跨 Agent Worker 派发 Slice 1 (同 worktree 并行评审/复审) ═══════════▶ (Web Worker 卡片/线程分组/控制条)
             W2 跨 Agent Worker 派发 Slice 2 (new_child 隔离开发 + harn worker CLI)          │
             A3.1 harn-shell (附属人类 PTY)            ══════ [Gate 3a: shell.*] ══▶ │
@@ -105,6 +105,7 @@
 | 阶段 | 范围 | 核心交付与状态 | 详细设计 / 验收 |
 | :--- | :--- | :--- | :--- |
 | **Catalog 同步 + Domain Refactor Tier 1 & 2** ✅ | 全仓（7 crate + `apps/web`） | 并发 RPC + `HealthProbeCache` + 懒加载 summary diff（`0a435bc`）、`catalog.snapshot`/`catalog.changed` 与纯 TS 外部 Store（`a430fbd` / `1e641a9`）；Tier 1 `R1`–`R4`（强类型 `EventPayload` & 共享 `BoundedLineReader`、`ThreadRuntime`/`ProjectionHub`/`Quotas`、厂商能力 SSOT + 5 Bug 修复、一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`、`workspace/` 收口）与 Tier 2 `T2.1`–`T2.4`（`annotations/` 收口、DTO 强类型化与 `QuotaAvailability` SSOT、隔离 TOCTOU 修复 + 有界 `AcpSession` + 纯函数队列 + 嵌套 CLI、Web Store 与大组件瘦身）全部完成（`a0466ee`..`8b69d8b`）。 | 详见 [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) |
+| **模块拆分 + 存储/流式解耦 + 持久化与渲染加固** ✅ | 全仓（7 crate + `apps/web`） | 大型 Rust 模块拆分（`runtime/turn/`、`rpc/dispatch.rs`、`writer/`、`turso_store/`、`codex/{protocol,translator}/`、`vcs/{git,diff}/`）与集成测试收口（16→8 二进制，`d0bed2d`）；Turso 文件库 `WAL + NORMAL`、全连接 `temp_store = MEMORY`、独立 OS 写线程、`append_event` 32 条 group-commit 与热查询缓存（`496f152`/`deda382`）；`StreamHub` 将实时增量（`thread.stream_delta`/`thread.stream_snapshot`）与持久化里程碑解耦并记录 `reasoning.duration_ms`（`fe88da6`/`ec6f43d`）；`WorkspaceVcs::current_branch` 自动探测本地工作区当前分支（`8e78c17`）；commit-first 原子回合落盘、`TurnStep`、`NeedsDecision -> Ready` 与 `Arc<dyn Store>` 故障收敛（`3df95ae`）；macOS 集成测试与 Clippy 兼容修复（`6d32ca9`/`3cde149`）；Web `ReadingViewport` 实时流投影隔离（`overlayLiveTurn`）、跟随滚动逆向遍历与 60Hz Markdown 平滑揭示（`add78d6`）。 | 代码基线 `add78d6` |
 | **`W1`（Worker Dispatch Slice 1）** | `harn-protocol` + `harn-store` + `harn-agent` + `harn-daemon` + `apps/web` | **下一步直接开工**：同工作区并行评审 & 多轮同线程 Re-review（`worker_batches`/`worker_runs`、`TurnInput` + 唯一调度仲裁器 `schedule_next_turn_locked`、`ConnectionPhase::WorkerBridge`、`harnd mcp-worker-bridge` 4 工具契约、Codex `worker_bridge` + `mcp_tool_call` elicitation、`worker.batch_changed` 投影、Web `WorkRail` Worker 卡片 / 线程栏 1 层分组 / `Waiting` 控制条 / 设置页 `Allow as worker`）。 | 详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) |
 | **`W2`（Worker Dispatch Slice 2）** | `harn-vcs` + `harn-daemon` + `harn-cli` + `apps/web` | `workspace_mode = "new_child"` 隔离并行开发（同批锁定父 `HEAD` OID、复用 `provision_child_worktree`、交付文件变更统计并保留分支供人工审阅），以及 `harn worker list \| dispatch \| status \| cancel` CLI。 | 详见 [harn-worker-dispatch-design.md §7 Slice 2](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) |
 

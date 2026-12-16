@@ -66,9 +66,9 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 [ACP 边界](../../crates/harn-agent/src/acp/agy.rs)在健康探测的 `session/new` 中按能力读取套餐，保留 ID 和名称。实例页通过重新探测更新套餐，聊天的恢复与加载不改写实例信息。套餐和登录状态相互独立。
 
-仅对注册 ID 为 `agy` 的实例执行 `agy usage --json`，与 ACP 共用可执行文件和账户环境。[实例页](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)首次缺少快照时自动查询，支持单独刷新。Web 通过独立连接调用 `provider.refresh_quota`，避免等待 CLI 时阻塞聊天。成功后替换快照并广播 `quota.updated`。单实例刷新失败返回错误，批量刷新对失败实例返回缓存及错误信息。
+仅对一等驱动 `DriverKind::Agy`（原注册 ID 为 `agy`）的实例执行 `agy usage --json`，与 ACP 共用可执行文件和账户环境。[实例页](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)首次缺少快照时自动查询，支持单独刷新。Web 通过独立连接调用 `provider.refresh_quota`，避免等待 CLI 时阻塞聊天。成功后替换快照并广播 `quota.updated`。单实例刷新失败返回错误，批量刷新对失败实例返回缓存及错误信息。
 
-`QuotaSnapshot.model_groups` 保留组名、额度池 ID、名称、剩余比例和重置时间。剩余量以百分之一百分点存储，只有确切的零会显示耗尽。单组数据不参与 [ledger](../../crates/harn-ledger/src/quota.rs) 和 [Web](../../apps/web/src/lib/quota.ts) 的账户限流判断。Agy 轮末用量按轮累加，输入按总量减输出计算，包含缓存读取。上下文占用仍由 `usage_update` 独立报告。
+`QuotaSnapshot.model_groups` 保留组名、额度池 ID、名称、剩余比例和重置时间。剩余量以百分之一百分点存储，只有确切的零会显示耗尽。单组数据不参与 [ledger](../../crates/harn-ledger/src/quota.rs) 层的账户限流判断（前端旧 `apps/web/src/lib/quota.ts` 已于 T2.2 退役，统一消费后端 `QuotaAvailability` SSOT）。Agy 轮末用量按轮累加，输入按总量减输出计算，包含缓存读取。上下文占用仍由 `usage_update` 独立报告。
 
 **验收记录 · 2026-12-12**
 
@@ -80,7 +80,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 **实现路径**
 
-在[实例设置](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)的 Agy 卡片中编辑 Additional system instructions。保存后从下次新建、恢复或加载会话开始应用，活动会话保留原指令。留空保存可清除。该设置由 `provider.set_system_prompt` 写入 Harn 数据库的 `provider_instances.system_prompt_append`，仅适用于注册 ID 为 `agy` 的 ACP 实例。指令以明文保存在本机，实例列表也会返回该字段，勿填入密钥。
+在[实例设置](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)的 Agy 卡片中编辑 Additional system instructions。保存后从下次新建、恢复或加载会话开始应用，活动会话保留原指令。留空保存可清除。该设置由 `provider.set_system_prompt` 写入 Harn 数据库的 `provider_instances.system_prompt_append`，仅适用于 `DriverKind::Agy` 实例（原注册 ID 为 `agy`）。指令以明文保存在本机，实例列表也会返回该字段，勿填入密钥。
 
 [daemon](../../crates/harn-daemon/src/runtime.rs) 通过 `SessionStartSpec` 传递设置。[ACP 驱动](../../crates/harn-agent/src/acp/driver.rs)在实际建连时核对 [Agy 能力](../../crates/harn-agent/src/acp/agy.rs)，仅在支持且已配置时随对应会话请求发送一次 `_meta.antigravity.systemPrompt.append`。健康探测和模型探测不传指令。缺少能力时实例页提示未应用，驱动记录不含正文的警告，聊天仍可继续。
 
@@ -125,7 +125,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 1. 每项沿用 [ACP 回放](../../crates/harn-agent/tests/agent/acp/replay.rs) 和 [Mock 进程测试](../../crates/harn-agent/tests/agent/acp/live.rs)，新增最小脱敏样本，覆盖实际行为与扩展缺失。协议变更由 `harn-protocol` 同步生成 TypeScript。
 2. 按仓库要求执行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`。涉及 Web 时在 `apps/web` 执行 `npm run typecheck`、`npm test`、`npm run build`。
-3. 使用临时 Git 工作区、独立 `HARN_HOME`、未继承 `HARN_SOCKET` 的 daemon 和专用 Web 页面，添加注册 ID 为 `agy` 的实例。验证 Web → daemon → ACP → 真实模型，记录版本、实际模型、通过项和仅回放覆盖项。结束后清理测试资源，不改动体验服务。
+3. 使用临时 Git 工作区、独立 `HARN_HOME`、未继承 `HARN_SOCKET` 的 daemon 和专用 Web 页面，添加 `DriverKind::Agy` 实例。验证 Web → daemon → ACP → 真实模型，记录版本、实际模型、通过项和仅回放覆盖项。结束后清理测试资源，不改动体验服务。
 
 ## 协议依据
 
