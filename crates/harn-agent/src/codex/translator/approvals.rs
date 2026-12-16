@@ -9,22 +9,21 @@ use harn_protocol::{
 use serde_json::{Value, json};
 
 use crate::codex::frame::{CodexOutboundFrame, CodexRpcError, CodexServerRequest, CodexWireId};
-use crate::codex::items::non_empty_trimmed_opt;
 use crate::codex::permission::codex_approval_options;
 use crate::codex::protocol::{
-    RawQuestionItem, SERVER_REQ_COMMAND_APPROVAL, SERVER_REQ_FILE_CHANGE_APPROVAL,
-    SERVER_REQ_MCP_ELICITATION, SERVER_REQ_PERMISSIONS_APPROVAL, SERVER_REQ_USER_INPUT,
-    build_approval_decision_response, build_permissions_approval_response,
-    build_user_input_response,
+    SERVER_REQ_COMMAND_APPROVAL, SERVER_REQ_FILE_CHANGE_APPROVAL, SERVER_REQ_MCP_ELICITATION,
+    SERVER_REQ_PERMISSIONS_APPROVAL, SERVER_REQ_USER_INPUT, build_approval_decision_response,
+    build_permissions_approval_response, build_user_input_response,
 };
 use crate::error::DriverError;
 use crate::event::DriverEvent;
 
 use super::CodexTranslator;
 use super::auto_review::DirectAutoReviewScope;
+use super::item_decoders::non_empty_trimmed_opt;
 use super::wire::{
     RawCommandApprovalParams, RawFileChangeApprovalParams, RawMcpElicitationParams,
-    RawPermissionsApprovalParams, RawUserInputParams,
+    RawPermissionsApprovalParams, RawQuestionItem, RawUserInputParams,
 };
 
 /// Codex allows session persistence only when this scope appears in the request metadata.

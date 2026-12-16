@@ -3,8 +3,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use super::porcelain::parse_worktree_list_porcelain_z;
 use crate::error::VcsError;
-use crate::porcelain::parse_worktree_list_porcelain_z;
 use crate::vcs::WorktreeInfo;
 
 use super::{

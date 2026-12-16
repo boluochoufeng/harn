@@ -11,7 +11,7 @@ import {
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { parseCodeFenceInfo } from "@/lib/syntaxHighlight";
+import { parseCodeFenceInfo } from "./syntaxHighlight";
 import { CodeBlock } from "./CodeBlock";
 
 const REMARK_PLUGINS = [remarkGfm];

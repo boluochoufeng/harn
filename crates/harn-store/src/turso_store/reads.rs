@@ -9,7 +9,7 @@ use harn_protocol::{
 };
 use turso::{IntoParams, Rows, Value};
 
-use crate::codec::{
+use super::codec::{
     ANNOTATION_SELECT_COLUMNS, decode_annotation_row, decode_environment_row, decode_event_row,
     decode_project_row, decode_provider_instance_row, decode_thread_row,
     decode_workspace_event_row, decode_workspace_row, map_turso_error, req_i64, req_text, req_u32,

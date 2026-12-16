@@ -147,7 +147,7 @@ impl EventBus {
             .expect("event bus sequence mutex poisoned")
     }
 
-    pub(crate) fn publish(&self, message: BroadcastMessage) {
+    pub(super) fn publish(&self, message: BroadcastMessage) {
         let mut seq = self
             .seq_lock
             .lock()
@@ -178,7 +178,7 @@ impl EventBus {
         ));
     }
 
-    pub(crate) fn publish_quota_updated(&self, notification: QuotaUpdatedNotification) {
+    pub(super) fn publish_quota_updated(&self, notification: QuotaUpdatedNotification) {
         self.publish(BroadcastMessage::QuotaUpdated(notification));
     }
 }

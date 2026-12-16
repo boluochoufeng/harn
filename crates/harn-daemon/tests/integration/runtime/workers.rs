@@ -1,7 +1,6 @@
 //! Exercises dispatch, scheduling, settlement and recovery over the daemon socket.
 
-#[path = "worker_bridge.rs"]
-mod worker_bridge;
+mod bridge;
 
 use super::scripted_driver::{
     ScriptedFakeDriver, create_thread, seed_project_ws_provider, send_message,

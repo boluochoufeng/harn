@@ -24,10 +24,9 @@ use tokio::time;
 use crate::config::{DaemonConfig, prepare_daemon_dirs, validate_loopback_ws_addr};
 use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
-use crate::rpc::serve_connection;
+use crate::rpc::{serve_connection, serve_ws_connection};
 use crate::runtime::DaemonRuntime;
 use crate::system_probe;
-use crate::ws::serve_ws_connection;
 
 /// Maximum grace window to wait for active client connections to finish during shutdown.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);

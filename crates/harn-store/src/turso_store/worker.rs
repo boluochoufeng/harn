@@ -7,8 +7,8 @@ use harn_protocol::{
 };
 use turso::{Connection, IntoParams, Row};
 
+use super::codec::{map_turso_error, opt_i64, opt_text, req_i64, req_text};
 use crate::StoreError;
-use crate::codec::{map_turso_error, opt_i64, opt_text, req_i64, req_text};
 
 /// Restricts the scheduler to batches that can deliver without replaying uncertain attempts.
 pub(super) const READY_AUTO: &str = "b.parent_thread_id = ?1 AND b.wake_mode = 'auto'
@@ -16,7 +16,7 @@ pub(super) const READY_AUTO: &str = "b.parent_thread_id = ?1 AND b.wake_mode = '
                     AND (x.state = 'running' OR x.delivery_state = 'uncertain_delivery'))
     AND EXISTS (SELECT 1 FROM worker_runs y WHERE y.batch_id = b.id AND y.delivery_state = 'pending')";
 
-pub(crate) async fn batches(
+pub(super) async fn batches(
     conn: &Connection,
     filter: &'static str,
     params: impl IntoParams,

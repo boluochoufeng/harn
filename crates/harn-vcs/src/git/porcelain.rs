@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::bytes_to_pathbuf;
 use crate::error::VcsError;
 use crate::vcs::{WorkspaceDirtyStatus, WorktreeHead, WorktreeInfo, WorktreeLock};
 
@@ -54,20 +55,6 @@ impl RawWorktreeStanza {
     }
 }
 
-/// Converts raw Git path bytes into a [`PathBuf`] without losing arbitrary Unix bytes.
-pub(crate) fn bytes_to_pathbuf(raw: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt as _;
-        PathBuf::from(OsStr::from_bytes(raw))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
-    }
-}
-
 /// Parses `git worktree list --porcelain -z` NUL-delimited stdout into [`WorktreeInfo`] records.
 ///
 /// Preserves arbitrary Unix path bytes including literal LF, CR, spaces, and non-UTF-8 bytes.
@@ -76,7 +63,7 @@ pub(crate) fn bytes_to_pathbuf(raw: &[u8]) -> PathBuf {
 ///
 /// Returns [`VcsError::ParseOutput`] if a stanza is missing a leading `worktree <path>` header or
 /// contains invalid UTF-8 in ref/OID metadata.
-pub(crate) fn parse_worktree_list_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeInfo>, VcsError> {
+pub(super) fn parse_worktree_list_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeInfo>, VcsError> {
     parse_worktree_records(raw.split(|&byte| byte == 0), "worktree list --porcelain -z")
 }
 
@@ -173,7 +160,7 @@ where
 ///
 /// Returns [`VcsError::ParseOutput`] if a record violates the `XY <path>\0` format or a rename/copy
 /// entry is missing its paired source path.
-pub(crate) fn parse_status_porcelain_v1_z(raw: &[u8]) -> Result<WorkspaceDirtyStatus, VcsError> {
+pub(super) fn parse_status_porcelain_v1_z(raw: &[u8]) -> Result<WorkspaceDirtyStatus, VcsError> {
     if raw.is_empty() {
         return Ok(WorkspaceDirtyStatus::default());
     }

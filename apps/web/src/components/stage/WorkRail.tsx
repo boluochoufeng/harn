@@ -31,9 +31,9 @@ import {
   summarizeToolStep,
   type ToolIconKind,
 } from "@/lib/toolSummary";
-import { cleanOutput } from "@/lib/workTrace";
 import type { ProjectedTurn, WorkRailStep } from "@/state/timelineProjection";
 import { ToolReviewNote } from "./ToolReviewNote";
+import { cleanOutput } from "./workTrace";
 
 /** Tail character window rendered while a tool is actively streaming stdout to keep DOM light. */
 const STREAMING_OUTPUT_TAIL_CHARS = 8_000;

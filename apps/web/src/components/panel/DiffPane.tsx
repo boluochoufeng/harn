@@ -14,7 +14,7 @@ import {
 import { getDiffFileKey, resolveDiffTarget, type DiffTargetResolution } from "@/lib/diffTarget";
 import { HarnRpcError } from "@/rpc";
 import { useWorkbench } from "@/state/workbenchStore";
-import { AnnotationCard, type AnnotationCardProps } from "./AnnotationCard";
+import { AnnotationCard, type AnnotationCardProps } from "./diff/AnnotationCard";
 import {
   captureAnchoredLines,
   collectNewSideHunkFingerprints,
@@ -25,10 +25,10 @@ import {
   isDraftAnchorValidInDiff,
   type ActionErrorState,
   type WorkspaceNoteDraft,
-} from "./diffAnchorUtils";
-import { DiffFileCard } from "./DiffFileCard";
-import { DiffPaneHeader } from "./DiffPaneHeader";
-import { DiffTargetBanner } from "./DiffTargetBanner";
+} from "./diff/diffAnchorUtils";
+import { DiffFileCard } from "./diff/DiffFileCard";
+import { DiffPaneHeader } from "./diff/DiffPaneHeader";
+import { DiffTargetBanner } from "./diff/DiffTargetBanner";
 
 export function DiffPane({
   paneId,

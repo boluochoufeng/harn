@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { parsePromptAttachments } from "@/lib/promptAttachments";
-import { cleanOutput } from "@/lib/workTrace";
 import { describeCommandAction, formatToolArguments, summarizeToolStep } from "@/lib/toolSummary";
 import type { ProjectedTimeline, ProjectedTurn, TimelineItem } from "@/state/timelineProjection";
+import { cleanOutput } from "./workTrace";
 
 function findMatches(projection: ProjectedTimeline, override: ProjectedTurn | null, query: string) {
   let turnKey: string | undefined;

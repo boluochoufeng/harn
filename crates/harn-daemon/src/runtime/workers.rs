@@ -1,7 +1,8 @@
 //! Implements worker access, dispatch, inspection, explicit delivery and cancellation.
 
-pub(crate) mod auth;
+pub(super) mod auth;
 mod policy;
+pub(crate) use auth::BridgeIdentity;
 pub(crate) use policy::MAX_WORKERS_PER_BATCH;
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +19,6 @@ use super::{ClaimedTurn, DaemonRuntime, map_store_error, thread_to_dto};
 use crate::ids::{
     next_thread_id, next_turn_id, next_worker_batch_id, next_worker_run_id, now_unix_ms,
 };
-use auth::BridgeIdentity;
 use futures_util::future::join_all;
 use harn_protocol::{
     AuthStatus, AutoWakeHold, CatalogChangedNotification, DispatchOrigin, DriverKind,

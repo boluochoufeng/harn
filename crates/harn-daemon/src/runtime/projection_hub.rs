@@ -13,11 +13,11 @@ use tokio::sync::{
     Mutex as AsyncMutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, broadcast,
 };
 
+use super::events::{BroadcastEnvelope, BroadcastMessage, EventBus};
 use super::{
     project_to_dto, provider_to_dto, quotas::Quotas, stream_hub::StreamHub,
     thread_runtime::ThreadRuntime, thread_to_dto, workspace_to_dto,
 };
-use crate::events::{BroadcastEnvelope, BroadcastMessage, EventBus};
 
 /// Coordinates database commits with the corresponding subscriber notifications.
 ///

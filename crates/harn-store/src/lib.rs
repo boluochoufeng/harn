@@ -1,11 +1,9 @@
 //! Asynchronous embedded Turso storage layer and object-safe [`Store`] trait for Harn.
 
-mod codec;
 mod error;
 mod models;
 mod store;
 mod turso_store;
-mod writer;
 
 pub use error::StoreError;
 pub use harn_protocol::{

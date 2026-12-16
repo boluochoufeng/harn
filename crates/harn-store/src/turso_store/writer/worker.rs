@@ -13,22 +13,22 @@ use tokio::sync::oneshot;
 use turso::Connection;
 use turso::transaction::{Transaction, TransactionBehavior};
 
+use super::super::codec::{decode_thread_row, map_turso_error, req_i64, req_text};
+use super::super::worker::batches;
 use super::now_unix_ms;
 use super::thread::{append_events_in_tx, exec_create_thread};
-use crate::codec::{decode_thread_row, map_turso_error, req_i64, req_text};
-use crate::turso_store::worker::batches;
 use crate::{
     NewEvent, NewThread, NewWorkerBatch, ReconciledBoot, StoreError, StoredEvent, WakeClaimMode,
     WorkerCommitEffect, WorkerDispatch, WorkerThreadTarget,
 };
 
-pub(crate) enum DeliveryUpdate {
+pub(in crate::turso_store) enum DeliveryUpdate {
     Submitted,
     Uncertain,
     Release(AutoWakeHold),
 }
 
-pub(crate) enum WorkerWrite {
+pub(in crate::turso_store) enum WorkerWrite {
     Access {
         instance_id: ProviderInstanceId,
         access: WorkerAccess,

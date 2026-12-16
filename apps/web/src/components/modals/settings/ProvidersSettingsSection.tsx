@@ -13,7 +13,7 @@ import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from 
 import { driverDisplayName, driverWorkerProtectionNote, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
 import { useWorkbench } from "@/state/workbenchStore";
-import { ModelQuotaGroups } from "@/components/ModelQuotaGroups";
+import { ModelQuotaGroups } from "@/components/ui/ModelQuotaGroups";
 import { AddProviderView } from "./AddProviderView";
 
 function extractInstallHint(data: unknown): string | null {

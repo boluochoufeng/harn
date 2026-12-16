@@ -1,9 +1,10 @@
 //! Embedded Turso (`0.8.4`) implementation of [`crate::Store`].
 
+mod codec;
 mod pool;
 mod reads;
-pub(crate) mod worker;
-use crate::writer::{DeliveryUpdate, WorkerWrite};
+mod worker;
+mod writer;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,7 +20,6 @@ use harn_protocol::{
 use tokio::sync::{mpsc, oneshot};
 use turso::Builder;
 
-use crate::codec::map_turso_error;
 use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
@@ -28,9 +28,13 @@ use crate::models::{
     ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
 use crate::store::{BoxFuture, Store};
-use crate::writer::{AnnotationWrite, CatalogWrite, ThreadWrite, WriteCommand, run_writer_loop};
+use codec::map_turso_error;
 use pool::{
     ReadPool, configure_connection, harden_database_file_permissions, prepare_database_path,
+};
+use writer::{
+    AnnotationWrite, CatalogWrite, DeliveryUpdate, ThreadWrite, WorkerWrite, WriteCommand,
+    run_writer_loop,
 };
 
 /// Per-connection Turso busy timeout in milliseconds (§2.1).

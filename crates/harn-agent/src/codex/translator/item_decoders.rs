@@ -11,20 +11,20 @@ use crate::event::{ToolCallInput, ToolCallKind, ToolCallStatus};
 
 /// Normalized representation of a decoded Tier-1 Codex tool `ThreadItem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DecodedToolItem {
-    pub(crate) id: String,
-    pub(crate) kind: ToolCallKind,
-    pub(crate) title: String,
-    pub(crate) arguments: Option<Value>,
-    pub(crate) status: ToolCallStatus,
-    pub(crate) output: Option<String>,
-    pub(crate) duration_ms: Option<u64>,
+pub(super) struct DecodedToolItem {
+    pub(super) id: String,
+    pub(super) kind: ToolCallKind,
+    pub(super) title: String,
+    pub(super) arguments: Option<Value>,
+    pub(super) status: ToolCallStatus,
+    pub(super) output: Option<String>,
+    pub(super) duration_ms: Option<u64>,
 }
 
 impl DecodedToolItem {
     /// Builds the [`ToolCallInput::Generic`] payload for [`crate::DriverEvent::ToolCallStarted`]
     /// or [`crate::ToolCallResult::final_input`].
-    pub(crate) fn to_generic_input(&self) -> ToolCallInput {
+    pub(super) fn to_generic_input(&self) -> ToolCallInput {
         ToolCallInput::Generic {
             title: self.title.clone(),
             arguments: self.arguments.clone(),
@@ -33,7 +33,7 @@ impl DecodedToolItem {
 }
 
 /// Maps a Codex tool status string and optional subprocess exit code to [`ToolCallStatus`].
-pub(crate) fn map_tool_status(status: Option<&str>, exit_code: Option<i32>) -> ToolCallStatus {
+pub(super) fn map_tool_status(status: Option<&str>, exit_code: Option<i32>) -> ToolCallStatus {
     match status {
         Some("completed") => ToolCallStatus::Completed,
         Some("declined") => ToolCallStatus::Declined,
@@ -48,7 +48,7 @@ pub(crate) fn map_tool_status(status: Option<&str>, exit_code: Option<i32>) -> T
 
 /// Tier-1 Codex `ThreadItem` variants translated into normalized tool call events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tier1ToolItemKind {
+pub(super) enum Tier1ToolItemKind {
     WebSearch,
     McpToolCall,
     DynamicToolCall,
@@ -59,7 +59,7 @@ pub(crate) enum Tier1ToolItemKind {
 
 impl Tier1ToolItemKind {
     /// Classifies a Codex `ThreadItem.type` tag if it belongs to the Tier-1 tool set.
-    pub(crate) fn from_wire_type(item_type: &str) -> Option<Self> {
+    pub(super) fn from_wire_type(item_type: &str) -> Option<Self> {
         match item_type {
             "webSearch" => Some(Self::WebSearch),
             "mcpToolCall" => Some(Self::McpToolCall),
@@ -73,7 +73,7 @@ impl Tier1ToolItemKind {
 }
 
 /// Decodes a Codex Tier-1 tool `ThreadItem` payload.
-pub(crate) fn decode_tier1_tool_item(
+pub(super) fn decode_tier1_tool_item(
     kind: Tier1ToolItemKind,
     raw_item: Value,
 ) -> Result<DecodedToolItem, DriverError> {
@@ -88,7 +88,7 @@ pub(crate) fn decode_tier1_tool_item(
 }
 
 /// Decodes a `contextCompaction` `ThreadItem` and returns its item identifier.
-pub(crate) fn decode_context_compaction_id(raw_item: Value) -> Result<String, DriverError> {
+pub(super) fn decode_context_compaction_id(raw_item: Value) -> Result<String, DriverError> {
     #[derive(Debug, Deserialize)]
     struct RawContextCompactionItem {
         id: String,
@@ -102,7 +102,7 @@ pub(crate) fn decode_context_compaction_id(raw_item: Value) -> Result<String, Dr
 /// Decodes a `subAgentActivity` `ThreadItem` into a neutral [`AgentActivity::SubAgent`] event.
 ///
 /// Returns `Ok(None)` when `kind` is an unrecognized future activity tag.
-pub(crate) fn decode_sub_agent_activity(
+pub(super) fn decode_sub_agent_activity(
     raw_item: Value,
 ) -> Result<Option<(String, AgentActivity)>, DriverError> {
     #[derive(Debug, Deserialize)]
@@ -158,12 +158,12 @@ pub(crate) fn decode_sub_agent_activity(
     )))
 }
 
-pub(crate) fn non_empty_trimmed(raw: &str) -> Option<&str> {
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-pub(crate) fn non_empty_trimmed_opt(raw: Option<&str>) -> Option<&str> {
+pub(super) fn non_empty_trimmed_opt(raw: Option<&str>) -> Option<&str> {
     raw.and_then(non_empty_trimmed)
 }
 

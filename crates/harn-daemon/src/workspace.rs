@@ -1060,7 +1060,7 @@ mod tests {
     #[tokio::test]
     async fn provision_child_uses_pinned_commit_and_publishes_persisted_workspace() {
         use crate::drivers::DriverRegistry;
-        use crate::events::BroadcastMessage;
+        use crate::runtime::BroadcastMessage;
         use harn_ledger::AccountHomes;
         use harn_store::{Store, TursoStore};
         use harn_vcs::GitVcs;

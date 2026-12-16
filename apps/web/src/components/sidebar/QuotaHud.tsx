@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { ChevronUp, RefreshCw, Settings } from "lucide-react";
-import { ModelQuotaGroups } from "@/components/ModelQuotaGroups";
+import { ModelQuotaGroups } from "@/components/ui/ModelQuotaGroups";
 import { formatCountdown } from "@/lib/format";
 import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
 import { useWorkbench } from "@/state/workbenchStore";

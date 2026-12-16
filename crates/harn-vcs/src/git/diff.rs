@@ -7,13 +7,13 @@ use std::path::Path;
 use harn_protocol::{DiffDetail, VcsHeadRef, VcsSnapshotFacts};
 use tokio::task::JoinSet;
 
+use super::porcelain::parse_status_porcelain_v1_z;
 use crate::diff::{
     DiffBudget, RawNumstatOutcome, UntrackedFilePayload, count_untracked_file_lines,
     format_diff_stat, load_untracked_file, parse_numstat_z, parse_raw_numstat_z,
     parse_unified_diff, summarize_untracked_payload, synthesize_untracked_payload,
 };
 use crate::error::VcsError;
-use crate::porcelain::parse_status_porcelain_v1_z;
 use crate::vcs::{VcsDiffScope, WorkspaceDiff, WorkspaceDirtyStatus};
 
 use super::{

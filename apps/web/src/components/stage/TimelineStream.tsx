@@ -22,7 +22,6 @@ import type { PromptContext, ProviderInstance, Thread } from "@/generated/protoc
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { formatClock, formatCountdown, formatTokensCompact } from "@/lib/format";
 import { parsePromptAttachments, promptContext } from "@/lib/promptAttachments";
-import { workWindow } from "@/lib/workTrace";
 import type {
   ActiveTurnLiveState,
   ProjectedTimeline,
@@ -37,6 +36,7 @@ import { LiveStatusBar, WorkerStatusBar } from "./LiveStatusBar";
 import { PromptAttachments } from "./PromptAttachments";
 import { ReportedEdits, type StageDiffJumpInput } from "./ReportedEdits";
 import { PlanHeader, WorkRail } from "./WorkRail";
+import { workWindow } from "./workTrace";
 
 /** Prompts taller than 8 lines fold automatically after sending (spec §4.1). */
 const PROMPT_FOLD_LINE_THRESHOLD = 8;

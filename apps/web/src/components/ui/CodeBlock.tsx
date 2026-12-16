@@ -5,7 +5,7 @@ import {
   getLoadedHighlighter,
   highlightCodeSync,
   loadHighlighter,
-} from "@/lib/syntaxHighlight";
+} from "./syntaxHighlight";
 
 export interface CodeBlockProps {
   code: string;

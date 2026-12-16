@@ -14,7 +14,7 @@ use crate::models::{
 };
 
 /// Translates an internal [`turso::Error`] without leaking third-party types across the crate API.
-pub(crate) fn map_turso_error(err: turso::Error) -> StoreError {
+pub(super) fn map_turso_error(err: turso::Error) -> StoreError {
     match err {
         turso::Error::Constraint(message) => StoreError::ConstraintViolation { message },
         turso::Error::Corrupt(detail) => StoreError::CorruptedData {
@@ -26,28 +26,28 @@ pub(crate) fn map_turso_error(err: turso::Error) -> StoreError {
     }
 }
 
-pub(crate) fn opt_str_value(value: Option<&str>) -> Value {
+pub(super) fn opt_str_value(value: Option<&str>) -> Value {
     match value {
         Some(text) => Value::Text(text.to_owned()),
         None => Value::Null,
     }
 }
 
-pub(crate) fn opt_string_value(value: Option<String>) -> Value {
+pub(super) fn opt_string_value(value: Option<String>) -> Value {
     match value {
         Some(text) => Value::Text(text),
         None => Value::Null,
     }
 }
 
-pub(crate) fn opt_i64_value(value: Option<i64>) -> Value {
+pub(super) fn opt_i64_value(value: Option<i64>) -> Value {
     match value {
         Some(num) => Value::Integer(num),
         None => Value::Null,
     }
 }
 
-pub(crate) fn req_text(
+pub(super) fn req_text(
     row: &Row,
     idx: usize,
     location: &'static str,
@@ -61,7 +61,7 @@ pub(crate) fn req_text(
     }
 }
 
-pub(crate) fn opt_text(
+pub(super) fn opt_text(
     row: &Row,
     idx: usize,
     location: &'static str,
@@ -76,7 +76,7 @@ pub(crate) fn opt_text(
     }
 }
 
-pub(crate) fn req_i64(row: &Row, idx: usize, location: &'static str) -> Result<i64, StoreError> {
+pub(super) fn req_i64(row: &Row, idx: usize, location: &'static str) -> Result<i64, StoreError> {
     match row.get_value(idx).map_err(map_turso_error)? {
         Value::Integer(num) => Ok(num),
         other => Err(StoreError::CorruptedData {
@@ -86,7 +86,7 @@ pub(crate) fn req_i64(row: &Row, idx: usize, location: &'static str) -> Result<i
     }
 }
 
-pub(crate) fn opt_i64(
+pub(super) fn opt_i64(
     row: &Row,
     idx: usize,
     location: &'static str,
@@ -101,7 +101,7 @@ pub(crate) fn opt_i64(
     }
 }
 
-pub(crate) fn req_u64(row: &Row, idx: usize, location: &'static str) -> Result<u64, StoreError> {
+pub(super) fn req_u64(row: &Row, idx: usize, location: &'static str) -> Result<u64, StoreError> {
     let raw = req_i64(row, idx, location)?;
     u64::try_from(raw).map_err(|_| StoreError::CorruptedData {
         location,
@@ -109,7 +109,7 @@ pub(crate) fn req_u64(row: &Row, idx: usize, location: &'static str) -> Result<u
     })
 }
 
-pub(crate) fn req_u32(row: &Row, idx: usize, location: &'static str) -> Result<u32, StoreError> {
+pub(super) fn req_u32(row: &Row, idx: usize, location: &'static str) -> Result<u32, StoreError> {
     let raw = req_i64(row, idx, location)?;
     u32::try_from(raw).map_err(|_| StoreError::CorruptedData {
         location,
@@ -117,11 +117,7 @@ pub(crate) fn req_u32(row: &Row, idx: usize, location: &'static str) -> Result<u
     })
 }
 
-pub(crate) fn opt_u16(
-    row: &Row,
-    idx: usize,
-    location: &'static str,
-) -> Result<Option<u16>, StoreError> {
+fn opt_u16(row: &Row, idx: usize, location: &'static str) -> Result<Option<u16>, StoreError> {
     let Some(raw) = opt_i64(row, idx, location)? else {
         return Ok(None);
     };
@@ -133,11 +129,7 @@ pub(crate) fn opt_u16(
         })
 }
 
-pub(crate) fn opt_u32(
-    row: &Row,
-    idx: usize,
-    location: &'static str,
-) -> Result<Option<u32>, StoreError> {
+fn opt_u32(row: &Row, idx: usize, location: &'static str) -> Result<Option<u32>, StoreError> {
     let Some(raw) = opt_i64(row, idx, location)? else {
         return Ok(None);
     };
@@ -182,7 +174,7 @@ fn decode_driver_kind(raw: &str) -> Result<DriverKind, StoreError> {
         })
 }
 
-pub(crate) fn decode_environment_row(row: &Row) -> Result<EnvironmentRecord, StoreError> {
+pub(super) fn decode_environment_row(row: &Row) -> Result<EnvironmentRecord, StoreError> {
     let id = parse_id(
         req_text(row, 0, "environments.id")?,
         "environments.id",
@@ -208,7 +200,7 @@ pub(crate) fn decode_environment_row(row: &Row) -> Result<EnvironmentRecord, Sto
     })
 }
 
-pub(crate) fn decode_project_row(row: &Row) -> Result<ProjectRecord, StoreError> {
+pub(super) fn decode_project_row(row: &Row) -> Result<ProjectRecord, StoreError> {
     Ok(ProjectRecord {
         id: parse_id(
             req_text(row, 0, "projects.id")?,
@@ -229,7 +221,7 @@ pub(crate) fn decode_project_row(row: &Row) -> Result<ProjectRecord, StoreError>
     })
 }
 
-pub(crate) fn decode_workspace_row(row: &Row) -> Result<WorkspaceRecord, StoreError> {
+pub(super) fn decode_workspace_row(row: &Row) -> Result<WorkspaceRecord, StoreError> {
     let vcs_raw = req_text(row, 4, "workspaces.vcs_kind")?;
     let vcs_kind = vcs_raw
         .parse::<VcsKind>()
@@ -266,7 +258,7 @@ pub(crate) fn decode_workspace_row(row: &Row) -> Result<WorkspaceRecord, StoreEr
     })
 }
 
-pub(crate) fn decode_provider_instance_row(
+pub(super) fn decode_provider_instance_row(
     row: &Row,
 ) -> Result<ProviderInstanceRecord, StoreError> {
     let driver_raw = req_text(row, 1, "provider_instances.driver_kind")?;
@@ -288,7 +280,7 @@ pub(crate) fn decode_provider_instance_row(
     })
 }
 
-pub(crate) fn decode_thread_status_at(
+pub(super) fn decode_thread_status_at(
     row: &Row,
     offset: usize,
 ) -> Result<ThreadStatus, StoreError> {
@@ -321,7 +313,7 @@ fn optional_thread_setting(
     Ok(value)
 }
 
-pub(crate) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
+pub(super) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
     let depth = u8::try_from(req_i64(row, 17, "threads.dispatch_depth")?).map_err(|err| {
         StoreError::CorruptedData {
             location: "threads.dispatch_depth",
@@ -366,7 +358,7 @@ pub(crate) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
     })
 }
 
-pub(crate) fn decode_event_row(row: &Row) -> Result<StoredEvent, StoreError> {
+pub(super) fn decode_event_row(row: &Row) -> Result<StoredEvent, StoreError> {
     let kind_raw = req_text(row, 3, "events.kind")?;
     let kind = kind_raw
         .parse::<EventKind>()
@@ -398,7 +390,7 @@ pub(crate) fn decode_event_row(row: &Row) -> Result<StoredEvent, StoreError> {
     })
 }
 
-pub(crate) fn decode_workspace_event_row(row: &Row) -> Result<StoredWorkspaceEvent, StoreError> {
+pub(super) fn decode_workspace_event_row(row: &Row) -> Result<StoredWorkspaceEvent, StoreError> {
     let kind_raw = req_text(row, 4, "events.kind")?;
     let kind = kind_raw
         .parse::<EventKind>()
@@ -439,9 +431,9 @@ pub(crate) fn decode_workspace_event_row(row: &Row) -> Result<StoredWorkspaceEve
     })
 }
 
-pub(crate) const ANNOTATION_SELECT_COLUMNS: &str = "id, workspace_id, file_path, side, scope, start_line, end_line, hunk_fingerprint, anchor_json, body_md, status, sent_thread_id, sent_turn_id, created_at_ms, updated_at_ms";
+pub(super) const ANNOTATION_SELECT_COLUMNS: &str = "id, workspace_id, file_path, side, scope, start_line, end_line, hunk_fingerprint, anchor_json, body_md, status, sent_thread_id, sent_turn_id, created_at_ms, updated_at_ms";
 
-pub(crate) fn decode_annotation_row(row: &Row) -> Result<AnnotationRecord, StoreError> {
+pub(super) fn decode_annotation_row(row: &Row) -> Result<AnnotationRecord, StoreError> {
     let side_raw = req_text(row, 3, "diff_annotations.side")?;
     let side = side_raw
         .parse::<DiffSide>()

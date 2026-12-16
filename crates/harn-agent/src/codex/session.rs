@@ -14,8 +14,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::codex::config::SecretRedactor;
 use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexWireId, decode_inbound_line,
+    write_outbound_frame_with_timeout,
 };
-use crate::codex::io::write_outbound_frame_with_timeout;
 use crate::codex::permission::CodexPermissionMode;
 use crate::codex::protocol::{
     CodexTurnStartParams, build_turn_interrupt_request, build_turn_start_request,
