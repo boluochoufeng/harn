@@ -102,6 +102,7 @@ pub(crate) async fn seed_minimal_chain(store: &dyn Store) -> SeedFixture {
 
     store
         .create_thread(NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: thread.clone(),
             workspace_id: workspace.clone(),
             parent_thread_id: None,
@@ -129,6 +130,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
     for (tid, title) in [(&thr_ready, "Ready thread"), (&thr_error, "Error thread")] {
         store
             .create_thread(NewThread {
+                role: harn_protocol::ThreadRole::User,
                 id: tid.clone(),
                 workspace_id: seed.workspace.clone(),
                 parent_thread_id: None,

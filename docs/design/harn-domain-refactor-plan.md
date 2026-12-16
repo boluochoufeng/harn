@@ -157,7 +157,7 @@
 
 ## 5. 执行顺序与验收门禁
 
-**实施进度**：Tier 1（`R1`–`R4` ✅）与 Tier 2（`T2.1`–`T2.4` ✅）全部 9 个批次已完成，可直接进入 [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#7-垂直切片拆解与验收) → `Worker Dispatch Slice 2`。
+**实施进度**：Tier 1（`R1`–`R4` ✅）与 Tier 2（`T2.1`–`T2.4` ✅）全部 9 个批次已完成，可直接进入 [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#8-垂直切片5-pr-实施计划与验收) → `Worker Dispatch Slice 2`。
 
 每完成一个批次，必须全量通过 [AGENTS.md](../../AGENTS.md) 校验门禁（若修改 `harn-protocol` 先运行 `HARN_UPDATE_TS=1 cargo test -p harn-protocol`）：
 

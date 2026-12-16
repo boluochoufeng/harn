@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, EnvironmentId, EventKind, EventSeq, FocusCounts, ProjectId,
-    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, EnvironmentId, EventKind, EventSeq, FocusCounts,
+    ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerAccess,
+    WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
 };
 use harn_store::{
     AnnotationPatch, AnnotationRecord, BoxFuture, EnvironmentRecord, NewAnnotation, NewEvent,
-    NewProject, NewProviderInstance, NewThread, NewWorkspace, ProjectRecord,
-    ProviderInstanceRecord, ReconciledThread, Store, StoreError, StoredEvent, StoredWorkspaceEvent,
-    ThreadRecord, ThreadTransitionCommit, TursoStore, WorkspaceRecord,
+    NewProject, NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
+    ProviderInstanceRecord, ReconciledBoot, Store, StoreError, StoredEvent, StoredWorkspaceEvent,
+    ThreadRecord, ThreadTransitionCommit, TursoStore, WorkerDispatch, WorkspaceRecord,
 };
 
 /// Selects the write boundary exercised by one daemon instance.
@@ -94,6 +95,18 @@ impl Store for FaultInjectingStore {
 
     delegate! {
         migrate() -> ();
+        set_provider_worker_access(instance_id: &ProviderInstanceId, access: WorkerAccess, updated_at_ms: i64) -> ();
+        set_thread_hold_auto_wake(thread_id: &ThreadId, hold: AutoWakeHold, updated_at_ms: i64) -> ();
+        dispatch_worker_batch(batch: NewWorkerBatch) -> WorkerDispatch;
+        confirm_worker_wake_submitted(parent_thread_id: &ThreadId, parent_turn_id: &TurnId) -> ();
+        mark_worker_wake_uncertain(parent_thread_id: &ThreadId, parent_turn_id: &TurnId) -> ();
+        release_worker_wake_claim(parent_thread_id: &ThreadId, parent_turn_id: &TurnId, hold: AutoWakeHold) -> ();
+        settle_worker_runs_for_threads(thread_ids: &[ThreadId], reason: WorkerCancelReason, settled_at_ms: i64) -> Vec<WorkerBatchSummary>;
+        get_worker_batch(batch_id: &WorkerBatchId) -> Option<WorkerBatchSummary>;
+        list_worker_batches(parent_thread_id: Option<&ThreadId>, workspace_id: Option<&WorkspaceId>) -> Vec<WorkerBatchSummary>;
+        list_ready_auto_worker_batches(parent_thread_id: &ThreadId) -> Vec<WorkerBatchSummary>;
+        has_active_auto_workers(parent_thread_id: &ThreadId) -> bool;
+
         list_environments() -> Vec<EnvironmentRecord>;
         create_project(project: NewProject) -> ProjectRecord;
         get_project(project_id: &ProjectId) -> Option<ProjectRecord>;
@@ -120,7 +133,7 @@ impl Store for FaultInjectingStore {
         transition_thread_status(thread_id: &ThreadId, expected: &ThreadStatus, next: ThreadStatus) -> ();
         update_thread_provider_session(thread_id: &ThreadId, provider_session_id: &str) -> ();
         add_thread_token_usage(thread_id: &ThreadId, delta_input: u64, delta_output: u64) -> ();
-        reconcile_interrupted_threads_on_boot(error_code: &str, error_message: &str) -> Vec<ReconciledThread>;
+        reconcile_interrupted_threads_on_boot(error_code: &str, error_message: &str) -> ReconciledBoot;
         list_events_after(after: EventSeq, limit: usize) -> Vec<StoredEvent>;
         list_thread_events(thread_id: &ThreadId, after_seq: Option<EventSeq>, limit: usize) -> Vec<StoredEvent>;
         list_workspace_events_after(after: EventSeq, workspace_id: Option<&WorkspaceId>, limit: usize) -> Vec<StoredWorkspaceEvent>;

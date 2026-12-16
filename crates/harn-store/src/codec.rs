@@ -271,6 +271,7 @@ pub(crate) fn decode_provider_instance_row(
 ) -> Result<ProviderInstanceRecord, StoreError> {
     let driver_raw = req_text(row, 1, "provider_instances.driver_kind")?;
     Ok(ProviderInstanceRecord {
+        allow_as_worker: req_i64(row, 9, "provider_instances.allow_as_worker")? != 0,
         id: parse_id(
             req_text(row, 0, "provider_instances.id")?,
             "provider_instances.id",
@@ -321,7 +322,18 @@ fn optional_thread_setting(
 }
 
 pub(crate) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
+    let depth = u8::try_from(req_i64(row, 17, "threads.dispatch_depth")?).map_err(|err| {
+        StoreError::CorruptedData {
+            location: "threads.dispatch_depth",
+            detail: err.to_string(),
+        }
+    })?;
     Ok(ThreadRecord {
+        role: match std::num::NonZeroU8::new(depth) {
+            None => harn_protocol::ThreadRole::User,
+            Some(dispatch_depth) => harn_protocol::ThreadRole::Worker { dispatch_depth },
+        },
+        hold_auto_wake: req_i64(row, 18, "threads.hold_auto_wake")? != 0,
         id: parse_id(
             req_text(row, 0, "threads.id")?,
             "threads.id",

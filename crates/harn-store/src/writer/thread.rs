@@ -12,7 +12,7 @@ use crate::codec::{
 };
 use crate::error::StoreError;
 use crate::models::{
-    NewEvent, NewThread, ReconciledThread, ThreadRecord, ThreadTransitionCommit,
+    NewEvent, NewThread, ReconciledBoot, ReconciledThread, ThreadRecord, ThreadTransitionCommit,
     encode_thread_status,
 };
 
@@ -64,7 +64,7 @@ pub(crate) enum ThreadWrite {
     ReconcileInterruptedThreads {
         error_code: String,
         error_message: String,
-        reply: oneshot::Sender<Result<Vec<ReconciledThread>, StoreError>>,
+        reply: oneshot::Sender<Result<ReconciledBoot, StoreError>>,
     },
     AppendEvent {
         event: NewEvent,
@@ -75,7 +75,7 @@ pub(crate) enum ThreadWrite {
 pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite) {
     match command {
         ThreadWrite::CreateThread { thread, reply } => {
-            let _ = reply.send(exec_create_thread(conn, thread).await);
+            let _ = reply.send(exec_create_thread(conn, thread, ThreadStatus::Idle).await);
         }
         ThreadWrite::DeleteThread { thread_id, reply } => {
             let _ = reply.send(exec_delete_thread(conn, &thread_id).await);
@@ -150,11 +150,11 @@ pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite)
     }
 }
 
-async fn exec_create_thread(
+pub(super) async fn exec_create_thread(
     conn: &Connection,
     thread: NewThread,
+    initial_status: ThreadStatus,
 ) -> Result<ThreadRecord, StoreError> {
-    let initial_status = ThreadStatus::Idle;
     let status_cols = encode_thread_status(&initial_status)?;
     let updated_at_ms = thread.created_at_ms;
 
@@ -162,8 +162,9 @@ async fn exec_create_thread(
         "INSERT INTO threads \
          (id, workspace_id, parent_thread_id, provider_instance_id, model_id, permission_mode, \
           provider_session_id, title, status, active_turn_id, pending_approval_id, error_code, \
-          error_message, total_input_tokens, total_output_tokens, created_at_ms, updated_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15)",
+          error_message, total_input_tokens, total_output_tokens, created_at_ms, updated_at_ms, \
+          dispatch_depth, hold_auto_wake) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15, ?16, 0)",
         vec![
             Value::Text(thread.id.as_str().to_owned()),
             Value::Text(thread.workspace_id.as_str().to_owned()),
@@ -180,12 +181,15 @@ async fn exec_create_thread(
             opt_str_value(status_cols.error_message),
             Value::Integer(thread.created_at_ms),
             Value::Integer(updated_at_ms),
+            Value::Integer(thread.role.dispatch_depth().into()),
         ],
     )
     .await
     .map_err(map_turso_error)?;
 
     Ok(ThreadRecord {
+        role: thread.role,
+        hold_auto_wake: false,
         id: thread.id,
         workspace_id: thread.workspace_id,
         parent_thread_id: thread.parent_thread_id,
@@ -352,6 +356,7 @@ async fn exec_transition_thread_status_with_event(
         next,
         event,
         queue,
+        worker_effect,
     } = commit;
     if event.thread_id != thread_id {
         return Err(StoreError::ConstraintViolation {
@@ -368,6 +373,9 @@ async fn exec_transition_thread_status_with_event(
 
     let result = async {
         exec_transition_thread_status(&tx, &thread_id, &expected, &next).await?;
+        if let Some(effect) = worker_effect {
+            super::worker::apply_effect(&tx, &thread_id, &expected, &next, &event, effect).await?;
+        }
         if let Some(queue) = queue {
             exec_save_thread_queue(&tx, &thread_id, &queue).await?;
         }
@@ -522,7 +530,7 @@ async fn exec_reconcile_interrupted_threads(
     conn: &mut Connection,
     error_code: &str,
     error_message: &str,
-) -> Result<Vec<ReconciledThread>, StoreError> {
+) -> Result<ReconciledBoot, StoreError> {
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)
         .await
         .map_err(map_turso_error)?;
@@ -543,7 +551,7 @@ async fn reconcile_interrupted_threads_in_tx(
     tx: &Transaction<'_>,
     error_code: &str,
     error_message: &str,
-) -> Result<Vec<ReconciledThread>, StoreError> {
+) -> Result<ReconciledBoot, StoreError> {
     // A restart must not silently run pending prompts, even between completion and dispatch.
     tx.execute(
         "UPDATE thread_queues SET paused = 1, revision = revision + 1 WHERE paused = 0 AND items_json <> '[]'",
@@ -588,11 +596,12 @@ async fn reconcile_interrupted_threads_in_tx(
     }
     drop(rows);
 
+    let now = now_unix_ms();
+    let mut boot = super::worker::reconcile_workers(tx, now, error_code, error_message).await?;
     if targets.is_empty() {
-        return Ok(Vec::new());
+        return Ok(boot);
     }
 
-    let now = now_unix_ms();
     let payload = EventPayload::Error(ErrorEvent {
         code: error_code.to_owned(),
         message: error_message.to_owned(),
@@ -634,7 +643,8 @@ async fn reconcile_interrupted_threads_in_tx(
         });
     }
 
-    Ok(reconciled)
+    boot.threads = reconciled;
+    Ok(boot)
 }
 
 /// Commits a nonempty run of events and returns its first sequence number.
@@ -658,7 +668,7 @@ pub(super) async fn exec_append_events(
     }
 }
 
-async fn append_events_in_tx(
+pub(super) async fn append_events_in_tx(
     tx: &Transaction<'_>,
     events: &[NewEvent],
 ) -> Result<EventSeq, StoreError> {

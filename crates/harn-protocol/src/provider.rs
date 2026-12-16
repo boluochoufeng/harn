@@ -71,6 +71,8 @@ impl QuotaAvailability {
 /// Persisted provider account instance metadata returned over RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderInstance {
+    /// Indicates whether the account accepts worker assignments.
+    pub allow_as_worker: bool,
     /// Unique provider instance identifier.
     pub id: ProviderInstanceId,
     /// Agent runtime driver backend kind.

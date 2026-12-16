@@ -40,6 +40,10 @@ pub const METHOD_THREAD_EVENTS: &str = "thread.events";
 /// Conversation thread state returned over RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Thread {
+    /// Distinguishes worker lineage from hand-offs.
+    pub role: crate::ThreadRole,
+    /// Suspends automatic delivery of worker results.
+    pub hold_auto_wake: bool,
     /// Unique thread identifier.
     pub id: ThreadId,
     /// Owning workspace identifier.

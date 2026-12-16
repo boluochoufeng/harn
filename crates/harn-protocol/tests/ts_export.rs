@@ -6,6 +6,47 @@ use std::path::PathBuf;
 use harn_protocol::render_typescript;
 
 const EXPECTED_TYPES: &[&str] = &[
+    "ThreadRole",
+    "WorkerTaskSpec",
+    "WorkerTaskTarget",
+    "DispatchOrigin",
+    "WorkerProviderSnapshot",
+    "WorkerRunStatus",
+    "WorkerRunOutcome",
+    "WorkerResultSummary",
+    "WorkerDeliveryState",
+    "WorkerWakeMode",
+    "WorkerAccess",
+    "AutoWakeHold",
+    "WorkerCancelReason",
+    "WorkerOutcomeKind",
+    "WorkerTurnUsage",
+    "WorkerRunSummary",
+    "WorkerBatchSummary",
+    "WorkerDispatchedRun",
+    "WorkerDispatchedEvent",
+    "WorkerBriefEvent",
+    "WorkerWakeItem",
+    "WorkerWakeEvent",
+    "ProviderSetWorkerAccessParams",
+    "ProviderSetWorkerAccessResult",
+    "WorkerListTargetsParams",
+    "WorkerTarget",
+    "WorkerListTargetsResult",
+    "WorkerDispatchParams",
+    "WorkerDispatchResult",
+    "WorkerStatusParams",
+    "WorkerStatusResult",
+    "WorkerCancelParams",
+    "WorkerCancelResult",
+    "WorkerWakeNowParams",
+    "WorkerWakeNowResult",
+    "WorkerStopAllParams",
+    "WorkerStopAllResult",
+    "WorkerBatchId",
+    "WorkerRunId",
+    "ProjectionSnapshotEndNotification",
+    "WorkerBatchChangedNotification",
     "AgentActivity",
     "AgentActivityEvent",
     "AnnotationAnchorSnapshot",
@@ -193,6 +234,15 @@ const EXPECTED_TYPES: &[&str] = &[
 ];
 
 const EXPECTED_CONSTS: &[&str] = &[
+    "METHOD_PROVIDER_SET_WORKER_ACCESS",
+    "METHOD_WORKER_LIST_TARGETS",
+    "METHOD_WORKER_DISPATCH",
+    "METHOD_WORKER_STATUS",
+    "METHOD_WORKER_CANCEL",
+    "METHOD_WORKER_WAKE_NOW",
+    "METHOD_WORKER_STOP_ALL",
+    "NOTIF_PROJECTION_SNAPSHOT_END",
+    "NOTIF_WORKER_BATCH_CHANGED",
     "PROTOCOL_VERSION",
     "MAX_FRAME_BYTES",
     "JSONRPC_VERSION",
@@ -375,7 +425,7 @@ fn typescript_bindings_have_valid_structure_and_references() {
                 token.push(ch);
             } else if !token.is_empty() {
                 let starts_upper = token.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-                if starts_upper && token != "Array" {
+                if starts_upper && !matches!(token.as_str(), "Array" | "Record") {
                     assert!(
                         exported_types.contains(&token),
                         "referenced TypeScript type `{token}` is not exported in protocol.ts"

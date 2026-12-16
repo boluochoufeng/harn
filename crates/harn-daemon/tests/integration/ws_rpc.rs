@@ -131,6 +131,7 @@ impl WsTestClient {
             id,
             METHOD_SYSTEM_HELLO,
             Some(SystemHelloParams {
+                bootstrap_token: None,
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: ClientKind::Desktop,
             }),
@@ -375,6 +376,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
         .unwrap();
     store
         .create_thread(NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: thread_id.clone(),
             workspace_id: workspace_id.clone(),
             parent_thread_id: None,

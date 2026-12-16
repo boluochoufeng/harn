@@ -187,6 +187,7 @@ pub(super) fn provider_to_dto(
 ) -> ProviderInstance {
     let quota_snapshot = parse_optional_quota(record.quota_snapshot_json.as_deref());
     ProviderInstance {
+        allow_as_worker: record.allow_as_worker,
         id: record.id,
         driver_kind: record.driver_kind,
         label: record.label,
@@ -202,6 +203,8 @@ pub(super) fn provider_to_dto(
 
 pub(super) fn thread_to_dto(record: ThreadRecord) -> Thread {
     Thread {
+        role: record.role,
+        hold_auto_wake: record.hold_auto_wake,
         id: record.id,
         workspace_id: record.workspace_id,
         parent_thread_id: record.parent_thread_id,

@@ -254,6 +254,7 @@ fn system_handshake_and_status_dtos_round_trip() {
     assert_eq!(METHOD_SYSTEM_STATUS, "system.status");
 
     let hello_params = SystemHelloParams {
+        bootstrap_token: None,
         protocol_version: PROTOCOL_VERSION,
         client_kind: ClientKind::Desktop,
     };
@@ -268,6 +269,7 @@ fn system_handshake_and_status_dtos_round_trip() {
     );
 
     let cli_params = SystemHelloParams {
+        bootstrap_token: None,
         protocol_version: PROTOCOL_VERSION,
         client_kind: ClientKind::Cli,
     };

@@ -127,6 +127,7 @@ pub(crate) async fn seed_focus_state(store: &dyn Store) {
     let (workspace_id, provider_id) = seed_base_entities(store).await;
 
     let make_thread = |id: &str| NewThread {
+        role: harn_protocol::ThreadRole::User,
         id: ThreadId::try_new(id).expect("fixture thread id is valid"),
         workspace_id: workspace_id.clone(),
         parent_thread_id: None,

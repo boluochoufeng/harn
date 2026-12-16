@@ -5,3 +5,4 @@ mod catalog;
 mod common;
 mod schema;
 mod threads_events;
+mod worker;

@@ -1152,6 +1152,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           id,
           driver_kind: p.driver_kind,
           label: p.label,
+          allow_as_worker: true,
           isolated_home_dir: isolatedHome,
           quota_availability: { state: "unknown" },
           quota_snapshot: null,
@@ -1326,6 +1327,8 @@ class FakeGate1LiveTransport implements RpcTransport {
         const thread: Thread = {
           id: `thr_${this.threads.length + 1}`,
           workspace_id: p.workspace_id,
+          role: { kind: "user" },
+          hold_auto_wake: false,
           parent_thread_id: null,
           provider_instance_id: p.provider_instance_id,
           model_id: p.model_id?.trim() || undefined,
@@ -1438,6 +1441,7 @@ function makeBaseSeed() {
     id: "prv_1",
     driver_kind: "codex",
     label: "Codex · Live",
+    allow_as_worker: true,
     isolated_home_dir: "/tmp/harn-dev/accounts/prv_1",
     quota_availability: { state: "unknown" },
     quota_snapshot: null,
@@ -1713,6 +1717,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         },
       },
       threads: [{
+        role: { kind: "user" },
+        hold_auto_wake: false,
         id: "thr", workspace_id: workspace.id, provider_instance_id: instance.id,
         model_id: "gpt-5.4", permission_mode: "ask", title: "Source", status: { state: "idle" },
         total_input_tokens: 0, total_output_tokens: 0, created_at_ms: now, updated_at_ms: now,
@@ -1735,6 +1741,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const transport = new FakeGate1LiveTransport({
       projects: [project], workspaces: [workspace], instances: [instance],
       threads: [{
+        role: { kind: "user" },
+        hold_auto_wake: false,
         id: "thr", workspace_id: workspace.id, provider_instance_id: instance.id,
         model_id: "gpt-5.4", permission_mode: "own", title: "Approval",
         status: { state: "needs_decision", turn_id: "turn", approval_id: "req" },
@@ -1990,6 +1998,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thread: Thread = {
       id: "thr_big",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "o3-pro-legacy",
@@ -2030,6 +2040,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const threadA: Thread = {
       id: "thr_a",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -3319,6 +3331,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrMain: Thread = {
       id: "thr_main",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -3545,6 +3559,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrIdle: Thread = {
       id: "thr_idle",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -4046,6 +4062,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrMain: Thread = {
       id: "thr_main",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -4425,6 +4443,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrA: Thread = {
       id: "thr_a",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -4926,6 +4946,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrMain: Thread = {
       id: "thr_m",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -5089,6 +5111,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrA: Thread = {
       id: "thr_reg_a",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -5412,6 +5436,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrA: Thread = {
       id: "thr_edge_a",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -5769,6 +5795,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thr: Thread = {
       id: "thr_lazy_diff",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       provider_session_id: null,
@@ -6011,6 +6039,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       id: "prv_codex_fast",
       driver_kind: "codex",
       label: "Codex · Fast",
+      allow_as_worker: true,
       isolated_home_dir: null,
       quota_availability: { state: "unknown" },
       quota_snapshot: null,
@@ -6125,6 +6154,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thr: Thread = {
       id: "thr_round2_ui",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       provider_session_id: null,
@@ -6464,6 +6495,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       id: "prv_sync_codex",
       driver_kind: "codex",
       label: "Codex Sync",
+      allow_as_worker: true,
       isolated_home_dir: null,
       quota_availability: { state: "available" },
       quota_snapshot: makeQuota(25, true),
@@ -6475,6 +6507,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       id: "prv_sync_agy",
       driver_kind: "agy",
       label: "Agy Sync",
+      allow_as_worker: true,
       isolated_home_dir: null,
       system_prompt_append: null,
       quota_availability: { state: "available" },
@@ -6547,6 +6580,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const cliThread: Thread = {
       id: "thr_cli",
       workspace_id: cliWorkspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -6713,6 +6748,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrDeleted: Thread = {
       id: "thr_deleted",
       workspace_id: wsDeleted.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -6728,6 +6765,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const thrKept: Thread = {
       id: "thr_kept",
       workspace_id: wsKept.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -6880,6 +6919,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       id: "prv_live_2",
       driver_kind: "agy",
       label: "Agy Live",
+      allow_as_worker: true,
       isolated_home_dir: null,
       quota_availability: { state: "unknown" },
       created_at_ms: now,
@@ -6888,6 +6928,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const makeThread = (id: string, title: string): Thread => ({
       id,
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: inst1.id,
       model_id: "gpt-5.4",

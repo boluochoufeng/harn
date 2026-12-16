@@ -1130,6 +1130,7 @@ export class MockTransport implements RpcTransport {
           id,
           driver_kind: p.driver_kind,
           label: p.label.trim(),
+          allow_as_worker: true,
           isolated_home_dir: isolatedHome,
           quota_availability: { state: p.driver_kind === "codex" ? "available" : "unknown" },
           quota_snapshot:
@@ -1299,6 +1300,8 @@ export class MockTransport implements RpcTransport {
         const thread: Thread = {
           id: this.genId("thr"),
           workspace_id: ws.id,
+          role: { kind: "user" },
+          hold_auto_wake: false,
           parent_thread_id: null,
           provider_instance_id: inst.id,
           model_id: p.model_id?.trim() || undefined,
@@ -1601,6 +1604,8 @@ export class MockTransport implements RpcTransport {
       defaultThread = {
         id: this.genId("thr"),
         workspace_id: ws.id,
+        role: { kind: "user" },
+        hold_auto_wake: false,
         parent_thread_id: null,
         provider_instance_id: defaultProvider.id,
         model_id: "gpt-5.4",
@@ -2158,6 +2163,8 @@ export class MockTransport implements RpcTransport {
         const thr: Thread = {
           id: this.genId("thr"),
           workspace_id: ws.id,
+          role: { kind: "user" },
+          hold_auto_wake: false,
           parent_thread_id: null,
           provider_instance_id: "prov_codex_work",
           model_id: "gpt-5.4",
@@ -2244,6 +2251,8 @@ export class MockTransport implements RpcTransport {
         const newThread: Thread = {
           id: this.genId("thr"),
           workspace_id: targetWs.id,
+          role: { kind: "user" },
+          hold_auto_wake: false,
           parent_thread_id: src.id,
           provider_instance_id: targetProvider.id,
           model_id: req.targetModelId ?? defaultModel?.id,

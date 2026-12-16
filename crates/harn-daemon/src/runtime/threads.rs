@@ -87,6 +87,7 @@ impl DaemonRuntime {
             .unwrap_or_else(|| "New thread".to_owned());
 
         let new = NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: next_thread_id(),
             workspace_id: params.workspace_id,
             parent_thread_id: None,

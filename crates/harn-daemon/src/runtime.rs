@@ -123,7 +123,8 @@ impl DaemonRuntime {
                 BOOT_RECONCILE_ERROR_CODE,
                 BOOT_RECONCILE_ERROR_MESSAGE,
             )
-            .await?;
+            .await?
+            .threads;
         if !reconciled.is_empty() {
             tracing::info!(
                 count = reconciled.len(),

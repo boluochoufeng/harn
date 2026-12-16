@@ -366,6 +366,7 @@ async fn concurrent_appends_preserve_transition_and_shutdown_order() {
         store.append_event(event(1)),
         store.append_event(event(2)),
         store.transition_thread_status_with_event(ThreadTransitionCommit {
+            worker_effect: None,
             thread_id: seed.thread.clone(),
             expected: ThreadStatus::Idle,
             next: ThreadStatus::Running { turn_id: TurnId::try_new("trn_fifo").unwrap() },
@@ -457,6 +458,7 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
     let thread2 = ThreadId::try_new("thr_after_delete").unwrap();
     reopened
         .create_thread(NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: thread2.clone(),
             workspace_id: seed.workspace.clone(),
             parent_thread_id: None,
@@ -796,6 +798,7 @@ async fn thread_settings_accept_null_and_reject_blank_values() {
     store.migrate().await.unwrap();
     let seed = seed_minimal_chain(&store).await;
     let thread = NewThread {
+        role: harn_protocol::ThreadRole::User,
         id: ThreadId::try_new("thr_default").unwrap(),
         workspace_id: seed.workspace,
         parent_thread_id: None,
@@ -927,6 +930,7 @@ async fn thread_and_workspace_event_queries_filter_correctly() {
     let thr2 = ThreadId::try_new("thr_2").unwrap();
     store
         .create_thread(NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: thr2.clone(),
             workspace_id: ws2.clone(),
             parent_thread_id: None,
@@ -1003,6 +1007,7 @@ async fn seed_boot_reconcile_threads(
     seed: &SeedFixture,
 ) -> (ThreadId, ThreadId, ThreadId) {
     let make = |id: &str| NewThread {
+        role: harn_protocol::ThreadRole::User,
         id: ThreadId::try_new(id).expect("static id valid"),
         workspace_id: seed.workspace.clone(),
         parent_thread_id: None,
@@ -1103,7 +1108,8 @@ async fn reconcile_interrupted_threads_on_boot_recovers_running_and_needs_decisi
     let reconciled = store
         .reconcile_interrupted_threads_on_boot("daemon_restarted", "daemon restarted mid-turn")
         .await
-        .unwrap();
+        .unwrap()
+        .threads;
     assert_eq!(
         store.thread_queues(None).await.unwrap()[&t_run],
         harn_protocol::ThreadQueue {
@@ -1167,7 +1173,8 @@ async fn reconcile_interrupted_threads_on_boot_recovers_running_and_needs_decisi
         store
             .reconcile_interrupted_threads_on_boot("daemon_restarted", "daemon restarted mid-turn")
             .await
-            .unwrap(),
+            .unwrap()
+            .threads,
         Vec::new()
     );
     store.close().await.unwrap();
@@ -1259,6 +1266,7 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
     // 3. Mismatched CAS status must not append the terminal event or advance seq.
     let cas_err = store
         .transition_thread_status_with_event(ThreadTransitionCommit {
+            worker_effect: None,
             thread_id: seed.thread.clone(),
             expected: ThreadStatus::Idle,
             next: ThreadStatus::Ready,
@@ -1279,6 +1287,7 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
     // 4. Successful atomic terminal transition commits both Ready status and TurnCompleted event.
     let done_seq = store
         .transition_thread_status_with_event(ThreadTransitionCommit {
+            worker_effect: None,
             thread_id: seed.thread.clone(),
             expected: running,
             next: ThreadStatus::Ready,

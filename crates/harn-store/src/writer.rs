@@ -3,6 +3,7 @@
 mod annotation;
 mod catalog;
 mod thread;
+mod worker;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use crate::models::EnvironmentKind;
 pub(crate) use annotation::AnnotationWrite;
 pub(crate) use catalog::CatalogWrite;
 pub(crate) use thread::ThreadWrite;
+pub(crate) use worker::{DeliveryUpdate, WorkerWrite};
 
 use annotation::dispatch_annotation;
 use catalog::dispatch_catalog;
@@ -46,6 +48,7 @@ pub(crate) enum WriteCommand {
     },
     Catalog(CatalogWrite),
     Thread(ThreadWrite),
+    Worker(WorkerWrite),
     Annotation(AnnotationWrite),
     Shutdown {
         reply: oneshot::Sender<Result<(), StoreError>>,
@@ -94,6 +97,7 @@ pub(crate) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver
                     }
                 }
             }
+            WriteCommand::Worker(write) => worker::dispatch_worker(&mut conn, write).await,
             WriteCommand::Thread(write) => dispatch_thread(&mut conn, write).await,
             WriteCommand::Annotation(write) => dispatch_annotation(&mut conn, write).await,
             WriteCommand::Shutdown { reply } => {
@@ -287,6 +291,7 @@ mod tests {
         let second = enqueue_append(&tx, event(2));
         let (reply, transition) = oneshot::channel();
         let commit = ThreadTransitionCommit {
+            worker_effect: None,
             thread_id: ThreadId::try_new("thr_1").unwrap(),
             expected: ThreadStatus::Idle,
             next: ThreadStatus::Running {

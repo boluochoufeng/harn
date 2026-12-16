@@ -103,6 +103,7 @@ impl TestClient {
 
     async fn hello(&mut self, id: i64, client_kind: ClientKind) -> SystemHelloResult {
         let params = serde_json::to_value(SystemHelloParams {
+            bootstrap_token: None,
             protocol_version: PROTOCOL_VERSION,
             client_kind,
         })
@@ -220,6 +221,7 @@ async fn seed_threads_and_events(store: &dyn Store) {
     let (workspace_id, provider_id) = seed_base_entities(store).await;
 
     let make_thread = |id: &str| NewThread {
+        role: harn_protocol::ThreadRole::User,
         id: ThreadId::try_new(id).expect("fixture thread id is valid"),
         workspace_id: workspace_id.clone(),
         parent_thread_id: None,
@@ -350,6 +352,7 @@ async fn handshake_status_focus_counts_and_unix_permissions() {
 
     // A duplicate system.hello after handshake is rejected with -32600 without dropping the session.
     let dup_params = serde_json::to_value(SystemHelloParams {
+        bootstrap_token: None,
         protocol_version: PROTOCOL_VERSION,
         client_kind: ClientKind::Cli,
     })

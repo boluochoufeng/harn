@@ -145,6 +145,12 @@ pub enum EventKind {
     TurnCancelled,
     /// Deterministic hand-off context injected into a target thread.
     HandoffIn,
+    /// Records a batch on its parent.
+    WorkerDispatched,
+    /// Starts an assigned child turn.
+    WorkerBrief,
+    /// Delivers results to the parent.
+    WorkerWake,
     /// Token or cost usage report emitted by a driver.
     UsageReported,
     /// Structured runtime error recorded on the thread.
@@ -171,6 +177,9 @@ impl EventKind {
             Self::TurnCompleted => "turn_completed",
             Self::TurnCancelled => "turn_cancelled",
             Self::HandoffIn => "handoff_in",
+            Self::WorkerDispatched => "worker_dispatched",
+            Self::WorkerBrief => "worker_brief",
+            Self::WorkerWake => "worker_wake",
             Self::UsageReported => "usage_reported",
             Self::Error => "error",
         }
@@ -203,6 +212,9 @@ impl FromStr for EventKind {
             "turn_completed" => Ok(Self::TurnCompleted),
             "turn_cancelled" => Ok(Self::TurnCancelled),
             "handoff_in" => Ok(Self::HandoffIn),
+            "worker_dispatched" => Ok(Self::WorkerDispatched),
+            "worker_brief" => Ok(Self::WorkerBrief),
+            "worker_wake" => Ok(Self::WorkerWake),
             "usage_reported" => Ok(Self::UsageReported),
             "error" => Ok(Self::Error),
             other => Err(ParseKindError::new("EventKind", other)),

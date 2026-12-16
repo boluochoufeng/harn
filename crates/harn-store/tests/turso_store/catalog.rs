@@ -120,6 +120,7 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .unwrap();
     store
         .create_thread(NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: child_thr.clone(),
             workspace_id: child_ws.clone(),
             parent_thread_id: Some(seed.thread.clone()),
@@ -195,6 +196,7 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .unwrap();
     store
         .create_thread(NewThread {
+            role: harn_protocol::ThreadRole::User,
             id: other_thr.clone(),
             workspace_id: other_ws.clone(),
             parent_thread_id: None,
