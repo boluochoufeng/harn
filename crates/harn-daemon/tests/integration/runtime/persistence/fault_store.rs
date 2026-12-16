@@ -23,6 +23,8 @@ pub(super) enum Fault {
     Completion,
     Outage,
     RequireDecisionCompletion,
+    /// Projects worker children into the removal fixture's separate checkout.
+    SeparateWorkerCheckout,
 }
 
 /// Forwards reads and unaffected writes to the Turso store.
@@ -93,6 +95,23 @@ impl Store for FaultInjectingStore {
         self.inner.transition_thread_status_with_event(commit)
     }
 
+    fn list_threads(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> BoxFuture<'_, Result<Vec<ThreadRecord>, StoreError>> {
+        if self.fault == Fault::SeparateWorkerCheckout
+            && workspace_id.is_some_and(|id| id.as_str() == "ws_workers")
+        {
+            // W1 always creates children beside the parent. Only override teardown membership.
+            return Box::pin(async {
+                let mut threads = self.inner.list_threads(None).await?;
+                threads.retain(|t| t.role.is_worker());
+                Ok(threads)
+            });
+        }
+        self.inner.list_threads(workspace_id)
+    }
+
     delegate! {
         migrate() -> ();
         set_provider_worker_access(instance_id: &ProviderInstanceId, access: WorkerAccess, updated_at_ms: i64) -> ();
@@ -126,7 +145,7 @@ impl Store for FaultInjectingStore {
         delete_provider_instance(instance_id: &ProviderInstanceId) -> ();
         create_thread(thread: NewThread) -> ThreadRecord;
         get_thread(thread_id: &ThreadId) -> Option<ThreadRecord>;
-        list_threads(workspace_id: Option<&WorkspaceId>) -> Vec<ThreadRecord>;
+
         delete_thread(thread_id: &ThreadId) -> ();
         thread_queues(thread_id: Option<&ThreadId>) -> HashMap<ThreadId, ThreadQueue>;
         save_thread_queue(thread_id: &ThreadId, queue: ThreadQueue) -> ();

@@ -235,6 +235,59 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
         | METHOD_ANNOTATION_UPDATE
         | METHOD_ANNOTATION_DELETE
         | METHOD_ANNOTATION_SEND_BATCH => handle_annotation_request(req, runtime).await,
+        harn_protocol::METHOD_PROVIDER_SET_WORKER_ACCESS => {
+            dispatch_required_params(
+                req,
+                |params: harn_protocol::ProviderSetWorkerAccessParams| {
+                    runtime.provider_set_worker_access(params)
+                },
+            )
+            .await
+        }
+        harn_protocol::METHOD_WORKER_DISPATCH => {
+            dispatch_required_params(req, |params: harn_protocol::WorkerDispatchParams| {
+                runtime.worker_dispatch(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_WORKER_STATUS => {
+            dispatch_required_params(req, |params: harn_protocol::WorkerStatusParams| {
+                runtime.worker_status(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_WORKER_CANCEL => {
+            dispatch_required_params(req, |params: harn_protocol::WorkerCancelParams| {
+                runtime.worker_cancel(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_WORKER_WAKE_NOW => {
+            dispatch_required_params(req, |params: harn_protocol::WorkerWakeNowParams| {
+                runtime.worker_wake_now(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_WORKER_STOP_ALL => {
+            dispatch_required_params(req, |params: harn_protocol::WorkerStopAllParams| {
+                runtime.worker_stop_all(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_WORKER_LIST_TARGETS => {
+            if !is_empty_params(req.params.as_ref()) {
+                return RpcResponse::err(
+                    Some(req.id),
+                    RpcErrorObject::invalid_params(
+                        "worker.list_targets does not accept parameters",
+                    ),
+                );
+            }
+            match runtime.worker_list_targets().await {
+                Ok(result) => encode_result(req.id, &req.method, result),
+                Err(err) => RpcResponse::err(Some(req.id), err),
+            }
+        }
         METHOD_PROVIDER_LIST_INSTANCES => handle_provider_list_instances(req, runtime).await,
         METHOD_PROVIDER_ADD_INSTANCE => {
             dispatch_required_params(req, |params: ProviderAddInstanceParams| {

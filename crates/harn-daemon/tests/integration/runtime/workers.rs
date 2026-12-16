@@ -1,0 +1,1061 @@
+//! Exercises dispatch, scheduling, settlement and recovery over the daemon socket.
+
+use super::scripted_driver::{
+    ScriptedFakeDriver, create_thread, seed_project_ws_provider, send_message,
+    wait_for_thread_status,
+};
+use crate::common::{RpcClient, ShortTempDir};
+use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
+use harn_protocol::*;
+use harn_store::{NewEvent, ThreadTransitionCommit, WakeClaimMode, WorkerCommitEffect};
+use std::sync::{Arc, atomic::Ordering};
+use std::time::Duration;
+use tokio::time;
+
+async fn setup(temp: &ShortTempDir) -> (DaemonServer, Arc<ScriptedFakeDriver>, RpcClient, Thread) {
+    let driver = Arc::new(ScriptedFakeDriver::new());
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()),
+        DriverRegistry::empty().with_driver(driver.clone()),
+    )
+    .await
+    .expect("fixture has an unused socket and database");
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (_, ws, provider) =
+        seed_project_ws_provider(&mut client, &temp.repo_dir(), HomeIsolation::HostDefault).await;
+    let parent = create_thread(&mut client, &ws, &provider.id, None).await;
+    access(&mut client, &parent, WorkerAccess::Enabled).await;
+    (server, driver, client, parent)
+}
+
+async fn access(client: &mut RpcClient, parent: &Thread, access: WorkerAccess) {
+    let _: ProviderSetWorkerAccessResult = client
+        .call(
+            METHOD_PROVIDER_SET_WORKER_ACCESS,
+            Some(ProviderSetWorkerAccessParams {
+                provider_instance_id: parent.provider_instance_id.clone(),
+                access,
+            }),
+        )
+        .await;
+}
+
+fn request(parent: &Thread, mode: WorkerWakeMode, briefs: &[&str]) -> WorkerDispatchParams {
+    WorkerDispatchParams {
+        parent_thread_id: parent.id.clone(),
+        wake_mode: mode,
+        idempotency_key: None,
+        tasks: briefs
+            .iter()
+            .map(|brief| WorkerTaskSpec {
+                target: WorkerTaskTarget::NewThread {
+                    provider_instance_id: parent.provider_instance_id.clone(),
+                    model_id: None,
+                },
+                brief: (*brief).into(),
+                paths: vec![],
+                reasoning_effort: None,
+            })
+            .collect(),
+    }
+}
+
+async fn dispatch(client: &mut RpcClient, params: &WorkerDispatchParams) -> WorkerBatchSummary {
+    client
+        .call::<_, WorkerDispatchResult>(METHOD_WORKER_DISPATCH, Some(params))
+        .await
+        .batch
+}
+
+fn child(batch: &WorkerBatchSummary, i: usize) -> &ThreadId {
+    batch.runs[i]
+        .worker_thread_id
+        .as_ref()
+        .expect("fresh dispatch retains the child link")
+}
+
+async fn wait_status(
+    client: &mut RpcClient,
+    parent: &Thread,
+    id: &ThreadId,
+    status: ThreadStatus,
+) -> Thread {
+    wait_for_thread_status(client, &parent.workspace_id, id, |s| *s == status).await
+}
+
+async fn status(client: &mut RpcClient, batch: &WorkerBatchSummary) -> WorkerBatchSummary {
+    let result: WorkerStatusResult = client
+        .call(
+            METHOD_WORKER_STATUS,
+            Some(WorkerStatusParams {
+                parent_thread_id: batch.parent_thread_id.clone(),
+                batch_id: Some(batch.batch_id.clone()),
+            }),
+        )
+        .await;
+    result
+        .batches
+        .into_iter()
+        .next()
+        .expect("an owned batch query returns exactly one projection")
+}
+
+fn wake(parent: &Thread) -> WorkerWakeNowParams {
+    WorkerWakeNowParams {
+        parent_thread_id: parent.id.clone(),
+        batch_id: None,
+        retry_parent_turn_id: None,
+    }
+}
+
+async fn history(server: &DaemonServer, parent: &ThreadId) -> Vec<EventPayload> {
+    server
+        .store()
+        .list_thread_events(parent, None, 100)
+        .await
+        .expect("the parent history remains available")
+        .into_iter()
+        .map(|e| e.payload)
+        .collect()
+}
+
+async fn wakes(server: &DaemonServer, parent: &Thread) -> Vec<Vec<WorkerWakeItem>> {
+    history(server, &parent.id)
+        .await
+        .into_iter()
+        .filter_map(|e| {
+            if let EventPayload::WorkerWake(w) = e {
+                Some(w.runs)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+async fn queue(
+    client: &mut RpcClient,
+    parent: &Thread,
+    revision: u64,
+    action: QueueAction,
+) -> ThreadQueue {
+    client
+        .call(
+            METHOD_THREAD_QUEUE,
+            Some(ThreadQueueParams {
+                thread_id: parent.id.clone(),
+                revision,
+                action,
+            }),
+        )
+        .await
+}
+
+async fn enqueue(client: &mut RpcClient, parent: &Thread) {
+    let sent = send_message(client, &parent.id, "wait_complete").await;
+    queue(
+        client,
+        parent,
+        0,
+        QueueAction::Enqueue {
+            turn_id: sent.turn_id,
+            message: QueuedMessage {
+                text: "queued".into(),
+                context: None,
+                reasoning_effort: None,
+            },
+        },
+    )
+    .await;
+}
+
+/// Bounds the wait for a scripted driver or scheduler checkpoint.
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn wait_for_queue_completion(client: &mut RpcClient, parent: &Thread) {
+    time::timeout(CHECKPOINT_TIMEOUT, async {
+        loop {
+            if queue(client, parent, 0, QueueAction::Get)
+                .await
+                .items
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the unpaused queue must drain after the summary");
+    wait_status(client, parent, &parent.id, ThreadStatus::Ready).await;
+}
+
+#[tokio::test]
+async fn parallel_auto_is_ordered_scoped_and_merged_before_queue() {
+    let temp = ShortTempDir::new("merged");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let targets: WorkerListTargetsResult =
+        client.call(METHOD_WORKER_LIST_TARGETS, None::<()>).await;
+    assert_eq!(
+        targets.targets[0].protection_note,
+        "Sandboxed read-only (prompts on escalation)"
+    );
+    assert_eq!(targets.targets[0].models.len(), 1);
+    enqueue(&mut client, &parent).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["fast", "deny_approval"]),
+    )
+    .await;
+    let slow = child(&batch, 1);
+    let decision = wait_for_thread_status(&mut client, &parent.workspace_id, slow, |s| {
+        matches!(s, ThreadStatus::NeedsDecision { .. })
+    })
+    .await;
+    let ThreadStatus::NeedsDecision { approval_id, .. } = decision.status else {
+        unreachable!()
+    };
+    wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Idle).await;
+    driver.telemetry().finish.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    assert_eq!(
+        server.store().focus_counts().await.unwrap().needs_decision,
+        1
+    );
+    assert!(wakes(&server, &parent).await.is_empty());
+    let paused = queue(&mut client, &parent, 1, QueueAction::Pause).await;
+    let resumed = queue(&mut client, &parent, paused.revision, QueueAction::Resume).await;
+    assert!(!resumed.paused && resumed.items.len() == 1);
+
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    for workspace in [
+        WorkspaceId::try_new("ws_other").unwrap(),
+        parent.workspace_id.clone(),
+    ] {
+        let _: SystemSubscribeEventsResult = sub
+            .call(
+                METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+                Some(SystemSubscribeEventsParams {
+                    after_seq: EventSeq::ZERO,
+                    workspace_id: Some(workspace.clone()),
+                }),
+            )
+            .await;
+        let mut seen = Vec::new();
+        loop {
+            let n = sub.next_notification().await;
+            match n.method.as_str() {
+                NOTIF_CATALOG_SNAPSHOT => panic!("filtered subscription received the catalog"),
+                NOTIF_WORKER_BATCH_CHANGED => {
+                    let event: WorkerBatchChangedNotification =
+                        serde_json::from_value(n.params.unwrap()).unwrap();
+                    assert_eq!(event.workspace_id, workspace);
+                    seen.push(event.batch.batch_id);
+                }
+                NOTIF_PROJECTION_SNAPSHOT_END => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            if workspace == parent.workspace_id {
+                vec![batch.batch_id.clone()]
+            } else {
+                vec![]
+            }
+        );
+    }
+    let _: ThreadResolveApprovalResult = client
+        .call(
+            METHOD_THREAD_RESOLVE_APPROVAL,
+            Some(ThreadResolveApprovalParams {
+                thread_id: slow.clone(),
+                approval_id,
+                decision: ApprovalDecision::Deny { reason: None },
+            }),
+        )
+        .await;
+    loop {
+        let n = sub.next_notification().await;
+        if n.method == NOTIF_WORKER_BATCH_CHANGED {
+            let event: WorkerBatchChangedNotification =
+                serde_json::from_value(n.params.unwrap()).unwrap();
+            assert_eq!(event.batch.batch_id, batch.batch_id);
+            assert_eq!(event.parent_thread_id, parent.id);
+            if matches!(
+                event.batch.runs[1].status,
+                WorkerRunStatus::Settled {
+                    delivery: WorkerDeliveryState::Submitted { .. },
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    }
+    wait_for_queue_completion(&mut client, &parent).await;
+    let merged = wakes(&server, &parent).await;
+    assert_eq!(merged.len(), 1);
+    assert!(
+        merged[0]
+            .iter()
+            .map(|r| &r.run_id)
+            .eq(batch.runs.iter().map(|r| &r.run_id))
+    );
+    let events = history(&server, &parent.id).await;
+    let prompts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            EventPayload::UserMessage(m) => Some(m.text.as_str()),
+            EventPayload::WorkerWake(_) => Some("wake"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["wait_complete", "wake", "queued"]);
+    assert_eq!(server.store().focus_counts().await.unwrap().ready, 1);
+    assert!(matches!(
+        history(&server, slow).await.as_slice(),
+        [
+            EventPayload::WorkerBrief(_),
+            EventPayload::TurnStarted(_),
+            ..
+        ]
+    ));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_wake_leaves_sibling_for_a_later_automatic_turn() {
+    let temp = ShortTempDir::new("partial");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["fast", "wait_complete"]),
+    )
+    .await;
+    wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Idle).await;
+    let _: WorkerWakeNowResult = client
+        .call(METHOD_WORKER_WAKE_NOW, Some(wake(&parent)))
+        .await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    driver.telemetry().finish.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    let results = wakes(&server, &parent).await;
+    assert_eq!(results.len(), 2);
+    for (i, runs) in results.iter().enumerate() {
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run_id, batch.runs[i].run_id);
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_reuse_replays_before_busy_and_access_checks_and_cancels_exact_turn() {
+    let temp = ShortTempDir::new("reuse");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let first = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Manual, &["first"]),
+    )
+    .await;
+    let worker = wait_status(&mut client, &parent, child(&first, 0), ThreadStatus::Ready).await;
+    assert!(worker.provider_session_id.is_some());
+    assert_eq!(
+        client
+            .call_err(
+                METHOD_WORKER_DISPATCH,
+                Some(request(&worker, WorkerWakeMode::Auto, &["nested"]))
+            )
+            .await
+            .code,
+        RPC_CODE_INVALID_STATE_TRANSITION
+    );
+    let mut params = request(&parent, WorkerWakeMode::Manual, &["wait_cancel"]);
+    params.tasks[0].target = WorkerTaskTarget::ExistingWorker {
+        worker_thread_id: worker.id.clone(),
+    };
+    params.idempotency_key = Some("review".into());
+    let second = dispatch(&mut client, &params).await;
+    assert_ne!(first.runs[0].child_turn_id, second.runs[0].child_turn_id);
+    let mut busy = params.clone();
+    busy.idempotency_key = None;
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_DISPATCH, Some(busy))
+            .await
+            .code,
+        RPC_CODE_INVALID_STATE_TRANSITION
+    );
+    access(&mut client, &parent, WorkerAccess::Disabled).await;
+    assert_eq!(dispatch(&mut client, &params).await, second);
+    params.tasks[0].brief = "changed".into();
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_DISPATCH, Some(params))
+            .await
+            .code,
+        RPC_CODE_INVALID_STATE_TRANSITION
+    );
+    let cancel = WorkerCancelParams {
+        parent_thread_id: parent.id.clone(),
+        run_id: second.runs[0].run_id.clone(),
+    };
+    let _: WorkerCancelResult = client.call(METHOD_WORKER_CANCEL, Some(&cancel)).await;
+    let finished = wait_status(&mut client, &parent, &worker.id, ThreadStatus::Idle).await;
+    assert_eq!(finished.provider_session_id, worker.provider_session_id);
+    let cancelled: WorkerCancelResult = client.call(METHOD_WORKER_CANCEL, Some(&cancel)).await;
+    assert!(matches!(
+        cancelled.run.status,
+        WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Cancelled {
+                reason: WorkerCancelReason::WorkerCancel
+            },
+            ..
+        }
+    ));
+    assert_eq!(driver.telemetry().start_specs.lock().unwrap().len(), 1);
+    assert!(wakes(&server, &parent).await.is_empty());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_all_holds_idle_parent_and_pauses_queue_even_during_child_launch() {
+    let temp = ShortTempDir::new("stop");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    enqueue(&mut client, &parent).await;
+    let (entered, release) = driver.pause_next_start();
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["wait_cancel"]),
+    )
+    .await;
+    entered.notified().await;
+    driver.telemetry().finish.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    let stopped: WorkerStopAllResult = client
+        .call(
+            METHOD_WORKER_STOP_ALL,
+            Some(WorkerStopAllParams {
+                parent_thread_id: parent.id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(stopped.run_ids, [batch.runs[0].run_id.clone()]);
+    release.notify_one();
+    wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Idle).await;
+    let paused = queue(&mut client, &parent, 0, QueueAction::Get).await;
+    assert!(paused.paused);
+    let held = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    assert!(held.hold_auto_wake);
+    let run = status(&mut client, &batch).await.runs.remove(0);
+    assert!(matches!(
+        run.status,
+        WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Cancelled {
+                reason: WorkerCancelReason::UserStopAll
+            },
+            delivery: WorkerDeliveryState::Pending,
+            ..
+        }
+    ));
+    send_message(&mut client, &parent.id, "direct").await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    let resumed = queue(&mut client, &parent, paused.revision, QueueAction::Resume).await;
+    assert!(resumed.items.is_empty() && !resumed.paused);
+    let held = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    assert!(held.hold_auto_wake);
+    assert_eq!(status(&mut client, &batch).await.runs[0], run);
+    assert!(wakes(&server, &parent).await.is_empty());
+    assert_eq!(
+        driver.telemetry().sent_prompts.lock().unwrap().as_slice(),
+        ["wait_complete", "direct", "queued"]
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_results_do_not_block_queue_and_require_named_wake() {
+    let temp = ShortTempDir::new("manual");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    enqueue(&mut client, &parent).await;
+    let batch = dispatch(
+        &mut client,
+        &request(
+            &parent,
+            WorkerWakeMode::Manual,
+            &[
+                "wait_cancel",
+                "worker_usage",
+                "worker_acp",
+                "worker_denied",
+                "usage_boot1",
+                "worker_eof",
+                "stream_rate_limit_err",
+            ],
+        ),
+    )
+    .await;
+    driver.telemetry().finish.notify_one();
+    wait_for_queue_completion(&mut client, &parent).await;
+    for i in 1..5 {
+        wait_status(&mut client, &parent, child(&batch, i), ThreadStatus::Ready).await;
+    }
+    for i in 5..7 {
+        wait_for_thread_status(&mut client, &parent.workspace_id, child(&batch, i), |s| {
+            matches!(s, ThreadStatus::Error { .. })
+        })
+        .await;
+    }
+    let runs = status(&mut client, &batch).await.runs;
+    assert!(matches!(runs[0].status, WorkerRunStatus::Running));
+    let completed = |i: usize| {
+        let WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Completed { summary, usage },
+            ..
+        } = &runs[i].status
+        else {
+            panic!("worker {i} did not complete")
+        };
+        (summary, usage)
+    };
+    assert_eq!(
+        completed(1),
+        (
+            &WorkerResultSummary::Text {
+                text: "All tests passed.".into(),
+                truncated: false
+            },
+            &Some(WorkerTurnUsage {
+                input_tokens: 150,
+                output_tokens: 50
+            })
+        )
+    );
+    assert_eq!(
+        completed(2).0,
+        &WorkerResultSummary::Text {
+            text: "ACP result".into(),
+            truncated: false
+        }
+    );
+    assert_eq!(
+        completed(3).0,
+        &WorkerResultSummary::EmptyAfterDenial {
+            denied_tool_count: 1
+        }
+    );
+    assert_eq!(completed(4).0, &WorkerResultSummary::Empty);
+    assert!(runs[5..].iter().all(|r| matches!(
+        r.status,
+        WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Failed { .. },
+            ..
+        }
+    )));
+    assert!(wakes(&server, &parent).await.is_empty());
+    let mut params = wake(&parent);
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_WAKE_NOW, Some(&params))
+            .await
+            .code,
+        RPC_CODE_INVALID_STATE_TRANSITION
+    );
+    params.batch_id = Some(batch.batch_id.clone());
+    let _: WorkerWakeNowResult = client.call(METHOD_WORKER_WAKE_NOW, Some(params)).await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert_eq!(wakes(&server, &parent).await[0].len(), 6);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_send_failure_quarantines_reused_session_until_explicit_retry() {
+    let temp = ShortTempDir::new("uncertain");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    send_message(&mut client, &parent.id, "warm session").await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["wait_complete"]),
+    )
+    .await;
+    time::timeout(CHECKPOINT_TIMEOUT, async {
+        while driver.telemetry().sent_prompts.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    driver
+        .telemetry()
+        .fail_next_send
+        .store(true, Ordering::SeqCst);
+    driver.telemetry().finish.notify_one();
+    let failed = wait_for_thread_status(&mut client, &parent.workspace_id, &parent.id, |s| {
+        matches!(s, ThreadStatus::Error { .. })
+    })
+    .await;
+    assert!(failed.hold_auto_wake);
+    assert_eq!(driver.telemetry().sent_prompts.lock().unwrap().len(), 3);
+    let WorkerRunStatus::Settled {
+        delivery: WorkerDeliveryState::UncertainDelivery { parent_turn_id },
+        ..
+    } = status(&mut client, &batch).await.runs.remove(0).status
+    else {
+        panic!("send failure must retain the uncertain attempt")
+    };
+    let mut params = wake(&parent);
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_WAKE_NOW, Some(&params))
+            .await
+            .code,
+        RPC_CODE_INVALID_STATE_TRANSITION
+    );
+    params.retry_parent_turn_id = Some(parent_turn_id);
+    let retried: WorkerWakeNowResult = client.call(METHOD_WORKER_WAKE_NOW, Some(params)).await;
+    let ready = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert!(!ready.hold_auto_wake);
+    let WorkerRunStatus::Settled { delivery, .. } =
+        status(&mut client, &batch).await.runs.remove(0).status
+    else {
+        panic!("replay preserves settlement")
+    };
+    assert_eq!(
+        delivery,
+        WorkerDeliveryState::Submitted {
+            parent_turn_id: retried.parent_turn_id
+        }
+    );
+    assert_eq!(driver.telemetry().sent_prompts.lock().unwrap().len(), 4);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_wake_before_submission_releases_claim_and_holds_parent() {
+    let temp = ShortTempDir::new("unsent");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Manual, &["result"]),
+    )
+    .await;
+    wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Ready).await;
+    let (entered, release) = driver.pause_next_start();
+    let mut second = RpcClient::connect(server.socket_path()).await;
+    let mut params = wake(&parent);
+    params.batch_id = Some(batch.batch_id.clone());
+    let (error, ()) = tokio::join!(
+        second.call_err(METHOD_WORKER_WAKE_NOW, Some(params)),
+        async {
+            entered.notified().await;
+            let _: ThreadCancelTurnResult = client
+                .call(
+                    METHOD_THREAD_CANCEL_TURN,
+                    Some(ThreadCancelTurnParams {
+                        thread_id: parent.id.clone(),
+                    }),
+                )
+                .await;
+            release.notify_one();
+        }
+    );
+    assert_eq!(error.code, RPC_CODE_INVALID_STATE_TRANSITION);
+    assert!(
+        wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle)
+            .await
+            .hold_auto_wake
+    );
+    assert!(matches!(
+        status(&mut client, &batch).await.runs[0].status,
+        WorkerRunStatus::Settled {
+            delivery: WorkerDeliveryState::Pending,
+            ..
+        }
+    ));
+    assert_eq!(driver.telemetry().sent_prompts.lock().unwrap().len(), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_fails_orphaned_workers_and_quarantines_abandoned_claims() {
+    let temp = ShortTempDir::new("workerboot");
+    let (server, _driver, mut client, parent) = setup(&temp).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["result", "hold_open"]),
+    )
+    .await;
+    wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Idle).await;
+    let run = &batch.runs[0];
+    // Persist exactly the crash boundary between claiming a partial wake and sending it.
+    let attempt = TurnId::try_new("trn_abandoned").unwrap();
+    server
+        .store()
+        .transition_thread_status_with_event(ThreadTransitionCommit {
+            thread_id: parent.id.clone(),
+            expected: ThreadStatus::Idle,
+            next: ThreadStatus::Running {
+                turn_id: attempt.clone(),
+            },
+            worker_effect: Some(WorkerCommitEffect::ClaimWake {
+                mode: WakeClaimMode::PendingOnly,
+                run_ids: vec![run.run_id.clone()],
+            }),
+            event: NewEvent {
+                thread_id: parent.id.clone(),
+                turn_id: Some(attempt.clone()),
+                created_at_ms: batch.created_at_ms,
+                payload: EventPayload::WorkerWake(WorkerWakeEvent {
+                    runs: vec![WorkerWakeItem {
+                        batch_id: batch.batch_id.clone(),
+                        run_id: run.run_id.clone(),
+                        worker_thread_id: run.worker_thread_id.clone(),
+                        child_turn_id: run.child_turn_id.clone(),
+                        outcome_kind: WorkerOutcomeKind::Completed,
+                        summary: "result".into(),
+                    }],
+                }),
+            },
+            queue: None,
+        })
+        .await
+        .unwrap();
+    drop(client);
+    server.shutdown().await.unwrap();
+    let driver = Arc::new(ScriptedFakeDriver::new());
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()),
+        DriverRegistry::empty().with_driver(driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let runs = status(&mut client, &batch).await.runs;
+    let WorkerRunStatus::Settled { delivery, .. } = &runs[0].status else {
+        panic!("the claimed run remains settled")
+    };
+    assert_eq!(
+        *delivery,
+        WorkerDeliveryState::UncertainDelivery {
+            parent_turn_id: attempt.clone()
+        }
+    );
+    let WorkerRunStatus::Settled {
+        outcome: WorkerRunOutcome::Failed { code, .. },
+        delivery: WorkerDeliveryState::Pending,
+        ..
+    } = &runs[1].status
+    else {
+        panic!("the interrupted turn must fail and remain pending")
+    };
+    assert_eq!(code, "daemon_restarted");
+    let recovered = server
+        .store()
+        .get_thread(&parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recovered.hold_auto_wake);
+    assert!(driver.telemetry().sent_prompts.lock().unwrap().is_empty());
+    assert_eq!(wakes(&server, &parent).await.len(), 1);
+
+    let mut params = wake(&parent);
+    params.retry_parent_turn_id = Some(TurnId::try_new("trn_wrong").unwrap());
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_WAKE_NOW, Some(&params))
+            .await
+            .code,
+        RPC_CODE_INVALID_STATE_TRANSITION
+    );
+    assert_eq!(status(&mut client, &batch).await.runs, runs);
+    params.retry_parent_turn_id = Some(attempt);
+    let _: WorkerWakeNowResult = client.call(METHOD_WORKER_WAKE_NOW, Some(params)).await;
+    let ready = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert!(!ready.hold_auto_wake);
+    let merged = wakes(&server, &parent).await;
+    assert_eq!(merged.len(), 2);
+    assert!(
+        merged[1]
+            .iter()
+            .map(|run| &run.run_id)
+            .eq(runs.iter().map(|run| &run.run_id))
+    );
+    assert_eq!(driver.telemetry().sent_prompts.lock().unwrap().len(), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_parent_workspace_reclaims_batch_and_stops_workers() {
+    let temp = ShortTempDir::new("removegroup");
+    let (server, _, mut client, parent) = setup(&temp).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["wait_cancel"]),
+    )
+    .await;
+    let _: WorkspaceRemoveResult = client
+        .call(
+            METHOD_WORKSPACE_REMOVE,
+            Some(WorkspaceRemoveParams {
+                workspace_id: parent.workspace_id,
+                remove_mode: RemoveMode::Force,
+                child_policy: WorkspaceChildPolicy::KeepChildren,
+            }),
+        )
+        .await;
+    assert!(
+        server
+            .store()
+            .get_worker_batch(&batch.batch_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .store()
+            .get_thread(child(&batch, 0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_completion_merges_ready_batches_oldest_first_and_keeps_usage_per_turn() {
+    let temp = ShortTempDir::new("mergeorder");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    send_message(&mut client, &parent.id, "wait_complete").await;
+    let first = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["usage_boot1"]),
+    )
+    .await;
+    let worker = child(&first, 0);
+    wait_status(&mut client, &parent, worker, ThreadStatus::Idle).await;
+    let mut second = request(&parent, WorkerWakeMode::Auto, &["usage_boot2"]);
+    second.tasks[0].target = WorkerTaskTarget::ExistingWorker {
+        worker_thread_id: worker.clone(),
+    };
+    let second = dispatch(&mut client, &second).await;
+    wait_status(&mut client, &parent, worker, ThreadStatus::Idle).await;
+    let run = status(&mut client, &second).await.runs.remove(0);
+    assert!(matches!(
+        run.status,
+        WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Completed {
+                usage: Some(WorkerTurnUsage {
+                    input_tokens: 18_449,
+                    output_tokens: 11
+                }),
+                ..
+            },
+            delivery: WorkerDeliveryState::Pending,
+            ..
+        }
+    ));
+    driver.telemetry().finish.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    let merged = wakes(&server, &parent).await;
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        merged[0].iter().map(|r| &r.batch_id).collect::<Vec<_>>(),
+        [&first.batch_id, &second.batch_id]
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dispatch_rejects_invalid_input_without_reserving_children() {
+    let temp = ShortTempDir::new("badworker");
+    let (server, _, mut client, parent) = setup(&temp).await;
+    let mut params = request(&parent, WorkerWakeMode::Auto, &["review"]);
+    params.tasks[0].paths = vec!["../other".into()];
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_DISPATCH, Some(&params))
+            .await
+            .code,
+        RPC_CODE_INVALID_PARAMS
+    );
+    params.tasks.clear();
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_DISPATCH, Some(params))
+            .await
+            .code,
+        RPC_CODE_INVALID_PARAMS
+    );
+    assert!(
+        server
+            .store()
+            .list_worker_batches(None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_worker_send_settles_and_wakes_parent() {
+    let temp = ShortTempDir::new("brieferror");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    driver
+        .telemetry()
+        .fail_next_send
+        .store(true, Ordering::SeqCst);
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["fail before streaming"]),
+    )
+    .await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert!(matches!(
+        status(&mut client, &batch).await.runs[0].status,
+        WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Failed { .. },
+            delivery: WorkerDeliveryState::Submitted { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        wakes(&server, &parent).await[0][0].outcome_kind,
+        WorkerOutcomeKind::Failed
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_wake_and_partial_auto_wake_preserve_other_stopped_results() {
+    let temp = ShortTempDir::new("manualhold");
+    let (server, _, mut client, parent) = setup(&temp).await;
+    let auto = request(&parent, WorkerWakeMode::Auto, &["wait_cancel"]);
+    let first = dispatch(&mut client, &auto).await;
+    let second = dispatch(&mut client, &auto).await;
+    let stopped: WorkerStopAllResult = client
+        .call(
+            METHOD_WORKER_STOP_ALL,
+            Some(WorkerStopAllParams {
+                parent_thread_id: parent.id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(stopped.run_ids.len(), 2);
+    for batch in [&first, &second] {
+        wait_status(&mut client, &parent, child(batch, 0), ThreadStatus::Idle).await;
+    }
+    let manual = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Manual, &["result"]),
+    )
+    .await;
+    wait_status(&mut client, &parent, child(&manual, 0), ThreadStatus::Ready).await;
+    for batch in [&manual, &first] {
+        let mut params = wake(&parent);
+        params.batch_id = Some(batch.batch_id.clone());
+        let _: WorkerWakeNowResult = client.call(METHOD_WORKER_WAKE_NOW, Some(params)).await;
+        let held = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+        assert!(held.hold_auto_wake);
+        assert!(matches!(
+            status(&mut client, &second).await.runs[0].status,
+            WorkerRunStatus::Settled {
+                delivery: WorkerDeliveryState::Pending,
+                ..
+            }
+        ));
+    }
+    let _: WorkerWakeNowResult = client
+        .call(METHOD_WORKER_WAKE_NOW, Some(wake(&parent)))
+        .await;
+    let ready = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert!(!ready.hold_auto_wake);
+    let deliveries = wakes(&server, &parent).await;
+    assert!(deliveries.iter().map(|runs| &runs[0].batch_id).eq([
+        &manual.batch_id,
+        &first.batch_id,
+        &second.batch_id
+    ]));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_all_attempts_every_child_after_parent_and_child_cancel_errors() {
+    let temp = ShortTempDir::new("stoperrors");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let prompt = "wait_cancel_in_approval";
+    let sent = send_message(&mut client, &parent.id, prompt).await;
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &[prompt, prompt]),
+    )
+    .await;
+    for id in [&parent.id, child(&batch, 0), child(&batch, 1)] {
+        wait_for_thread_status(&mut client, &parent.workspace_id, id, |s| {
+            matches!(s, ThreadStatus::NeedsDecision { .. })
+        })
+        .await;
+    }
+    driver
+        .telemetry()
+        .cancel_errors_remaining
+        .store(2, Ordering::SeqCst);
+    client
+        .call_err(
+            METHOD_WORKER_STOP_ALL,
+            Some(WorkerStopAllParams {
+                parent_thread_id: parent.id.clone(),
+            }),
+        )
+        .await;
+    let cancelled = driver.telemetry().cancelled_turns.lock().unwrap().clone();
+    assert_eq!(cancelled[0], sent.turn_id);
+    assert_eq!(cancelled.len(), 3);
+    for run in &batch.runs {
+        assert!(cancelled.contains(&run.child_turn_id));
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dispatch_normalizes_replay_and_launch_fields_but_preserves_brief() {
+    let temp = ShortTempDir::new("normalized");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let brief = "  verbatim  ";
+    let params = |key: &str, model: &str, effort: &str, path: &str| {
+        let mut params = request(&parent, WorkerWakeMode::Manual, &[brief]);
+        params.idempotency_key = Some(key.into());
+        params.tasks[0].target = WorkerTaskTarget::NewThread {
+            provider_instance_id: parent.provider_instance_id.clone(),
+            model_id: Some(model.into()),
+        };
+        params.tasks[0].reasoning_effort = Some(effort.into());
+        params.tasks[0].paths = vec![path.into()];
+        params
+    };
+    let batch = dispatch(
+        &mut client,
+        &params(" key ", " model ", " high ", " src/lib.rs "),
+    )
+    .await;
+    let worker = wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Ready).await;
+    assert_eq!(worker.model_id.as_deref(), Some("model"));
+    let replay = dispatch(&mut client, &params("key", "model", "high", "src/lib.rs")).await;
+    assert_eq!(replay.batch_id, batch.batch_id);
+    assert_eq!(
+        driver.telemetry().sent_efforts.lock().unwrap().as_slice(),
+        [Some("high".into())]
+    );
+    assert!(
+        history(&server, &worker.id)
+            .await
+            .iter()
+            .any(|event| matches!(event,
+                EventPayload::WorkerBrief(b) if b.brief == brief && b.paths == ["src/lib.rs"]
+            ))
+    );
+    server.shutdown().await.unwrap();
+}

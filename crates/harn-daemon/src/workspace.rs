@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harn_protocol::{
-    CatalogChangedNotification, EnvironmentId, ProjectAddParams, ProjectAddResult, ProjectId,
-    ProjectListParams, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, RemoveMode,
-    RpcErrorKind, RpcErrorObject, ThreadId, VcsKind, Workspace, WorkspaceCreateMode,
-    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult,
-    WorkspaceId, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    AutoWakeHold, CatalogChangedNotification, EnvironmentId, ProjectAddParams, ProjectAddResult,
+    ProjectId, ProjectListParams, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult,
+    RemoveMode, RpcErrorKind, RpcErrorObject, ThreadId, VcsKind, WorkerCancelReason, Workspace,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceId, WorkspaceListParams, WorkspaceListResult,
+    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult, WorkspaceRemoveParams,
+    WorkspaceRemoveResult,
 };
 use harn_store::{NewProject, NewWorkspace, ProjectRecord, WorkspaceRecord};
 use harn_vcs::{
@@ -32,6 +33,11 @@ use fs::WorkspaceFs;
 use guards::{ProjectLockGuard, WorkspaceGuards};
 use paths::WorktreePaths;
 use removal::WorkspaceRemovalPlan;
+
+enum RemovalScope {
+    Project,
+    Workspaces,
+}
 
 /// Groups workspace paths and lifecycle synchronization for one daemon.
 pub(crate) struct Workspaces {
@@ -206,7 +212,7 @@ impl DaemonRuntime {
     }
 
     async fn project_remove_inner(
-        &self,
+        self: &Arc<Self>,
         params: ProjectRemoveParams,
     ) -> Result<ProjectRemoveResult, RpcErrorObject> {
         let project_guard = self
@@ -253,37 +259,14 @@ impl DaemonRuntime {
         }
 
         let removed_workspace_ids = plan.removed_workspace_ids().to_vec();
-        let removing_guard = self
-            .workspaces
-            .guards
-            .guard_removing(&project_guard, removed_workspace_ids.clone());
-        let thread_ids = self
-            .teardown_workspaces(&project, &plan, params.remove_mode)
-            .await?;
-
-        let catalog = self.lock_catalog_mutation().await;
-        self.store
-            .delete_project(&project.id)
-            .await
-            .map_err(|err| map_store_error(&err))?;
-        self.streams.clear_workspaces(&removed_workspace_ids);
-        catalog.publish_catalog_changed(CatalogChangedNotification::ProjectRemoved {
-            project_id: project.id.clone(),
-            removed_workspace_ids: removed_workspace_ids.clone(),
-        });
-        catalog.publish_focus(self.store()).await;
-        drop(catalog);
-
-        self.threads.prune_thread_locks(&thread_ids).await;
-        self.workspaces
-            .guards
-            .prune_annotation_locks(&removed_workspace_ids)
-            .await;
-        drop(removing_guard);
-        self.workspaces
-            .guards
-            .prune_project_lock(project_guard)
-            .await;
+        self.teardown_workspaces(
+            &project,
+            &plan,
+            params.remove_mode,
+            project_guard,
+            RemovalScope::Project,
+        )
+        .await?;
 
         Ok(ProjectRemoveResult {
             project_id: project.id,
@@ -649,7 +632,7 @@ impl DaemonRuntime {
     }
 
     async fn workspace_remove_inner(
-        &self,
+        self: &Arc<Self>,
         params: WorkspaceRemoveParams,
     ) -> Result<WorkspaceRemoveResult, RpcErrorObject> {
         let initial = self.load_workspace(&params.workspace_id).await?;
@@ -694,37 +677,14 @@ impl DaemonRuntime {
 
         let detached_child_ids = plan.detached_child_ids().to_vec();
         let removed_workspace_ids = plan.removed_workspace_ids().to_vec();
-        let _removing_guard = self
-            .workspaces
-            .guards
-            .guard_removing(&project_guard, removed_workspace_ids.clone());
-        let thread_ids = self
-            .teardown_workspaces(&project, &plan, params.remove_mode)
-            .await?;
-
-        let delete_ids: Vec<_> = plan
-            .removal_order()
-            .iter()
-            .map(|ws| ws.id.clone())
-            .collect();
-        let catalog = self.lock_catalog_mutation().await;
-        self.store
-            .delete_workspaces(&delete_ids)
-            .await
-            .map_err(|err| map_store_error(&err))?;
-        self.streams.clear_workspaces(&removed_workspace_ids);
-        catalog.publish_catalog_changed(CatalogChangedNotification::WorkspacesRemoved {
-            removed_workspace_ids: removed_workspace_ids.clone(),
-            detached_child_ids: detached_child_ids.clone(),
-        });
-        catalog.publish_focus(self.store()).await;
-        drop(catalog);
-
-        self.threads.prune_thread_locks(&thread_ids).await;
-        self.workspaces
-            .guards
-            .prune_annotation_locks(&removed_workspace_ids)
-            .await;
+        self.teardown_workspaces(
+            &project,
+            &plan,
+            params.remove_mode,
+            project_guard,
+            RemovalScope::Workspaces,
+        )
+        .await?;
 
         Ok(WorkspaceRemoveResult {
             removed_workspace_ids,
@@ -746,26 +706,127 @@ impl DaemonRuntime {
     }
 
     async fn teardown_workspaces(
-        &self,
+        self: &Arc<Self>,
         project: &ProjectRecord,
         plan: &WorkspaceRemovalPlan,
         mode: RemoveMode,
-    ) -> Result<Vec<ThreadId>, RpcErrorObject> {
+        project_guard: ProjectLockGuard,
+        scope: RemovalScope,
+    ) -> Result<(), RpcErrorObject> {
+        let removed_workspace_ids = plan.removed_workspace_ids();
+        let removing_guard = self
+            .workspaces
+            .guards
+            .guard_removing(&project_guard, removed_workspace_ids.to_vec());
         let thread_ids = self
-            .collect_threads_for_workspaces(plan.removed_workspace_ids())
+            .collect_threads_for_workspaces(removed_workspace_ids)
             .await?;
         self.threads
             .teardown_sessions_for_threads(&thread_ids)
             .await;
-        for ws in plan.managed_worktrees_leaf_first() {
-            self.remove_linked_worktree_on_disk(project, ws, mode)
-                .await?;
+        let settled_batches = self
+            .store
+            .settle_worker_runs_for_threads(
+                &thread_ids,
+                WorkerCancelReason::WorkspaceRemoved,
+                now_unix_ms(),
+            )
+            .await
+            .map_err(|e| map_store_error(&e))?;
+
+        // A disk or catalog failure must still deliver settled results to surviving parents.
+        let result = async {
+            for ws in plan.managed_worktrees_leaf_first() {
+                self.remove_linked_worktree_on_disk(project, ws, mode)
+                    .await?;
+            }
+            self.workspaces
+                .paths
+                .remove_project_dir_if_empty(&project.id)
+                .await;
+            let catalog = self.lock_catalog_mutation().await;
+            let change = match scope {
+                RemovalScope::Project => {
+                    self.store
+                        .delete_project(&project.id)
+                        .await
+                        .map_err(|e| map_store_error(&e))?;
+                    CatalogChangedNotification::ProjectRemoved {
+                        project_id: project.id.clone(),
+                        removed_workspace_ids: removed_workspace_ids.to_vec(),
+                    }
+                }
+                RemovalScope::Workspaces => {
+                    let delete_ids: Vec<_> = plan
+                        .removal_order()
+                        .iter()
+                        .map(|ws| ws.id.clone())
+                        .collect();
+                    self.store
+                        .delete_workspaces(&delete_ids)
+                        .await
+                        .map_err(|e| map_store_error(&e))?;
+                    CatalogChangedNotification::WorkspacesRemoved {
+                        removed_workspace_ids: removed_workspace_ids.to_vec(),
+                        detached_child_ids: plan.detached_child_ids().to_vec(),
+                    }
+                }
+            };
+            self.streams.clear_workspaces(removed_workspace_ids);
+            catalog.publish_catalog_changed(change);
+            catalog.publish_focus(self.store()).await;
+            drop(catalog);
+            self.threads.prune_thread_locks(&thread_ids).await;
+            self.workspaces
+                .guards
+                .prune_annotation_locks(removed_workspace_ids)
+                .await;
+            Ok(())
         }
-        self.workspaces
-            .paths
-            .remove_project_dir_if_empty(&project.id)
-            .await;
-        Ok(thread_ids)
+        .await;
+        if result.is_err() {
+            // Keep the removal fence up until subscribers see the surviving local parents.
+            let catalog = self.lock_catalog_mutation().await;
+            let mut published = HashSet::new();
+            for batch in &settled_batches {
+                let parent = &batch.parent_thread_id;
+                if !thread_ids.contains(parent) {
+                    continue;
+                }
+                if published.insert(parent) {
+                    match self.store.get_thread(parent).await {
+                        Ok(Some(thread)) if thread.hold_auto_wake => {
+                            catalog.publish_hold(&thread, AutoWakeHold::Hold, thread.updated_at_ms)
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::error!(
+                                %parent,
+                                %error,
+                                "failed to reload worker hold after removal failure"
+                            )
+                        }
+                    }
+                }
+                catalog.publish_worker_batch(batch.clone());
+            }
+        }
+        drop(removing_guard);
+        if matches!(scope, RemovalScope::Project) && result.is_ok() {
+            self.workspaces
+                .guards
+                .prune_project_lock(project_guard)
+                .await;
+        } else {
+            drop(project_guard)
+        }
+        for batch in settled_batches {
+            if !thread_ids.contains(&batch.parent_thread_id) {
+                self.worker_settled(&batch.parent_thread_id, &batch.batch_id)
+                    .await;
+            }
+        }
+        result
     }
 
     async fn insert_workspace(&self, new: NewWorkspace) -> Result<Workspace, RpcErrorObject> {

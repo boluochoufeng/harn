@@ -10,6 +10,7 @@ mod stream_hub;
 mod thread_runtime;
 mod threads;
 mod turn;
+mod workers;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -123,11 +124,21 @@ impl DaemonRuntime {
                 BOOT_RECONCILE_ERROR_CODE,
                 BOOT_RECONCILE_ERROR_MESSAGE,
             )
-            .await?
-            .threads;
-        if !reconciled.is_empty() {
+            .await?;
+        if reconciled.failed_runs != 0
+            || reconciled.uncertain_deliveries != 0
+            || reconciled.held_parents != 0
+        {
             tracing::info!(
-                count = reconciled.len(),
+                failed_runs = reconciled.failed_runs,
+                uncertain_deliveries = reconciled.uncertain_deliveries,
+                held_parents = reconciled.held_parents,
+                "reconciled worker state on boot"
+            );
+        }
+        if !reconciled.threads.is_empty() {
+            tracing::info!(
+                count = reconciled.threads.len(),
                 "reconciled interrupted threads to error state on boot"
             );
         }
@@ -233,27 +244,32 @@ impl DaemonRuntime {
         Fut: Future<Output = Result<T, RpcErrorObject>> + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
-        {
-            let mut state = self
-                .owned_ops
-                .lock()
-                .expect("owned operations mutex poisoned");
-            if state.shutting_down || *self.shutdown_tx.borrow() {
-                return Err(RpcErrorObject::internal_error("daemon is shutting down"));
-            }
-            while state.tasks.try_join_next().is_some() {}
-            let runtime = Arc::clone(self);
-            state.tasks.spawn(async move {
-                let outcome = op(runtime).await;
-                let _ = tx.send(outcome);
-            });
-        }
+        let runtime = Arc::clone(self);
+        self.spawn_owned_background(async move {
+            let _ = tx.send(op(runtime).await);
+        })?;
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(RpcErrorObject::internal_error(
                 "runtime-owned operation aborted unexpectedly",
             )),
         }
+    }
+
+    fn spawn_owned_background(
+        &self,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), RpcErrorObject> {
+        let mut state = self
+            .owned_ops
+            .lock()
+            .expect("owned operations mutex poisoned");
+        if state.shutting_down || *self.shutdown_tx.borrow() {
+            return Err(RpcErrorObject::internal_error("daemon is shutting down"));
+        }
+        while state.tasks.try_join_next().is_some() {}
+        state.tasks.spawn(task);
+        Ok(())
     }
 
     fn shutdown_on_store_error(&self, error: StoreError) {
@@ -479,6 +495,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_wake_confirmation_releases_the_launcher_before_shutdown() {
+        let (env, runtime, thread) = runtime_with_thread("wake-failure").await;
+        let guard = runtime.threads.lock_thread(&thread.id).await;
+        let parent = runtime.load_thread(&thread.id).await.unwrap();
+        let turn = next_turn_id();
+        let wake = turn::TurnInput::WorkerWake { runs: vec![] };
+        // No durable claim exists, so confirmation must fail in the store.
+        let count = runtime.threads.claim(&thread.id, &turn, &wake).await;
+        runtime
+            .record_wake_locked(&parent, &turn, &wake, turn::WakeSubmission::Submitted)
+            .await
+            .unwrap_err();
+        assert!(runtime.threads.ownership(&thread.id, &turn).await.is_none());
+        assert!(*runtime.shutdown_tx.borrow());
+        drop(count);
+        drop(guard);
+        assert!(matches!(
+            close_runtime(env, runtime).await,
+            Err(DaemonError::Store(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn orphan_cancel_reports_a_failed_terminal_commit() {
         let (env, mut runtime, thread) = runtime_with_thread("cancel").await;
         let running = ThreadStatus::Running {
@@ -549,6 +588,7 @@ mod tests {
                     &thread.id,
                     &thread.workspace_id,
                     TurnTransition {
+                        worker_effect: None,
                         expected: &running,
                         next: ThreadStatus::Idle,
                         turn_id: turn_id.clone(),

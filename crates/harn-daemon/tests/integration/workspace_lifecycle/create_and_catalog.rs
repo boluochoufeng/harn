@@ -203,6 +203,10 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         filtered.next_notification().await.method,
         NOTIF_FOCUS_COUNTS_CHANGED
     );
+    assert_eq!(
+        filtered.next_notification().await.method,
+        harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
+    );
 
     let linked = caller
         .catalog_mutation(

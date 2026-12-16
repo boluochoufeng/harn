@@ -1,6 +1,7 @@
 //! Exercises turn commit failures, subscriber visibility, and recovery on the real store.
 
 mod fault_store;
+mod worker_teardown;
 
 use std::fs;
 use std::sync::Arc;
@@ -268,7 +269,9 @@ async fn failed_turn(fault: Fault, prompt: &str) {
             "injected completion failure".into(),
             "injected terminal failure".into(),
         ],
-        Fault::UsageDelta(_) | Fault::RequireDecisionCompletion => unreachable!(),
+        Fault::UsageDelta(_) | Fault::RequireDecisionCompletion | Fault::SeparateWorkerCheckout => {
+            unreachable!()
+        }
     };
     for diagnostic in failures {
         assert!(

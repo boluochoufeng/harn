@@ -77,6 +77,10 @@ impl RpcClient {
             self.next_notification().await.method,
             NOTIF_FOCUS_COUNTS_CHANGED
         );
+        assert_eq!(
+            self.next_notification().await.method,
+            harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
+        );
     }
 
     pub(crate) async fn catalog_mutation(

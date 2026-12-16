@@ -8,3 +8,4 @@ mod scripted_driver;
 mod shutdown_and_rate_limits;
 mod subscriptions;
 mod turns;
+mod workers;

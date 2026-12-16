@@ -6,7 +6,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harn_protocol::{AnnotationId, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
+use harn_protocol::{
+    AnnotationId, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId,
+    WorkspaceId,
+};
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PROCESS_SALT: OnceLock<u16> = OnceLock::new();
@@ -75,6 +78,17 @@ pub(crate) fn next_turn_id() -> TurnId {
 pub(crate) fn next_annotation_id() -> AnnotationId {
     AnnotationId::try_new(next_raw_id("ann"))
         .expect("generated lowercase annotation id is always valid")
+}
+
+/// Allocates a sortable identifier for a dispatch.
+pub(crate) fn next_worker_batch_id() -> WorkerBatchId {
+    WorkerBatchId::try_new(next_raw_id("wbt"))
+        .expect("generated batch IDs use the protocol alphabet")
+}
+
+/// Allocates a sortable identifier for a single assignment.
+pub(crate) fn next_worker_run_id() -> WorkerRunId {
+    WorkerRunId::try_new(next_raw_id("wrun")).expect("generated run IDs use the protocol alphabet")
 }
 
 #[cfg(test)]

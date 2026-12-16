@@ -1,0 +1,562 @@
+//! Implements worker access, dispatch, inspection, explicit delivery and cancellation.
+
+mod policy;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
+use std::sync::Arc;
+
+pub(super) use policy::{
+    MAX_RESULT_SUMMARY_BYTES, bound_wake_items, build_worker_brief_prompt,
+    build_worker_wake_prompt, truncate_utf8,
+};
+
+use super::turn::TurnInput;
+use super::{ClaimedTurn, DaemonRuntime, map_store_error, thread_to_dto};
+use crate::ids::{
+    next_thread_id, next_turn_id, next_worker_batch_id, next_worker_run_id, now_unix_ms,
+};
+use futures_util::future::join_all;
+use harn_protocol::{
+    AuthStatus, AutoWakeHold, CatalogChangedNotification, DispatchOrigin, DriverKind,
+    EventAppendedNotification, ProbeFreshness, ProviderHealthStatus, ProviderSetWorkerAccessParams,
+    ProviderSetWorkerAccessResult, RpcErrorKind, RpcErrorObject, ThreadId, WorkerAccess,
+    WorkerBriefEvent, WorkerCancelParams, WorkerCancelReason, WorkerCancelResult,
+    WorkerDispatchParams, WorkerDispatchResult, WorkerListTargetsResult, WorkerRunId,
+    WorkerRunStatus, WorkerRunSummary, WorkerStatusParams, WorkerStatusResult, WorkerStopAllParams,
+    WorkerStopAllResult, WorkerTarget, WorkerTaskTarget, WorkerWakeMode, WorkerWakeNowParams,
+    WorkerWakeNowResult,
+};
+use harn_store::{NewWorkerBatch, NewWorkerRun, WakeClaimMode, WorkerDispatch, WorkerThreadTarget};
+
+/// Restricts unscoped wake requests to automatic batches.
+pub(super) enum WorkerStatusFilter {
+    /// Includes manual and automatic dispatches.
+    All,
+    /// Excludes results awaiting explicit batch selection.
+    AutoOnly,
+}
+
+fn trim_optional(value: &mut Option<String>, field: &str) -> Result<(), RpcErrorObject> {
+    if let Some(text) = value {
+        *text = text.trim().to_owned();
+        if text.is_empty() {
+            return Err(RpcErrorObject::invalid_params(format!("blank {field}")));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_dispatch(params: &mut WorkerDispatchParams) -> Result<(), RpcErrorObject> {
+    if !(1..=policy::MAX_WORKERS_PER_BATCH).contains(&params.tasks.len()) {
+        return Err(RpcErrorObject::invalid_params(format!(
+            "dispatch requires 1 to {} tasks",
+            policy::MAX_WORKERS_PER_BATCH
+        )));
+    }
+    trim_optional(&mut params.idempotency_key, "idempotency key")?;
+    let mut children = HashSet::new();
+    for task in &mut params.tasks {
+        if task.brief.trim().is_empty() || task.brief.len() > policy::MAX_BRIEF_BYTES {
+            return Err(RpcErrorObject::invalid_params(
+                "empty or oversized worker brief",
+            ));
+        }
+        trim_optional(&mut task.reasoning_effort, "reasoning effort")?;
+        if task.paths.len() > policy::MAX_PATHS_PER_TASK {
+            return Err(RpcErrorObject::invalid_params("too many worker paths"));
+        }
+        for path in &mut task.paths {
+            *path = path.trim().to_owned();
+            if path.is_empty()
+                || path.len() > policy::MAX_PATH_BYTES
+                || path.contains('\0')
+                || Path::new(path)
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            {
+                return Err(RpcErrorObject::invalid_params(
+                    "expected a workspace-relative path",
+                ));
+            }
+        }
+        match &mut task.target {
+            WorkerTaskTarget::NewThread { model_id, .. } => trim_optional(model_id, "model ID")?,
+            WorkerTaskTarget::ExistingWorker { worker_thread_id }
+                if !children.insert(worker_thread_id.clone()) =>
+            {
+                return Err(RpcErrorObject::invalid_params("duplicate worker thread"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn not_found() -> RpcErrorObject {
+    RpcErrorObject::from_kind(
+        RpcErrorKind::NotFound,
+        "worker assignment not found for parent",
+    )
+}
+
+impl DaemonRuntime {
+    /// Sets eligibility for future assignments and publishes the committed catalog change.
+    pub(crate) async fn provider_set_worker_access(
+        self: &Arc<Self>,
+        params: ProviderSetWorkerAccessParams,
+    ) -> Result<ProviderSetWorkerAccessResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            let catalog = runtime.lock_catalog_mutation().await;
+            let updated_at_ms = now_unix_ms();
+            runtime
+                .store
+                .set_provider_worker_access(
+                    &params.provider_instance_id,
+                    params.access,
+                    updated_at_ms,
+                )
+                .await
+                .map_err(|e| map_store_error(&e))?;
+            catalog.publish_catalog_changed(
+                CatalogChangedNotification::ProviderWorkerAccessUpdated {
+                    instance_id: params.provider_instance_id,
+                    allow_as_worker: params.access == WorkerAccess::Enabled,
+                    updated_at_ms,
+                },
+            );
+            Ok(ProviderSetWorkerAccessResult { updated_at_ms })
+        })
+        .await
+    }
+
+    /// Probes opted-in accounts concurrently and excludes unavailable or signed-out targets.
+    pub(crate) async fn worker_list_targets(
+        self: &Arc<Self>,
+    ) -> Result<WorkerListTargetsResult, RpcErrorObject> {
+        let instances = self
+            .store
+            .list_provider_instances()
+            .await
+            .map_err(|e| map_store_error(&e))?;
+        let probes = instances
+            .into_iter()
+            .filter(|p| p.allow_as_worker)
+            .map(|p| async move {
+                let ProviderHealthStatus::Healthy { auth, models, .. } = self
+                    .probe_single_instance(&p, None, ProbeFreshness::CachedOrProbe)
+                    .await
+                else {
+                    return None;
+                };
+                if matches!(auth, AuthStatus::Unauthenticated { .. }) {
+                    return None;
+                }
+                Some(WorkerTarget {
+                    quota_availability: self.quotas.availability(&p.id),
+                    provider_instance_id: p.id,
+                    driver_kind: p.driver_kind,
+                    label: p.label,
+                    protection_note: policy::protection_note(p.driver_kind).into(),
+                    models,
+                })
+            });
+        Ok(WorkerListTargetsResult {
+            targets: join_all(probes).await.into_iter().flatten().collect(),
+        })
+    }
+
+    /// Dispatches an explicit batch in the parent's independent retry namespace.
+    pub(crate) async fn worker_dispatch(
+        self: &Arc<Self>,
+        params: WorkerDispatchParams,
+    ) -> Result<WorkerDispatchResult, RpcErrorObject> {
+        self.worker_dispatch_with_origin(params, DispatchOrigin::Explicit)
+            .await
+    }
+
+    /// Prepares provider inputs before serializing reservation with parent and project changes.
+    pub(super) async fn worker_dispatch_with_origin(
+        self: &Arc<Self>,
+        mut params: WorkerDispatchParams,
+        origin: DispatchOrigin,
+    ) -> Result<WorkerDispatchResult, RpcErrorObject> {
+        normalize_dispatch(&mut params)?;
+        let parent = self.load_thread(&params.parent_thread_id).await?;
+        if !parent.role.can_dispatch_workers(policy::MAX_DISPATCH_DEPTH) {
+            return Err(RpcErrorObject::from_kind(
+                RpcErrorKind::InvalidStateTransition,
+                "worker dispatch depth exceeded",
+            ));
+        }
+        let workspace = self.load_workspace(&parent.workspace_id).await?;
+        let batch_id = next_worker_batch_id();
+        let request_hash = policy::compute_dispatch_request_hash(params.wake_mode, &params.tasks);
+        let mut runs = Vec::new();
+        let mut inputs = Vec::new();
+        let mut contexts = Vec::new();
+        for task in params.tasks {
+            let preview = policy::brief_preview(&task.brief);
+            let (target, provider) = match task.target {
+                WorkerTaskTarget::NewThread {
+                    provider_instance_id,
+                    model_id,
+                } => {
+                    let provider = self.provider_record(&provider_instance_id).await?;
+                    let modes = if provider.driver_kind == DriverKind::Qwen
+                        && let ProviderHealthStatus::Healthy {
+                            allowed_permission_modes,
+                            ..
+                        } = self
+                            .probe_single_instance(&provider, None, ProbeFreshness::CachedOrProbe)
+                            .await
+                    {
+                        allowed_permission_modes
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        WorkerThreadTarget::NewThread {
+                            thread_id: next_thread_id(),
+                            provider_instance_id,
+                            model_id,
+                            permission_mode: policy::review_mode(provider.driver_kind, &modes),
+                            title: preview.clone(),
+                        },
+                        provider,
+                    )
+                }
+                WorkerTaskTarget::ExistingWorker { worker_thread_id } => {
+                    let child = self.load_thread(&worker_thread_id).await?;
+                    (
+                        WorkerThreadTarget::ExistingWorker(worker_thread_id),
+                        self.provider_record(&child.provider_instance_id).await?,
+                    )
+                }
+                _ => return Err(RpcErrorObject::invalid_params("unsupported worker target")),
+            };
+            // A driver preparation failure belongs to the reserved run. Replays never launch.
+            contexts.push(self.send_context(workspace.clone(), provider).await);
+            let run_id = next_worker_run_id();
+            let brief = WorkerBriefEvent {
+                batch_id: batch_id.clone(),
+                run_id: run_id.clone(),
+                parent_thread_id: parent.id.clone(),
+                brief: task.brief,
+                paths: task.paths,
+                readonly_hint: true,
+            };
+            runs.push(NewWorkerRun {
+                run_id,
+                child_turn_id: next_turn_id(),
+                target,
+                brief: brief.brief.clone(),
+                brief_preview: preview,
+                paths: brief.paths.clone(),
+                readonly_hint: brief.readonly_hint,
+            });
+            inputs.push(TurnInput::WorkerBrief {
+                brief,
+                wake_mode: params.wake_mode,
+                reasoning_effort: task.reasoning_effort,
+            });
+        }
+        self.run_owned(move |runtime| async move {
+            let project_guard = runtime
+                .workspaces
+                .guards
+                .lock_project(&workspace.project_id)
+                .await;
+            runtime
+                .workspaces
+                .guards
+                .ensure_not_removing(&workspace.id)?;
+            let guard = runtime.threads.lock_thread(&parent.id).await;
+            let parent = runtime.load_thread(&parent.id).await?;
+            let stale = if let DispatchOrigin::AgentTurn { source_turn_id } = &origin {
+                parent.status.active_turn_id() != Some(source_turn_id)
+            } else {
+                false
+            };
+            if !parent.role.can_dispatch_workers(policy::MAX_DISPATCH_DEPTH) || stale {
+                return Err(RpcErrorObject::from_kind(
+                    RpcErrorKind::InvalidStateTransition,
+                    "parent no longer eligible for dispatch",
+                ));
+            }
+            let publication = runtime.projections.catalog_and_append().await;
+            let request = NewWorkerBatch {
+                request_key: params
+                    .idempotency_key
+                    .unwrap_or_else(|| batch_id.to_string()),
+                batch_id,
+                parent_thread_id: parent.id,
+                origin,
+                wake_mode: params.wake_mode,
+                request_hash,
+                runs,
+                created_at_ms: now_unix_ms(),
+            };
+            let (dispatch, guards) = runtime
+                .threads
+                .reserve_workers(runtime.store(), request, &inputs)
+                .await
+                .map_err(|e| map_store_error(&e))?;
+            let (batch, created, reused, events) = match dispatch {
+                WorkerDispatch::Replayed(batch) => return Ok(WorkerDispatchResult { batch }),
+                WorkerDispatch::Created {
+                    batch,
+                    created_threads,
+                    reused_threads,
+                    events,
+                } => (batch, created_threads, reused_threads, events),
+                _ => unreachable!("store returns a reservation or a replay"),
+            };
+            for thread in &created {
+                publication.publish_child(thread_to_dto(thread.clone()));
+            }
+            let mut children = HashMap::new();
+            for thread in created.into_iter().chain(reused) {
+                publication.publish_status(&thread);
+                children.insert(thread.id.clone(), thread);
+            }
+            publication.publish_focus(runtime.store()).await;
+            let mut claims = Vec::new();
+            let mut launches = inputs.into_iter().zip(contexts).zip(guards);
+            for event in events {
+                if let Some(((input, context), turn_guard)) = launches.next() {
+                    let thread = children
+                        .remove(&event.thread_id)
+                        .expect("each brief reserves one child");
+                    claims.push(ClaimedTurn {
+                        thread,
+                        turn_id: event
+                            .turn_id
+                            .clone()
+                            .expect("each brief starts a child turn"),
+                        turn_guard,
+                        context: Some(context),
+                        input,
+                        input_seq: Some(event.seq),
+                    });
+                }
+                publication.publish_event(EventAppendedNotification {
+                    seq: event.seq,
+                    thread_id: event.thread_id,
+                    workspace_id: workspace.id.clone(),
+                    turn_id: event.turn_id,
+                    payload: event.payload,
+                    created_at_ms: event.created_at_ms,
+                });
+            }
+            publication.publish_worker_batch(batch.clone());
+            drop(publication);
+            drop(guard);
+            drop(project_guard);
+            for claim in claims {
+                runtime.spawn_launch(claim);
+            }
+            Ok(WorkerDispatchResult { batch })
+        })
+        .await
+    }
+
+    /// Lists the parent's complete worker history or one owned batch.
+    pub(crate) async fn worker_status(
+        &self,
+        params: WorkerStatusParams,
+    ) -> Result<WorkerStatusResult, RpcErrorObject> {
+        self.worker_status_filtered(params, WorkerStatusFilter::All)
+            .await
+    }
+
+    /// Scopes batch inspection to an existing parent and the requested delivery policy.
+    pub(super) async fn worker_status_filtered(
+        &self,
+        params: WorkerStatusParams,
+        filter: WorkerStatusFilter,
+    ) -> Result<WorkerStatusResult, RpcErrorObject> {
+        self.load_thread(&params.parent_thread_id).await?;
+        let mut batches = if let Some(id) = params.batch_id {
+            vec![
+                self.store
+                    .get_worker_batch(&id)
+                    .await
+                    .map_err(|e| map_store_error(&e))?
+                    .filter(|b| b.parent_thread_id == params.parent_thread_id)
+                    .ok_or_else(not_found)?,
+            ]
+        } else {
+            self.store
+                .list_worker_batches(Some(&params.parent_thread_id), None)
+                .await
+                .map_err(|e| map_store_error(&e))?
+        };
+        if matches!(filter, WorkerStatusFilter::AutoOnly) {
+            batches.retain(|b| b.wake_mode == WorkerWakeMode::Auto);
+        }
+        Ok(WorkerStatusResult { batches })
+    }
+
+    async fn worker_run(
+        &self,
+        parent: &ThreadId,
+        id: &WorkerRunId,
+    ) -> Result<WorkerRunSummary, RpcErrorObject> {
+        self.store
+            .list_worker_batches(Some(parent), None)
+            .await
+            .map_err(|e| map_store_error(&e))?
+            .into_iter()
+            .flat_map(|b| b.runs)
+            .find(|run| run.run_id == *id)
+            .ok_or_else(not_found)
+    }
+
+    async fn cancel_assignment(
+        self: &Arc<Self>,
+        run: &WorkerRunSummary,
+        reason: WorkerCancelReason,
+    ) -> Result<(), RpcErrorObject> {
+        let Some(child) = &run.worker_thread_id else {
+            return Ok(());
+        };
+        let guard = self.threads.lock_thread(child).await;
+        if let Some(thread) = self
+            .store
+            .get_thread(child)
+            .await
+            .map_err(|e| map_store_error(&e))?
+            && thread.status.active_turn_id() == Some(&run.child_turn_id)
+        {
+            self.cancel_locked(&thread, &run.child_turn_id, Some(reason), guard)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Stops the exact child turn without affecting a later assignment in the conversation.
+    pub(crate) async fn worker_cancel(
+        self: &Arc<Self>,
+        params: WorkerCancelParams,
+    ) -> Result<WorkerCancelResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            let mut run = runtime
+                .worker_run(&params.parent_thread_id, &params.run_id)
+                .await?;
+            if matches!(run.status, WorkerRunStatus::Running) {
+                runtime
+                    .cancel_assignment(&run, WorkerCancelReason::WorkerCancel)
+                    .await?;
+                run = runtime
+                    .worker_run(&params.parent_thread_id, &params.run_id)
+                    .await?;
+            }
+            Ok(WorkerCancelResult { run })
+        })
+        .await
+    }
+
+    /// Submits eligible results, requiring an explicit attempt ID for uncertain delivery.
+    pub(crate) async fn worker_wake_now(
+        self: &Arc<Self>,
+        params: WorkerWakeNowParams,
+    ) -> Result<WorkerWakeNowResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            let parent = &params.parent_thread_id;
+            let guard = runtime.threads.lock_thread(parent).await;
+            let thread = runtime.load_thread(parent).await?;
+            runtime
+                .workspaces
+                .guards
+                .ensure_not_removing(&thread.workspace_id)?;
+            if !thread.status.is_launchable() {
+                return Err(RpcErrorObject::from_kind(
+                    RpcErrorKind::InvalidStateTransition,
+                    "parent is busy",
+                ));
+            }
+            let filter = if params.batch_id.is_some() {
+                WorkerStatusFilter::All
+            } else {
+                WorkerStatusFilter::AutoOnly
+            };
+            let batches = runtime
+                .worker_status_filtered(
+                    WorkerStatusParams {
+                        parent_thread_id: parent.clone(),
+                        batch_id: params.batch_id,
+                    },
+                    filter,
+                )
+                .await?
+                .batches;
+            let mode = params
+                .retry_parent_turn_id
+                .map_or(WakeClaimMode::PendingOnly, |attempt_turn_id| {
+                    WakeClaimMode::RetryUncertain { attempt_turn_id }
+                });
+            let claim = runtime.claim_wake_locked(thread, batches, mode).await?;
+            drop(guard);
+            let sent = runtime.launch_turn(claim).await?;
+            Ok(WorkerWakeNowResult {
+                parent_turn_id: sent.turn_id,
+            })
+        })
+        .await
+    }
+
+    /// Holds automatic delivery and pauses the parent queue before cancelling the group.
+    pub(crate) async fn worker_stop_all(
+        self: &Arc<Self>,
+        params: WorkerStopAllParams,
+    ) -> Result<WorkerStopAllResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            let id = &params.parent_thread_id;
+            let guard = runtime.threads.lock_thread(id).await;
+            let thread = runtime.load_thread(id).await?;
+            runtime
+                .set_hold_locked(&thread, AutoWakeHold::Hold)
+                .await
+                .map_err(|e| map_store_error(&e))?;
+            runtime
+                .pause_queue_locked(id, &thread.workspace_id)
+                .await
+                .map_err(|e| map_store_error(&e))?;
+            let batches = runtime
+                .store
+                .list_worker_batches(Some(id), None)
+                .await
+                .map_err(|e| map_store_error(&e))?;
+            let running: Vec<_> = batches
+                .into_iter()
+                .flat_map(|b| b.runs)
+                .filter(|r| matches!(r.status, WorkerRunStatus::Running))
+                .collect();
+            let mut first_error = if let Some(turn) = thread.status.active_turn_id() {
+                runtime
+                    .cancel_locked(&thread, turn, Some(WorkerCancelReason::UserStopAll), guard)
+                    .await
+                    .err()
+            } else {
+                drop(guard);
+                None
+            };
+            let mut run_ids = Vec::new();
+            for run in running {
+                if let Err(error) = runtime
+                    .cancel_assignment(&run, WorkerCancelReason::UserStopAll)
+                    .await
+                {
+                    first_error.get_or_insert(error);
+                }
+                run_ids.push(run.run_id);
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(WorkerStopAllResult { run_ids }),
+            }
+        })
+        .await
+    }
+}

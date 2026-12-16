@@ -448,6 +448,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             harn_protocol::NOTIF_CATALOG_SNAPSHOT,
             NOTIF_THREAD_STATUS_CHANGED,
             NOTIF_FOCUS_COUNTS_CHANGED,
+            harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END,
         ]
     );
 
@@ -477,6 +478,10 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
     assert_eq!(initial_status.method, NOTIF_THREAD_STATUS_CHANGED);
     let initial_focus = subscriber.recv_notification().await;
     assert_eq!(initial_focus.method, NOTIF_FOCUS_COUNTS_CHANGED);
+    assert_eq!(
+        subscriber.recv_notification().await.method,
+        harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
+    );
 
     // Client B executes Gate 1 CRUD + mark_read over WebSocket, triggering live broadcasts to A.
     let mut actor = WsTestClient::connect(ws_addr, Some("http://localhost:5173"))
