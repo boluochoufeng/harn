@@ -3,17 +3,19 @@
 use std::collections::BTreeMap;
 
 use harn_protocol::{
-    ApprovalAction, ApprovalDecision, ApprovalId, RPC_CODE_METHOD_NOT_FOUND, TurnId,
+    ApprovalAction, ApprovalDecision, ApprovalId, ApprovalOption, ApprovalOptionKind,
+    RPC_CODE_METHOD_NOT_FOUND, TurnId,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::codex::frame::{CodexOutboundFrame, CodexRpcError, CodexServerRequest, CodexWireId};
 use crate::codex::items::non_empty_trimmed_opt;
 use crate::codex::permission::codex_approval_options;
 use crate::codex::protocol::{
     RawQuestionItem, SERVER_REQ_COMMAND_APPROVAL, SERVER_REQ_FILE_CHANGE_APPROVAL,
-    SERVER_REQ_PERMISSIONS_APPROVAL, SERVER_REQ_USER_INPUT, build_approval_decision_response,
-    build_permissions_approval_response, build_user_input_response,
+    SERVER_REQ_MCP_ELICITATION, SERVER_REQ_PERMISSIONS_APPROVAL, SERVER_REQ_USER_INPUT,
+    build_approval_decision_response, build_permissions_approval_response,
+    build_user_input_response,
 };
 use crate::error::DriverError;
 use crate::event::DriverEvent;
@@ -21,15 +23,21 @@ use crate::event::DriverEvent;
 use super::CodexTranslator;
 use super::auto_review::DirectAutoReviewScope;
 use super::wire::{
-    RawCommandApprovalParams, RawFileChangeApprovalParams, RawPermissionsApprovalParams,
-    RawUserInputParams,
+    RawCommandApprovalParams, RawFileChangeApprovalParams, RawMcpElicitationParams,
+    RawPermissionsApprovalParams, RawUserInputParams,
 };
+
+/// Codex allows session persistence only when this scope appears in the request metadata.
+const PERSIST_SESSION: &str = "session";
+/// Codex saves an approval across sessions only for this explicit scope.
+const PERSIST_ALWAYS: &str = "always";
 
 #[derive(Debug, Clone)]
 pub(super) enum PendingServerRequestKind {
     CommandExecution,
     FileChange,
     Permissions { requested: Value },
+    McpElicitation { options: Vec<ApprovalOption> },
     UserInput,
 }
 
@@ -49,7 +57,7 @@ impl CodexTranslator {
     /// # Errors
     ///
     /// Returns [`DriverError::InvalidApproval`] if `approval_id` is unknown, already resolved, or
-    /// refers to a structured user-input prompt rather than a binary/scoped approval.
+    /// refers to a structured user-input prompt, or if the decision was not offered.
     pub fn encode_approval_response(
         &self,
         approval_id: &ApprovalId,
@@ -85,6 +93,44 @@ impl CodexTranslator {
                     requested,
                     decision,
                 )
+            }
+            PendingServerRequestKind::McpElicitation { options } => {
+                let selected = options.iter().find(|option| match decision {
+                    ApprovalDecision::AllowOnce => option.kind == ApprovalOptionKind::AllowOnce,
+                    ApprovalDecision::AllowSession => {
+                        option.kind == ApprovalOptionKind::AllowSession
+                    }
+                    ApprovalDecision::Deny { .. } => option.kind == ApprovalOptionKind::DenyOnce,
+                    ApprovalDecision::SelectOption { option_id } => option.option_id == *option_id,
+                    _ => false,
+                });
+                let result = match selected.map(|option| option.kind) {
+                    Some(ApprovalOptionKind::AllowOnce) => {
+                        json!({"action": "accept", "content": {}})
+                    }
+                    Some(ApprovalOptionKind::AllowSession) => {
+                        json!({"action": "accept", "content": {}, "_meta": {"persist": PERSIST_SESSION}})
+                    }
+                    Some(ApprovalOptionKind::AllowAlways) => {
+                        json!({"action": "accept", "content": {}, "_meta": {"persist": PERSIST_ALWAYS}})
+                    }
+                    Some(ApprovalOptionKind::DenyOnce) => {
+                        json!({"action": "decline", "content": null})
+                    }
+                    Some(ApprovalOptionKind::CancelTurn) => {
+                        json!({"action": "cancel", "content": null})
+                    }
+                    _ => {
+                        return Err(DriverError::InvalidApproval {
+                            approval_id: approval_id.as_str().to_owned(),
+                            reason: "decision was not offered for this MCP tool call".to_owned(),
+                        });
+                    }
+                };
+                Ok(CodexOutboundFrame::ServerRequestResponse {
+                    id: server_req_id.clone(),
+                    result,
+                })
             }
             PendingServerRequestKind::UserInput => Err(DriverError::InvalidApproval {
                 approval_id: approval_id.as_str().to_owned(),
@@ -146,6 +192,13 @@ impl CodexTranslator {
                 self.handle_permissions_approval_request(req.id, params)
             }
             SERVER_REQ_USER_INPUT => self.handle_user_input_request(req.id, params),
+            SERVER_REQ_MCP_ELICITATION
+                if params["mode"] == "form"
+                    && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+                    && (params["turnId"].is_string() || self.turn.active_id.is_some()) =>
+            {
+                self.handle_mcp_elicitation(req.id, params)
+            }
             other => {
                 tracing::debug!(
                     method = other,
@@ -164,6 +217,80 @@ impl CodexTranslator {
                 Ok(Vec::new())
             }
         }
+    }
+
+    fn handle_mcp_elicitation(
+        &mut self,
+        id: CodexWireId,
+        params: Value,
+    ) -> Result<Vec<DriverEvent>, DriverError> {
+        let parsed: RawMcpElicitationParams = serde_json::from_value(params).map_err(|err| {
+            DriverError::protocol_json("failed to decode mcpServer/elicitation/request params", err)
+        })?;
+        let turn_id = match parsed.turn_id {
+            Some(provider_id) => self.resolve_or_fallback_turn_id(&provider_id)?,
+            None => self
+                .turn
+                .active_id
+                .clone()
+                .expect("standalone elicitations are unsupported outside an active turn"),
+        };
+        let approval_id = approval_id_for_server_request(&turn_id, &id);
+        // Codex advertises either one scope or an array, but accepts only one in the reply.
+        let offered = |scope: &str| match &parsed.meta.persist {
+            Value::Array(scopes) => scopes.iter().any(|value| value == scope),
+            value => value == scope,
+        };
+        let option = |id: &str, label: &str, kind| ApprovalOption {
+            option_id: id.to_owned(),
+            label: label.to_owned(),
+            kind,
+        };
+        let mut options = vec![option(
+            "accept",
+            "Allow once",
+            ApprovalOptionKind::AllowOnce,
+        )];
+        if offered(PERSIST_SESSION) {
+            options.push(option(
+                "accept_session",
+                "Allow for session",
+                ApprovalOptionKind::AllowSession,
+            ));
+        }
+        if offered(PERSIST_ALWAYS) {
+            options.push(option(
+                "accept_always",
+                "Always allow",
+                ApprovalOptionKind::AllowAlways,
+            ));
+        }
+        options.push(option("decline", "Decline", ApprovalOptionKind::DenyOnce));
+        options.push(option("cancel", "Cancel", ApprovalOptionKind::CancelTurn));
+        self.register_pending_server_request(
+            id,
+            approval_id.clone(),
+            Some(turn_id.clone()),
+            PendingServerRequestKind::McpElicitation {
+                options: options.clone(),
+            },
+        );
+        Ok(vec![DriverEvent::ApprovalRequested {
+            auto_review: None,
+            turn_id,
+            tool_call_id: None,
+            action: ApprovalAction::ToolCall {
+                // The request has its own identity and no associated Codex item.
+                tool_call_id: approval_id.as_str().to_owned(),
+                title: format!(
+                    "{} / {} — {}",
+                    parsed.server_name, parsed.meta.tool_name, parsed.message
+                ),
+                raw_input: parsed.meta.tool_params,
+            },
+            approval_id,
+            options,
+        }])
     }
 
     fn handle_command_approval_request(

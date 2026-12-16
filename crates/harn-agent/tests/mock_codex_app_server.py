@@ -278,15 +278,16 @@ while True:
 
     if method == "thread/start":
         if scenario == "echo_secret_startup_error":
+            token = os.environ["HARN_WORKER_BOOTSTRAP"]
             sys.stderr.write(
-                "startup config failed with header Bearer hdr-val-secret-999 and env-secret-888\n"
+                f"startup config failed with header Bearer hdr-val-secret-999 and env-secret-888 / {token}\n"
             )
             sys.stderr.flush()
             send({
                 "id": req_id,
                 "error": {
                     "code": -32600,
-                    "message": "bad MCP header Bearer hdr-val-secret-999 / env-secret-888",
+                    "message": f"bad MCP header Bearer hdr-val-secret-999 / env-secret-888 / {token}",
                 },
             })
             continue
@@ -413,6 +414,45 @@ while True:
                 "method": "turn/completed",
                 "params": {"turn": {"id": prov_turn_id, "status": "completed", "durationMs": 42}},
             })
+            continue
+
+        if scenario == "mcp_elicitation":
+            token = os.environ["HARN_WORKER_BOOTSTRAP"]
+            assert token == "mock-worker-bootstrap" and all(token not in arg for arg in argv)
+            method = "mcpServer/elicitation/request"
+            for i, (mode, meta) in enumerate([
+                ("url", {"codex_approval_kind": "mcp_tool_call"}),
+                ("form", {"codex_approval_kind": "other"}),
+                ("form", {}),
+            ]):
+                send({"id": i, "method": method, "params": {
+                    "turnId": prov_turn_id, "mode": mode, "_meta": meta,
+                }})
+                reply = read_frame()
+                assert reply["id"] == i and reply["error"]["code"] == -32601
+            for i, expected in enumerate([
+                {"action": "accept", "content": {}},
+                {"action": "accept", "content": {}, "_meta": {"persist": "session"}},
+                {"action": "accept", "content": {}, "_meta": {"persist": "always"}},
+                {"action": "decline", "content": None},
+                {"action": "cancel", "content": None},
+            ]):
+                meta = {"codex_approval_kind": "mcp_tool_call", "tool_name": "worker_cancel",
+                        "tool_params": {"run_id": "run_1_1"}}
+                if i > 0:
+                    meta["persist"] = ["session", "always"]
+                send({"id": i, "method": method, "params": {
+                    "turnId": prov_turn_id, "serverName": "harn_workers", "mode": "form",
+                    "_meta": meta, "message": "Allow worker_cancel?",
+                    "requestedSchema": {"type": "object", "properties": {}},
+                }})
+                assert read_frame() == {"id": i, "result": expected}
+                send({"method": "serverRequest/resolved", "params": {"requestId": i}})
+            send({"method": "error", "params": {
+                "turnId": prov_turn_id, "willRetry": True,
+                "error": {"message": token, "additionalDetails": token},
+            }})
+            send({"method": "turn/completed", "params": {"turn": {"id": prov_turn_id, "status": "completed"}}})
             continue
 
         if scenario == "approvals_and_unsupported":

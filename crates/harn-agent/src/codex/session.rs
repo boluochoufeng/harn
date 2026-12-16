@@ -23,7 +23,7 @@ use crate::codex::protocol::{
 use crate::codex::translator::CodexTranslator;
 use crate::driver::{AgentSession, BoxFuture, EventStream, TurnRequest};
 use crate::error::DriverError;
-use crate::event::DriverEvent;
+use crate::event::{DriverEvent, TurnFailureKind};
 #[cfg(unix)]
 use crate::io::await_leader_exit_unreaped;
 use crate::io::{
@@ -925,19 +925,15 @@ impl CodexSessionActor {
         }
 
         if !active.terminal_queued {
-            if let Some(mut failure) = self.translator.take_pending_terminal_error(&active.turn_id)
-            {
-                failure.message = self.redactor.redact_str(&failure.message);
-                failure.additional_details = failure
-                    .additional_details
-                    .map(|details| self.redactor.redact_str(&details));
+            if let Some(failure) = self.translator.take_pending_terminal_error(&active.turn_id) {
+                let failed = DriverEvent::TurnFailed {
+                    turn_id: active.turn_id.clone(),
+                    failure,
+                    duration_ms: None,
+                };
                 active
                     .outbound_events
-                    .push_back(Ok(DriverEvent::TurnFailed {
-                        turn_id: active.turn_id.clone(),
-                        failure,
-                        duration_ms: None,
-                    }));
+                    .push_back(Ok(redact_event(&self.redactor, failed)));
             } else {
                 let err = transport_error.unwrap_or_else(|| DriverError::Runtime {
                     message: format!(
@@ -1062,6 +1058,12 @@ fn redact_event(redactor: &SecretRedactor, event: DriverEvent) -> DriverEvent {
             mut failure,
             duration_ms,
         } => {
+            if let TurnFailureKind::Other {
+                raw_code: Some(code),
+            } = &mut failure.kind
+            {
+                *code = redactor.redact_str(code);
+            }
             failure.message = redactor.redact_str(&failure.message);
             failure.additional_details = failure
                 .additional_details

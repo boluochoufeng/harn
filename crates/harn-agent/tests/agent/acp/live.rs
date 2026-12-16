@@ -11,7 +11,7 @@ use harn_protocol::{
     ApprovalDecision, ApprovalOptionKind, EnvVar, HttpHeader, McpServerSpec,
     ReasoningEffortCatalog, ToolAutoReview,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::support::acp as support;
@@ -290,6 +290,80 @@ async fn missing_or_stale_effort_rejects_the_turn_before_sending() {
                 .any(|frame| frame["method"] == "session/prompt")
         );
     }
+}
+
+#[tokio::test]
+async fn worker_bridge_is_appended_to_new_resume_and_load() {
+    let root = TempDir::new().unwrap();
+    let mut spec = session_spec(root.path(), "interactive");
+    spec.worker_bridge = Some(crate::support::worker_bridge());
+    spec.shared_mcp_servers.push(McpServerSpec::Stdio {
+        name: "local".into(),
+        command: "echo".into(),
+        args: vec![],
+        env: vec![],
+    });
+    for (scenario, method) in [
+        ("basic", "session/new"),
+        ("resume", "session/resume"),
+        ("load", "session/load"),
+    ] {
+        let (driver, record) = mock(root.path(), AcpAgent::Agy, scenario);
+        spec.existing_session_id = (scenario != "basic").then(|| "saved".into());
+        driver
+            .start_session(spec.clone())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let rec = recorded(&record);
+        let frame = &rec["inbound"][1];
+        assert_eq!(frame["method"], method);
+        let servers = frame["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["name"], "local");
+        assert_eq!(
+            servers[1],
+            json!({
+                "name": "harn_workers", "command": "/mock/harnd",
+                "args": ["mcp-worker-bridge", "--socket", "/mock/socket"],
+                "env": [{"name": "HARN_WORKER_BOOTSTRAP", "value": "mock-worker-bootstrap"}]
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_bridge_rejects_collisions_before_spawn_and_redacts_stderr_without_meta() {
+    let root = TempDir::new().unwrap();
+    let mut spec = session_spec(root.path(), "interactive");
+    spec.worker_bridge = Some(crate::support::worker_bridge());
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "startup-stderr");
+    for (name, key) in [("harn_workers", "KEY"), ("shared", "HARN_WORKER_BOOTSTRAP")] {
+        spec.shared_mcp_servers = vec![McpServerSpec::Stdio {
+            name: name.into(),
+            command: "echo".into(),
+            args: vec![],
+            env: vec![EnvVar {
+                name: key.into(),
+                value: "shared".into(),
+            }],
+        }];
+        assert!(matches!(
+            driver.start_session(spec.clone()).await,
+            Err(DriverError::Protocol { .. })
+        ));
+        assert!(!record.exists());
+    }
+    spec.shared_mcp_servers.clear();
+    let err = driver
+        .start_session(spec)
+        .await
+        .err()
+        .expect("startup-stderr exits during setup");
+    assert!(err.to_string().contains("mock startup failed: [REDACTED]"));
+    assert!(!format!("{err:?}").contains("mock-worker-bootstrap"));
 }
 
 #[tokio::test]

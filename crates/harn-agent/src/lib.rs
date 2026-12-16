@@ -13,6 +13,7 @@ mod redaction;
 pub use driver::{
     AgentDriver, AgentSession, AuthStatus, BoxFuture, DriverHealth, DriverInstanceProfile,
     DriverProbeSpec, EventStream, ModelInfo, SandboxLaunchPolicy, SessionStartSpec, TurnRequest,
+    WORKER_BRIDGE_BOOTSTRAP_ENV, WORKER_BRIDGE_SERVER_NAME, WorkerBridgeSpec,
 };
 pub use error::DriverError;
 pub use event::{

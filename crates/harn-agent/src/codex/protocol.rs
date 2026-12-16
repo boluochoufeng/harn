@@ -94,6 +94,8 @@ pub const SERVER_REQ_COMMAND_APPROVAL: &str = "item/commandExecution/requestAppr
 pub const SERVER_REQ_FILE_CHANGE_APPROVAL: &str = "item/fileChange/requestApproval";
 /// Server request: elevated permissions approval prompt.
 pub const SERVER_REQ_PERMISSIONS_APPROVAL: &str = "item/permissions/requestApproval";
+/// Requests an MCP form or URL elicitation, including tool-call approvals.
+pub const SERVER_REQ_MCP_ELICITATION: &str = "mcpServer/elicitation/request";
 /// Server request: structured user question prompt.
 pub const SERVER_REQ_USER_INPUT: &str = "item/tool/requestUserInput";
 

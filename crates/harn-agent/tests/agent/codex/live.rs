@@ -53,6 +53,7 @@ fn base_spec(sandbox: &Path, permission_mode: &str) -> SessionStartSpec {
         system_prompt_append: None,
         existing_session_id: None,
         shared_mcp_servers: Vec::new(),
+        worker_bridge: None,
         sandbox_scope: SandboxLaunchPolicy::Direct,
     }
 }
@@ -442,6 +443,78 @@ async fn start_session_resumes_existing_thread_and_enforces_auth_and_permission_
         .err()
         .expect("downgraded reviewer must fail");
     assert!(matches!(err, DriverError::UnsupportedPermissionMode { .. }));
+}
+
+#[tokio::test]
+async fn mcp_elicitations_round_trip_scoped_decisions_and_reject_unsupported_forms() {
+    let root = tempfile::tempdir().unwrap();
+    let mut spec = base_spec(root.path(), "ask");
+    spec.worker_bridge = Some(crate::support::worker_bridge());
+    let driver = mock_driver("mcp_elicitation", None, None);
+    let mut session = driver.start_session(spec).await.unwrap();
+    let turn = TurnId::try_new("mcp-turn").unwrap();
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn.clone(), "Cancel worker"))
+        .await
+        .unwrap();
+    let mut decisions = [
+        ApprovalDecision::AllowOnce,
+        ApprovalDecision::AllowSession,
+        ApprovalDecision::SelectOption {
+            option_id: "accept_always".into(),
+        },
+        ApprovalDecision::Deny { reason: None },
+        ApprovalDecision::SelectOption {
+            option_id: "cancel".into(),
+        },
+    ]
+    .into_iter();
+    let mut resolved = 0;
+    let mut redacted = false;
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), next_event(&mut stream))
+        .await
+        .unwrap()
+    {
+        match event.unwrap() {
+            DriverEvent::ApprovalRequested {
+                approval_id,
+                turn_id,
+                options,
+                action: ApprovalAction::ToolCall { .. },
+                ..
+            } => {
+                assert_eq!(turn_id, turn);
+                if resolved == 0 {
+                    assert_eq!(options.len(), 3);
+                    assert!(matches!(
+                        session
+                            .resolve_approval(&approval_id, ApprovalDecision::AllowSession)
+                            .await,
+                        Err(DriverError::InvalidApproval { .. })
+                    ));
+                }
+                session
+                    .resolve_approval(&approval_id, decisions.next().unwrap())
+                    .await
+                    .unwrap();
+            }
+            DriverEvent::ApprovalResolved { .. } => resolved += 1,
+            DriverEvent::TransientError {
+                message,
+                additional_details,
+                ..
+            } => {
+                assert_eq!(message, "[REDACTED]");
+                assert_eq!(additional_details.as_deref(), Some("[REDACTED]"));
+                redacted = true;
+            }
+            DriverEvent::TurnStarted { .. } | DriverEvent::TurnCompleted { .. } => {}
+            other => panic!("unexpected MCP turn event {other:?}"),
+        }
+    }
+    assert_eq!(resolved, 5);
+    assert!(redacted);
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1092,6 +1165,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
     // 2. MCP secret values echoed in provider RPC / stderr diagnostics are redacted.
     let secret_driver = mock_driver("echo_secret_startup_error", None, None);
     let mut secret_spec = base_spec(sandbox.path(), "ask");
+    secret_spec.worker_bridge = Some(crate::support::worker_bridge());
     secret_spec.shared_mcp_servers = vec![
         McpServerSpec::Stdio {
             name: "s1".to_owned(),
@@ -1119,6 +1193,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
         .to_string();
     assert!(!err_msg.contains("env-secret-888"));
     assert!(!err_msg.contains("hdr-val-secret-999"));
+    assert!(!err_msg.contains("mock-worker-bootstrap"));
     assert!(err_msg.contains("[REDACTED]"));
 
     // 3. Structurally malformed wire frame during pending turn/start fails fast without hanging.
