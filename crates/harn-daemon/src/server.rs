@@ -543,6 +543,7 @@ impl DaemonServer {
             worktrees_dir,
             shutdown_tx.clone(),
             cgroup_available,
+            Some(owned_socket.path().to_path_buf()),
         )
         .await
         {

@@ -1,6 +1,8 @@
 //! Implements worker access, dispatch, inspection, explicit delivery and cancellation.
 
+pub(crate) mod auth;
 mod policy;
+pub(crate) use policy::MAX_WORKERS_PER_BATCH;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
@@ -16,25 +18,39 @@ use super::{ClaimedTurn, DaemonRuntime, map_store_error, thread_to_dto};
 use crate::ids::{
     next_thread_id, next_turn_id, next_worker_batch_id, next_worker_run_id, now_unix_ms,
 };
+use auth::BridgeIdentity;
 use futures_util::future::join_all;
 use harn_protocol::{
     AuthStatus, AutoWakeHold, CatalogChangedNotification, DispatchOrigin, DriverKind,
     EventAppendedNotification, ProbeFreshness, ProviderHealthStatus, ProviderSetWorkerAccessParams,
-    ProviderSetWorkerAccessResult, RpcErrorKind, RpcErrorObject, ThreadId, WorkerAccess,
-    WorkerBriefEvent, WorkerCancelParams, WorkerCancelReason, WorkerCancelResult,
-    WorkerDispatchParams, WorkerDispatchResult, WorkerListTargetsResult, WorkerRunId,
-    WorkerRunStatus, WorkerRunSummary, WorkerStatusParams, WorkerStatusResult, WorkerStopAllParams,
-    WorkerStopAllResult, WorkerTarget, WorkerTaskTarget, WorkerWakeMode, WorkerWakeNowParams,
-    WorkerWakeNowResult,
+    ProviderSetWorkerAccessResult, RpcErrorKind, RpcErrorObject, ThreadId, ThreadStatus, TurnId,
+    WorkerAccess, WorkerBriefEvent, WorkerCancelParams, WorkerCancelReason, WorkerCancelResult,
+    WorkerDeliveryState, WorkerDispatchParams, WorkerDispatchResult, WorkerListTargetsResult,
+    WorkerRunId, WorkerRunStatus, WorkerRunSummary, WorkerStatusParams, WorkerStatusResult,
+    WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskTarget, WorkerWakeMode,
+    WorkerWakeNowParams, WorkerWakeNowResult,
 };
-use harn_store::{NewWorkerBatch, NewWorkerRun, WakeClaimMode, WorkerDispatch, WorkerThreadTarget};
+use harn_store::{
+    NewWorkerBatch, NewWorkerRun, ThreadRecord, WakeClaimMode, WorkerDispatch, WorkerThreadTarget,
+};
 
-/// Restricts unscoped wake requests to automatic batches.
+/// Restricts worker lookups by delivery mode.
 pub(super) enum WorkerStatusFilter {
     /// Includes manual and automatic dispatches.
     All,
     /// Excludes results awaiting explicit batch selection.
     AutoOnly,
+}
+
+impl WorkerStatusFilter {
+    fn includes(&self, mode: WorkerWakeMode) -> bool {
+        matches!(self, Self::All) || mode == WorkerWakeMode::Auto
+    }
+}
+
+/// Applies the same dispatch depth limit at launch and reservation.
+pub(super) fn can_dispatch_workers(role: harn_protocol::ThreadRole) -> bool {
+    role.can_dispatch_workers(policy::MAX_DISPATCH_DEPTH)
 }
 
 fn trim_optional(value: &mut Option<String>, field: &str) -> Result<(), RpcErrorObject> {
@@ -48,10 +64,10 @@ fn trim_optional(value: &mut Option<String>, field: &str) -> Result<(), RpcError
 }
 
 fn normalize_dispatch(params: &mut WorkerDispatchParams) -> Result<(), RpcErrorObject> {
-    if !(1..=policy::MAX_WORKERS_PER_BATCH).contains(&params.tasks.len()) {
+    if !(1..=MAX_WORKERS_PER_BATCH).contains(&params.tasks.len()) {
         return Err(RpcErrorObject::invalid_params(format!(
             "dispatch requires 1 to {} tasks",
-            policy::MAX_WORKERS_PER_BATCH
+            MAX_WORKERS_PER_BATCH
         )));
     }
     trim_optional(&mut params.idempotency_key, "idempotency key")?;
@@ -100,7 +116,65 @@ fn not_found() -> RpcErrorObject {
     )
 }
 
+impl BridgeIdentity {
+    fn bind(&self, parent: &ThreadId) -> Result<(), RpcErrorObject> {
+        if &self.parent_thread_id != parent {
+            return Err(RpcErrorObject::invalid_params(
+                "worker bridge parent mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl DaemonRuntime {
+    /// Consumes the one-shot credential for a Unix bridge handshake.
+    pub(crate) fn redeem_worker_bridge_token(&self, token: &str) -> Option<BridgeIdentity> {
+        self.threads.worker_auth.redeem_bootstrap(token)
+    }
+
+    /// Checks read admission even between turns of a cached session.
+    pub(crate) async fn check_bridge_parent(
+        &self,
+        identity: &BridgeIdentity,
+    ) -> Result<ThreadRecord, RpcErrorObject> {
+        let parent = self.load_thread(&identity.parent_thread_id).await?;
+        self.workspaces
+            .guards
+            .ensure_not_removing(&parent.workspace_id)?;
+        if !self.threads.worker_auth.is_active(identity) {
+            return Err(RpcErrorObject::invalid_request("inactive worker bridge"));
+        }
+        Ok(parent)
+    }
+
+    async fn bridge_turn(&self, parent: &ThreadRecord) -> Result<TurnId, RpcErrorObject> {
+        if let ThreadStatus::Running { turn_id } = &parent.status
+            && !self
+                .threads
+                .cancel_requested(&parent.id, Some(turn_id))
+                .await
+        {
+            return Ok(turn_id.clone());
+        }
+        Err(RpcErrorObject::from_kind(
+            RpcErrorKind::InvalidStateTransition,
+            "worker bridge requires a running parent turn",
+        ))
+    }
+
+    /// Hides manually dispatched batches from the agent.
+    pub(crate) async fn bridge_status(
+        &self,
+        params: WorkerStatusParams,
+        identity: &BridgeIdentity,
+    ) -> Result<WorkerStatusResult, RpcErrorObject> {
+        identity.bind(&params.parent_thread_id)?;
+        self.check_bridge_parent(identity).await?;
+        self.worker_status_filtered(params, WorkerStatusFilter::AutoOnly)
+            .await
+    }
+
     /// Sets eligibility for future assignments and publishes the committed catalog change.
     pub(crate) async fn provider_set_worker_access(
         self: &Arc<Self>,
@@ -171,19 +245,33 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: WorkerDispatchParams,
     ) -> Result<WorkerDispatchResult, RpcErrorObject> {
-        self.worker_dispatch_with_origin(params, DispatchOrigin::Explicit)
-            .await
+        self.worker_dispatch_with_origin(params, None).await
     }
 
     /// Prepares provider inputs before serializing reservation with parent and project changes.
-    pub(super) async fn worker_dispatch_with_origin(
+    pub(crate) async fn worker_dispatch_with_origin(
         self: &Arc<Self>,
         mut params: WorkerDispatchParams,
-        origin: DispatchOrigin,
+        bridge: Option<BridgeIdentity>,
     ) -> Result<WorkerDispatchResult, RpcErrorObject> {
         normalize_dispatch(&mut params)?;
-        let parent = self.load_thread(&params.parent_thread_id).await?;
-        if !parent.role.can_dispatch_workers(policy::MAX_DISPATCH_DEPTH) {
+        let (parent, origin) = if let Some(identity) = &bridge {
+            identity.bind(&params.parent_thread_id)?;
+            if params.wake_mode != WorkerWakeMode::Auto {
+                return Err(RpcErrorObject::invalid_params(
+                    "worker bridge requires automatic delivery",
+                ));
+            }
+            let parent = self.check_bridge_parent(identity).await?;
+            let source_turn_id = self.bridge_turn(&parent).await?;
+            (parent, DispatchOrigin::AgentTurn { source_turn_id })
+        } else {
+            (
+                self.load_thread(&params.parent_thread_id).await?,
+                DispatchOrigin::Explicit,
+            )
+        };
+        if !can_dispatch_workers(parent.role) {
             return Err(RpcErrorObject::from_kind(
                 RpcErrorKind::InvalidStateTransition,
                 "worker dispatch depth exceeded",
@@ -272,13 +360,19 @@ impl DaemonRuntime {
                 .guards
                 .ensure_not_removing(&workspace.id)?;
             let guard = runtime.threads.lock_thread(&parent.id).await;
-            let parent = runtime.load_thread(&parent.id).await?;
-            let stale = if let DispatchOrigin::AgentTurn { source_turn_id } = &origin {
-                parent.status.active_turn_id() != Some(source_turn_id)
+            let parent = if let Some(identity) = &bridge {
+                let current = runtime.check_bridge_parent(identity).await?;
+                let source_turn_id = runtime.bridge_turn(&current).await?;
+                if origin != (DispatchOrigin::AgentTurn { source_turn_id }) {
+                    return Err(RpcErrorObject::invalid_request(
+                        "worker bridge turn changed",
+                    ));
+                }
+                current
             } else {
-                false
+                runtime.load_thread(&parent.id).await?
             };
-            if !parent.role.can_dispatch_workers(policy::MAX_DISPATCH_DEPTH) || stale {
+            if !can_dispatch_workers(parent.role) {
                 return Err(RpcErrorObject::from_kind(
                     RpcErrorKind::InvalidStateTransition,
                     "parent no longer eligible for dispatch",
@@ -366,6 +460,7 @@ impl DaemonRuntime {
         &self,
         params: WorkerStatusParams,
     ) -> Result<WorkerStatusResult, RpcErrorObject> {
+        self.load_thread(&params.parent_thread_id).await?;
         self.worker_status_filtered(params, WorkerStatusFilter::All)
             .await
     }
@@ -376,25 +471,27 @@ impl DaemonRuntime {
         params: WorkerStatusParams,
         filter: WorkerStatusFilter,
     ) -> Result<WorkerStatusResult, RpcErrorObject> {
-        self.load_thread(&params.parent_thread_id).await?;
-        let mut batches = if let Some(id) = params.batch_id {
+        let batches = if let Some(id) = params.batch_id {
             vec![
                 self.store
                     .get_worker_batch(&id)
                     .await
                     .map_err(|e| map_store_error(&e))?
-                    .filter(|b| b.parent_thread_id == params.parent_thread_id)
+                    .filter(|b| {
+                        b.parent_thread_id == params.parent_thread_id
+                            && filter.includes(b.wake_mode)
+                    })
                     .ok_or_else(not_found)?,
             ]
         } else {
-            self.store
+            let mut batches = self
+                .store
                 .list_worker_batches(Some(&params.parent_thread_id), None)
                 .await
-                .map_err(|e| map_store_error(&e))?
+                .map_err(|e| map_store_error(&e))?;
+            batches.retain(|b| filter.includes(b.wake_mode));
+            batches
         };
-        if matches!(filter, WorkerStatusFilter::AutoOnly) {
-            batches.retain(|b| b.wake_mode == WorkerWakeMode::Auto);
-        }
         Ok(WorkerStatusResult { batches })
     }
 
@@ -402,12 +499,14 @@ impl DaemonRuntime {
         &self,
         parent: &ThreadId,
         id: &WorkerRunId,
+        filter: &WorkerStatusFilter,
     ) -> Result<WorkerRunSummary, RpcErrorObject> {
         self.store
             .list_worker_batches(Some(parent), None)
             .await
             .map_err(|e| map_store_error(&e))?
             .into_iter()
+            .filter(|b| filter.includes(b.wake_mode))
             .flat_map(|b| b.runs)
             .find(|run| run.run_id == *id)
             .ok_or_else(not_found)
@@ -440,16 +539,34 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: WorkerCancelParams,
     ) -> Result<WorkerCancelResult, RpcErrorObject> {
+        self.worker_cancel_filtered(params, None).await
+    }
+
+    /// Restricts bridge cancellation to automatic assignments of the running parent.
+    pub(crate) async fn worker_cancel_filtered(
+        self: &Arc<Self>,
+        params: WorkerCancelParams,
+        bridge: Option<BridgeIdentity>,
+    ) -> Result<WorkerCancelResult, RpcErrorObject> {
         self.run_owned(move |runtime| async move {
+            let filter = if let Some(identity) = &bridge {
+                identity.bind(&params.parent_thread_id)?;
+                let _guard = runtime.threads.lock_thread(&params.parent_thread_id).await;
+                let parent = runtime.check_bridge_parent(identity).await?;
+                runtime.bridge_turn(&parent).await?;
+                WorkerStatusFilter::AutoOnly
+            } else {
+                WorkerStatusFilter::All
+            };
             let mut run = runtime
-                .worker_run(&params.parent_thread_id, &params.run_id)
+                .worker_run(&params.parent_thread_id, &params.run_id, &filter)
                 .await?;
             if matches!(run.status, WorkerRunStatus::Running) {
                 runtime
                     .cancel_assignment(&run, WorkerCancelReason::WorkerCancel)
                     .await?;
                 run = runtime
-                    .worker_run(&params.parent_thread_id, &params.run_id)
+                    .worker_run(&params.parent_thread_id, &params.run_id, &filter)
                     .await?;
             }
             Ok(WorkerCancelResult { run })
@@ -515,17 +632,35 @@ impl DaemonRuntime {
             let id = &params.parent_thread_id;
             let guard = runtime.threads.lock_thread(id).await;
             let thread = runtime.load_thread(id).await?;
-            runtime
-                .set_hold_locked(&thread, AutoWakeHold::Hold)
-                .await
-                .map_err(|e| map_store_error(&e))?;
-            runtime
-                .pause_queue_locked(id, &thread.workspace_id)
-                .await
-                .map_err(|e| map_store_error(&e))?;
             let batches = runtime
                 .store
                 .list_worker_batches(Some(id), None)
+                .await
+                .map_err(|e| map_store_error(&e))?;
+            if batches
+                .iter()
+                .filter(|batch| batch.wake_mode == WorkerWakeMode::Auto)
+                .flat_map(|batch| &batch.runs)
+                .any(|run| {
+                    matches!(
+                        run.status,
+                        WorkerRunStatus::Running
+                            | WorkerRunStatus::Settled {
+                                delivery: WorkerDeliveryState::Pending
+                                    | WorkerDeliveryState::Claimed { .. }
+                                    | WorkerDeliveryState::UncertainDelivery { .. },
+                                ..
+                            }
+                    )
+                })
+            {
+                runtime
+                    .set_hold_locked(&thread, AutoWakeHold::Hold)
+                    .await
+                    .map_err(|e| map_store_error(&e))?;
+            }
+            runtime
+                .pause_queue_locked(id, &thread.workspace_id)
                 .await
                 .map_err(|e| map_store_error(&e))?;
             let running: Vec<_> = batches

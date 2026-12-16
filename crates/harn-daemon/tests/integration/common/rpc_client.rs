@@ -26,17 +26,22 @@ pub(crate) struct RpcClient {
 }
 
 impl RpcClient {
-    pub(crate) async fn connect(socket_path: &Path) -> Self {
+    /// Opens the socket before selecting a handshake identity.
+    pub(crate) async fn open(socket_path: &Path) -> Self {
         let stream = UnixStream::connect(socket_path)
             .await
             .expect("client should connect to harnd socket");
         let (read_half, write_half) = stream.into_split();
-        let mut client = Self {
+        Self {
             reader: BoundedLineReader::new(BufReader::new(read_half), MAX_FRAME_BYTES),
             writer: write_half,
             next_id: 1,
             buffered_notifications: Vec::new(),
-        };
+        }
+    }
+
+    pub(crate) async fn connect(socket_path: &Path) -> Self {
+        let mut client = Self::open(socket_path).await;
         let hello: SystemHelloResult = client
             .call(
                 METHOD_SYSTEM_HELLO,

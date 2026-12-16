@@ -11,6 +11,7 @@ mod thread_runtime;
 mod threads;
 mod turn;
 mod workers;
+pub(crate) use workers::{MAX_WORKERS_PER_BATCH, auth::BridgeIdentity};
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -105,11 +106,16 @@ pub(crate) struct DaemonRuntime {
     shutdown_tx: watch::Sender<bool>,
     fatal_store_error: Mutex<Option<StoreError>>,
     cgroup_available: bool,
+    worker_bridge_socket: Option<PathBuf>,
 }
 
 impl DaemonRuntime {
     /// Initializes runtime state, reconciles interrupted threads from prior crashes, and hydrates
     /// [`harn_ledger::QuotaTracker`] from persisted provider account instances.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "server supplies the bound socket alongside the runtime dependencies"
+    )]
     pub(crate) async fn initialize(
         store: Arc<dyn Store>,
         drivers: DriverRegistry,
@@ -118,6 +124,7 @@ impl DaemonRuntime {
         worktrees_dir: PathBuf,
         shutdown_tx: watch::Sender<bool>,
         cgroup_available: bool,
+        worker_bridge_socket: Option<PathBuf>,
     ) -> Result<Arc<Self>, DaemonError> {
         let reconciled = store
             .reconcile_interrupted_threads_on_boot(
@@ -160,6 +167,7 @@ impl DaemonRuntime {
             shutdown_tx,
             fatal_store_error: Mutex::new(None),
             cgroup_available,
+            worker_bridge_socket,
         }))
     }
 
@@ -407,6 +415,7 @@ mod tests {
             env.root.join("worktrees"),
             watch::channel(false).0,
             false,
+            None,
         )
         .await
         .unwrap();

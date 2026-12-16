@@ -8,12 +8,17 @@ use anyhow::{Context as _, Result};
 use clap::Parser;
 use clap::error::ErrorKind;
 use harn_daemon::{DaemonConfig, DaemonServer};
+use harn_protocol::ThreadId;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedArgs {
     Help(String),
     Version,
+    Bridge {
+        socket: PathBuf,
+        thread_id: ThreadId,
+    },
     Run {
         data_dir: Option<PathBuf>,
         socket: Option<PathBuf>,
@@ -24,10 +29,13 @@ enum ParsedArgs {
 #[derive(Debug, Parser)]
 #[command(
     name = "harnd",
+    args_conflicts_with_subcommands = true,
     version,
     about = "Harn authoritative daemon serving Unix socket and loopback WebSocket RPC"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(
         long,
         value_name = "DIR",
@@ -51,9 +59,25 @@ struct Cli {
     ws_listen: Option<String>,
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Serves worker tools over stdio for a single parent agent.
+    McpWorkerBridge {
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
+        #[arg(long)]
+        thread_id: ThreadId,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match parse_args(std::env::args_os().skip(1))? {
+        ParsedArgs::Bridge { socket, thread_id } => {
+            harn_daemon::run_worker_bridge(&socket, thread_id)
+                .await
+                .context("worker bridge failed")
+        }
         ParsedArgs::Help(usage) => {
             println!("{usage}");
             Ok(())
@@ -160,6 +184,10 @@ where
     I: IntoIterator<Item = OsString>,
 {
     match Cli::try_parse_from(std::iter::once(OsString::from("harnd")).chain(args)) {
+        Ok(Cli {
+            command: Some(Command::McpWorkerBridge { socket, thread_id }),
+            ..
+        }) => Ok(ParsedArgs::Bridge { socket, thread_id }),
         Ok(cli) => Ok(ParsedArgs::Run {
             data_dir: cli.data_dir,
             socket: cli.socket,
@@ -233,6 +261,46 @@ mod tests {
         };
         assert!(usage.contains("Usage: harnd"));
         assert_eq!(parse_args(os_args(&["-V"])).unwrap(), ParsedArgs::Version);
+    }
+
+    #[test]
+    fn bridge_requires_a_socket_and_thread_without_daemon_options() {
+        let args = [
+            "mcp-worker-bridge",
+            "--socket",
+            "/tmp/test.sock",
+            "--thread-id",
+            "thr_1",
+        ];
+        assert_eq!(
+            parse_args(os_args(&args)).unwrap(),
+            ParsedArgs::Bridge {
+                socket: "/tmp/test.sock".into(),
+                thread_id: ThreadId::try_new("thr_1").unwrap()
+            }
+        );
+        for flag in ["--socket", "--data-dir", "--ws-listen"] {
+            assert!(
+                parse_args(os_args(&[flag, "other"]).into_iter().chain(os_args(&args))).is_err()
+            );
+        }
+        for invalid in [
+            &args[..3],
+            &["mcp-worker-bridge", "--thread-id", "thr_1"],
+            &["mcp-worker-bridge", "--socket=", "--thread-id", "thr_1"],
+            &["mcp-worker-bridge", "--socket", "s", "--thread-id", " "],
+            &[
+                "mcp-worker-bridge",
+                "--socket",
+                "s",
+                "--thread-id",
+                "thr_1",
+                "--data-dir",
+                "d",
+            ],
+        ] {
+            assert!(parse_args(os_args(invalid)).is_err());
+        }
     }
 
     #[test]

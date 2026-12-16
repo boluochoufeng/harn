@@ -1,5 +1,8 @@
 //! Exercises dispatch, scheduling, settlement and recovery over the daemon socket.
 
+#[path = "worker_bridge.rs"]
+mod worker_bridge;
+
 use super::scripted_driver::{
     ScriptedFakeDriver, create_thread, seed_project_ws_provider, send_message,
     wait_for_thread_status,
@@ -13,9 +16,16 @@ use std::time::Duration;
 use tokio::time;
 
 async fn setup(temp: &ShortTempDir) -> (DaemonServer, Arc<ScriptedFakeDriver>, RpcClient, Thread) {
+    setup_with_config(temp, DaemonConfig::from_data_dir(temp.data_dir())).await
+}
+
+async fn setup_with_config(
+    temp: &ShortTempDir,
+    config: DaemonConfig,
+) -> (DaemonServer, Arc<ScriptedFakeDriver>, RpcClient, Thread) {
     let driver = Arc::new(ScriptedFakeDriver::new());
     let server = DaemonServer::start_with_drivers(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &config,
         DriverRegistry::empty().with_driver(driver.clone()),
     )
     .await

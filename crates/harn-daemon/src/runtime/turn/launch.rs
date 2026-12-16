@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use harn_agent::{
     AgentSession, DriverError, EventStream, SandboxLaunchPolicy, SessionStartSpec, TurnRequest,
+    WorkerBridgeSpec,
 };
 use harn_ledger::UsageTotals;
 use harn_protocol::{
@@ -23,7 +24,9 @@ use crate::runtime::mapping::{
 use crate::runtime::thread_runtime::{
     ActiveTurnCountGuard, SessionSlot, close_session_bounded, take_slot_if_generation,
 };
-use crate::runtime::workers::{build_worker_brief_prompt, build_worker_wake_prompt};
+use crate::runtime::workers::{
+    auth::BridgeIdentity, build_worker_brief_prompt, build_worker_wake_prompt, can_dispatch_workers,
+};
 use crate::runtime::{DaemonRuntime, queue};
 
 /// Batch size used when scanning persisted thread events to restore a resumed session's cumulative
@@ -592,31 +595,73 @@ impl DaemonRuntime {
             }
         }
 
-        let spec = build_session_start_spec(thread, context, thread.provider_session_id.clone());
+        self.launch_session(slot, thread, context, thread.provider_session_id.clone())
+            .await
+    }
+
+    async fn launch_session(
+        &self,
+        slot: &SessionSlot,
+        thread: &ThreadRecord,
+        context: &SendContext,
+        previous_sid: Option<String>,
+    ) -> Result<LaunchedSession, DriverError> {
+        let generation = self.threads.allocate_session_generation();
+        let mut spec = build_session_start_spec(thread, context, previous_sid.clone());
+        let bridge = if let Some(socket) = &self.worker_bridge_socket
+            && can_dispatch_workers(thread.role)
+        {
+            let driver_error = |e: std::io::Error| DriverError::Runtime {
+                message: format!("worker bridge startup failed: {e}"),
+            };
+            let command = std::env::current_exe().map_err(driver_error)?;
+            // The provider launches MCP servers from the workspace directory.
+            let socket = std::path::absolute(socket).map_err(driver_error)?;
+            let socket = socket.to_str().ok_or_else(|| DriverError::Runtime {
+                message: "worker bridge socket must be UTF-8".into(),
+            })?;
+            let (bootstrap_token, lease) = self
+                .threads
+                .worker_auth
+                .reserve(BridgeIdentity {
+                    parent_thread_id: thread.id.clone(),
+                    session_generation: generation,
+                })
+                .map_err(driver_error)?;
+            spec.worker_bridge = Some(WorkerBridgeSpec {
+                command,
+                args: vec![
+                    "mcp-worker-bridge".into(),
+                    "--socket".into(),
+                    socket.into(),
+                    "--thread-id".into(),
+                    thread.id.to_string(),
+                ],
+                bootstrap_token,
+            });
+            Some(lease)
+        } else {
+            None
+        };
         let session = self
             .start_session_unless_shutdown(context.driver.as_ref(), spec)
             .await?;
         let new_sid = session.provider_session_id().map(str::to_owned);
-        self.persist_provider_session_id(
-            &thread.id,
-            thread.provider_session_id.as_deref(),
-            new_sid.as_deref(),
-        )
-        .await;
+        self.persist_provider_session_id(&thread.id, previous_sid.as_deref(), new_sid.as_deref())
+            .await;
 
         if *self.shutdown_tx.borrow() {
             close_session_bounded(&thread.id, session).await;
             return Err(DriverError::SessionClosed);
         }
 
-        let generation = self
-            .threads
-            .install_session(&self.projections, slot, thread, session)
+        self.threads
+            .install_session(&self.projections, slot, thread, generation, session, bridge)
             .await;
         Ok(LaunchedSession {
             reused_existing: false,
             generation,
-            provider_session_id: new_sid.or_else(|| thread.provider_session_id.clone()),
+            provider_session_id: new_sid.or(previous_sid),
         })
     }
 
@@ -704,27 +749,10 @@ impl DaemonRuntime {
                 {
                     close_session_bounded(&thread.id, old_session).await;
                 }
-                let spec =
-                    build_session_start_spec(thread, context, launched.provider_session_id.clone());
-                let fresh_session = self
-                    .start_session_unless_shutdown(context.driver.as_ref(), spec)
+                let fresh = self
+                    .launch_session(slot, thread, context, launched.provider_session_id)
                     .await?;
-                let fresh_sid = fresh_session.provider_session_id().map(str::to_owned);
-                self.persist_provider_session_id(
-                    &thread.id,
-                    launched.provider_session_id.as_deref(),
-                    fresh_sid.as_deref(),
-                )
-                .await;
-                if *self.shutdown_tx.borrow() {
-                    close_session_bounded(&thread.id, fresh_session).await;
-                    return Err(DriverError::SessionClosed);
-                }
-                let fresh_generation = self
-                    .threads
-                    .install_session(&self.projections, slot, thread, fresh_session)
-                    .await;
-
+                let fresh_generation = fresh.generation;
                 // If shutdown, cancel, or workspace removal arrived while replacing the stale
                 // session, avoid submitting the prompt to the new session.
                 if *self.shutdown_tx.borrow() {
@@ -749,7 +777,7 @@ impl DaemonRuntime {
                     Ok(stream) => Ok(SendTurnOutcome::Started {
                         stream,
                         session_generation: fresh_generation,
-                        provider_session_id: fresh_sid.or(launched.provider_session_id),
+                        provider_session_id: fresh.provider_session_id,
                     }),
                     Err(err) => {
                         if matches!(err, DriverError::SessionClosed)
