@@ -145,7 +145,7 @@ impl AgentDriver for FakeDriver {
                     },
                 }],
                 allowed_permission_modes: resolve_allowed_permission_modes(&[], None),
-                default_permission_mode: Some("own".to_owned()),
+                default_permission_mode: Some("auto".to_owned()),
                 quota: None,
             })
         })
@@ -210,7 +210,7 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
     assert_eq!(driver.kind(), DriverKind::Codex);
     assert_eq!(
         driver.instance_profile().static_default_permission_mode,
-        Some("own")
+        Some("auto")
     );
 
     let health = poll_ready(driver.probe_health(DriverProbeSpec::default())).unwrap();
@@ -221,7 +221,7 @@ fn object_safe_driver_and_session_traits_work_through_dyn_dispatch() {
         thread_id: ThreadId::try_new("thr_01").unwrap(),
         workspace_path: PathBuf::from("/workspace/demo-repo"),
         model_id: Some("gpt-6.2-sol".to_owned()),
-        permission_mode: Some("own".to_owned()),
+        permission_mode: Some("auto".to_owned()),
         isolated_home_dir: None,
         system_prompt_append: None,
         existing_session_id: None,

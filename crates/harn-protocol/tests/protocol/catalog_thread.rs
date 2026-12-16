@@ -174,12 +174,12 @@ fn provider_dtos_round_trip() {
                         },
                     }],
                     allowed_permission_modes: vec![PermissionModeOption {
-                        id: "ask".to_owned(),
-                        label: "Ask".to_owned(),
+                        id: "auto".to_owned(),
+                        label: "Approve for me".to_owned(),
                         description: None,
                         is_read_only_hint: Some(false),
                     }],
-                    default_permission_mode: Some("own".to_owned()),
+                    default_permission_mode: Some("auto".to_owned()),
                 },
             },
             ProviderInstanceHealth {
@@ -239,7 +239,7 @@ fn thread_dtos_round_trip() {
         parent_thread_id: None,
         provider_instance_id: instance_id.clone(),
         model_id: Some("gpt-5-codex".to_owned()),
-        permission_mode: Some("ask".to_owned()),
+        permission_mode: Some("auto".to_owned()),
         provider_session_id: Some("codex_thr_1".to_owned()),
         title: "Build A1.3".to_owned(),
         status: ThreadStatus::NeedsDecision {
@@ -261,7 +261,7 @@ fn thread_dtos_round_trip() {
         workspace_id,
         provider_instance_id: instance_id,
         model_id: Some("gpt-5-codex".to_owned()),
-        permission_mode: Some("ask".to_owned()),
+        permission_mode: Some("auto".to_owned()),
         title: Some("Build A1.3".to_owned()),
     });
     assert_json_round_trip(&ThreadCreateResult { thread });

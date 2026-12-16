@@ -209,7 +209,7 @@ export function createInitialMockState(): InitialMockState {
           },
         ],
         allowed_permission_modes: CODEX_PERMISSION_MODES,
-        default_permission_mode: "own",
+        default_permission_mode: "auto",
       },
     ],
     [
@@ -232,7 +232,7 @@ export function createInitialMockState(): InitialMockState {
           },
         ],
         allowed_permission_modes: CODEX_PERMISSION_MODES,
-        default_permission_mode: "own",
+        default_permission_mode: "auto",
       },
     ],
     [
@@ -245,7 +245,7 @@ export function createInitialMockState(): InitialMockState {
         auth: { state: "authenticated", auth_mode: "oauth-personal", plan_type: null },
         models: [{ id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro", is_default: true, reasoning_efforts: { state: "unsupported" } }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
-        default_permission_mode: "default",
+        default_permission_mode: "auto",
       },
     ],
     [
@@ -260,7 +260,7 @@ export function createInitialMockState(): InitialMockState {
         },
         models: [{ id: "default", display_name: "Qwen Code Default", is_default: true, reasoning_efforts: { state: "unsupported" } }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
-        default_permission_mode: "default",
+        default_permission_mode: "auto",
       },
     ],
   ]);
@@ -380,7 +380,7 @@ export function createInitialMockState(): InitialMockState {
     parent_thread_id: null,
     provider_instance_id: "prov_codex_work",
     model_id: "gpt-5.4",
-    permission_mode: "own",
+    permission_mode: "auto",
     provider_session_id: "codex-sess-main",
     title: "Architecture",
     status: { state: "idle" },
@@ -398,7 +398,7 @@ export function createInitialMockState(): InitialMockState {
     parent_thread_id: null,
     provider_instance_id: "prov_codex_work",
     model_id: "gpt-5.4",
-    permission_mode: "ask",
+    permission_mode: "read-only",
     provider_session_id: "codex-sess-auth",
     title: "OAuth PKCE",
     status: { state: "needs_decision", turn_id: "turn_auth_1", approval_id: "apr_auth_cmd_1" },
@@ -434,7 +434,7 @@ export function createInitialMockState(): InitialMockState {
     parent_thread_id: null,
     provider_instance_id: "prov_codex_backup",
     model_id: "gpt-5.4",
-    permission_mode: "ask",
+    permission_mode: "workspace-write",
     provider_session_id: "codex-sess-token",
     title: "Refresh race",
     status: {
@@ -492,7 +492,7 @@ export function createInitialMockState(): InitialMockState {
     parent_thread_id: null,
     provider_instance_id: "prov_codex_work",
     model_id: "gpt-5.4",
-    permission_mode: "ask",
+    permission_mode: "read-only",
     provider_session_id: "codex-sess-oom",
     title: "Cargo bench",
     status: {

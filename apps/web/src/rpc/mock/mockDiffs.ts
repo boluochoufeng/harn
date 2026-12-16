@@ -28,27 +28,27 @@ export type QueuedDecision =
 
 export const CODEX_PERMISSION_MODES: PermissionModeOption[] = [
   {
-    id: "own",
-    label: "Own (~/.codex)",
-    description: "Inherit user ~/.codex/config.toml policy and report effective mode honestly.",
-    is_read_only_hint: null,
+    id: "read-only",
+    label: "Read-only",
+    description: "Read-only sandbox; asks the user before running escalated commands or editing files.",
+    is_read_only_hint: true,
   },
   {
-    id: "ask",
-    label: "Ask",
-    description: "Prompt before file writes and shell commands outside read-only inspection.",
+    id: "workspace-write",
+    label: "Workspace write",
+    description: "Workspace-write sandbox; asks the user before escalated actions or edits outside the workspace.",
     is_read_only_hint: false,
   },
   {
     id: "auto",
-    label: "Auto (workspace-write)",
-    description: "Allow edits inside the workspace; prompt for network or destructive actions.",
+    label: "Approve for me",
+    description: "Workspace-write sandbox with Codex auto-review screening escalated actions.",
     is_read_only_hint: false,
   },
   {
     id: "full-access",
     label: "Full access",
-    description: "Unrestricted execution inside the workspace sandbox.",
+    description: "Unsandboxed host execution without approval prompts.",
     is_read_only_hint: false,
   },
 ];
@@ -64,6 +64,12 @@ export const ACP_PERMISSION_MODES: PermissionModeOption[] = [
     id: "autoEdit",
     label: "Auto Edit",
     description: "Auto-approve workspace edits; prompt for command execution.",
+    is_read_only_hint: false,
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    description: "Approve edits and safe commands; ask before irreversible actions.",
     is_read_only_hint: false,
   },
   {

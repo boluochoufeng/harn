@@ -353,18 +353,18 @@ fn codex_translator_handles_nullable_command_user_input_and_unsupported_server_r
 
 #[test]
 fn codex_translator_verifies_requested_reviewer_and_isolates_simultaneous_id_collisions() {
-    // 1. Explicit `ask` mode rejects silently enforced `auto_review`.
+    // 1. Explicit `read-only` mode rejects silently enforced `auto_review`.
     let mut strict = CodexTranslator::new();
-    let ask_req = build_thread_start_request(
+    let ro_req = build_thread_start_request(
         CodexWireId::Int(1),
         &harn_agent::codex::CodexThreadStartParams {
             cwd: Path::new("/repo"),
             model: None,
-            permission_mode: CodexPermissionMode::Ask,
+            permission_mode: CodexPermissionMode::ReadOnly,
             persistence: ThreadPersistence::Ephemeral,
         },
     );
-    strict.register_outbound_frame(&ask_req, None).unwrap();
+    strict.register_outbound_frame(&ro_req, None).unwrap();
     let mismatch = strict.feed_inbound_line(
         r#"{"id":1,"result":{"thread":{"id":"thr_1","turns":[]},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"readOnly"}}}"#,
     );
@@ -373,65 +373,65 @@ fn codex_translator_verifies_requested_reviewer_and_isolates_simultaneous_id_col
         Err(DriverError::UnsupportedPermissionMode { .. })
     ));
 
-    // 2. `own` mode accepts user's `auto_review` and reports `Auto` honestly.
-    let mut own = CodexTranslator::new();
-    let own_req = build_thread_start_request(
+    // 2. Explicit `auto` mode verifies `workspaceWrite` + `auto_review` and reports `Auto` honestly.
+    let mut auto = CodexTranslator::new();
+    let auto_req = build_thread_start_request(
         CodexWireId::Int(1),
         &harn_agent::codex::CodexThreadStartParams {
             cwd: Path::new("/repo"),
             model: None,
-            permission_mode: CodexPermissionMode::Own,
+            permission_mode: CodexPermissionMode::Auto,
             persistence: ThreadPersistence::Ephemeral,
         },
     );
-    own.register_outbound_frame(&own_req, None).unwrap();
-    own.feed_inbound_line(
-        r#"{"id":1,"result":{"thread":{"id":"thr_own","turns":[]},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"workspaceWrite"}}}"#,
+    auto.register_outbound_frame(&auto_req, None).unwrap();
+    auto.feed_inbound_line(
+        r#"{"id":1,"result":{"thread":{"id":"thr_auto","turns":[]},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"workspaceWrite"}}}"#,
     )
     .unwrap();
     assert_eq!(
-        own.reported_permission_mode(),
+        auto.reported_permission_mode(),
         Some(CodexPermissionMode::Auto)
     );
 
     // 3. Simultaneous in-flight client request `id = 1` and server request `id = 1` never collide.
     let turn_id = TurnId::try_new("trn_col_1").unwrap();
-    own.register_client_request(
+    auto.register_client_request(
         CodexWireId::Int(1),
         PendingClientRequest::TurnStart {
             turn_id: turn_id.clone(),
         },
     );
-    let _ = own
+    let _ = auto
         .feed_inbound_line(
-            r#"{"method":"turn/started","params":{"threadId":"thr_own","turn":{"id":"prov_col_1"}}}"#,
+            r#"{"method":"turn/started","params":{"threadId":"thr_auto","turn":{"id":"prov_col_1"}}}"#,
         )
         .unwrap();
-    let _ = own
+    let _ = auto
         .feed_inbound_line(
             r#"{"method":"item/commandExecution/requestApproval","id":1,"params":{"turnId":"prov_col_1","itemId":"cmd-1","command":"ls"}}"#,
         )
         .unwrap();
-    assert_eq!(own.pending_client_request_count(), 1);
-    assert_eq!(own.pending_approval_count(), 1);
+    assert_eq!(auto.pending_client_request_count(), 1);
+    assert_eq!(auto.pending_approval_count(), 1);
 
     // Resolving server request `id = 1` leaves client request `id = 1` pending.
-    let resolved = own
+    let resolved = auto
         .feed_inbound_line(
-            r#"{"method":"serverRequest/resolved","params":{"threadId":"thr_own","requestId":1}}"#,
+            r#"{"method":"serverRequest/resolved","params":{"threadId":"thr_auto","requestId":1}}"#,
         )
         .unwrap();
     assert_eq!(resolved.len(), 1);
-    assert_eq!(own.pending_approval_count(), 0);
-    assert_eq!(own.pending_client_request_count(), 1);
+    assert_eq!(auto.pending_approval_count(), 0);
+    assert_eq!(auto.pending_client_request_count(), 1);
 
     // Client response `id = 1` resolves the pending client request cleanly.
-    let _ = own
+    let _ = auto
         .feed_inbound_line(
             r#"{"id":1,"result":{"turn":{"id":"prov_col_1","status":"inProgress"}}}"#,
         )
         .unwrap();
-    assert_eq!(own.pending_client_request_count(), 0);
+    assert_eq!(auto.pending_client_request_count(), 0);
 }
 
 #[test]
@@ -479,19 +479,19 @@ fn codex_translator_verifies_effective_policy_and_sandbox_on_start_and_resume() 
         Some(CodexPermissionMode::FullAccess)
     );
 
-    // 3. Explicit `ask` on `thread/resume` rejects changed `approvalPolicy` (including granular) or `sandbox`.
+    // 3. Explicit `read-only` on `thread/resume` rejects changed `approvalPolicy` (including granular) or `sandbox`.
     let mut resume_bad_policy = CodexTranslator::new();
-    let resume_ask = build_thread_resume_request(
+    let resume_ro = build_thread_resume_request(
         CodexWireId::Int(2),
         &harn_agent::codex::CodexThreadResumeParams {
             provider_thread_id: "thr_prev",
             cwd: Path::new("/repo"),
             model: None,
-            permission_mode: CodexPermissionMode::Ask,
+            permission_mode: CodexPermissionMode::ReadOnly,
         },
     );
     resume_bad_policy
-        .register_outbound_frame(&resume_ask, None)
+        .register_outbound_frame(&resume_ro, None)
         .unwrap();
     assert!(matches!(
         resume_bad_policy.feed_inbound_line(
@@ -503,7 +503,7 @@ fn codex_translator_verifies_effective_policy_and_sandbox_on_start_and_resume() 
 
     let mut resume_bad_sandbox = CodexTranslator::new();
     resume_bad_sandbox
-        .register_outbound_frame(&resume_ask, None)
+        .register_outbound_frame(&resume_ro, None)
         .unwrap();
     assert!(matches!(
         resume_bad_sandbox.feed_inbound_line(
@@ -688,18 +688,12 @@ fn codex_tier1_notification_constants_and_custom_auto_review_mode_contract() {
 
     // Custom config (`on-request` x `readOnly` x `auto_review`) reports `"auto_review"` as review mode.
     let mut translator = CodexTranslator::new();
-    let start_req = harn_agent::codex::build_thread_start_request(
+    translator.register_client_request(
         CodexWireId::Int(1),
-        &harn_agent::codex::CodexThreadStartParams {
-            cwd: Path::new("/repo"),
-            model: None,
-            permission_mode: CodexPermissionMode::Own,
-            persistence: harn_agent::codex::ThreadPersistence::Ephemeral,
+        PendingClientRequest::ThreadStart {
+            expected_permissions: harn_agent::codex::CodexExpectedPermissions::default(),
         },
     );
-    translator
-        .register_outbound_frame(&start_req, None)
-        .unwrap();
     translator
         .feed_inbound_line(
             r#"{"id":1,"result":{"thread":{"id":"thr_custom","turns":[]},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"readOnly"}}}"#,

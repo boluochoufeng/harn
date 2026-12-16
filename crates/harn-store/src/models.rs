@@ -234,7 +234,7 @@ pub struct NewThread {
     pub provider_instance_id: ProviderInstanceId,
     /// Selected model identifier.
     pub model_id: Option<String>,
-    /// Driver-native permission mode name (for example, `"ask"`).
+    /// Driver-native permission mode name (for example, `"auto"` or `"read-only"`).
     pub permission_mode: Option<String>,
     /// Optional provider-native session identifier decoupled from `id`.
     pub provider_session_id: Option<String>,

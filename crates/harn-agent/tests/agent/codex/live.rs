@@ -160,7 +160,7 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
     assert_eq!(dyn_driver.kind(), DriverKind::Codex);
     assert_eq!(
         dyn_driver.instance_profile().static_default_permission_mode,
-        Some("own")
+        Some("auto")
     );
 
     let health = dyn_driver
@@ -190,6 +190,7 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
     assert_eq!(health.models[0].id, "gpt-6.2-sol");
     assert_eq!(health.models[1].id, "gpt-6.1-mini");
     assert_eq!(health.allowed_permission_modes.len(), 4);
+    assert_eq!(health.default_permission_mode.as_deref(), Some("auto"));
     assert_eq!(
         health.quota.as_ref().unwrap().earliest_reset_at_ms(),
         Some(1_796_888_118_000)
@@ -236,7 +237,11 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
         .iter()
         .map(|m| m.id.as_str())
         .collect();
-    assert_eq!(mode_ids, vec!["own", "ask", "auto"]);
+    assert_eq!(mode_ids, vec!["read-only", "workspace-write", "auto"]);
+    assert_eq!(
+        restricted_health.default_permission_mode.as_deref(),
+        Some("auto")
+    );
 
     // Missing executable returns CliNotInstalled.
     let missing = CodexDriver::with_config(
@@ -296,7 +301,7 @@ async fn start_session_injects_mcp_and_codex_home_streams_turns_and_rejects_over
     let pid_file = sandbox.path().join("mock.pid");
     let driver = mock_driver("basic", Some(&record_path), Some(&pid_file));
 
-    let mut spec = base_spec(sandbox.path(), "ask");
+    let mut spec = base_spec(sandbox.path(), "read-only");
     spec.shared_mcp_servers = vec![
         McpServerSpec::Stdio {
             name: "local.tools".to_owned(),
@@ -322,7 +327,7 @@ async fn start_session_injects_mcp_and_codex_home_streams_turns_and_rejects_over
     assert_eq!(session.provider_session_id(), Some("thr_mock_started"));
     assert_eq!(
         session.reported_permission_mode(),
-        Some(CodexPermissionMode::Ask)
+        Some(CodexPermissionMode::ReadOnly)
     );
     assert_recorded_mcp_and_codex_home(&record_path, &isolated_home);
 
@@ -400,21 +405,21 @@ async fn start_session_resumes_existing_thread_and_enforces_auth_and_permission_
 
     // 1. thread/resume hydrates existing session ID and turn count.
     let driver = mock_driver("basic", None, None);
-    let mut resume_spec = base_spec(sandbox.path(), "own");
+    let mut resume_spec = base_spec(sandbox.path(), "workspace-write");
     resume_spec.existing_session_id = Some("thr_persisted_99".to_owned());
     let session = driver.start_codex_session(resume_spec).await.unwrap();
     assert_eq!(session.provider_session_id(), Some("thr_persisted_99"));
     assert_eq!(session.hydrated_turn_count(), 2);
     assert_eq!(
         session.reported_permission_mode(),
-        Some(CodexPermissionMode::Ask)
+        Some(CodexPermissionMode::WorkspaceWrite)
     );
     Box::new(session).close().await.unwrap();
 
     // 2. Unauthenticated instance fails fast at startup before turn/start.
     let unauth_driver = mock_driver("unauthenticated", None, None);
     let err = unauth_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .err()
         .expect("unauthenticated session start must fail");
@@ -435,10 +440,10 @@ async fn start_session_resumes_existing_thread_and_enforces_auth_and_permission_
         .expect("downgraded sandbox must fail");
     assert!(matches!(err, DriverError::UnsupportedPermissionMode { .. }));
 
-    // 4. Downgraded reviewer (requested ask -> user, server enforced auto_review) is rejected.
+    // 4. Downgraded reviewer (requested read-only -> user, server enforced auto_review) is rejected.
     let downgrade_reviewer = mock_driver("downgrade_reviewer", None, None);
     let err = downgrade_reviewer
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .err()
         .expect("downgraded reviewer must fail");
@@ -448,7 +453,7 @@ async fn start_session_resumes_existing_thread_and_enforces_auth_and_permission_
 #[tokio::test]
 async fn mcp_elicitations_round_trip_scoped_decisions_and_reject_unsupported_forms() {
     let root = tempfile::tempdir().unwrap();
-    let mut spec = base_spec(root.path(), "ask");
+    let mut spec = base_spec(root.path(), "read-only");
     spec.worker_bridge = Some(crate::support::worker_bridge());
     let driver = mock_driver("mcp_elicitation", None, None);
     let mut session = driver.start_session(spec).await.unwrap();
@@ -525,7 +530,7 @@ async fn approvals_user_input_and_unsupported_server_requests_flow_without_deadl
         .expect("failed to create temp test dir");
     let driver = mock_driver("approvals_and_unsupported", None, None);
     let mut session = driver
-        .start_codex_session(base_spec(sandbox.path(), "ask"))
+        .start_codex_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
 
@@ -621,7 +626,7 @@ async fn cancel_turn_interrupts_active_turn_and_rejects_overlap_or_unknown_turn(
         .expect("failed to create temp test dir");
     let driver = mock_driver("interruptible", None, None);
     let mut session = driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
 
@@ -669,7 +674,7 @@ async fn cancel_turn_interrupts_active_turn_and_rejects_overlap_or_unknown_turn(
     // Stale turn/interrupt rejection from Turn 1 arriving during Turn 2 must not contaminate Turn 2.
     let stale_driver = mock_driver("stale_interrupt_error_before_next_turn", None, None);
     let mut stale_session = stale_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let t1 = TurnId::try_new("trn_stale_1").unwrap();
@@ -716,7 +721,7 @@ async fn premature_eof_flushes_buffered_terminal_error_or_reports_runtime_failur
     // 1. Crash after error(willRetry: false) flushes structured TurnFailed via take_pending_terminal_error.
     let err_driver = mock_driver("crash_after_terminal_error", None, None);
     let mut session = err_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let turn_id = TurnId::try_new("trn_err_1").unwrap();
@@ -739,7 +744,7 @@ async fn premature_eof_flushes_buffered_terminal_error_or_reports_runtime_failur
     // 2. Sudden crash with no buffered error emits DriverError::Runtime including stderr tail.
     let crash_driver = mock_driver("crash_suddenly", None, None);
     let mut session2 = crash_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let stream2 = session2
@@ -785,7 +790,7 @@ async fn close_gracefully_sends_eof_escalates_on_timeout_and_drop_is_non_blockin
             .with_shutdown_timeout(Duration::from_secs(2)),
     );
     let coop_session = coop_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     #[cfg(target_os = "linux")]
@@ -806,7 +811,7 @@ async fn close_gracefully_sends_eof_escalates_on_timeout_and_drop_is_non_blockin
     let pid_close = sandbox.path().join("close.pid");
     let close_driver = mock_driver("ignore_eof_on_close", None, Some(&pid_close));
     let session = close_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     #[cfg(target_os = "linux")]
@@ -829,7 +834,7 @@ async fn close_gracefully_sends_eof_escalates_on_timeout_and_drop_is_non_blockin
     let pid_drop = sandbox.path().join("drop.pid");
     let drop_driver = mock_driver("ignore_eof_on_close", None, Some(&pid_drop));
     let session2 = drop_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     #[cfg(target_os = "linux")]
@@ -884,7 +889,7 @@ async fn process_group_teardown_reaps_grandchildren_across_close_drop_and_startu
         Duration::from_secs(5),
     );
     let coop_session = coop_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let coop_pid: u32 = fs::read_to_string(&coop_pid_file)
@@ -916,7 +921,7 @@ async fn process_group_teardown_reaps_grandchildren_across_close_drop_and_startu
         Duration::from_millis(250),
     );
     let hang_session = hang_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let hang_pid: u32 = fs::read_to_string(&hang_pid_file)
@@ -943,7 +948,7 @@ async fn process_group_teardown_reaps_grandchildren_across_close_drop_and_startu
         Duration::from_millis(250),
     );
     let drop_session = drop_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let drop_pid: u32 = fs::read_to_string(&drop_pid_file)
@@ -975,7 +980,7 @@ async fn process_group_teardown_reaps_grandchildren_across_close_drop_and_startu
         Duration::from_millis(250),
     );
     let err = fail_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .err()
         .expect("unauthenticated startup must fail");
@@ -1014,7 +1019,7 @@ async fn process_group_teardown_reaps_grandchildren_across_close_drop_and_startu
             .with_shutdown_timeout(Duration::from_millis(250)),
     );
     let mut crash_session = crash_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let crash_pid = wait_for_pid_file(&crash_pid_file).await;
@@ -1059,7 +1064,7 @@ async fn process_group_teardown_reaps_grandchildren_across_close_drop_and_startu
         &cancel_gc_file,
         Duration::from_millis(250),
     );
-    let cancel_spec = base_spec(sandbox.path(), "ask");
+    let cancel_spec = base_spec(sandbox.path(), "read-only");
     let (cancel_pid, cancel_gc_pid) = {
         let mut start_fut = Box::pin(cancel_driver.start_session(cancel_spec));
         let pids = tokio::select! {
@@ -1087,7 +1092,7 @@ async fn cancel_turn_succeeds_under_backpressure_and_eof_flush_preserves_termina
     // 1. Saturated event channel + actor queue must not deadlock sequential cancel_turn().
     let burst_driver = mock_driver("burst_then_interrupt", None, None);
     let mut session = burst_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let turn_id = TurnId::try_new("trn_burst_1").unwrap();
@@ -1115,7 +1120,7 @@ async fn cancel_turn_succeeds_under_backpressure_and_eof_flush_preserves_termina
     // 2. Concurrent control command arriving during EOF flush must not drop synthesized TurnFailed.
     let eof_driver = mock_driver("burst_crash_after_terminal_error", None, None);
     let mut session2 = eof_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let turn_2 = TurnId::try_new("trn_flush_1").unwrap();
@@ -1149,7 +1154,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
 
     // 1. Legacy SSE MCP server is rejected honestly before spawning.
     let basic_driver = mock_driver("basic", None, None);
-    let mut sse_spec = base_spec(sandbox.path(), "ask");
+    let mut sse_spec = base_spec(sandbox.path(), "read-only");
     sse_spec.shared_mcp_servers = vec![McpServerSpec::Sse {
         name: "legacy-sse".to_owned(),
         url: "https://example.com/sse".to_owned(),
@@ -1164,7 +1169,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
 
     // 2. MCP secret values echoed in provider RPC / stderr diagnostics are redacted.
     let secret_driver = mock_driver("echo_secret_startup_error", None, None);
-    let mut secret_spec = base_spec(sandbox.path(), "ask");
+    let mut secret_spec = base_spec(sandbox.path(), "read-only");
     secret_spec.worker_bridge = Some(crate::support::worker_bridge());
     secret_spec.shared_mcp_servers = vec![
         McpServerSpec::Stdio {
@@ -1199,7 +1204,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
     // 3. Structurally malformed wire frame during pending turn/start fails fast without hanging.
     let malformed_driver = mock_driver("malformed_turn_start", None, None);
     let mut malformed_sess = malformed_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     let malformed_res = tokio::time::timeout(
@@ -1228,7 +1233,7 @@ async fn redacts_mcp_secrets_rejects_sse_and_fails_fast_on_malformed_or_wedged_i
             .with_shutdown_timeout(Duration::from_millis(150)),
     );
     let mut wedge_sess = wedge_driver
-        .start_session(base_spec(sandbox.path(), "ask"))
+        .start_session(base_spec(sandbox.path(), "read-only"))
         .await
         .unwrap();
     #[cfg(target_os = "linux")]
@@ -1296,19 +1301,24 @@ async fn live_codex_isolated_probe_and_auth_preflight_smoke() {
         health
             .allowed_permission_modes
             .iter()
-            .any(|m| m.id == "own")
+            .any(|m| m.id == "read-only")
             && health
                 .allowed_permission_modes
                 .iter()
-                .any(|m| m.id == "ask"),
+                .any(|m| m.id == "workspace-write")
+            && health
+                .allowed_permission_modes
+                .iter()
+                .any(|m| m.id == "auto"),
         "expected canonical permission modes, got {:?}",
         health.allowed_permission_modes
     );
+    assert_eq!(health.default_permission_mode.as_deref(), Some("auto"));
     assert!(health.quota.is_none());
 
     // Starting a session with an isolated empty CODEX_HOME + MCP -c overlay must pass strict
     // config loading and fail fast with Unauthenticated before turn/start.
-    let mut spec = base_spec(sandbox.path(), "ask");
+    let mut spec = base_spec(sandbox.path(), "read-only");
     spec.isolated_home_dir = Some(isolated_home);
     spec.shared_mcp_servers = vec![McpServerSpec::Stdio {
         name: "smoke-noop".to_owned(),

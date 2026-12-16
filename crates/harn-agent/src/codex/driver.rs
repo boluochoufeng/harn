@@ -14,7 +14,9 @@ use crate::codex::frame::{
     CodexInboundFrame, CodexOutboundFrame, CodexRpcError, CodexRpcResponse, CodexWireId,
     decode_inbound_line, write_outbound_frame_with_timeout,
 };
-use crate::codex::permission::{CodexPermissionMode, resolve_allowed_permission_modes};
+use crate::codex::permission::{
+    CodexPermissionMode, default_codex_permission_mode, resolve_allowed_permission_modes,
+};
 use crate::codex::protocol::{
     CodexAccountReadResult, CodexInitializeResult, CodexModelListResult, CodexThreadResumeParams,
     CodexThreadStartParams, ThreadPersistence, build_account_rate_limits_read_request,
@@ -211,7 +213,7 @@ impl AgentDriver for CodexDriver {
         DriverInstanceProfile {
             accepts_system_prompt_append: false,
             supports_model_scoped_probe: false,
-            static_default_permission_mode: Some(CodexPermissionMode::Own.mode_id()),
+            static_default_permission_mode: Some(CodexPermissionMode::Auto.mode_id()),
         }
     }
 
@@ -469,11 +471,7 @@ async fn run_health_probe(
 
     let allowed_permission_modes =
         resolve_allowed_permission_modes(&profiles, requirements.as_ref());
-    let default_permission_mode = allowed_permission_modes
-        .iter()
-        .find(|mode| mode.id == CodexPermissionMode::Own.mode_id())
-        .or_else(|| allowed_permission_modes.first())
-        .map(|mode| mode.id.clone());
+    let default_permission_mode = default_codex_permission_mode(&allowed_permission_modes);
 
     Ok(DriverHealth {
         supports_system_prompt_append: None,

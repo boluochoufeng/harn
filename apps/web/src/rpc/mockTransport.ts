@@ -1212,7 +1212,7 @@ export class MockTransport implements RpcTransport {
                 ],
           allowed_permission_modes:
             p.driver_kind === "codex" ? CODEX_PERMISSION_MODES : ACP_PERMISSION_MODES,
-          default_permission_mode: p.driver_kind === "codex" ? "own" : "default",
+          default_permission_mode: "auto",
         });
         this.emit({
           method: NOTIF_CATALOG_CHANGED,
@@ -2187,6 +2187,17 @@ export class MockTransport implements RpcTransport {
     return health?.state === "healthy" ? health.default_permission_mode ?? undefined : undefined;
   }
 
+  private handoffPermissionMode(provider: ProviderInstance): string | undefined {
+    const health = this.providerHealth.get(provider.id);
+    if (health?.state === "healthy") {
+      const preferred = provider.driver_kind === "codex" ? "read-only" : "default";
+      if (health.allowed_permission_modes.some((mode) => mode.id === preferred)) {
+        return preferred;
+      }
+    }
+    return this.defaultPermissionMode(provider.id);
+  }
+
   private requireThread(threadId: ThreadId): Thread {
     const t = this.threads.find((th) => th.id === threadId);
     if (!t) {
@@ -2429,8 +2440,8 @@ export class MockTransport implements RpcTransport {
           targetWs = created.workspace;
         }
 
-        // Strict permission safety invariant: NEVER inherit elevated/unknown modes on handoff
-        const effectivePermissionMode = this.defaultPermissionMode(targetProvider.id);
+        // Strict permission safety invariant: NEVER inherit elevated/auto modes on handoff
+        const effectivePermissionMode = this.handoffPermissionMode(targetProvider);
         const health = this.providerHealth.get(targetProvider.id);
         const defaultModel = health?.state === "healthy" ? health.models.find((m) => m.is_default) : undefined;
         const downgradedFrom =

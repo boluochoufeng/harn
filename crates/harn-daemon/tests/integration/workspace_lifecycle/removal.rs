@@ -390,7 +390,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
                 workspace_id: ws_active.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
-                permission_mode: Some("ask".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: Some("Running turn".to_owned()),
             }),
         )
@@ -507,7 +507,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
                 workspace_id: ws_wt.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
-                permission_mode: Some("ask".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: Some("Ready thread".to_owned()),
             }),
         )
@@ -767,7 +767,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
                 workspace_id: ws.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
-                permission_mode: Some("ask".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: Some("Launching turn".to_owned()),
             }),
         )

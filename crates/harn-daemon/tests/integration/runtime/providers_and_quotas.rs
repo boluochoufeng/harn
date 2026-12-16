@@ -112,7 +112,7 @@ impl AgentDriver for BarrierProbeDriver {
                 },
                 models: Vec::new(),
                 allowed_permission_modes: Vec::new(),
-                default_permission_mode: (kind == DriverKind::Codex).then(|| "own".to_owned()),
+                default_permission_mode: (kind == DriverKind::Codex).then(|| "auto".to_owned()),
                 quota: Some(QuotaSnapshot {
                     model_groups: Vec::new(),
                     plan_type: Some("pro".to_owned()),

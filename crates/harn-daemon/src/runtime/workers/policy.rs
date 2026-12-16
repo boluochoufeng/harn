@@ -36,7 +36,7 @@ pub(super) fn protection_note(kind: DriverKind) -> &'static str {
 pub(super) fn review_mode(kind: DriverKind, modes: &[PermissionModeOption]) -> Option<String> {
     Some(
         match kind {
-            DriverKind::Codex => "ask",
+            DriverKind::Codex => "read-only",
             DriverKind::Qwen if modes.iter().any(|m| m.id == "dontAsk") => "dontAsk",
             DriverKind::Qwen | DriverKind::Agy => "default",
             DriverKind::Cursor => "plan",
@@ -342,5 +342,35 @@ mod tests {
     fn preserves_utf8_boundaries() {
         assert_eq!(truncate_utf8("a界", 3), ("a".into(), true));
         assert_eq!(brief_preview("  a\n b  "), "a b");
+    }
+
+    #[test]
+    fn selects_expected_review_permission_modes_per_driver() {
+        let qwen_modes = [PermissionModeOption {
+            id: "dontAsk".into(),
+            label: "Don't Ask".into(),
+            description: None,
+            is_read_only_hint: None,
+        }];
+        assert_eq!(
+            review_mode(DriverKind::Codex, &[]).as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            review_mode(DriverKind::Qwen, &qwen_modes).as_deref(),
+            Some("dontAsk")
+        );
+        assert_eq!(
+            review_mode(DriverKind::Qwen, &[]).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            review_mode(DriverKind::Agy, &[]).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            review_mode(DriverKind::Cursor, &[]).as_deref(),
+            Some("plan")
+        );
     }
 }

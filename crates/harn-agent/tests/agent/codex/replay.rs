@@ -234,8 +234,11 @@ fn replay_codex_basic_turn() {
         Some("01a23cd4-1b5f-7930-a5b9-05467555f701")
     );
     assert_eq!(out.translator.approvals_reviewer(), Some("user"));
-    // `on-request` + `workspaceWrite` + `user` is custom (not mislabeled as Harn `Ask`).
-    assert_eq!(out.translator.reported_permission_mode(), None);
+    // `on-request` + `workspaceWrite` + `user` maps honestly to Harn `WorkspaceWrite`.
+    assert_eq!(
+        out.translator.reported_permission_mode(),
+        Some(CodexPermissionMode::WorkspaceWrite)
+    );
     assert_eq!(
         out.translator.provider_turn_id(&expected_turn_id),
         Some("01a23cd4-1b9c-77c1-adb3-dae33444c1a5")
@@ -335,10 +338,10 @@ fn replay_codex_reasoning_turn() {
     assert!(out.rpc_errors.is_empty());
 
     let expected_turn_id = TurnId::try_new("trn_reason_1").unwrap();
-    // `on-request` + `readOnly` + `user` maps honestly to Harn `Ask`.
+    // `on-request` + `readOnly` + `user` maps honestly to Harn `ReadOnly`.
     assert_eq!(
         out.translator.reported_permission_mode(),
-        Some(CodexPermissionMode::Ask)
+        Some(CodexPermissionMode::ReadOnly)
     );
 
     let reasoning_deltas: Vec<_> = out

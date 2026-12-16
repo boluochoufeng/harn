@@ -77,6 +77,11 @@ pub struct DriverHealth {
     /// Effective native permission modes allowed for this provider instance.
     pub allowed_permission_modes: Vec<PermissionModeOption>,
     /// Driver-recommended default permission mode when a new thread omits `permission_mode`.
+    ///
+    /// Drivers must prefer their native guarded auto-approval tier (for example, Codex `"auto"`,
+    /// ACP `"auto"` / `"acceptEdits"` / `"autoEdit"`, or Cursor `"agent"`), falling back to an
+    /// explicit interactive mode rather than silently selecting unrestricted bypass modes such as
+    /// `"full-access"` or `"yolo"`.
     pub default_permission_mode: Option<String>,
     /// Latest account quota snapshot if available during health probing.
     pub quota: Option<QuotaSnapshot>,
@@ -118,8 +123,8 @@ pub struct SessionStartSpec {
     pub workspace_path: PathBuf,
     /// Optional target model identifier (`None` inherits the provider's configured default model).
     pub model_id: Option<String>,
-    /// Driver-native permission mode identifier (for example, Codex `"own"` / `"ask"` / `"auto"` /
-    /// `"full-access"`, or ACP `"default"`).
+    /// Driver-native permission mode identifier (for example, Codex `"read-only"` /
+    /// `"workspace-write"` / `"auto"` / `"full-access"`, or ACP `"auto"` / `"default"`).
     pub permission_mode: Option<String>,
     /// Optional isolated home directory for multi-account credential separation.
     pub isolated_home_dir: Option<PathBuf>,

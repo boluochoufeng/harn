@@ -181,19 +181,19 @@ impl AgentDriver for ScriptedFakeDriver {
                 }],
                 allowed_permission_modes: vec![
                     PermissionModeOption {
-                        id: "own".to_owned(),
-                        label: "Own".to_owned(),
+                        id: "read-only".to_owned(),
+                        label: "Read-only".to_owned(),
                         description: None,
-                        is_read_only_hint: None,
+                        is_read_only_hint: Some(true),
                     },
                     PermissionModeOption {
-                        id: "ask".to_owned(),
-                        label: "Ask".to_owned(),
+                        id: "auto".to_owned(),
+                        label: "Approve for me".to_owned(),
                         description: None,
                         is_read_only_hint: Some(false),
                     },
                 ],
-                default_permission_mode: Some("own".to_owned()),
+                default_permission_mode: Some("auto".to_owned()),
                 quota: Some(QuotaSnapshot {
                     model_groups: Vec::new(),
                     plan_type: Some("pro".to_owned()),
@@ -969,7 +969,7 @@ pub(super) async fn create_thread(
                 workspace_id: workspace_id.clone(),
                 provider_instance_id: provider_instance_id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
-                permission_mode: Some("ask".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: title.map(str::to_owned),
             }),
         )

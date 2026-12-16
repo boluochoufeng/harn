@@ -138,7 +138,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
                     }],
                 })),
                 auto_review: Some(Box::new(ToolAutoReview::Approved {
-                    mode: "own".to_owned(),
+                    mode: "auto".to_owned(),
                 })),
             }),
         ),
@@ -158,7 +158,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
                     kind: ApprovalOptionKind::AllowOnce,
                 }],
                 auto_review: Some(ToolAutoReview::Escalated {
-                    mode: "own".to_owned(),
+                    mode: "auto".to_owned(),
                     trigger: Some("destructive".to_owned()),
                     rationale: None,
                 }),
@@ -228,7 +228,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
             EventPayload::HandoffIn(HandoffInEvent {
                 source_thread_title: Some("Original".to_owned()),
                 snapshot_path: Some("/tmp/snap.md".to_owned()),
-                downgraded_permission_mode: Some("ask".to_owned()),
+                downgraded_permission_mode: Some("read-only".to_owned()),
                 summary: Some("Handed off".to_owned()),
             }),
         ),

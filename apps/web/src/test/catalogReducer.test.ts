@@ -72,7 +72,7 @@ function makeThread(
     parent_thread_id: null,
     provider_instance_id: "prv_1",
     model_id: "gpt-5.4",
-    permission_mode: "ask",
+    permission_mode: "auto",
     provider_session_id: null,
     title: id,
     status,

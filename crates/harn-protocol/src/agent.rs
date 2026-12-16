@@ -9,7 +9,8 @@ use ts_rs::TS;
 /// Native permission mode metadata advertised honestly by an agent driver or session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PermissionModeOption {
-    /// Driver-native mode identifier (for example, `"ask"`, `"read-only"`, or ACP `"default"`).
+    /// Driver-native mode identifier (for example, Codex `"read-only"` / `"workspace-write"` /
+    /// `"auto"` / `"full-access"`, or ACP `"auto"` / `"default"`).
     pub id: String,
     /// Human-readable mode label shown in UI selectors.
     pub label: String,

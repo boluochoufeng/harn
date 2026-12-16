@@ -196,21 +196,20 @@ pub fn build_thread_start_request(
     if let Some(model) = params.model {
         map.insert("model".to_owned(), Value::String(model.to_owned()));
     }
-    if let Some(axes) = params.permission_mode.axes() {
+    let axes = params.permission_mode.axes();
+    map.insert(
+        "approvalPolicy".to_owned(),
+        Value::String(axes.approval_policy.as_str().to_owned()),
+    );
+    map.insert(
+        "sandbox".to_owned(),
+        Value::String(axes.sandbox.as_str().to_owned()),
+    );
+    if let Some(reviewer) = axes.approvals_reviewer {
         map.insert(
-            "approvalPolicy".to_owned(),
-            Value::String(axes.approval_policy.as_str().to_owned()),
+            "approvalsReviewer".to_owned(),
+            Value::String(reviewer.as_str().to_owned()),
         );
-        map.insert(
-            "sandbox".to_owned(),
-            Value::String(axes.sandbox.as_str().to_owned()),
-        );
-        if let Some(reviewer) = axes.approvals_reviewer {
-            map.insert(
-                "approvalsReviewer".to_owned(),
-                Value::String(reviewer.as_str().to_owned()),
-            );
-        }
     }
     map.insert("ephemeral".to_owned(), Value::Bool(ephemeral));
     CodexOutboundFrame::ClientRequest {
@@ -238,21 +237,20 @@ pub fn build_thread_resume_request(
     if let Some(model) = params.model {
         map.insert("model".to_owned(), Value::String(model.to_owned()));
     }
-    if let Some(axes) = params.permission_mode.axes() {
+    let axes = params.permission_mode.axes();
+    map.insert(
+        "approvalPolicy".to_owned(),
+        Value::String(axes.approval_policy.as_str().to_owned()),
+    );
+    map.insert(
+        "sandbox".to_owned(),
+        Value::String(axes.sandbox.as_str().to_owned()),
+    );
+    if let Some(reviewer) = axes.approvals_reviewer {
         map.insert(
-            "approvalPolicy".to_owned(),
-            Value::String(axes.approval_policy.as_str().to_owned()),
+            "approvalsReviewer".to_owned(),
+            Value::String(reviewer.as_str().to_owned()),
         );
-        map.insert(
-            "sandbox".to_owned(),
-            Value::String(axes.sandbox.as_str().to_owned()),
-        );
-        if let Some(reviewer) = axes.approvals_reviewer {
-            map.insert(
-                "approvalsReviewer".to_owned(),
-                Value::String(reviewer.as_str().to_owned()),
-            );
-        }
     }
     CodexOutboundFrame::ClientRequest {
         id,

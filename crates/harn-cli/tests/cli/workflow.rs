@@ -40,7 +40,7 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
             "--model",
             "gpt-5-codex",
             "--mode",
-            "ask",
+            "read-only",
             "--title",
             "CLI E2E",
             "--json",

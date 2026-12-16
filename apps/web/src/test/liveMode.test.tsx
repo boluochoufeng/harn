@@ -1271,9 +1271,16 @@ class FakeGate1LiveTransport implements RpcTransport {
                   },
                 ],
                 allowed_permission_modes: inst.driver_kind === "codex"
-                  ? [{ id: "own", label: "Own" }, { id: "ask", label: "Ask", description: "Ask before shell" }]
-                  : [{ id: "default", label: "Default" }],
-                default_permission_mode: inst.driver_kind === "codex" ? "own" : "default",
+                  ? [
+                      { id: "read-only", label: "Read-only", description: "Ask before shell" },
+                      { id: "workspace-write", label: "Workspace write" },
+                      { id: "auto", label: "Approve for me" },
+                    ]
+                  : [
+                      { id: "default", label: "Default" },
+                      { id: "auto", label: "Auto" },
+                    ],
+                default_permission_mode: "auto",
               },
             };
           }),
@@ -1330,8 +1337,8 @@ class FakeGate1LiveTransport implements RpcTransport {
           inst && inst.driver_kind !== "codex"
             ? h?.state === "healthy"
               ? h.default_permission_mode
-              : "default"
-            : "own";
+              : "auto"
+            : "auto";
         const thread: Thread = {
           id: `thr_${this.threads.length + 1}`,
           workspace_id: p.workspace_id,
@@ -1838,16 +1845,16 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(chat!.closeCalls).toBe(0);
   });
 
-  it("uses the advertised Codex default even when Ask is available", async () => {
+  it("uses the advertised Codex default even when Read-only is available", async () => {
     const { project, workspace, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
       projects: [project], workspaces: [workspace], instances: [instance],
     });
     render(<App transport={transport} />);
-    expect(await screen.findByRole("button", { name: "Own" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "Approve for me" })).toBeEnabled();
     fireEvent.change(screen.getByPlaceholderText(/Ask Codex/i), { target: { value: "Hello" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() => expect(transport.threadCreateParams[0]?.permission_mode).toBe("own"));
+    await waitFor(() => expect(transport.threadCreateParams[0]?.permission_mode).toBe("auto"));
   });
 
   it("shows the target mode ID when the handoff provider supplies an empty label", async () => {
@@ -1867,7 +1874,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         role: { kind: "user" },
         hold_auto_wake: false,
         id: "thr", workspace_id: workspace.id, provider_instance_id: instance.id,
-        model_id: "gpt-5.4", permission_mode: "ask", title: "Source", status: { state: "idle" },
+        model_id: "gpt-5.4", permission_mode: "read-only", title: "Source", status: { state: "idle" },
         total_input_tokens: 0, total_output_tokens: 0, created_at_ms: now, updated_at_ms: now,
       }],
     });
@@ -1891,7 +1898,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         role: { kind: "user" },
         hold_auto_wake: false,
         id: "thr", workspace_id: workspace.id, provider_instance_id: instance.id,
-        model_id: "gpt-5.4", permission_mode: "own", title: "Approval",
+        model_id: "gpt-5.4", permission_mode: "auto", title: "Approval",
         status: { state: "needs_decision", turn_id: "turn", approval_id: "req" },
         total_input_tokens: 0, total_output_tokens: 0, created_at_ms: now, updated_at_ms: now,
       }],
@@ -2075,7 +2082,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // Existing thread model & permission mode pills are locked read-only in Gate 1,
     // while reasoning effort remains selectable per turn.
     expect(screen.getByRole("button", { name: /gpt-5\.4/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Own" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Approve for me" })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Reasoning effort: High/i })).toBeEnabled();
 
     // Failed send preserves user draft instead of discarding it
@@ -2150,7 +2157,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "o3-pro-legacy",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Long History Thread",
       status: { state: "needs_decision", turn_id: "trn_1", approval_id: "apr_tail_75" },
@@ -2192,7 +2199,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Thread Alpha",
       status: { state: "idle" },
@@ -3483,7 +3490,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Main Thread",
       status: { state: "idle" },
@@ -3711,7 +3718,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Review Target",
       status: { state: "idle" },
@@ -4214,7 +4221,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Main Thread",
       status: { state: "idle" },
@@ -4595,7 +4602,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Thread A",
       status: { state: "idle" },
@@ -5098,7 +5105,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Main",
       status: { state: "idle" },
@@ -5263,7 +5270,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Origin A",
       status: { state: "idle" },
@@ -5588,7 +5595,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Thread A",
       status: { state: "idle" },
@@ -5948,7 +5955,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       provider_instance_id: instance.id,
       provider_session_id: null,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       title: "Lazy Diff Thread",
       status: { state: "idle" },
       total_input_tokens: 0,
@@ -6224,8 +6231,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       cli_version: "0.177.3",
       auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
       models: [{ id: "gpt-5.4-fast", display_name: "GPT-5.4 Fast", is_default: true, reasoning_efforts: { state: "unsupported" } }],
-      allowed_permission_modes: [{ id: "own", label: "Own" }, { id: "ask", label: "Ask" }],
-      default_permission_mode: "own",
+      allowed_permission_modes: [
+        { id: "read-only", label: "Read-only" },
+        { id: "auto", label: "Approve for me" },
+      ],
+      default_permission_mode: "auto",
     };
 
     let releaseAcpProbe!: () => void;
@@ -6307,7 +6317,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       provider_instance_id: instance.id,
       provider_session_id: null,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       title: "Round 2 UI Thread",
       status: { state: "running", turn_id: "trn_1" },
       total_input_tokens: 0,
@@ -6732,7 +6742,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "CLI Thread",
       status: { state: "needs_decision", turn_id: "trn_cli_1", approval_id: "apr_cli_1" },
@@ -6900,7 +6910,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Deleted Workspace Thread",
       status: { state: "idle" },
@@ -6917,7 +6927,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Kept Workspace Thread",
       status: { state: "ready" },
@@ -7080,7 +7090,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       parent_thread_id: null,
       provider_instance_id: inst1.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title,
       status: { state: "idle" },

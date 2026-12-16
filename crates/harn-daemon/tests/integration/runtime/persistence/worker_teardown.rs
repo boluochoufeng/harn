@@ -67,7 +67,7 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
                         thread_id: ThreadId::try_new("thr_worker").unwrap(),
                         provider_instance_id: parent.provider_instance_id,
                         model_id: None,
-                        permission_mode: Some("ask".into()),
+                        permission_mode: Some("read-only".into()),
                         title: "review".into(),
                     },
                     brief: "review".into(),

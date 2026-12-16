@@ -269,11 +269,11 @@ class Phase1TestTransport implements RpcTransport {
               auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "pro" },
               models: [{ id: "gpt-5.4", display_name: "gpt-5.4", is_default: true, reasoning_efforts: { state: "unsupported" } }],
               allowed_permission_modes: [
-                { id: "own", label: "Own" },
-                { id: "ask", label: "Ask", description: "Ask before shell" },
-                { id: "auto", label: "Auto", description: "Auto-approve workspace edits" },
+                { id: "read-only", label: "Read-only", description: "Ask before shell" },
+                { id: "workspace-write", label: "Workspace write" },
+                { id: "auto", label: "Approve for me", description: "Auto-approve workspace edits" },
               ],
-              default_permission_mode: "own",
+              default_permission_mode: "auto",
             },
           })),
         } as RpcMethodMap[M]["result"];
@@ -370,7 +370,7 @@ class Phase1TestTransport implements RpcTransport {
           parent_thread_id: null,
           provider_instance_id: p.provider_instance_id,
           model_id: p.model_id ?? "gpt-5.4",
-          permission_mode: p.permission_mode ?? "own",
+          permission_mode: p.permission_mode ?? "auto",
           provider_session_id: null,
           title: p.title ?? "New thread",
           status: { state: "idle" },
@@ -821,7 +821,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Thread A",
       status: { state: "idle" },
@@ -838,7 +838,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Thread B",
       status: { state: "running", turn_id: "trn_b1" },
@@ -952,7 +952,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
 
     // Shift+Tab must NEVER cycle permission mode.
     fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true });
-    expect(screen.getByRole("button", { name: "Ask" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Read-only" })).toBeInTheDocument();
 
     // 3. Scoped `@` file picker shows changed workspace file with `Path only` and inserts structured chip.
     fireEvent.change(textarea, { target: { value: "Check @rpc", selectionStart: 10 } });
@@ -1013,7 +1013,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Multi-turn ready",
       status: { state: "ready" },
@@ -1159,7 +1159,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Long prompt & notes",
       status: { state: "idle" },
@@ -1291,7 +1291,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Wire order",
       status: { state: "idle" },
@@ -1356,7 +1356,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Alpha",
       status: { state: "idle" },
@@ -1373,7 +1373,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Beta",
       status: { state: "ready" },
@@ -1500,7 +1500,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Paged ready",
       status: { state: "ready" },
@@ -1596,7 +1596,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Repro",
       status: { state: "idle" },
@@ -1713,7 +1713,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Cold launch",
       status: { state: "idle" },
@@ -1832,7 +1832,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       provider_session_id: null,
       title: "Tool visibility",
       status: { state: "idle" },
@@ -2018,7 +2018,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       workspace_id: workspace.id,
       provider_instance_id: instance.id,
       model_id: "gpt-5.3-codex",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       title: "Slash Check",
       status: { state: "idle" },
       total_input_tokens: 0,
@@ -2094,7 +2094,7 @@ describe("Phase 2 conversation traces", () => {
       provider_instance_id: seed.instance.id,
       title: "Test trace",
       model_id: "gpt-5.4",
-      permission_mode: "ask",
+      permission_mode: "read-only",
       status,
       total_input_tokens: 0,
       total_output_tokens: 0,
@@ -2139,10 +2139,11 @@ describe("Phase 2 conversation traces", () => {
     }));
     fireEvent.click(await card.findByRole("button", { name: /Needs approval → Open worker/ }));
     const task = await screen.findByText("Review the diff carefully");
-    await waitFor(() => expect(task.closest("article")).toHaveAttribute("data-turn-jump-highlight", "true"));
-    expect(task.closest("article")).toHaveAttribute("data-turn-id", "child-turn");
-    expect(screen.getByText("src/lib.rs")).toBeVisible();
-    expect(screen.getByText("Read-only")).toBeVisible();
+    const briefTurn = task.closest("article")!;
+    await waitFor(() => expect(briefTurn).toHaveAttribute("data-turn-jump-highlight", "true"));
+    expect(briefTurn).toHaveAttribute("data-turn-id", "child-turn");
+    expect(within(briefTurn).getByText("src/lib.rs")).toBeVisible();
+    expect(within(briefTurn).getByText("Read-only")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Back to parent" }));
     const batch = workerBatch(thread.id, {
       state: "settled", settled_at_ms: 9, delivery: { state: "pending" },

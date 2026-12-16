@@ -209,7 +209,7 @@ impl AgentDriver for ScriptedShutdownDriver {
                 },
                 models: Vec::new(),
                 allowed_permission_modes: Vec::new(),
-                default_permission_mode: Some("own".to_owned()),
+                default_permission_mode: Some("auto".to_owned()),
                 quota: None,
             })
         })
@@ -351,7 +351,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                     workspace_id: ws.workspace.id,
                     provider_instance_id: provider.instance.id,
                     model_id: None,
-                    permission_mode: Some("own".to_owned()),
+                    permission_mode: Some("auto".to_owned()),
                     title: None,
                 }),
             )
@@ -462,7 +462,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                     workspace_id: ws.workspace.id,
                     provider_instance_id: provider.instance.id,
                     model_id: None,
-                    permission_mode: Some("own".to_owned()),
+                    permission_mode: Some("auto".to_owned()),
                     title: None,
                 }),
             )
@@ -577,7 +577,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
                 workspace_id: ws.workspace.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: None,
-                permission_mode: Some("own".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: None,
             }),
         )
@@ -693,7 +693,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
                 workspace_id: ws.workspace.id,
                 provider_instance_id: provider.id.clone(),
                 model_id: None,
-                permission_mode: Some("own".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: None,
             }),
         )

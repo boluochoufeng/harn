@@ -157,13 +157,15 @@ impl SessionState {
         modes
     }
 
-    /// Selects a safe default permission mode for new ACP threads when the caller omits one.
+    /// Selects the default permission mode for new ACP threads using the agent driver's
+    /// declared preference order.
     ///
-    /// Prefers explicit approval modes (`"default"`, `"interactive"`), then falls back to the
-    /// agent's own `current_mode` unless it is an auto-approving bypass mode (such as Qwen's
-    /// initial `"auto"`). Returns `None` when the agent advertises no mode selector or only
-    /// unrecognized/auto-approving choices among multiple modes.
-    pub fn default_permission_mode(&self) -> Option<String> {
+    /// Picks the first mode advertised by the session that matches `preferred`, falling back to
+    /// the sole advertised mode or to the agent's own `current_mode` unless it is an unrestricted
+    /// bypass or refusal mode (for example, `yolo`, `bypassPermissions`, `full-access`,
+    /// `dontAsk`). Returns `None` when no mode selector is advertised or no non-bypass default
+    /// can be resolved.
+    pub fn default_permission_mode(&self, preferred: &[&str]) -> Option<String> {
         let modes = self.permission_modes();
         if modes.is_empty() {
             return None;
@@ -171,14 +173,14 @@ impl SessionState {
         if modes.len() == 1 {
             return Some(modes[0].id.clone());
         }
-        for preferred in ["default", "interactive"] {
-            if let Some(mode) = modes.iter().find(|mode| mode.id == preferred) {
+        for candidate in preferred {
+            if let Some(mode) = modes.iter().find(|mode| mode.id == *candidate) {
                 return Some(mode.id.clone());
             }
         }
         if let Some(current) = self.current_mode.as_deref()
             && modes.iter().any(|mode| mode.id == current)
-            && !is_auto_approve_mode(current)
+            && !is_unrestricted_or_refusal_mode(current)
         {
             return Some(current.to_owned());
         }
@@ -263,25 +265,24 @@ pub(super) fn values(selector: &acp::SessionConfigSelect) -> Vec<&acp::SessionCo
     }
 }
 
-fn is_auto_approve_mode(mode: &str) -> bool {
-    let normalized = mode.trim().to_ascii_lowercase();
+fn is_unrestricted_or_refusal_mode(mode: &str) -> bool {
+    let normalized: String = mode
+        .trim()
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | '_' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
     matches!(
         normalized.as_str(),
-        "auto"
-            | "yolo"
+        "yolo"
+            | "fullaccess"
+            | "dangerfullaccess"
+            | "fullauto"
             | "dontask"
-            | "dont-ask"
-            | "dont_ask"
-            | "full-access"
-            | "full_access"
-            | "full-auto"
-            | "full_auto"
-            | "accept-edits"
-            | "accept_edits"
-            | "acceptedits"
-            | "auto-edit"
-            | "auto_edit"
-            | "autoedit"
+            | "bypass"
+            | "bypasspermissions"
+            | "allowall"
+            | "unrestricted"
     ) || normalized.contains("bypass")
 }
 
@@ -375,36 +376,71 @@ mod tests {
     }
 
     #[test]
-    fn default_permission_mode_prefers_safe_defaults_and_rejects_auto_only_modes() {
-        // No mode selector -> None (session/set_mode skipped).
-        assert_eq!(SessionState::default().default_permission_mode(), None);
+    fn default_permission_mode_follows_agent_preset_and_rejects_bypass_fallbacks() {
+        use super::super::config::{AcpAgent, AcpVendorPreset};
 
-        // Single advertised mode -> selected directly.
+        let agy = AcpVendorPreset::for_agent(AcpAgent::Agy).preferred_default_modes;
+        let qwen = AcpVendorPreset::for_agent(AcpAgent::Qwen).preferred_default_modes;
+        let cursor = AcpVendorPreset::for_agent(AcpAgent::Cursor).preferred_default_modes;
+
+        // No mode selector -> None (session/set_mode skipped).
+        assert_eq!(SessionState::default().default_permission_mode(agy), None);
+
+        // Single advertised mode -> selected directly regardless of preset list.
         assert_eq!(
-            state_with_modes("custom", &["custom"]).default_permission_mode(),
+            state_with_modes("custom", &["custom"]).default_permission_mode(agy),
             Some("custom".to_owned())
         );
 
-        // Qwen starts in `auto` but advertises `default` -> must pick `default`.
+        // Agy preset picks `auto`, degrading to `accept-edits` then `default` if absent.
         assert_eq!(
-            state_with_modes("auto", &["auto", "default", "yolo"]).default_permission_mode(),
+            state_with_modes("default", &["default", "accept-edits", "auto", "plan"])
+                .default_permission_mode(agy),
+            Some("auto".to_owned())
+        );
+        assert_eq!(
+            state_with_modes("default", &["default", "accept-edits", "plan"])
+                .default_permission_mode(agy),
+            Some("accept-edits".to_owned())
+        );
+
+        // Qwen preset picks `auto`, degrading to `acceptEdits` then `default` if absent.
+        assert_eq!(
+            state_with_modes(
+                "auto",
+                &["default", "acceptEdits", "auto", "dontAsk", "yolo"]
+            )
+            .default_permission_mode(qwen),
+            Some("auto".to_owned())
+        );
+        assert_eq!(
+            state_with_modes("yolo", &["default", "acceptEdits", "yolo"])
+                .default_permission_mode(qwen),
+            Some("acceptEdits".to_owned())
+        );
+        assert_eq!(
+            state_with_modes("yolo", &["default", "plan", "yolo"]).default_permission_mode(qwen),
             Some("default".to_owned())
         );
 
-        // Cursor has `agent`, `plan`, `ask` (current=`agent`) -> picks `agent`, never `ask`.
+        // Cursor preset picks `agent`, even if the session starts on `plan`.
         assert_eq!(
-            state_with_modes("agent", &["agent", "plan", "ask"]).default_permission_mode(),
+            state_with_modes("agent", &["agent", "plan", "ask"]).default_permission_mode(cursor),
+            Some("agent".to_owned())
+        );
+        assert_eq!(
+            state_with_modes("plan", &["agent", "plan", "ask"]).default_permission_mode(cursor),
             Some("agent".to_owned())
         );
 
-        // Auto-only multi-mode agents have no safe implicit default -> None.
+        // Unrestricted-bypass / refusal-only multi-mode agents never produce a fallback default.
         assert_eq!(
-            state_with_modes("auto", &["auto", "yolo"]).default_permission_mode(),
+            state_with_modes("yolo", &["yolo", "bypassPermissions"]).default_permission_mode(qwen),
             None
         );
         assert_eq!(
-            state_with_modes("bypassPermissions", &["bypassPermissions", "acceptEdits"])
-                .default_permission_mode(),
+            state_with_modes("full-access", &["full-access", "dontAsk"])
+                .default_permission_mode(agy),
             None
         );
     }

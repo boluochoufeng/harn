@@ -382,7 +382,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             parent_thread_id: None,
             provider_instance_id: provider_id.clone(),
             model_id: Some("gpt-5.4".to_owned()),
-            permission_mode: Some("ask".to_owned()),
+            permission_mode: Some("auto".to_owned()),
             provider_session_id: None,
             title: "Seeded Ready Thread".to_owned(),
             created_at_ms: 1_300,
@@ -550,7 +550,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
                 workspace_id: ws.workspace.id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
-                permission_mode: Some("ask".to_owned()),
+                permission_mode: Some("auto".to_owned()),
                 title: Some("WS Thread".to_owned()),
             }),
         )
@@ -631,7 +631,7 @@ impl AgentDriver for BlockingProbeDriver {
                 auth: AuthStatus::Unknown,
                 models: Vec::new(),
                 allowed_permission_modes: Vec::new(),
-                default_permission_mode: Some("own".to_owned()),
+                default_permission_mode: Some("auto".to_owned()),
                 quota: None,
             })
         })

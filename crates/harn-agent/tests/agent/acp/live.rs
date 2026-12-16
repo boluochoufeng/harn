@@ -62,6 +62,7 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
         health.allowed_permission_modes[1].description.as_deref(),
         Some("Ask first.")
     );
+    assert_eq!(health.default_permission_mode.as_deref(), Some("auto"));
     let rec = recorded(&record);
     assert_eq!(rec["env"]["HOME"], home.to_str().unwrap());
     assert_eq!(

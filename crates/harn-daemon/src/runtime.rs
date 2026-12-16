@@ -693,7 +693,7 @@ mod tests {
                             auth: AuthStatus::Unknown,
                             models: Vec::new(),
                             allowed_permission_modes: Vec::new(),
-                            default_permission_mode: Some("own".to_owned()),
+                            default_permission_mode: Some("auto".to_owned()),
                         }
                     }
                 })

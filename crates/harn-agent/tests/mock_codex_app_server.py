@@ -322,6 +322,13 @@ while True:
         continue
 
     if method == "thread/resume":
+        sandbox_map = {
+            "read-only": "readOnly",
+            "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess",
+        }
+        sandbox = params.get("sandbox", "read-only")
+        sandbox_wire = sandbox_map.get(sandbox, sandbox)
         send({
             "id": req_id,
             "result": {
@@ -331,7 +338,7 @@ while True:
                 },
                 "approvalPolicy": params.get("approvalPolicy", "on-request"),
                 "approvalsReviewer": params.get("approvalsReviewer", "user"),
-                "sandbox": {"type": "readOnly"},
+                "sandbox": {"type": sandbox_wire},
             },
         })
         continue

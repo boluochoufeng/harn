@@ -1283,7 +1283,7 @@ mod tests {
                 "--model",
                 "gpt-5-codex",
                 "--mode",
-                "ask",
+                "read-only",
                 "--title",
                 "Fix bug",
                 "--json"
@@ -1296,7 +1296,7 @@ mod tests {
                     workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
                     provider_instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
                     model_id: Some("gpt-5-codex".to_owned()),
-                    permission_mode: Some("ask".to_owned()),
+                    permission_mode: Some("read-only".to_owned()),
                     title: Some("Fix bug".to_owned()),
                 }),
             })

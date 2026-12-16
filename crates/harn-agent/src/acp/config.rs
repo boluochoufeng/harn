@@ -50,6 +50,9 @@ pub(super) struct AcpVendorPreset {
     pub(super) quota_support: ProviderQuotaSupport,
     /// Enables model probes even when the default model has no effort selector.
     pub(super) eager_per_model_effort_probe: bool,
+    /// Ordered native default permission modes for new threads (guarded auto-approval first,
+    /// followed by safer interactive fallbacks; never unrestricted bypass modes).
+    pub(super) preferred_default_modes: &'static [&'static str],
 }
 
 impl AcpVendorPreset {
@@ -64,6 +67,7 @@ impl AcpVendorPreset {
                 accepts_system_prompt_append: true,
                 quota_support: ProviderQuotaSupport::Independent,
                 eager_per_model_effort_probe: true,
+                preferred_default_modes: &["auto", "accept-edits", "default"],
             },
             AcpAgent::Qwen => Self {
                 executable: "qwen",
@@ -73,6 +77,7 @@ impl AcpVendorPreset {
                 accepts_system_prompt_append: false,
                 quota_support: ProviderQuotaSupport::None,
                 eager_per_model_effort_probe: false,
+                preferred_default_modes: &["auto", "acceptEdits", "default"],
             },
             AcpAgent::Cursor => Self {
                 executable: "cursor-agent",
@@ -82,6 +87,7 @@ impl AcpVendorPreset {
                 accepts_system_prompt_append: false,
                 quota_support: ProviderQuotaSupport::None,
                 eager_per_model_effort_probe: false,
+                preferred_default_modes: &["agent"],
             },
         }
     }

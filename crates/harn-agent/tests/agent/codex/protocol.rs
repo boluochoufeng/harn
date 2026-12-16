@@ -112,14 +112,14 @@ fn codex_request_builders_and_health_parsers_match_wire_contract() {
 
 #[test]
 fn codex_thread_start_and_resume_request_builders_match_wire_contract() {
-    // `own` omits model (when None), approvalPolicy, sandbox, and approvalsReviewer.
+    // `workspace-write` sends on-request + workspace-write + approvalsReviewer: "user" (omitting model when None).
     assert_eq!(
         outbound_frame_to_value(&build_thread_start_request(
             CodexWireId::Int(6),
             &harn_agent::codex::CodexThreadStartParams {
                 cwd: Path::new("/workspace/demo-repo"),
                 model: None,
-                permission_mode: CodexPermissionMode::Own,
+                permission_mode: CodexPermissionMode::WorkspaceWrite,
                 persistence: ThreadPersistence::Persistent,
             },
         ))
@@ -129,19 +129,22 @@ fn codex_thread_start_and_resume_request_builders_match_wire_contract() {
             "method": "thread/start",
             "params": {
                 "cwd": "/workspace/demo-repo",
+                "approvalPolicy": "on-request",
+                "sandbox": "workspace-write",
+                "approvalsReviewer": "user",
                 "ephemeral": false
             }
         })
     );
 
-    // `ask` sends on-request + read-only + approvalsReviewer: "user".
+    // `read-only` sends on-request + read-only + approvalsReviewer: "user".
     assert_eq!(
         outbound_frame_to_value(&build_thread_start_request(
             CodexWireId::Int(7),
             &harn_agent::codex::CodexThreadStartParams {
                 cwd: Path::new("/workspace/demo-repo"),
                 model: Some("gpt-6.2-sol"),
-                permission_mode: CodexPermissionMode::Ask,
+                permission_mode: CodexPermissionMode::ReadOnly,
                 persistence: ThreadPersistence::Persistent,
             },
         ))

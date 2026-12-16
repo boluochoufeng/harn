@@ -243,7 +243,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
             json!({
                 "workspace_id": local_id,
                 "provider_instance_id": account_id,
-                "permission_mode": "ask"
+                "permission_mode": "auto"
             }),
             "thread_upserted",
         )

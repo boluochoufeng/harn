@@ -227,7 +227,7 @@ async fn seed_threads_and_events(store: &dyn Store) {
         parent_thread_id: None,
         provider_instance_id: provider_id.clone(),
         model_id: Some("gpt-5-codex".to_owned()),
-        permission_mode: Some("ask".to_owned()),
+        permission_mode: Some("auto".to_owned()),
         provider_session_id: None,
         title: format!("Thread {id}"),
         created_at_ms: 1_300,

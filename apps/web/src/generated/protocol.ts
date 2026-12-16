@@ -1274,7 +1274,8 @@ resets_at_ms?: number | null, };
  */
 export type PermissionModeOption = {
 /**
- * Driver-native mode identifier (for example, `"ask"`, `"read-only"`, or ACP `"default"`).
+ * Driver-native mode identifier (for example, Codex `"read-only"` / `"workspace-write"` /
+ * `"auto"` / `"full-access"`, or ACP `"auto"` / `"default"`).
  */
 id: string,
 /**
@@ -2512,7 +2513,7 @@ provider_instance_id: ProviderInstanceId,
  */
 model_id?: string | null,
 /**
- * Optional driver-native permission mode (defaults to `"own"` for Codex or the probed default for ACP).
+ * Optional driver-native permission mode (defaults to `"auto"` for Codex or the probed guarded-auto default for ACP).
  */
 permission_mode?: string | null,
 /**

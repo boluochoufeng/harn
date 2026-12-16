@@ -47,7 +47,7 @@ fn request(seed: &SeedFixture, key: &str, names: &[&str]) -> NewWorkerBatch {
                     thread_id: ThreadId::try_new(*name).expect("fixture names are valid child IDs"),
                     provider_instance_id: seed.provider.clone(),
                     model_id: None,
-                    permission_mode: Some("ask".into()),
+                    permission_mode: Some("read-only".into()),
                     title: name.to_string(),
                 },
                 brief: format!("review {name}"),

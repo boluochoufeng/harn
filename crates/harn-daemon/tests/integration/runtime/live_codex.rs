@@ -76,12 +76,15 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
             auth,
             models,
             allowed_permission_modes,
+            default_permission_mode,
             ..
         } => {
             assert!(cli_version.as_deref().is_some_and(|v| !v.is_empty()));
             assert!(matches!(auth, AuthStatus::Unauthenticated { .. }));
             assert_ne!(models.as_slice(), []);
-            assert!(allowed_permission_modes.iter().any(|m| m.id == "ask"));
+            assert!(allowed_permission_modes.iter().any(|m| m.id == "read-only"));
+            assert!(allowed_permission_modes.iter().any(|m| m.id == "auto"));
+            assert_eq!(default_permission_mode.as_deref(), Some("auto"));
         }
         other => panic!("expected Healthy probe from real codex, got {other:?}"),
     }
@@ -95,7 +98,7 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
                 workspace_id: ws.workspace.id.clone(),
                 provider_instance_id: prov.instance.id,
                 model_id: None,
-                permission_mode: Some("ask".to_owned()),
+                permission_mode: Some("read-only".to_owned()),
                 title: Some("Smoke".to_owned()),
             }),
         )

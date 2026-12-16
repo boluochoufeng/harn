@@ -332,19 +332,19 @@ fn system_handshake_and_status_dtos_round_trip() {
 #[test]
 fn agent_mode_approval_and_usage_dtos_round_trip() {
     let mode = PermissionModeOption {
-        id: "ask".to_owned(),
-        label: "Ask".to_owned(),
+        id: "read-only".to_owned(),
+        label: "Read-only".to_owned(),
         description: Some("Confirm before commands and edits".to_owned()),
-        is_read_only_hint: Some(false),
+        is_read_only_hint: Some(true),
     };
     let mode_val = serde_json::to_value(&mode).unwrap();
     assert_eq!(
         mode_val,
         json!({
-            "id": "ask",
-            "label": "Ask",
+            "id": "read-only",
+            "label": "Read-only",
             "description": "Confirm before commands and edits",
-            "is_read_only_hint": false
+            "is_read_only_hint": true
         })
     );
     assert_eq!(

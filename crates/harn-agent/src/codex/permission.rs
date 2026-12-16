@@ -1,4 +1,5 @@
-//! Harn 4-mode Codex permission model (`own` / `ask` / `auto` / `full-access`) and policy filtering.
+//! Harn 4-mode Codex permission model (`read-only` / `workspace-write` / `auto` / `full-access`)
+//! and policy filtering.
 
 use std::fmt;
 use std::str::FromStr;
@@ -166,7 +167,7 @@ impl fmt::Display for CodexApprovalsReviewer {
     }
 }
 
-/// Explicit Codex permission override resolved from a non-inherited [`CodexPermissionMode`].
+/// Explicit Codex permission axes resolved from a [`CodexPermissionMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CodexPermissionAxes {
     /// Approval prompt policy axis.
@@ -181,9 +182,9 @@ pub struct CodexPermissionAxes {
 
 /// Expected effective permission axes requested on `thread/start` or `thread/resume`.
 ///
-/// Any `Some(...)` field must be honored by Codex's response; `None` fields (all three for
-/// [`CodexPermissionMode::Own`], and `approvals_reviewer` for [`CodexPermissionMode::FullAccess`])
-/// accept whatever effective value Codex reports and read it back honestly.
+/// Any `Some(...)` field must be honored by Codex's response; `None` fields (such as
+/// `approvals_reviewer` for [`CodexPermissionMode::FullAccess`], or omitted fields in replayed
+/// outbound frames) accept whatever effective value Codex reports and read it back honestly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct CodexExpectedPermissions {
     /// Expected `approvalPolicy` value, when explicitly requested.
@@ -198,17 +199,11 @@ impl CodexExpectedPermissions {
     /// Derives the expected response constraints for a [`CodexPermissionMode`].
     #[must_use]
     pub const fn from_mode(mode: CodexPermissionMode) -> Self {
-        match mode.axes() {
-            None => Self {
-                approval_policy: None,
-                sandbox: None,
-                approvals_reviewer: None,
-            },
-            Some(axes) => Self {
-                approval_policy: Some(axes.approval_policy),
-                sandbox: Some(axes.sandbox),
-                approvals_reviewer: axes.approvals_reviewer,
-            },
+        let axes = mode.axes();
+        Self {
+            approval_policy: Some(axes.approval_policy),
+            sandbox: Some(axes.sandbox),
+            approvals_reviewer: axes.approvals_reviewer,
         }
     }
 
@@ -261,29 +256,34 @@ impl CodexExpectedPermissions {
     }
 }
 
-/// Canonical 4-mode Harn Codex permission model (`own` / `ask` / `auto` / `full-access`).
+/// Canonical 4-mode Harn Codex permission model (`read-only` / `workspace-write` / `auto` /
+/// `full-access`).
 ///
-/// - [`Self::Own`] omits `approvalPolicy`, `sandbox`, and `approvalsReviewer` on the wire so
-///   Codex inherits the user's `~/.codex/config.toml` directly.
-/// - [`Self::Ask`], [`Self::Auto`], and [`Self::FullAccess`] explicitly override per-thread
-///   permissions on `thread/start` and `thread/resume`.
+/// Every variant explicitly overrides `approvalPolicy` and `sandbox` (and `approvalsReviewer`
+/// outside [`Self::FullAccess`]) on `thread/start` and `thread/resume` so effective permissions
+/// never depend on opaque `~/.codex/config.toml` defaults.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CodexPermissionMode {
-    /// Inherit approval policy, sandbox, and reviewer from the user's `~/.codex/config.toml`.
-    #[default]
-    Own,
     /// Read-only sandbox with explicit human review (`on-request` × `read-only` × `user`).
-    Ask,
+    ReadOnly,
+    /// Workspace-write sandbox with explicit human review (`on-request` × `workspace-write` × `user`).
+    WorkspaceWrite,
     /// Workspace-write sandbox with Codex auto-review (`on-request` × `workspace-write` × `auto_review`).
+    #[default]
     Auto,
     /// Unsandboxed execution without prompts (`never` × `danger-full-access`, reviewer omitted).
     FullAccess,
 }
 
 impl CodexPermissionMode {
-    /// All canonical Codex modes in deterministic UI display order.
-    pub const ALL: [Self; 4] = [Self::Own, Self::Ask, Self::Auto, Self::FullAccess];
+    /// All canonical Codex modes in deterministic UI display order (least to most permissive).
+    pub const ALL: [Self; 4] = [
+        Self::ReadOnly,
+        Self::WorkspaceWrite,
+        Self::Auto,
+        Self::FullAccess,
+    ];
 
     /// Parses a Harn permission mode identifier strictly into a [`CodexPermissionMode`].
     ///
@@ -292,37 +292,40 @@ impl CodexPermissionMode {
     /// Returns [`DriverError::UnsupportedPermissionMode`] if `mode_id` is unrecognized.
     pub fn from_mode_id(mode_id: &str) -> Result<Self, DriverError> {
         match mode_id {
-            "own" => Ok(Self::Own),
-            "ask" => Ok(Self::Ask),
+            "read-only" => Ok(Self::ReadOnly),
+            "workspace-write" => Ok(Self::WorkspaceWrite),
             "auto" => Ok(Self::Auto),
             "full-access" => Ok(Self::FullAccess),
             _ => Err(DriverError::UnsupportedPermissionMode {
                 mode: mode_id.to_owned(),
-                reason: "expected one of `own`, `ask`, `auto`, `full-access`".to_owned(),
+                reason: "expected one of `read-only`, `workspace-write`, `auto`, `full-access`"
+                    .to_owned(),
             }),
         }
     }
 
-    /// Resolves a session launch permission mode following Harn's safe-fallback rule:
+    /// Resolves a session launch permission mode following Harn's default and safe-fallback rules:
     ///
-    /// - `None` (no explicit selection) uses [`Self::Own`] to inherit `~/.codex/config.toml`.
-    /// - Recognized mode IDs (`"own"`, `"ask"`, `"auto"`, `"full-access"`) map directly.
+    /// - `None` (no explicit selection) uses [`Self::Auto`] (`on-request` × `workspace-write` ×
+    ///   `auto_review`).
+    /// - Recognized mode IDs (`"read-only"`, `"workspace-write"`, `"auto"`, `"full-access"`) map
+    ///   directly.
     /// - Any unrecognized mode ID (for example, `"yolo"` or an unknown cross-driver ID) degrades
-    ///   safely to [`Self::Ask`] (`on-request` × `read-only` × `user`).
+    ///   safely to [`Self::ReadOnly`] (`on-request` × `read-only` × `user`).
     #[must_use]
     pub fn resolve_for_session(mode_id: Option<&str>) -> Self {
         let Some(raw) = mode_id else {
-            return Self::Own;
+            return Self::Auto;
         };
         if let Ok(mode) = Self::from_mode_id(raw) {
             mode
         } else {
             tracing::warn!(
                 requested_mode = raw,
-                fallback_mode = Self::Ask.mode_id(),
-                "unrecognized Codex permission mode; falling back to ask"
+                fallback_mode = Self::ReadOnly.mode_id(),
+                "unrecognized Codex permission mode; falling back to read-only"
             );
-            Self::Ask
+            Self::ReadOnly
         }
     }
 
@@ -330,33 +333,37 @@ impl CodexPermissionMode {
     #[must_use]
     pub const fn mode_id(self) -> &'static str {
         match self {
-            Self::Own => "own",
-            Self::Ask => "ask",
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
             Self::Auto => "auto",
             Self::FullAccess => "full-access",
         }
     }
 
-    /// Returns explicit Codex wire overrides, or `None` for [`Self::Own`] (inherit `config.toml`).
+    /// Returns the explicit Codex wire permission axes for this mode.
     #[must_use]
-    pub const fn axes(self) -> Option<CodexPermissionAxes> {
+    pub const fn axes(self) -> CodexPermissionAxes {
         match self {
-            Self::Own => None,
-            Self::Ask => Some(CodexPermissionAxes {
+            Self::ReadOnly => CodexPermissionAxes {
                 approval_policy: CodexApprovalPolicy::OnRequest,
                 sandbox: CodexSandboxMode::ReadOnly,
                 approvals_reviewer: Some(CodexApprovalsReviewer::User),
-            }),
-            Self::Auto => Some(CodexPermissionAxes {
+            },
+            Self::WorkspaceWrite => CodexPermissionAxes {
+                approval_policy: CodexApprovalPolicy::OnRequest,
+                sandbox: CodexSandboxMode::WorkspaceWrite,
+                approvals_reviewer: Some(CodexApprovalsReviewer::User),
+            },
+            Self::Auto => CodexPermissionAxes {
                 approval_policy: CodexApprovalPolicy::OnRequest,
                 sandbox: CodexSandboxMode::WorkspaceWrite,
                 approvals_reviewer: Some(CodexApprovalsReviewer::AutoReview),
-            }),
-            Self::FullAccess => Some(CodexPermissionAxes {
+            },
+            Self::FullAccess => CodexPermissionAxes {
                 approval_policy: CodexApprovalPolicy::Never,
                 sandbox: CodexSandboxMode::DangerFullAccess,
                 approvals_reviewer: None,
-            }),
+            },
         }
     }
 
@@ -364,23 +371,23 @@ impl CodexPermissionMode {
     #[must_use]
     pub fn to_option(self) -> PermissionModeOption {
         match self {
-            Self::Own => PermissionModeOption {
+            Self::ReadOnly => PermissionModeOption {
                 id: self.mode_id().to_owned(),
-                label: "Use Codex's own settings".to_owned(),
-                description: Some(
-                    "Inherits approval policy, sandbox, and reviewer from your Codex config.toml."
-                        .to_owned(),
-                ),
-                is_read_only_hint: None,
-            },
-            Self::Ask => PermissionModeOption {
-                id: self.mode_id().to_owned(),
-                label: "Ask for approval".to_owned(),
+                label: "Read-only".to_owned(),
                 description: Some(
                     "Read-only sandbox; asks the user before running escalated commands or editing files."
                         .to_owned(),
                 ),
                 is_read_only_hint: Some(true),
+            },
+            Self::WorkspaceWrite => PermissionModeOption {
+                id: self.mode_id().to_owned(),
+                label: "Workspace write".to_owned(),
+                description: Some(
+                    "Workspace-write sandbox; asks the user before escalated actions or edits outside the workspace."
+                        .to_owned(),
+                ),
+                is_read_only_hint: Some(false),
             },
             Self::Auto => PermissionModeOption {
                 id: self.mode_id().to_owned(),
@@ -404,12 +411,11 @@ impl CodexPermissionMode {
 
     /// Returns the `permissionProfile/list` profile ID governing this mode's sandbox axis.
     #[must_use]
-    const fn required_profile_id(self) -> Option<&'static str> {
+    const fn required_profile_id(self) -> &'static str {
         match self {
-            Self::Own => None,
-            Self::Ask => Some(PROFILE_READ_ONLY),
-            Self::Auto => Some(PROFILE_WORKSPACE),
-            Self::FullAccess => Some(PROFILE_DANGER_FULL_ACCESS),
+            Self::ReadOnly => PROFILE_READ_ONLY,
+            Self::WorkspaceWrite | Self::Auto => PROFILE_WORKSPACE,
+            Self::FullAccess => PROFILE_DANGER_FULL_ACCESS,
         }
     }
 }
@@ -429,8 +435,8 @@ impl FromStr for CodexPermissionMode {
 }
 
 /// Honestly classifies Codex's effective `(approvalPolicy, sandbox, approvalsReviewer)` readback
-/// into a [`CodexPermissionMode`], or `None` when custom `config.toml` settings do not exactly
-/// match a named Harn mode (for example, `workspaceWrite` + `user`).
+/// into a [`CodexPermissionMode`], or `None` when effective axes do not exactly match a named
+/// Harn mode (for example, `on-request` × `readOnly` × `auto_review`).
 #[must_use]
 pub fn reported_codex_permission_mode(
     approval_policy: Option<&str>,
@@ -448,7 +454,12 @@ pub fn reported_codex_permission_mode(
             Some(CodexApprovalPolicy::OnRequest),
             Some(CodexSandboxMode::ReadOnly),
             Some(CodexApprovalsReviewer::User) | None,
-        ) => Some(CodexPermissionMode::Ask),
+        ) => Some(CodexPermissionMode::ReadOnly),
+        (
+            Some(CodexApprovalPolicy::OnRequest),
+            Some(CodexSandboxMode::WorkspaceWrite),
+            Some(CodexApprovalsReviewer::User) | None,
+        ) => Some(CodexPermissionMode::WorkspaceWrite),
         (
             Some(CodexApprovalPolicy::OnRequest),
             Some(CodexSandboxMode::WorkspaceWrite),
@@ -558,7 +569,8 @@ fn strip_codex_model_provider(model: &str) -> Option<&str> {
 /// Computes effective instance-level allowed Codex permission modes from `permissionProfile/list`
 /// and optional `configRequirements/read` enterprise constraints.
 ///
-/// - `own` is always available because it defers to Codex's own `config.toml` and managed policy.
+/// - `read-only`, `workspace-write`, and `auto` are exposed unless their required sandbox profile
+///   is explicitly denied or excluded by `requirements`.
 /// - `full-access` is exposed **only** when `:danger-full-access` is explicitly present with
 ///   `allowed == true` and permitted by `requirements`.
 /// - Model-specific `autoReview.requiredOnModels` restrictions are **not** applied here because
@@ -574,9 +586,10 @@ pub fn resolve_allowed_permission_modes(
 
 /// Computes effective allowed Codex permission modes for an optional target `model`.
 ///
-/// When `model` is listed in `requirements.auto_review.required_on_models`, `ask` (which requires
-/// `user` review) and `full-access` (whose `danger-full-access` sandbox is reduced to
-/// `workspaceWrite`) are omitted so callers do not advertise modes Codex will override.
+/// When `model` is listed in `requirements.auto_review.required_on_models`, `read-only` and
+/// `workspace-write` (which require `user` review) and `full-access` (whose `danger-full-access`
+/// sandbox is reduced to `workspaceWrite`) are omitted so callers do not advertise modes Codex
+/// will override.
 #[must_use]
 pub fn resolve_allowed_permission_modes_for_model(
     profiles: &[CodexPermissionProfileEntry],
@@ -590,30 +603,46 @@ pub fn resolve_allowed_permission_modes_for_model(
         .collect()
 }
 
+/// Selects the default Codex permission mode from an already-filtered list of allowed modes.
+///
+/// Follows Harn's cross-agent default policy ("Approve for me" / guarded auto-approval): prefers
+/// [`CodexPermissionMode::Auto`], then falls back to [`CodexPermissionMode::WorkspaceWrite`] and
+/// [`CodexPermissionMode::ReadOnly`]. Never silently defaults to
+/// [`CodexPermissionMode::FullAccess`].
+#[must_use]
+pub fn default_codex_permission_mode(allowed: &[PermissionModeOption]) -> Option<String> {
+    [
+        CodexPermissionMode::Auto,
+        CodexPermissionMode::WorkspaceWrite,
+        CodexPermissionMode::ReadOnly,
+    ]
+    .into_iter()
+    .map(CodexPermissionMode::mode_id)
+    .find(|candidate| allowed.iter().any(|mode| mode.id == *candidate))
+    .map(str::to_owned)
+}
+
 fn is_mode_allowed(
     mode: CodexPermissionMode,
     profiles: &[CodexPermissionProfileEntry],
     requirements: Option<&CodexConfigRequirements>,
     model: Option<&str>,
 ) -> bool {
-    let Some(axes) = mode.axes() else {
-        return true;
-    };
-
-    if let Some(required_profile) = mode.required_profile_id() {
-        let profile_entry = profiles.iter().find(|entry| entry.id == required_profile);
-        match mode {
-            CodexPermissionMode::FullAccess => {
-                if !profile_entry.is_some_and(|entry| entry.allowed) {
-                    return false;
-                }
+    let axes = mode.axes();
+    let required_profile = mode.required_profile_id();
+    let profile_entry = profiles.iter().find(|entry| entry.id == required_profile);
+    match mode {
+        CodexPermissionMode::FullAccess => {
+            if !profile_entry.is_some_and(|entry| entry.allowed) {
+                return false;
             }
-            CodexPermissionMode::Ask | CodexPermissionMode::Auto => {
-                if profile_entry.is_some_and(|entry| !entry.allowed) {
-                    return false;
-                }
+        }
+        CodexPermissionMode::ReadOnly
+        | CodexPermissionMode::WorkspaceWrite
+        | CodexPermissionMode::Auto => {
+            if profile_entry.is_some_and(|entry| !entry.allowed) {
+                return false;
             }
-            CodexPermissionMode::Own => {}
         }
     }
 
@@ -634,7 +663,9 @@ fn is_mode_allowed(
             && reqs.requires_auto_review_for_model(target_model)
             && matches!(
                 mode,
-                CodexPermissionMode::Ask | CodexPermissionMode::FullAccess
+                CodexPermissionMode::ReadOnly
+                    | CodexPermissionMode::WorkspaceWrite
+                    | CodexPermissionMode::FullAccess
             )
         {
             return false;
