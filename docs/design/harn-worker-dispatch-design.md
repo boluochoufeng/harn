@@ -210,7 +210,7 @@ pub(crate) enum TurnInput {
 - **回合间 `worker.stop_all`**：在 `lock_thread(parent)` 下置 `hold_auto_wake = 1`（先立围栏阻止新唤醒），取消父线程活跃回合（若有），收集其全部 `running` 子 run 后释放父锁，逐个取消对应子线程（含阻塞在 `NeedsDecision` 的回合），并将子 run 落为 `cancelled`。下次用户主动发消息或点 `Wake now` 时自动清除 `hold_auto_wake`。
 - **删除工作区/线程清理（对齐 [workspace.rs](../../crates/harn-daemon/src/workspace.rs#L695-L721) 与 [`teardown_workspaces`](../../crates/harn-daemon/src/workspace.rs#L748-L769)）**：在 `teardown_sessions_for_threads(&thread_ids)` 之后、`lock_catalog_mutation()` 之前执行 Worker 清理：
   - 若被删线程包含活跃子 Worker：先将其 `running` run 置为 `cancelled (worker_removed)`，释放后唤醒父线程 join，避免父 batch 永久挂死；
-  - 若被删线程包含父线程（含 `KeepChildren` 场景）：先置 `hold_auto_wake = 1` 并取消其活跃子 run，再由 SQLite 删除与 `ON DELETE SET NULL` 解除关联。
+  - 若被删线程包含父线程（含 `KeepChildren` 场景）：先置 `hold_auto_wake = 1` 并取消其活跃子 run，再由 Turso 删除与 `ON DELETE SET NULL` 解除关联。
 - **Daemon 重启恢复**：启动恢复阶段扫描 `worker_runs WHERE state = 'running'`，统一标记为 `failed (daemon_restarted)`；对所有存在未投递结果或中断 run 的父线程置 `hold_auto_wake = 1`，保留全部已完成的结果在数据库与 UI 卡片中，由用户决定是否点 `Wake now` 继续汇总，绝不静默重跑带副作用的操作。
 
 ---

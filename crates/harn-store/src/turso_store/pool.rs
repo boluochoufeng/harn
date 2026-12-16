@@ -1,4 +1,4 @@
-//! Read connection pool, SQLite PRAGMA setup, and Unix database file permission hardening.
+//! Read connection pool, Turso PRAGMA setup, and Unix database file permission hardening.
 
 use std::path::Path;
 use std::sync::Mutex;

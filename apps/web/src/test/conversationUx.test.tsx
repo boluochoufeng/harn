@@ -415,7 +415,7 @@ class Phase1TestTransport implements RpcTransport {
         }
 
         if (mode === "fail_after_persist_response_first") {
-          // Mirrors real `crates/harn-daemon/src/rpc.rs` ordering: event is persisted in SQLite,
+          // Mirrors real `crates/harn-daemon/src/rpc.rs` ordering: event is persisted in Turso,
           // then the JSON-RPC error response is written BEFORE broadcast notifications drain.
           const userEv: ThreadEvent = {
             seq: ++this.seq,

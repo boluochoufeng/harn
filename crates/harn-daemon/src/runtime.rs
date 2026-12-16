@@ -373,7 +373,7 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         let store = Arc::new(
-            harn_store::TursoStore::open(root.join("runtime.sqlite"))
+            harn_store::TursoStore::open(root.join("runtime.db"))
                 .await
                 .unwrap(),
         );

@@ -60,10 +60,10 @@ async fn start(
 async fn close_store(store: Arc<FaultInjectingStore>) {
     let store = Arc::try_unwrap(store).expect("shutdown releases the runtime's store handle");
     Arc::try_unwrap(store.inner)
-        .expect("only the fault injector owns the SQLite store")
+        .expect("only the fault injector owns the Turso store")
         .close()
         .await
-        .expect("injected faults leave SQLite usable");
+        .expect("injected faults leave Turso usable");
 }
 
 async fn assert_error(store: &dyn Store, id: &ThreadId, turn_id: &TurnId, expected: &str) {

@@ -1,4 +1,4 @@
-//! Injects write failures before a transaction reaches the real SQLite writer.
+//! Injects write failures before a transaction reaches the real Turso writer.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub(super) enum Fault {
     RequireDecisionCompletion,
 }
 
-/// Forwards reads and unaffected writes to the SQLite store.
+/// Forwards reads and unaffected writes to the Turso store.
 #[derive(Debug)]
 pub(super) struct FaultInjectingStore {
     /// Remains available for inspection after daemon shutdown.

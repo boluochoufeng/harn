@@ -275,9 +275,9 @@ fn message_event(thread_id: &ThreadId, created_at_ms: i64) -> NewEvent {
 
 #[tokio::test]
 async fn file_writer_uses_normal_sync_and_memory_temp_store() {
-    /// SQLite reports NORMAL as 1 on the connection executing the trigger.
+    /// Turso reports NORMAL as 1 on the connection executing the trigger.
     const SYNCHRONOUS_NORMAL: i64 = 1;
-    /// SQLite reports MEMORY as 2 for temporary storage.
+    /// Turso reports MEMORY as 2 for temporary storage.
     const TEMP_STORE_MEMORY: i64 = 2;
     let temp = TempDbDir::new("writer-pragmas");
     let store = TursoStore::open(temp.db_path()).await.unwrap();

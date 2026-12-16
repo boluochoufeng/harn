@@ -1032,7 +1032,7 @@ mod tests {
         let pinned = git(&repo, &["rev-parse", "HEAD"]);
         git(&repo, &["commit", "--allow-empty", "-m", "advance"]);
 
-        let store = Arc::new(TursoStore::open(root.join("store.sqlite")).await.unwrap());
+        let store = Arc::new(TursoStore::open(root.join("store.db")).await.unwrap());
         store.migrate().await.unwrap();
 
         let runtime = DaemonRuntime::initialize(

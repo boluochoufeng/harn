@@ -30,7 +30,7 @@ use pool::{
     ReadPool, configure_connection, harden_database_file_permissions, prepare_database_path,
 };
 
-/// Per-connection SQLite/Turso busy timeout in milliseconds (§2.1).
+/// Per-connection Turso busy timeout in milliseconds (§2.1).
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Bounded command queue depth for the single-writer actor.

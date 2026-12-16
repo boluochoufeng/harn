@@ -1136,7 +1136,7 @@ async fn workspace_diff_summary_and_annotation_list_skip_reconcile_avoid_unneces
         .await;
 
     // Delete `src.rs` on disk and fault VCS diff so any live reconciliation attempt would detach
-    // or fail; `AnnotationReconcileMode::Skip` must read directly from SQLite without touching FS/VCS.
+    // or fail; `AnnotationReconcileMode::Skip` must read directly from Turso without touching FS/VCS.
     fs::remove_file(repo.join("src.rs")).unwrap();
     *fault_mode.lock().unwrap() = DiffFaultMode::Timeout;
 

@@ -306,7 +306,7 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] if `thread_id` does not exist, or [`StoreError::Database`]
-    /// if adding the deltas would overflow SQLite's signed 64-bit integer range.
+    /// if adding the deltas would overflow the store's signed 64-bit integer range.
     fn add_thread_token_usage(
         &self,
         thread_id: &ThreadId,

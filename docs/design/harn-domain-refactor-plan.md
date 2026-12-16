@@ -143,7 +143,7 @@
 
 ### 4.2 设计反模式（原则上不引入）
 - 不单拆 `harn-workspace` crate，也不造 `WorkspaceManager` / `WorkspaceService` / `ProjectService` / `ReconcileStrategy` / `DaemonClient` 等单实现虚 Trait（除非未来真正出现第二个实现）；
-- 不在内存中建 `Workspace` 或 `FocusManager` 影子状态对象（SQLite 为唯一真相源，内存仅持锁、`removing_workspaces` 守卫与运行中会话状态）；
+- 不在内存中建 `Workspace` 或 `FocusManager` 影子状态对象（Turso 为唯一真相源，内存仅持锁、`removing_workspaces` 守卫与运行中会话状态）；
 - 不造跨厂商统一 `HarnPermissionMode` 枚举（Spike 2/4 已证明各家语义不可通约）；
 - 不造 `trait AcpVendorAdapter` 包装 `acp/turn.rs` 内的防御性 JSON 字段兼容；
 - 不强行把 Codex `QuotaBucket` 与 Agy `ModelQuotaGroup` 揉成有损通用配额 Trait；
