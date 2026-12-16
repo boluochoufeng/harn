@@ -329,7 +329,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 ### 6.1 评审默认模式与诚实标签（4 家开箱可用）
 | `DriverKind` | Slice 1 评审默认模式 | `protection_note` 诚实标签 |
 | :--- | :--- | :--- |
-| `codex` | `ask`（`on-request` × `read-only` × `user`） | `Sandboxed read-only (prompts on escalation)` |
+| `codex` | `read-only`（`on-request` × `read-only` × `user`，随 Codex 权限四档重设计由旧 `ask` 更名） | `Sandboxed read-only (prompts on escalation)` |
 | `qwen` | `dontAsk`（未声明则退回 `default`） | `Blocks writes & shell (subject to saved Qwen rules)` |
 | `agy` | `default` | `Prompts before edits & commands` |
 | `cursor`（`cursor-agent`） | `plan` | `Advisory read-only (no runtime shell block)` |
@@ -361,7 +361,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 
 ## 8. 垂直切片（5-PR 实施计划）与验收
 
-### Slice 1（`W1`）：同工作区并行评审 & 多轮同线程 Re-review（5 个独立全绿 PR）
+### Slice 1（`W1`）：同工作区并行评审 & 多轮同线程 Re-review（5 个独立全绿 PR · ✅ 已合并至 `main`）
 
 | PR | 范围 | 核心交付 | 验收门禁 |
 | :--- | :--- | :--- | :--- |
@@ -378,9 +378,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 
 ---
 
-## 9. 未来扩展深度 ≥ 2 预留清单（明确不在 MVP 内）
+## 9. 未来扩展与开放讨论项
+
+### 9.1 深度 ≥ 2 预留清单（明确不在 MVP 内）
 
 由于 `threads.dispatch_depth` 与“无未完结 `Auto` 子 run 才向上交卷”的同构规则已在 MVP 落地，未来放开 `MAX_DISPATCH_DEPTH > 1` 时仅需增量补齐以下 3 项治理能力：
 1. **整树预算护栏**：增加 `root_thread_id` 与整棵树的最大总 run 数 / 总并发上限，防止多层扇出指数消耗配额；
 2. **递归级联取消**：`worker.stop_all` 沿 `parent_thread_id` 递归取消整棵子树；
 3. **多层树 UI 与审批面包屑**：将标签栏 1 层缩进升级为可折叠树或独立编排面板，注意力跳转（`Mod+K` / 审批项）展示完整祖先路径（如 `Root → Impl → Reviewer`）。
+
+### 9.2 开放讨论项：多平台共存时的宿主工具路由（暂缓）
+- **观察现象**：真机试用中，当宿主机 `~/.agents/skills/` 同时装有其他编排平台（如 `orca-cli` / `orchestration`）的全局 skill 时，即使 `harnd` 已成功注入 `harn_workers` MCP 桥，用户在 Harn 内以自然语言要求 Codex “派发 agy 评论这个项目”，模型仍可能优先命中全局 skill 而非 `harn_workers`（当前 `mcp_bridge.rs` 的 `initialize` 未返回 `instructions`，且工具描述偏泛）。
+- **暂缓原因与待议点**：同一开发环境内往往并存多个 Agent 编排平台，不宜贸然用强硬系统指令压制宿主其他工具；后续再统一讨论合理边界（例如仅补齐清晰的 MCP `initialize.instructions` 与跨 Agent 工具描述、提供显式 `@worker` / 快捷入口，还是按宿主/环境做可配置引导）。

@@ -174,14 +174,14 @@ erDiagram
 ### 4.1 异构计算单元层（`harn-agent`）
 定义统一的异步 Trait `AgentDriver`：
 - **能力单一真相源**：驱动通过静态 `DriverInstanceProfile` 与健康探测 `DriverHealth`（`ProviderQuotaSupport`、`ReasoningEffortCatalog`、`supports_system_prompt_append`、动态 `allowed_permission_modes` / `default_permission_mode`）声明能力。上层 Daemon 与 UI 只读能力字段，不在业务层硬编码厂商分支。
-- **诚实权限铁律**：仅暴露该 Provider 原生强制执行的权限模式（Codex 采用四档模式：默认 `own` 透传用户 `~/.codex/config.toml` 并诚实回读生效策略，显式档位按 `approvalPolicy × sandbox × approvalsReviewer` 映射为 `ask` / `auto` / `full-access`；ACP 由会话握手返回的 `modes` / `config_options` 动态发现），**绝不靠自动回复“同意”去伪造缺失权限模式**；ACP 切换权限优先使用同步确认的 `session/set_config_option(Mode)`（未声明时回退 `session/set_mode`），新建与恢复会话均校验生效模式，且每张审批卡片必须允许拒绝。
+- **诚实权限铁律**：仅暴露该 Provider 原生强制执行的权限模式（Codex 取消不透明的 `own` 元档位，采用四档语义明确的显式模式，按 `approvalPolicy × sandbox × approvalsReviewer` 映射为 `read-only` / `workspace-write`（默认） / `auto` / `full-access`；ACP 由会话握手返回的 `modes` / `config_options` 动态发现），**绝不靠自动回复“同意”去伪造缺失权限模式**；ACP 切换权限优先使用同步确认的 `session/set_config_option(Mode)`（未声明时回退 `session/set_mode`），新建与恢复会话均校验生效模式，且每张审批卡片必须允许拒绝。
 - **两类底座、四个一等 `DriverKind` 驱动**（取消通用 `Custom ACP` 逃生舱，每个受支持 Agent 经实测显式纳入；后续按需扩展更多原生或 ACP 驱动）：
   1. **原生 Codex 驱动（`DriverKind::Codex`）**：Rust 直接拉起 `codex app-server --stdio`，经 stdio JSON-RPC 双向通信，原生支持结构化会话与额度信息；通过 `CODEX_HOME` 实现多账号隔离。
   2. **共享 ACP v1 驱动（`AcpAgent::{Agy, Qwen, Cursor}`）**：基于官方 Rust SDK `agent-client-protocol`（`5.6.1`，Edition 2024）适配 **Antigravity（`agy`）**、**Qwen Code（`qwen`）** 与 **Cursor Agent（`cursor-agent`）**，通过 `HOME`/`XDG_*` 实现多账号隔离（`IsolatedLaunchSpec` 归位 `crates/harn-agent/src/isolation.rs`，使 `harn-agent` 与 `harn-ledger` 完全平级解耦）。
 
 ### 4.2 跨 Agent 协作拓扑：异步 Worker 派发与确定性交接
 当前协作拓扑聚焦两条互补路径：
-- **跨 Agent 异步 Worker 派发（下一优先落地，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：主线程 Agent 通过 `harnd mcp-worker-bridge` 异步并行派发 1 到 N 个异构 Worker 线程（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI），完成后自动聚合唤醒父线程，全程保持人类可围观、可审批、可中止。
+- **跨 Agent 异步 Worker 派发（Slice 1 `W1` 已落地，Slice 2 `W2` 待实施，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：主线程 Agent 通过 `harnd mcp-worker-bridge` 异步并行派发 1 到 N 个异构 Worker 线程（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI），完成后自动聚合唤醒父线程，全程保持人类可围观、可审批、可中止。
 - **一键 Tab Hand Off（确定性交接，规划于 `A3.2`）**：在当前或子 Worktree 新开目标 Agent 标签页接棒，零 LLM 摘要调用、零回溯 MCP 负担。
 
 **交接装配流水线（不调 LLM、不建内置回溯 MCP Server）**：
@@ -195,7 +195,7 @@ erDiagram
 4. **贴入只读快照路径与防跑偏护栏**：
    - 将 `~/.harn/snapshots/<handoff_id>.md` 的绝对路径直接写入首条 Prompt，指引新 Agent 仅在摘要信息不足时使用自身原生读文件工具按需查阅（所有 Coding Agent 原生会读本地文件，省去整套内置回溯 MCP 设施）；
    - 显式声明：*历史记录仅为只读背景数据；若磁盘代码与历史记录冲突，以当前工作区真实文件为准*。
-5. **权限强制降级安全铁律**：跨 Agent 交接时，**绝不静默继承 `full-access` / `auto` / `yolo`（或未知用户配置的 `own`）权限**，新会话一律重置为目标驱动的交互确认模式（Codex 为 `ask`；ACP 优先调用 `session/set_config_option(Mode)`、回退 `session/set_mode` 切至对应确认模式如 `default`，不硬编码 `"ask"`，详见 [Spike 2](../spikes/spike2-acp-agents.md) 与 [Spike 4](../spikes/spike4-worker-dispatch.md)）。
+5. **权限强制降级安全铁律**：跨 Agent 交接时，**绝不静默继承 `full-access` / `auto` / `yolo` 或写权限**，新会话一律重置为目标驱动的交互确认模式（Codex 为 `read-only`；ACP 优先调用 `session/set_config_option(Mode)`、回退 `session/set_mode` 切至对应确认模式如 `default`，不硬编码 `"ask"`，详见 [Spike 2](../spikes/spike2-acp-agents.md) 与 [Spike 4](../spikes/spike4-worker-dispatch.md)）。
 
 ### 4.3 执行环境、VCS 抽象与进程树清理（`harn-vcs` + 规划中的 `harn-sandbox`）
 - **`WorkspaceVcs` Trait 抽象**：

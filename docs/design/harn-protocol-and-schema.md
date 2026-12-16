@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS threads (
     parent_thread_id        TEXT REFERENCES threads(id) ON DELETE SET NULL,
     provider_instance_id    TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE RESTRICT,
     model_id                TEXT NOT NULL,
-    permission_mode         TEXT NOT NULL,   -- 驱动原生权限模式名（Codex 默认 'own' 继承 config.toml，Hand Off 强制降级 'ask'）
+    permission_mode         TEXT NOT NULL,   -- 驱动原生权限模式名（Codex 四档显式模式，默认 'workspace-write'，只读评审 Worker / Hand Off 强制降级 'read-only'）
     provider_session_id     TEXT,            -- 作用域外键；与 threads.id 解耦，预留 V1/V2 同线程切 Agent
     title                   TEXT NOT NULL,
     status                  TEXT NOT NULL CHECK (status IN ('idle', 'running', 'needs_decision', 'ready', 'error')),
