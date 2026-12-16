@@ -7,7 +7,7 @@ use harn_protocol::{
 /// Restricts dispatch to root conversations in the first release.
 pub(super) const MAX_DISPATCH_DEPTH: u8 = 1;
 /// Bounds parallel launches and the size of a batch projection.
-pub(super) const MAX_WORKERS_PER_BATCH: usize = 8;
+pub(crate) const MAX_WORKERS_PER_BATCH: usize = 8;
 /// Keeps eight full briefs well below the frame limit even after JSON escaping.
 pub(super) const MAX_BRIEF_BYTES: usize = 64 * 1024;
 /// Bounds child titles and parent history previews.

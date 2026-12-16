@@ -42,6 +42,8 @@ pub(super) type RecordedQuestionAnswer = (ApprovalId, BTreeMap<String, Vec<Strin
 
 #[derive(Debug, Default)]
 pub(super) struct FakeDriverTelemetry {
+    /// Fails a launch after recording its spec and releasing the startup gate.
+    pub(super) fail_next_start: std::sync::atomic::AtomicBool,
     /// Makes one submission fail after the driver receives the prompt.
     pub(super) fail_next_send: std::sync::atomic::AtomicBool,
     /// Counts cancellation requests that lose their acknowledgement.
@@ -249,6 +251,9 @@ impl AgentDriver for ScriptedFakeDriver {
             if let Some(gate) = gate {
                 entered.notify_one();
                 gate.notified().await;
+            }
+            if telemetry.fail_next_start.swap(false, Ordering::SeqCst) {
+                return Err(DriverError::SessionClosed);
             }
             let session: Box<dyn AgentSession> = Box::new(ScriptedFakeSession {
                 model,
@@ -525,7 +530,7 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
             signals.finish.notified().await;
             script_echo(&tx, turn_id, &prompt);
         }
-        "wait_cancel" => {
+        "wait_cancel" | "delayed_cancel" => {
             let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
                 turn_id: turn_id.clone(),
                 item_id: "msg_cancel".to_owned(),
@@ -533,6 +538,9 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                 phase: Some(AssistantMessagePhase::Commentary),
             }));
             signals.cancel.notified().await;
+            if directive == "delayed_cancel" {
+                signals.finish.notified().await;
+            }
             let _ = tx.send(Ok(DriverEvent::TurnInterrupted {
                 turn_id,
                 duration_ms: Some(20),

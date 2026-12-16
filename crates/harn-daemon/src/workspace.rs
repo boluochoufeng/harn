@@ -1104,6 +1104,7 @@ mod tests {
             root.join("worktrees"),
             tokio::sync::watch::channel(false).0,
             false,
+            None,
         )
         .await
         .unwrap();

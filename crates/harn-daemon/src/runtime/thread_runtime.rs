@@ -8,6 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use super::turn::{TurnInput, TurnOwnership};
+use super::workers::auth::{BridgeLease, WorkerBridgeAuth};
 use harn_agent::AgentSession;
 use harn_protocol::{
     ApprovalId, EventKind, RpcErrorKind, RpcErrorObject, ThreadId, ThreadModelChangedNotification,
@@ -38,6 +39,8 @@ pub(crate) struct ThreadRuntime {
     /// status/event publication without blocking across slow driver startup I/O.
     thread_locks: AsyncMutex<HashMap<ThreadId, Arc<AsyncMutex<()>>>>,
     sessions: AsyncMutex<HashMap<ThreadId, SessionSlot>>,
+    /// Owns credentials for launching and installed sessions.
+    pub(super) worker_auth: Arc<WorkerBridgeAuth>,
     next_session_generation: AtomicU64,
     active_turns: AsyncMutex<HashMap<ThreadId, ActiveTurnState>>,
     turn_tasks: AsyncMutex<HashMap<TurnId, (ThreadId, JoinHandle<()>)>>,
@@ -121,6 +124,8 @@ impl Drop for ActiveTurnCountGuard {
 
 /// Associates a live session with its eviction guard.
 pub(super) struct SessionRecord {
+    /// Revokes bridge access when the record leaves the slot.
+    _bridge: Option<BridgeLease>,
     /// Distinguishes replacements from stale consumers.
     pub(super) generation: u64,
     /// Owns the driver session until eviction.
@@ -136,6 +141,7 @@ impl ThreadRuntime {
         Self {
             thread_locks: AsyncMutex::new(HashMap::new()),
             sessions: AsyncMutex::new(HashMap::new()),
+            worker_auth: Arc::default(),
             next_session_generation: AtomicU64::new(1),
             active_turns: AsyncMutex::new(HashMap::new()),
             turn_tasks: AsyncMutex::new(HashMap::new()),
@@ -283,20 +289,31 @@ impl ThreadRuntime {
         }
     }
 
+    /// Allocates a stable identity before driver startup can spawn the bridge.
+    pub(super) fn allocate_session_generation(&self) -> u64 {
+        self.next_session_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Installs a new generation and watches model changes until eviction.
     pub(super) async fn install_session(
         &self,
         projections: &Arc<ProjectionHub>,
         slot: &SessionSlot,
         thread: &ThreadRecord,
+        generation: u64,
         session: Box<dyn AgentSession>,
-    ) -> u64 {
-        let generation = self.next_session_generation.fetch_add(1, Ordering::Relaxed);
+        bridge: Option<BridgeLease>,
+    ) {
         let updates = session.model_updates();
-        *slot.write().await = Some(SessionRecord {
-            generation,
-            session,
-        });
+        {
+            let mut record = slot.write().await;
+            *record = Some(SessionRecord {
+                generation,
+                session,
+                _bridge: bridge,
+            });
+            self.worker_auth.activate_generation(&thread.id, generation);
+        }
         if let Some(mut updates) = updates {
             let projections = Arc::downgrade(projections);
             let slot = Arc::downgrade(slot);
@@ -336,7 +353,6 @@ impl ThreadRuntime {
                 }
             });
         }
-        generation
     }
 
     /// Records the consumer before notifying workspace teardown that launch finished.
@@ -566,6 +582,9 @@ impl ThreadRuntime {
         if thread_ids.is_empty() {
             return;
         }
+        for id in thread_ids {
+            self.worker_auth.revoke_thread(id);
+        }
         let id_set: HashSet<ThreadId> = thread_ids.iter().cloned().collect();
 
         // 1. Wait for any in-flight `ActiveTurnPhase::Launching` turns to finish launching/cancelling so
@@ -655,6 +674,7 @@ impl ThreadRuntime {
 
     /// Closes all sessions and joins consumers before the store is reclaimed.
     pub(super) async fn shutdown(&self) {
+        self.worker_auth.revoke_all();
         // Precondition: `DaemonRuntime::shutdown` has already drained/aborted `owned_ops`, so no
         // turn remains in `ActiveTurnPhase::Launching` that needs a launch-barrier wait.
         let slots = self

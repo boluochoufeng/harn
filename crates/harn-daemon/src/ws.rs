@@ -18,7 +18,9 @@ use tokio_tungstenite::tungstenite::http::{self, StatusCode, header};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
-use crate::rpc::{FrameReadError, IncomingFrame, RpcFrameTransport, serve_transport};
+use crate::rpc::{
+    FrameReadError, IncomingFrame, RpcFrameTransport, TransportKind, serve_transport,
+};
 use crate::runtime::DaemonRuntime;
 
 /// Maximum time allowed for the HTTP-to-WebSocket upgrade handshake before dropping a stalled peer.
@@ -69,7 +71,7 @@ pub(crate) async fn serve_ws_connection(
     };
 
     let transport = WsTransport { ws: ws_stream };
-    serve_transport(transport, runtime, shutdown_rx).await;
+    serve_transport(transport, TransportKind::WebSocket, runtime, shutdown_rx).await;
 }
 
 struct WsTransport {

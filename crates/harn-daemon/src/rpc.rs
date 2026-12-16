@@ -7,9 +7,9 @@ use std::io;
 use std::sync::Arc;
 
 use harn_protocol::{
-    ClientKind, EventAppendedNotification, EventSeq, MAX_FRAME_BYTES, NOTIF_EVENT_APPENDED,
-    RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
-    ThreadStreamSnapshotNotification, WorkspaceId, decode_frame,
+    EventAppendedNotification, EventSeq, MAX_FRAME_BYTES, NOTIF_EVENT_APPENDED, RpcErrorObject,
+    RpcFrame, RpcNotification, RpcRequest, RpcResponse, ThreadStreamSnapshotNotification,
+    WorkspaceId, decode_frame,
 };
 use harn_store::Store;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -18,8 +18,10 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::events::{BroadcastEnvelope, BroadcastMessage};
 use crate::framing::{BoundedLineReader, FramingError, map_protocol_error, write_rpc_frame};
-use crate::runtime::{DaemonRuntime, StreamEnvelope, StreamMessage, stored_event_to_dto};
-use dispatch::{dispatch_frame, execute_request};
+use crate::runtime::{
+    BridgeIdentity, DaemonRuntime, StreamEnvelope, StreamMessage, stored_event_to_dto,
+};
+use dispatch::{dispatch_frame, execute_request, execute_worker_bridge_request};
 
 /// Page size used when replaying historical events after `after_seq` or broadcast lag.
 const REPLAY_BATCH_SIZE: usize = 256;
@@ -28,10 +30,19 @@ const REPLAY_BATCH_SIZE: usize = 256;
 /// pausing frame reads for backpressure.
 const MAX_IN_FLIGHT_REQUESTS_PER_CONN: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Limits bridge authentication to the local daemon socket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportKind {
+    /// Allows local bridges to redeem a launch token.
+    Unix,
+    /// Serves ordinary clients through the loopback listener.
+    WebSocket,
+}
+
 enum ConnectionPhase {
-    AwaitingHello,
-    Ready { client_kind: ClientKind },
+    AwaitingHello(TransportKind),
+    Ready,
+    WorkerBridge(BridgeIdentity),
 }
 
 struct ConnectionSubscription {
@@ -143,7 +154,7 @@ enum FrameAction {
     Continue,
     Respond(RpcResponse),
     RespondAndClose(RpcResponse),
-    Spawn(RpcRequest),
+    Spawn(RpcRequest, Option<BridgeIdentity>),
     Subscribe {
         response: RpcResponse,
         rx: broadcast::Receiver<BroadcastEnvelope>,
@@ -262,7 +273,7 @@ pub(crate) async fn serve_connection<R, W>(
     W: AsyncWrite + Unpin + Send,
 {
     let transport = NdjsonTransport::new(reader, writer);
-    serve_transport(transport, runtime, shutdown_rx).await;
+    serve_transport(transport, TransportKind::Unix, runtime, shutdown_rx).await;
 }
 
 /// Serves one client connection over any cancel-safe [`RpcFrameTransport`] until EOF, close, or
@@ -270,12 +281,13 @@ pub(crate) async fn serve_connection<R, W>(
 /// blocking while serializing all outbound frames on the connection loop.
 pub(crate) async fn serve_transport<T>(
     mut transport: T,
+    kind: TransportKind,
     runtime: Arc<DaemonRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     T: RpcFrameTransport,
 {
-    let mut phase = ConnectionPhase::AwaitingHello;
+    let mut phase = ConnectionPhase::AwaitingHello(kind);
     let mut subscription: Option<ConnectionSubscription> = None;
     let mut tasks: JoinSet<RpcResponse> = JoinSet::new();
 
@@ -567,7 +579,7 @@ where
             let _ = transport
                 .send_frame(&RpcFrame::Response(RpcResponse::err(None, err)))
                 .await;
-            if matches!(phase, ConnectionPhase::AwaitingHello) {
+            if matches!(phase, ConnectionPhase::AwaitingHello(_)) {
                 transport.close().await;
                 return false;
             }
@@ -578,7 +590,7 @@ where
             let _ = transport
                 .send_frame(&RpcFrame::Response(RpcResponse::err(None, err)))
                 .await;
-            if matches!(phase, ConnectionPhase::AwaitingHello) {
+            if matches!(phase, ConnectionPhase::AwaitingHello(_)) {
                 transport.close().await;
                 return false;
             }
@@ -598,7 +610,7 @@ where
         Ok(frame) => dispatch_frame(frame, phase, runtime).await,
         Err(proto_err) => {
             let resp = RpcResponse::err(None, map_protocol_error(&proto_err));
-            if matches!(phase, ConnectionPhase::AwaitingHello) {
+            if matches!(phase, ConnectionPhase::AwaitingHello(_)) {
                 FrameAction::RespondAndClose(resp)
             } else {
                 FrameAction::Respond(resp)
@@ -618,9 +630,16 @@ where
             transport.close().await;
             false
         }
-        FrameAction::Spawn(request) => {
+        FrameAction::Spawn(request, bridge) => {
             let task_runtime = Arc::clone(runtime);
-            tasks.spawn(async move { execute_request(request, &task_runtime).await });
+            tasks.spawn(async move {
+                match bridge {
+                    Some(identity) => {
+                        execute_worker_bridge_request(request, identity, &task_runtime).await
+                    }
+                    None => execute_request(request, &task_runtime).await,
+                }
+            });
             true
         }
         FrameAction::Subscribe {
@@ -746,6 +765,7 @@ mod tests {
             std::env::temp_dir(),
             watch::channel(false).0,
             false,
+            None,
         )
         .await
         .unwrap();

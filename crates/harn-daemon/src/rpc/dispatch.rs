@@ -24,12 +24,14 @@ use harn_protocol::{
     WorkspaceCreateParams, WorkspaceDiffParams, WorkspaceListParams, WorkspaceRegisterLocalParams,
     WorkspaceRemoveParams,
 };
-use harn_store::Store;
+use harn_protocol::{
+    METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{ConnectionPhase, FrameAction};
+use super::{BridgeIdentity, ConnectionPhase, FrameAction, TransportKind};
 use crate::runtime::{DaemonRuntime, map_store_error};
 use crate::system_probe;
 
@@ -42,19 +44,21 @@ pub(super) async fn dispatch_frame(
     runtime: &Arc<DaemonRuntime>,
 ) -> FrameAction {
     match *phase {
-        ConnectionPhase::AwaitingHello => {
-            handle_handshake_frame(frame, phase, runtime.store()).await
+        ConnectionPhase::AwaitingHello(kind) => {
+            handle_handshake_frame(frame, phase, kind, runtime).await
         }
-        ConnectionPhase::Ready { client_kind } => {
-            handle_ready_frame(frame, client_kind, runtime).await
+        ConnectionPhase::WorkerBridge(ref identity) => {
+            handle_ready_frame(frame, Some(identity), runtime).await
         }
+        ConnectionPhase::Ready => handle_ready_frame(frame, None, runtime).await,
     }
 }
 
 async fn handle_handshake_frame(
     frame: RpcFrame,
     phase: &mut ConnectionPhase,
-    store: &dyn Store,
+    kind: TransportKind,
+    runtime: &DaemonRuntime,
 ) -> FrameAction {
     let RpcFrame::Request(req) = frame else {
         return FrameAction::RespondAndClose(RpcResponse::err(
@@ -81,20 +85,13 @@ async fn handle_handshake_frame(
 
     let params: SystemHelloParams = match serde_json::from_value(params_val) {
         Ok(params) => params,
-        Err(err) => {
+        Err(_) => {
             return FrameAction::RespondAndClose(RpcResponse::err(
                 Some(req.id),
-                RpcErrorObject::invalid_params(format!("invalid system.hello params: {err}")),
+                RpcErrorObject::invalid_params("invalid system.hello params"),
             ));
         }
     };
-
-    if params.client_kind == ClientKind::WorkerBridge {
-        return FrameAction::RespondAndClose(RpcResponse::err(
-            Some(req.id),
-            RpcErrorObject::invalid_params("worker bridge connections are not supported"),
-        ));
-    }
 
     if params.protocol_version != PROTOCOL_VERSION {
         let mut error = RpcErrorObject::invalid_params(format!(
@@ -108,7 +105,30 @@ async fn handle_handshake_frame(
         return FrameAction::RespondAndClose(RpcResponse::err(Some(req.id), error));
     }
 
-    let latest_event_seq = match store.latest_event_seq().await {
+    let next_phase = if params.client_kind == ClientKind::WorkerBridge {
+        let Some(identity) = params
+            .bootstrap_token
+            .as_deref()
+            .filter(|token| kind == TransportKind::Unix && !token.is_empty())
+            .and_then(|token| runtime.redeem_worker_bridge_token(token))
+        else {
+            return FrameAction::RespondAndClose(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::invalid_params("invalid worker bridge credentials or transport"),
+            ));
+        };
+        ConnectionPhase::WorkerBridge(identity)
+    } else {
+        if params.bootstrap_token.is_some() {
+            return FrameAction::RespondAndClose(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::invalid_params("unexpected bootstrap token"),
+            ));
+        }
+        ConnectionPhase::Ready
+    };
+
+    let latest_event_seq = match runtime.store().latest_event_seq().await {
         Ok(seq) => seq,
         Err(err) => {
             return FrameAction::RespondAndClose(RpcResponse::err(
@@ -137,20 +157,18 @@ async fn handle_handshake_frame(
         }
     };
 
-    *phase = ConnectionPhase::Ready {
-        client_kind: params.client_kind,
-    };
+    *phase = next_phase;
     tracing::debug!(client_kind = ?params.client_kind, "completed system.hello handshake");
     FrameAction::Respond(RpcResponse::ok(req.id, payload))
 }
 
 async fn handle_ready_frame(
     frame: RpcFrame,
-    _client_kind: ClientKind,
+    bridge: Option<&BridgeIdentity>,
     runtime: &Arc<DaemonRuntime>,
 ) -> FrameAction {
     match frame {
-        RpcFrame::Request(req) => handle_request(req, runtime).await,
+        RpcFrame::Request(req) => handle_request(req, bridge, runtime).await,
         RpcFrame::Notification(notif) => {
             tracing::debug!(method = %notif.method, "ignoring unsupported client notification");
             FrameAction::Continue
@@ -162,7 +180,25 @@ async fn handle_ready_frame(
     }
 }
 
-async fn handle_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> FrameAction {
+async fn handle_request(
+    req: RpcRequest,
+    bridge: Option<&BridgeIdentity>,
+    runtime: &Arc<DaemonRuntime>,
+) -> FrameAction {
+    // Gate inline methods as well as requests that run in their own task.
+    if let Some(identity) = bridge {
+        return match req.method.as_str() {
+            METHOD_WORKER_LIST_TARGETS
+            | METHOD_WORKER_DISPATCH
+            | METHOD_WORKER_STATUS
+            | METHOD_WORKER_CANCEL => FrameAction::Spawn(req, Some(identity.clone())),
+            _ => FrameAction::Respond(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::invalid_request("method unavailable on worker bridge"),
+            )),
+        };
+    }
+
     if req.method == METHOD_SYSTEM_SUBSCRIBE_EVENTS {
         return handle_system_subscribe_events(req, runtime).await;
     }
@@ -174,7 +210,52 @@ async fn handle_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> FrameA
         ));
     }
 
-    FrameAction::Spawn(req)
+    FrameAction::Spawn(req, None)
+}
+
+async fn handle_worker_list_targets(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {
+    if !is_empty_params(req.params.as_ref()) {
+        return RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("worker.list_targets does not accept parameters"),
+        );
+    }
+    match runtime.worker_list_targets().await {
+        Ok(result) => encode_result(req.id, &req.method, result),
+        Err(err) => RpcResponse::err(Some(req.id), err),
+    }
+}
+
+/// Routes allowlisted requests with the identity redeemed by this connection.
+pub(super) async fn execute_worker_bridge_request(
+    req: RpcRequest,
+    identity: BridgeIdentity,
+    runtime: &Arc<DaemonRuntime>,
+) -> RpcResponse {
+    match req.method.as_str() {
+        METHOD_WORKER_LIST_TARGETS => {
+            if let Err(err) = runtime.check_bridge_parent(&identity).await {
+                return RpcResponse::err(Some(req.id), err);
+            }
+            handle_worker_list_targets(req, runtime).await
+        }
+        METHOD_WORKER_DISPATCH => {
+            dispatch_required_params(req, |params| {
+                runtime.worker_dispatch_with_origin(params, Some(identity))
+            })
+            .await
+        }
+        METHOD_WORKER_STATUS => {
+            dispatch_required_params(req, |params| runtime.bridge_status(params, &identity)).await
+        }
+        METHOD_WORKER_CANCEL => {
+            dispatch_required_params(req, |params| {
+                runtime.worker_cancel_filtered(params, Some(identity))
+            })
+            .await
+        }
+        _ => unreachable!("bridge requests pass the static allowlist before spawning"),
+    }
 }
 
 pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) -> RpcResponse {
@@ -244,19 +325,19 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
             )
             .await
         }
-        harn_protocol::METHOD_WORKER_DISPATCH => {
+        METHOD_WORKER_DISPATCH => {
             dispatch_required_params(req, |params: harn_protocol::WorkerDispatchParams| {
                 runtime.worker_dispatch(params)
             })
             .await
         }
-        harn_protocol::METHOD_WORKER_STATUS => {
+        METHOD_WORKER_STATUS => {
             dispatch_required_params(req, |params: harn_protocol::WorkerStatusParams| {
                 runtime.worker_status(params)
             })
             .await
         }
-        harn_protocol::METHOD_WORKER_CANCEL => {
+        METHOD_WORKER_CANCEL => {
             dispatch_required_params(req, |params: harn_protocol::WorkerCancelParams| {
                 runtime.worker_cancel(params)
             })
@@ -274,20 +355,7 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
             })
             .await
         }
-        harn_protocol::METHOD_WORKER_LIST_TARGETS => {
-            if !is_empty_params(req.params.as_ref()) {
-                return RpcResponse::err(
-                    Some(req.id),
-                    RpcErrorObject::invalid_params(
-                        "worker.list_targets does not accept parameters",
-                    ),
-                );
-            }
-            match runtime.worker_list_targets().await {
-                Ok(result) => encode_result(req.id, &req.method, result),
-                Err(err) => RpcResponse::err(Some(req.id), err),
-            }
-        }
+        METHOD_WORKER_LIST_TARGETS => handle_worker_list_targets(req, runtime).await,
         METHOD_PROVIDER_LIST_INSTANCES => handle_provider_list_instances(req, runtime).await,
         METHOD_PROVIDER_ADD_INSTANCE => {
             dispatch_required_params(req, |params: ProviderAddInstanceParams| {
