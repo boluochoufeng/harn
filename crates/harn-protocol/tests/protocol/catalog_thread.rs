@@ -101,6 +101,7 @@ fn provider_dtos_round_trip() {
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
     let quota = sample_quota_snapshot();
     let instance = ProviderInstance {
+        allow_as_worker: true,
         system_prompt_append: None,
         id: instance_id.clone(),
         driver_kind: DriverKind::Codex,
@@ -231,6 +232,8 @@ fn thread_dtos_round_trip() {
     let approval_id = ApprovalId::try_new("apr_1").unwrap();
 
     let thread = Thread {
+        role: harn_protocol::ThreadRole::User,
+        hold_auto_wake: false,
         id: thread_id.clone(),
         workspace_id: workspace_id.clone(),
         parent_thread_id: None,

@@ -147,13 +147,26 @@ export function applyCatalogChanged(
     case "provider_instance_upserted":
       next = { ...state, providerInstances: upsertById(state.providerInstances, change.instance) };
       break;
+    case "thread_hold_auto_wake_updated":
+      next = {
+        ...state,
+        threads: state.threads.map((thread) =>
+          thread.id === change.thread_id
+            ? { ...thread, hold_auto_wake: change.hold_auto_wake, updated_at_ms: change.updated_at_ms }
+            : thread,
+        ),
+      };
+      break;
+    case "provider_worker_access_updated":
     case "provider_system_prompt_updated": {
       const idx = state.providerInstances.findIndex((i) => i.id === change.instance_id);
       if (idx < 0) return { state, removed: EMPTY_CATALOG_REMOVALS };
       const providerInstances = state.providerInstances.slice();
       providerInstances[idx] = {
         ...providerInstances[idx]!,
-        system_prompt_append: change.system_prompt_append,
+        ...(change.kind === "provider_worker_access_updated"
+          ? { allow_as_worker: change.allow_as_worker }
+          : { system_prompt_append: change.system_prompt_append }),
         updated_at_ms: change.updated_at_ms,
       };
       next = { ...state, providerInstances };

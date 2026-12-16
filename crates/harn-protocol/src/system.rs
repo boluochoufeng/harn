@@ -24,6 +24,8 @@ pub enum ClientKind {
     Desktop,
     /// `harn` command-line interface.
     Cli,
+    /// Connects a worker tool bridge for one agent session.
+    WorkerBridge,
 }
 
 /// Parameters for `system.hello`.
@@ -33,6 +35,10 @@ pub struct SystemHelloParams {
     pub protocol_version: u32,
     /// Client kind initiating the connection.
     pub client_kind: ClientKind,
+    /// Authenticates a worker bridge on its first frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bootstrap_token: Option<String>,
 }
 
 /// Result returned by `harnd` for `system.hello`.

@@ -164,6 +164,14 @@ define_id!(
     TurnId
 );
 define_id!(
+    /// Identifies one dispatch and its ordered set of assignments.
+    WorkerBatchId
+);
+define_id!(
+    /// Identifies one assignment across settlement and delivery.
+    WorkerRunId
+);
+define_id!(
     /// Unique identifier for a pending approval or confirmation request.
     ApprovalId
 );

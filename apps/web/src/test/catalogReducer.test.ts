@@ -64,6 +64,8 @@ function makeThread(
   return {
     id,
     workspace_id: workspaceId,
+    role: { kind: "user" },
+    hold_auto_wake: false,
     parent_thread_id: null,
     provider_instance_id: "prv_1",
     model_id: "gpt-5.4",
@@ -86,6 +88,7 @@ function makeProvider(
     id,
     driver_kind: "agy",
     label: id,
+    allow_as_worker: true,
     isolated_home_dir: null,
     system_prompt_append: null,
     quota_availability: { state: "unknown" },

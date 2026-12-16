@@ -1,6 +1,6 @@
 # Harn 跨 Agent 异步 Worker 派发架构设计（Worker Dispatch）
 
-> **日期**：2026-12-13（基线同步：2026-12-15） · **代码基线**：`add78d6`（已完成 Catalog 同步、纯 TS 外部 Store、HealthProbeCache、并发 RPC、Domain Refactor Tier 1 `R1`–`R4` / Tier 2 `T2.1`–`T2.4`，以及 Rust 模块拆分、Turso 存储优化、`StreamHub` 流式解耦与 commit-first 回合持久化）
+> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15） · **代码基线**：`adc10c7`（已完成 Catalog 同步、纯 TS 外部 Store、HealthProbeCache、并发 RPC、Domain Refactor Tier 1 `R1`–`R4` / Tier 2 `T2.1`–`T2.4`、Rust 模块拆分、Turso 存储优化、`StreamHub` 流式解耦、commit-first 回合持久化、Web 流式隔离与多平台 CI）
 > **关联文档**：[全产品领域重构计划（前置 R1–R4）](harn-domain-refactor-plan.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [系统架构](harn-architecture.md) · [协议与 Schema 基线](harn-protocol-and-schema.md) · [工程规范](../../AGENTS.md)
 
 ---
@@ -8,282 +8,379 @@
 ## 1. 目标、范围与第一性原则
 
 ### 1.1 产品闭环
-用户只需对当前主线程的任意 Agent 下达自然语言指令（例如 *“实现这个功能，并派 Codex 和 Qwen 帮我分别审查，有问题再让原 Codex 复审”*），Harn 自动完成：
-1. **异步并行派发**：主 Agent 一次性派发 1 到 N 个异构 Worker，立即拿到回执并结束当前回合，不阻塞、不超时；
-2. **多轮同线程追问 / 复审**：主 Agent 后续可按 `worker_thread_id` 向同一个 Worker 继续发新指令，复用原线程上下文、Provider 会话与工作区；
-3. **自动聚合唤醒与可控介入**：每个 Worker 完成即更新卡片；整批终态后自动合并唤醒父线程一次；用户也可随时切入任意 Worker 围观流式轨迹、批准/拒绝权限、手动提前 `Wake now` 或回合间 `Stop all`；
-4. **Slice 2 扩展隔离开发**：支持 `workspace_mode = "new_child"` 为并行改代码任务自动创建独立 Git worktree（同批锁定同一父 `HEAD` OID），交卷附带变更文件统计，保留分支供人工 Diff 审阅与合并。
+用户只需对当前主线程的任意 Agent 下达自然语言指令（例如 *“实现这个功能，并派 Codex 和 Qwen 帮我分别审查，有问题再让原 Codex 复审”*），或后续经 CLI / Diff 面板显式派发审查，Harn 自动完成：
+1. **异步并行派发**：一次性派发 1 到 N 个异构 Worker，单事务落库并原子占用目标子线程后立即拿到回执，不阻塞、不超时；
+2. **多轮同线程追问 / 复审**：按 `worker_thread_id` 向同一个 Worker 继续发新指令，复用原线程上下文、Provider 会话与工作区；
+3. **可控汇聚与人工介入**：
+   - **`Auto` 汇聚模式（Agent MCP 派发默认）**：子线程完成落 `Idle` 不打扰人类，整批终态后自动合并唤醒父线程一次；用户也可随时切入任意子线程围观轨迹、审批权限、手动提前 `Wake now` 或一键 `Stop all`；
+   - **`Manual` 汇聚模式（面向 CLI / 后续 `#10` Diff 人工审查）**：不阻塞父线程 `Ready` 与队列，子线程完成亮 `Ready` 通知人类核对，再由用户显式 `Wake now` 全量回传或筛选意见发回原线程；
+4. **Slice 2 扩展隔离开发**：支持 `new_child` 独立 Git worktree（同批锁定同一父 `HEAD` OID）、变更文件统计，以及 `harn worker` CLI。
 
 ### 1.2 五条刚性设计原则
-1. **Worker 是一等公民 `Thread`，不是平行体系**：直接复用 Harn 的 `threads`、规范 `events` 流、`WorkRail`、Diff、审批、取消与跨重启续聊，用显式 `kind` 与 `dispatch_depth` 表达身份与层级，不再用可空 `parent_thread_id` 猜测来源。
-2. **同构树模型 + MVP 硬锁深度 1**：表结构与调度状态机按任意深度树同构设计，MVP 用常量 `const MAX_DISPATCH_DEPTH: u8 = 1` 硬锁 1 层派发；未来放开深度 ≥ 2 无需重构数据库与状态机。
-3. **升级现有原语，不打补丁**：以预发布破兼容优势，直接用 `TurnInput` 枚举与唯一调度仲裁器 `schedule_next_turn_locked` 替代现有 `runtime/turn.rs` 与 `runtime/turn/{launch,stream}.rs` 中硬编码的 `UserMessage` / `Ready` / 队列续跑分支。
-4. **全面复用 `main` 现有基础设施**：子线程与子工作区同步复用 `catalog.snapshot` / `catalog.changed` 与 `lock_catalog_mutation()`；目标发现复用 `HealthProbeCache`；连接鉴权复用并发 `rpc.rs` 的 `ConnectionPhase`；前端状态并入 `catalogReducer.ts`。
-5. **权限诚实分档，不做虚假“跨厂商强只读”承诺**：[Spike 4](../spikes/spike4-worker-dispatch.md) 证实各家 ACP 权限语义天生不齐（`cursor-agent` `plan`/`ask` 在 ACP 下不拦截 `Shell`）。Harn 放弃不可兑现的跨厂商只读门禁，改为 **Best-effort 安全默认模式 + 诚实保护标签 + 两条硬底线（深度上限 & 父 Agent 物理无法代批子线程）**；需要硬隔离时直接走 Slice 2 `new_child` worktree。
+1. **Worker 是一等公民 `Thread`，不是平行体系**：复用 `threads`、规范 `events` 流、`WorkRail`、Diff、审批、取消与跨重启续聊；用单列 `dispatch_depth` + Rust 带数据枚举 `ThreadRole` 表达身份与层级，不再双列冗余，也不靠可空 `parent_thread_id` 猜测来源。
+2. **同构树模型 + MVP 硬锁深度 1 与明确预算护栏**：数据模型与状态机按任意深度树同构设计；MVP 从第一天锁定 `MAX_DISPATCH_DEPTH = 1`、单批扇出上限 `MAX_WORKERS_PER_BATCH` 与唤醒上下文上限 `MAX_WAKE_PROMPT_BYTES`。
+3. **升级现有原语，不打补丁**：以预发布破兼容优势，彻底统一 `TurnInput`、由此派生的 `TurnOwnership`、唯一调度仲裁器 `schedule_next_turn_locked`，以及带原子 `WorkerCommitEffect` 的 `ThreadTransitionCommit`；**删除冗余的 `EventKind::WorkerCompleted`**，**禁止人工 `User` 消息隐式吞并 Worker 结果**。
+4. **全面复用现有基础设施并守住锁序/帧上限不变量**：目录同步复用 `catalog.snapshot` / `catalog.changed` 与 `ProjectionHub` 单屏障组合锁序；队列与 Worker 批次维持独立有界帧（不塞进单帧 `CatalogSnapshot` 防超 `16 MiB`），以 `projection.snapshot_end` 实现 Web 无闪烁原子收口；目标发现复用 `HealthProbeCache`。
+5. **权限与安全边界诚实透明**：[Spike 4](../spikes/spike4-worker-dispatch.md) 证实各家 ACP 权限语义天生不齐（`cursor-agent` `plan`/`ask` 在 ACP 下不拦截 `Shell`）。Harn 放弃虚假的“跨厂商强只读”承诺，提供 **Best-effort 安全默认模式 + 诚实 `protection_note` + MCP 工具面静态白名单隔离**（明确注明：同机同 UID 下若子进程有自由 Shell，MCP 白名单提供的是工具面隔离而非 OS 级物理沙箱；Git worktree 亦不等于 OS 沙箱）。
 
 ---
 
-## 2. 数据模型（直接合入 `0001_init.sql`）
+## 2. 轻量 Rust 领域模型（SSOT）
 
-遵循 pre-release 不保留历史增量迁移策略，直接更新 [0001_init.sql](../../crates/harn-store/migrations/0001_init.sql)：
+遵循 [AGENTS.md](../../AGENTS.md) 与 [harn-domain-refactor-plan.md §1.1](harn-domain-refactor-plan.md#11-轻量领域建模准则rust-风格)，用带数据 `enum`、语义 newtype 与私有字段小结构体把非法状态封死在类型层：
 
-### 2.1 现有表增量列
+### 2.1 协议与值对象（`crates/harn-protocol`）
+- **语义 ID**：新增 `WorkerBatchId`、`WorkerRunId`（与 `ThreadId`/`TurnId` 同构校验，绝不用裸 `String`）。
+- **线程角色 `ThreadRole`**（与可空 `parent_thread_id: Option<ThreadId>` 正交，`ts-rs 12.0.1` 原生将 `NonZeroU8` 导出为 `number`）：
+  ```rust
+  #[serde(tag = "kind", rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum ThreadRole {
+      /// 人工或 Tab Hand Off 根线程（隐含深度 0）。
+      User,
+      /// 派发出的 Worker 子线程（类型保证 dispatch_depth >= 1）。
+      Worker { dispatch_depth: NonZeroU8 },
+  }
+  ```
+- **派发任务规格 `WorkerTaskSpec` & `WorkerTaskTarget`**（内部消灭 `XOR(provider_instance_id, worker_thread_id)` 运行期校验；MCP 工具边界保持对 LLM 友好的扁平 JSON 并在 `mcp_bridge.rs` 校验解码为 `WorkerTaskTarget`；`workspace_mode` 延至 Slice 2 增补）：
+  ```rust
+  pub struct WorkerTaskSpec {
+      pub target: WorkerTaskTarget,
+      pub brief: String,
+      pub paths: Vec<String>,
+      pub reasoning_effort: Option<String>,
+  }
+
+  #[serde(tag = "target", rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum WorkerTaskTarget {
+      NewThread {
+          provider_instance_id: ProviderInstanceId,
+          model_id: Option<String>,
+      },
+      ExistingWorker {
+          worker_thread_id: ThreadId,
+      },
+  }
+  ```
+- **批次与控制值类型**：
+  - `DispatchOrigin::{ AgentTurn { source_turn_id: TurnId }, Explicit }`
+  - `WorkerWakeMode::{ Auto, Manual }`
+  - `WorkerAccess::{ Enabled, Disabled }`（跨 crate/RPC 签名避免裸 `bool`）
+  - `WorkerProviderSnapshot { instance_id: Option<ProviderInstanceId>, driver_kind: DriverKind, label: String }`（随 run 固化历史展示信息，与活跃 Provider 删除解耦）
+- **子任务生命周期与投递状态机**（`child_turn_id: TurnId` 作为 `WorkerRun` 固有字段在结算后继续保留，便于审计与 UI 直跳子回合；Slice 2 再按需为 `Completed` 增量加 `changed_files`）：
+  ```rust
+  #[serde(tag = "state", rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum WorkerRunStatus {
+      Running,
+      Settled {
+          outcome: WorkerRunOutcome,
+          settled_at_ms: i64,
+          delivery: WorkerDeliveryState,
+      },
+  }
+
+  #[serde(tag = "kind", rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum WorkerRunOutcome {
+      Completed {
+          summary: WorkerResultSummary,
+          usage: Option<WorkerTurnUsage>, // 由该 child_turn_id 已提交 UsageReported 增量汇总
+      },
+      Failed { code: String, message: String },
+      Cancelled { reason: WorkerCancelReason },
+  }
+
+  #[serde(tag = "kind", rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum WorkerResultSummary {
+      Text { text: String, truncated: bool },
+      EmptyAfterDenial { denied_tool_count: u32 },
+      Empty,
+  }
+
+  #[serde(tag = "state", rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum WorkerDeliveryState {
+      Pending,
+      Claimed { parent_turn_id: TurnId },
+      UncertainDelivery { parent_turn_id: TurnId },
+      Submitted { parent_turn_id: TurnId },
+  }
+
+  #[serde(rename_all = "snake_case")]
+  #[non_exhaustive]
+  pub enum WorkerCancelReason {
+      UserStopAll,
+      WorkerCancel,
+      WorkspaceRemoved,
+      ParentRemoved,
+  }
+  ```
+
+### 2.2 Daemon 侧职责边界（不造无状态空壳 Struct）
+- **`WorkerBridgeAuth`**（`runtime/worker_auth.rs`，私有字段结构体）：唯一持有可变鉴权状态（预分配代次、一次性 `bootstrap_token`、`PendingStartup` → `Active` 转换与撤销）。
+- **`worker_policy`**（`runtime/worker_policy.rs`，纯模块函数）：4 家 `DriverKind` 的 `inherit` 评审默认模式与 `protection_note`、硬上限常量、`WorkerBrief`/`WorkerWake` 确定性 prompt 装配。
+- **`turn_scheduler`**（`runtime/turn_scheduler.rs`，纯模块函数 + `DaemonRuntime` 方法）：`TurnInput`、由 `TurnInput` 派生的 `TurnOwnership` 与唯一仲裁器 `schedule_next_turn_locked`。
+
+---
+
+## 3. Turso 数据模型（直接合入 `0001_init.sql`）
+
+> **预发布破兼容说明**：[writer.rs](../../crates/harn-store/src/writer.rs#L119) 仅重放 `CREATE TABLE IF NOT EXISTS`，不会为既有表补列。更新 `0001_init.sql` 后，开发者本地旧 `~/.harn/state.db` 需清理重建。
+
+### 3.1 现有表增量列
 ```sql
 -- provider_instances 新增：是否允许作为被派发 Worker（默认开启，可在设置页按实例关闭）
 allow_as_worker  INTEGER NOT NULL DEFAULT 1 CHECK (allow_as_worker IN (0, 1))
 
--- threads 新增：显式角色、派发深度与自动唤醒挂起标志
-kind             TEXT    NOT NULL DEFAULT 'user' CHECK (kind IN ('user', 'worker'))
-dispatch_depth   INTEGER NOT NULL DEFAULT 0      CHECK (dispatch_depth >= 0)
-hold_auto_wake   INTEGER NOT NULL DEFAULT 0      CHECK (hold_auto_wake IN (0, 1))
+-- threads 新增：单列表达 ThreadRole（0 = User，>= 1 = Worker）与自动唤醒挂起标志
+dispatch_depth   INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_depth >= 0)
+hold_auto_wake   INTEGER NOT NULL DEFAULT 0 CHECK (hold_auto_wake IN (0, 1))
 ```
-- 人类新建线程及 Tab Hand Off 线程：`kind = 'user'`、`dispatch_depth = 0`（即使 Hand Off 设有 `parent_thread_id`）。
-- 派发出的 Worker 线程：`kind = 'worker'`、`dispatch_depth = parent.dispatch_depth + 1`、`parent_thread_id = parent.id`。即使父线程被删除触发 `ON DELETE SET NULL`，`kind = 'worker'` 与 `dispatch_depth` 仍保持真实，不会被误判为根线程。
+- 人类新建线程及 Tab Hand Off 线程：`dispatch_depth = 0`（即使 Hand Off 设有 `parent_thread_id`）。
+- 派发出的 Worker 线程：`dispatch_depth = parent.dispatch_depth + 1`、`parent_thread_id = parent.id`。即使父线程被删除触发 `ON DELETE SET NULL`，`dispatch_depth >= 1` 仍保持真实，不会被误判为根线程。
 
-### 2.2 新增两张持久化表
+### 3.2 新增两张持久化表
 ```sql
 -- 一次 worker_dispatch 调用形成的固定批次（1 batch = 1 join）
 CREATE TABLE IF NOT EXISTS worker_batches (
     id                TEXT PRIMARY KEY,
     parent_thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    source_turn_id    TEXT NOT NULL,
-    request_key       TEXT NOT NULL,     -- 作用域 (parent_thread_id, source_turn_id) 幂等键
-    request_hash      TEXT NOT NULL,     -- 规范化参数摘要，用于同 key 参数冲突拒绝
-    created_at_ms     INTEGER NOT NULL,
-    UNIQUE (parent_thread_id, source_turn_id, request_key)
+    source_turn_id    TEXT,                -- AgentTurn 时非空；Explicit (CLI/UI) 时为 NULL
+    wake_mode         TEXT NOT NULL DEFAULT 'auto' CHECK (wake_mode IN ('auto', 'manual')),
+    request_key       TEXT NOT NULL,       -- 幂等键（配合下方双部分唯一索引兼容 NULL）
+    request_hash      TEXT NOT NULL,       -- 规范化参数摘要，用于同 key 参数冲突拒绝
+    created_at_ms     INTEGER NOT NULL
 ) STRICT;
 
--- 批次内的单个子任务执行记录
+-- 批次内的单个子任务执行记录（parent_thread_id 由 worker_batches 推导，避免冗余列）
 CREATE TABLE IF NOT EXISTS worker_runs (
     id                    TEXT PRIMARY KEY,
     batch_id              TEXT NOT NULL REFERENCES worker_batches(id) ON DELETE CASCADE,
     ordinal               INTEGER NOT NULL CHECK (ordinal >= 0),
-    parent_thread_id      TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     worker_thread_id      TEXT REFERENCES threads(id) ON DELETE SET NULL,
-    provider_instance_id  TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE RESTRICT,
-    workspace_mode        TEXT NOT NULL CHECK (workspace_mode IN ('inherit', 'new_child')),
-    base_oid              TEXT,          -- Slice 2 new_child 锁定的父 HEAD OID
+    child_turn_id         TEXT NOT NULL,   -- 派发单事务预留并在结算后保留的精确子回合 ID
+    provider_instance_id  TEXT REFERENCES provider_instances(id) ON DELETE SET NULL,
+    provider_driver_kind  TEXT NOT NULL CHECK (provider_driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
+    provider_label        TEXT NOT NULL,
     brief                 TEXT NOT NULL,
     state                 TEXT NOT NULL CHECK (state IN ('running', 'completed', 'failed', 'cancelled')),
-    result_text           TEXT,          -- 终态截断结果文本；未终态或无输出为 NULL
-    outcome_json          TEXT,          -- 结构化附加结果：usage、changed_files、empty_after_denial、error_code
-    delivered_to_turn_id  TEXT,          -- NULL 表示尚未被父线程消费；消费时与父回合启动同事务原子写入
+    outcome_json          TEXT,            -- 严格经 WorkerRunOutcome 编解码；running 时为 NULL
+    delivery_state        TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (delivery_state IN ('pending', 'claimed', 'uncertain_delivery', 'submitted')),
+    delivered_to_turn_id  TEXT,            -- delivery_state != 'pending' 时非空
     created_at_ms         INTEGER NOT NULL,
     settled_at_ms         INTEGER,
-    UNIQUE (batch_id, ordinal)
+    UNIQUE (batch_id, ordinal),
+    CHECK (
+        (state = 'running' AND outcome_json IS NULL AND settled_at_ms IS NULL
+            AND delivery_state = 'pending' AND delivered_to_turn_id IS NULL)
+        OR
+        (state IN ('completed', 'failed', 'cancelled') AND outcome_json IS NOT NULL AND settled_at_ms IS NOT NULL)
+    ),
+    CHECK (
+        (delivery_state = 'pending' AND delivered_to_turn_id IS NULL)
+        OR
+        (delivery_state != 'pending' AND delivered_to_turn_id IS NOT NULL)
+    )
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_worker_batches_parent ON worker_batches(parent_thread_id, created_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_worker_runs_parent    ON worker_runs(parent_thread_id, state, delivered_to_turn_id);
-CREATE INDEX IF NOT EXISTS idx_worker_runs_batch     ON worker_runs(batch_id, ordinal);
+-- SQLite/Turso UNIQUE 中 NULL 互不相等，拆成两条部分唯一索引保证 AgentTurn 与 Explicit 幂等均可靠
+CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_batches_idempotency_turn
+    ON worker_batches(parent_thread_id, source_turn_id, request_key)
+    WHERE source_turn_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_batches_idempotency_explicit
+    ON worker_batches(parent_thread_id, request_key)
+    WHERE source_turn_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_worker_batches_parent
+    ON worker_batches(parent_thread_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_delivery
+    ON worker_runs(batch_id, state, delivery_state);
+
 -- 同一子 Worker 线程同时最多只有 1 个 running run，从数据库约束杜绝并发追问踩踏
 CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
     ON worker_runs(worker_thread_id)
     WHERE state = 'running' AND worker_thread_id IS NOT NULL;
 ```
 
-### 2.3 纯查询推导规则（零内存影子状态）
-- **未投递终态结果**：`state IN ('completed', 'failed', 'cancelled') AND delivered_to_turn_id IS NULL`。
-- **可自动唤醒的 Batch**：该 `batch_id` 内不存在 `state = 'running'` 的行，且至少存在 1 条未投递终态结果。
-- **手动部分唤醒（`worker.wake_now`）**：仅原子 claim 当前已终态且 `delivered_to_turn_id IS NULL` 的子集，仍在 `running` 的兄弟 run 保持原属 batch，后续全部终态后再自然唤醒一次。
-- **单事务落库**：`worker_dispatch` 在拉起任何子 Provider 之前，必须在同一事务内创建 `worker_batches` + 全部 `worker_runs` + 新建的 child `threads`，防止快失败/重启导致 batch 成员缺失。
+### 3.3 纯查询推导与单事务不变量（零内存影子状态）
+- **未消费终态结果**：`state IN ('completed', 'failed', 'cancelled') AND delivery_state = 'pending'`。
+- **可自动唤醒的 `Auto` Batch**：`wake_mode = 'auto'`，该 `batch_id` 内不存在 `state = 'running'` 的行，且至少存在 1 条 `delivery_state = 'pending'` 的终态结果（存在 `uncertain_delivery` 的 batch 不自动重放，留待人工显式重试）。
+- **手动部分唤醒（`worker.wake_now`）**：对指定 `batch_id`（或全部未消费终态结果）原子 claim 当前 `delivery_state = 'pending'`（或经显式确认重放指定 `uncertain_delivery` attempt）的子集；仍在 `running` 的兄弟 run 保持原属 batch，后续全部终态后再自然处理。
+- **单事务派发与原子占用（消除人类抢占缝隙）**：`dispatch_worker_batch` 在同一事务内完成：① 幂等键/参数哈希查重（命中同 key 同 hash 直接回放已有 batch，绝不重复拉起；同 key 异 hash 拒绝）；② 创建 `worker_batches`；③ 创建新建 child `threads`；④ 将所有目标 child `threads`（含复用 `ExistingWorker`）校验可启动并直接跃迁为 `Running { turn_id: child_turn_id }`；⑤ 为各子线程追加 `EventKind::WorkerBrief`；⑥ 插入全部 `worker_runs(state='running', child_turn_id)`；⑦ 为父线程追加 `EventKind::WorkerDispatched`。任何人工发消息或队列出队在事务内因 `Running` CAS 检查必然被拒。
 
 ---
 
-## 3. 协议、桥接与连接鉴权
+## 4. 协议、投影边界、鉴权与桥接
 
-### 3.1 `harn-protocol` 增量契约
+### 4.1 `harn-protocol` 增量契约
 所有新增类型通过 `HARN_UPDATE_TS=1 cargo test -p harn-protocol` 同步生成 [protocol.ts](../../apps/web/src/generated/protocol.ts)：
 
 1. **枚举与既有 DTO 扩展**
-   - `ThreadKind`: `User | Worker`（`#[non_exhaustive]`），`Thread` 新增 `kind: ThreadKind`、`dispatch_depth: u8`、`hold_auto_wake: bool`。
-   - `ProviderInstance` 新增 `allow_as_worker: bool`。
-   - `EventKind` 与强类型 `EventPayload` 新增 4 个规范事件变体（不再用伪造 `UserMessage`）：
-     - `WorkerDispatched`（父线程发起 turn）：记录 `batch_id`、`runs[]`（含 `run_id`、`worker_thread_id`、`workspace_id`、`provider_instance_id`、`brief_preview`、`workspace_mode`）
-     - `WorkerCompleted`（父线程事件流）：单个子 run 进入终态时追加，携带 `batch_id`、`run_id`、`worker_thread_id`、`workspace_id`、`state`、`empty_after_denial`、`result_preview`
-     - `WorkerBrief`（子线程回合起点）：记录 `batch_id`、`run_id`、`parent_thread_id`、`brief`、`paths`、`readonly_hint`
-     - `WorkerWake`（父线程唤醒回合起点）：记录被消费的 `runs[]` 摘要列表（`batch_id`、`run_id`、`worker_thread_id`、`state`、`summary`）
-2. **复用并扩展 `CatalogChangedNotification` 与投影推送**
-   - 新增 `CatalogChangedNotification::ProviderWorkerAccessUpdated { instance_id, allow_as_worker, updated_at_ms }`（效仿 `ProviderSystemPromptUpdated`，避免覆盖实时 `quota_snapshot`）。
-   - 子线程与子工作区创建**直接复用**现有 `CatalogChangedNotification::ThreadUpserted` 与 `WorkspaceUpserted`（在 `lock_catalog_mutation()` 下提交并广播）。
-   - 新增 1 个与 `thread.queue_changed` 同构的投影通知 **`NOTIF_WORKER_BATCH_CHANGED`**（`worker.batch_changed`），载荷 `{ parent_thread_id, workspace_id, batch: WorkerBatchSummary }`；纳入 `snapshot_projections_at_boundary`（在 `catalog.snapshot` 之后随初始订阅/lag 恢复下发）。
+   - `Thread` 新增 `role: ThreadRole`、`hold_auto_wake: bool`；`ProviderInstance` 新增 `allow_as_worker: bool`。
+   - `ClientKind` 新增 `WorkerBridge`；`SystemHelloParams` 新增可选 `bootstrap_token: Option<String>`。
+   - `EventKind` 与强类型 `EventPayload` 新增 **3 个**规范事件变体（**不再定义 `WorkerCompleted`**，进度与终态统一以 `worker_batches` / `worker.batch_changed` 为单一真相源，消除双真相源与崩溃漏写窗口）：
+     - `WorkerDispatched`（父线程）：`batch_id`、`wake_mode`、`runs[]`（含 `run_id`、`worker_thread_id`、`child_turn_id`、`workspace_id`、`provider` 快照、`brief_preview`）
+     - `WorkerBrief`（子线程回合起点）：`batch_id`、`run_id`、`parent_thread_id`、`brief`、`paths`、`readonly_hint`
+     - `WorkerWake`（父线程唤醒回合起点）：`runs[]` 摘要列表（`batch_id`、`run_id`、`worker_thread_id`、`child_turn_id`、`outcome_kind`、`summary`）
+2. **复用并扩展投影通知（防爆帧 + 零闪烁）**
+   - `CatalogChangedNotification` 新增：
+     - `ProviderWorkerAccessUpdated { instance_id, allow_as_worker, updated_at_ms }`
+     - `ThreadHoldAutoWakeUpdated { thread_id, workspace_id, hold_auto_wake, updated_at_ms }`
+   - 子线程创建直接复用 `CatalogChangedNotification::ThreadUpserted`。
+   - 新增独立有界推送通知 **`NOTIF_WORKER_BATCH_CHANGED`**（`worker.batch_changed`），载荷 `{ parent_thread_id, workspace_id, batch: WorkerBatchSummary }`（`workspace_id` 恒为**父线程所属工作区**，快照与实时路由统一按父工作区执行 `workspace_filter` 过滤）。
+   - 新增 **`NOTIF_PROJECTION_SNAPSHOT_END`**（`projection.snapshot_end`）：队列单条上限已达 `12 MiB`（[queue.rs:14](../../crates/harn-daemon/src/runtime/queue.rs#L14)），绝不将多条队列或批次合并进单帧 `CatalogSnapshotNotification`（帧上限 `16 MiB`）；保持每条 `thread.queue_changed` 与每个 `worker.batch_changed` 为独立有界帧，在初始订阅与 live lag recovery 快照序列末尾发送 `projection.snapshot_end`，供前端在 lag recovery 期间暂存并一次性原子应用，彻底消除中间闪烁并保留 `workspace_filter` 行为。
 3. **新增 RPC 方法**
-   - `provider.set_worker_access`: 切换单个 `provider_instance_id` 的 `allow_as_worker`。
-   - `worker.list_targets` / `worker.dispatch` / `worker.status` / `worker.cancel`: 同时供 MCP 桥接与 Slice 2 `harn worker` CLI 调用。
-   - `worker.wake_now`: 供 Web UI / CLI 手动以当前已终态结果唤醒父线程。
+   - `provider.set_worker_access`: 切换单个 `provider_instance_id` 的 `WorkerAccess::{Enabled, Disabled}`。
+   - `worker.list_targets` / `worker.dispatch` / `worker.status` / `worker.cancel`: 同时供 MCP 桥接与 Slice 2 `harn worker` CLI 调用（`worker.status` 亦支持前端按 `batch_id` 按需加载历史批次）。
+   - `worker.wake_now`: 供 Web UI / CLI 手动以当前未消费终态结果唤醒父线程（支持显式确认重放指定 `UncertainDelivery` attempt）。
    - `worker.stop_all`: 供 Web UI / CLI 在父线程回合中或回合间停止整组活跃 Worker。
 
-### 3.2 `rpc.rs` / `rpc/dispatch.rs` 并发安全的 `ConnectionPhase::WorkerBridge`
-`rpc.rs` 已升级为每连接 `JoinSet<RpcResponse>` 并发派发（基线 `0a435bc`），帧路由已拆至 `rpc/dispatch.rs`（`d0bed2d`），连接级鉴权仍必须位于连接循环状态而非子 task 内：
+### 4.2 `WorkerBridgeAuth` 预分配代次与 `ConnectionPhase::WorkerBridge`
+[launch.rs:515-535](../../crates/harn-daemon/src/runtime/turn/launch.rs#L515-L535) 与 [thread_runtime.rs:246](../../crates/harn-daemon/src/runtime/thread_runtime.rs#L246) 原本在 `driver.start_session` 返回后才分配 `session_generation`，但 Codex `startup_readiness="connection"` 要求桥接在 `start_session` **期间**就完成 `system.hello` 握手。因此鉴权状态机升级为三阶段：
 
-```rust
-enum ConnectionPhase {
-    AwaitingHello,
-    Ready { client_kind: ClientKind },
-    WorkerBridge {
-        parent_thread_id: ThreadId,
-        session_generation: u64,
-    },
-}
-```
-- **一次性 Bootstrap 兑换（[Spike 4 §3.1](../spikes/spike4-worker-dispatch.md#31-spike-1--codex-01773-config-flags-token-hygiene--serverdiscover) 实测验证）**：
-  - `harnd` 仅在为 `thread.dispatch_depth < MAX_DISPATCH_DEPTH` 的会话拉起/恢复 Provider 进程时，于内存生成高熵随机 `bootstrap_token`，登记 `bootstrap_tokens: Mutex<HashMap<String, BridgeBinding { parent_thread_id, session_generation }>>`。
-  - 桥接进程 `harnd mcp-worker-bridge --socket <path>` 在首轮 prompt 前连接 `harnd.sock`，发送 `system.hello { client_kind: ClientKind::WorkerBridge, bootstrap_token }`；`harnd` 在连接循环内原子 `remove(token)` 并校验 `session_generation` 仍为该线程当前活跃代次，成功即切入 `ConnectionPhase::WorkerBridge`。
-  - **两重安全收益**：① 即使 Codex 默认 `shell_environment_policy` 将环境变量泄露给 shell 命令，token 在首轮 prompt 前就已作废；② 处于 `ConnectionPhase::WorkerBridge` 的连接**在 RPC 路由器层静态限定仅能调用 `worker.list_targets` / `worker.dispatch` / `worker.status` / `worker.cancel`**，物理阻断其调用 `thread.resolve_approval`（杜绝自批）或其他管理接口。
-  - 当父线程会话关闭或替换（`session_generation` 递增）时，旧 `WorkerBridge` 连接后续请求校验代次失败即拒绝。
+1. **启动前预分配（`reserve_for_launch`）**：仅当 `thread.role.can_dispatch_workers(MAX_DISPATCH_DEPTH)` 为真时，在调用 `driver.start_session` **之前**预先分配 `session_generation`，在 `WorkerBridgeAuth` 登记 `PendingStartup` 代次与一次性高熵 `bootstrap_token`。
+2. **启动期一次性兑换（`redeem_bootstrap`）**：`harnd mcp-worker-bridge` 连接 `harnd.sock` 发送 `system.hello { client_kind: WorkerBridge, bootstrap_token }`；`rpc.rs` 在连接循环内原子消耗 token，允许 `PendingStartup` 与 `Active` 代次切入 `ConnectionPhase::WorkerBridge { parent_thread_id, session_generation }`（同时阻断 `WorkerBridge` 连接上的内联 `subscribe_events`）。
+3. **安装激活与撤销（`activate_generation` / `revoke_generation`）**：`install_session` 写入预分配 `generation` 后将该代次切为 `Active`；若 `start_session` 失败、会话被替换或关闭，立即撤销对应代次。
+4. **每次准入复验**：`rpc/dispatch.rs` 对 `ConnectionPhase::WorkerBridge` 在路由层静态限定仅能调用 `worker.{list_targets, dispatch, status, cancel}`（拒绝 `thread.resolve_approval` 等一切其他 RPC），由连接上下文强制绑定 `parent_thread_id`，且在每次变更准入时复验：代次仍为 `Active`、父线程存在活跃 `source_turn_id`、工作区未处于删除中、未被 `stop_all` 拦截。
 
-### 3.3 `harnd mcp-worker-bridge` 与 4 工具契约
-- **注入方式（零磁盘配置污染）**：通过 `std::env::current_exe()` 获取绝对路径（兼容未来 SSH 远端无 `harn` CLI 环境），仅在活跃根会话注入，绝不注入探测会话和 `dispatch_depth >= MAX_DISPATCH_DEPTH` 的会话：
-  - **Codex**：`-c 'mcp_servers.harn_workers={command="<exe>", args=["mcp-worker-bridge", "--socket", "<sock>"], env_vars=["HARN_WORKER_BOOTSTRAP"], required=true, startup_readiness="connection"}'` + 子进程专属 `.env("HARN_WORKER_BOOTSTRAP", token)`（`argv` 与 `stderr` 零明文，且不修改用户 `shell_environment_policy`）。
+### 4.3 `harnd mcp-worker-bridge` 与 4 工具契约
+- **注入方式（零磁盘配置污染）**：经 `std::env::current_exe()` 获取绝对路径，仅对 `dispatch_depth < MAX_DISPATCH_DEPTH` 的活跃会话注入（绝不注入探测会话与子 Worker）：
+  - **Codex**：`-c 'mcp_servers.harn_workers={command="<exe>", args=["mcp-worker-bridge", "--socket", "<sock>"], env_vars=["HARN_WORKER_BOOTSTRAP"], required=true, startup_readiness="connection"}'` + 子进程专属 `.env("HARN_WORKER_BOOTSTRAP", token)`（`argv`/`stderr`/Debug 零明文）。
   - **ACP**：`acp::McpServer::Stdio` + `EnvVariable("HARN_WORKER_BOOTSTRAP", token)`。
-- **协议细节**：对 `initialize` 前的探测请求（如 Codex `0.177.3` 与 Agy `1.5.30` 首发的 `server/discover`）干净返回 JSON-RPC `-32601 Method not found`。
+- **协议细节**：对 `initialize` 前后的探测请求（如 Codex `0.177.3` 与 Agy `1.5.30` 首发的 `server/discover`）干净返回 JSON-RPC `-32601 Method not found`。
 
 | MCP 工具 | MCP Annotations | 参数与行为契约 |
 | :--- | :--- | :--- |
-| `worker_list_targets` | `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false` | 参数 `{}`。查 `allow_as_worker = 1` 实例，直接走 `HealthProbeCache(CachedOrProbe)` + `Quotas::availability()` 返回：`provider_instance_id`、`label`、`driver_kind`、`protection_note`、可用 `models`/`efforts`、实时配额状态。 |
-| `worker_dispatch` | `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false` *(实测 Codex `ask`/`auto` 下 0 弹窗)* | 参数 `{ tasks: [...], idempotency_key? }`。每个 task 必含 `brief` 且 XOR(`provider_instance_id`, `worker_thread_id`)；新建可指定 `model`、`effort`、`paths[]`（Slice 2 增加 `workspace_mode: "inherit" \| "new_child"` 默认 `"inherit"`、`base_policy: "require_clean" \| "committed_only"` 默认 `"require_clean"`）。单事务落库并校验（拒绝未知实例、禁用实例、非己方/busy/重复 `worker_thread_id`）后**立即返回** `{ batch_id, runs: [{ run_id, worker_thread_id, status: "running" }] }`。幂等键优先级：`idempotency_key` → `_meta.callId`（Codex 自带）→ 桥接单次调用 UUID。 |
-| `worker_status` | `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false` | 参数 `{ batch_id? }`。只读查询当前父线程的活跃/近期 batch、各 run 状态、是否处于 `NeedsDecision` 及截断结果，**不消费唤醒**。 |
-| `worker_cancel` | `readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false` | 参数 `{ run_id }`。精确取消单个 `run_id`（防止旧取消误杀同线程后续复审）；对已终态 run 幂等返回当前终态。 |
+| `worker_list_targets` | `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false` | 参数 `{}`。查 `allow_as_worker = 1` 实例，走 `HealthProbeCache(CachedOrProbe)` + `Quotas::availability()` 返回：`provider_instance_id`、`label`、`driver_kind`、`protection_note`、可用 `models`/`efforts`、实时配额状态。 |
+| `worker_dispatch` | `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false` *(实测 Codex `ask`/`auto` 下 0 弹窗)* | 参数 `{ tasks: [...], idempotency_key? }`（单批数量受 `MAX_WORKERS_PER_BATCH` 限制）。在边界校验解码为 `WorkerTaskSpec`（校验 `provider_instance_id` XOR `worker_thread_id`），由 daemon 填入活跃 `source_turn_id` 与 `wake_mode = Auto`；单事务落库并原子占用子线程后**立即返回** `{ batch_id, runs: [{ run_id, worker_thread_id, child_turn_id, status: "running" }] }`。幂等键优先级：`idempotency_key` → `_meta.callId` → 桥接单次调用 UUID（UUID 仅对携带同键重试去重）。 |
+| `worker_status` | `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false` | 参数 `{ batch_id? }`。只读查询当前父线程的 **`Auto` 批次**（不混入人类发起的 `Manual` 批次）活跃/近期状态、是否 `NeedsDecision` 及截断结果，**不消费唤醒**。 |
+| `worker_cancel` | `readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false` | 参数 `{ run_id }`。按 `(run_id, child_turn_id)` 精确取消单个运行中子任务；对已终态 run 幂等返回当前终态。 |
 
 ---
 
-## 4. 运行时核心引擎重构
+## 5. 运行时核心引擎与并发不变量
 
-### 4.1 强类型 `TurnInput` 替代硬编码 `UserMessage`
-`DaemonRuntime::claim_thread_for_launch_locked`（位于 [runtime/turn/launch.rs](../../crates/harn-daemon/src/runtime/turn/launch.rs#L231)）改为接收 `TurnInput`（并携带可选 `ThreadQueue` 与需原子标记消费的 `Vec<WorkerRunId>`）：
+### 5.1 统一 `TurnInput`、派生 `TurnOwnership` 与原子 `WorkerCommitEffect`
+- **`TurnInput`**（取代 `launch.rs` 中硬编码的 `QueuedMessage`）：
+  ```rust
+  pub(crate) enum TurnInput {
+      /// 人工直发或 FIFO 队列出队；绝不隐式吞并或消费任何未投递 Worker 结果。
+      User {
+          message: QueuedMessage,
+          source: UserTurnSource, // Direct | Dequeued(ThreadQueue)
+      },
+      /// 派发给 Worker 子线程的任务简报（dispatch 单事务已落库 Running + WorkerBrief）。
+      WorkerBrief {
+          batch_id: WorkerBatchId,
+          run_id: WorkerRunId,
+          parent_thread_id: ThreadId,
+          wake_mode: WorkerWakeMode,
+          brief: WorkerBriefSpec,
+      },
+      /// 一批或多批已就绪 Worker 结果汇总唤醒父线程（受 MAX_WAKE_PROMPT_BYTES 预算裁剪）。
+      WorkerWake {
+          runs: Vec<WorkerWakeItem>, // 构造保证非空
+      },
+  }
+  ```
+- **`TurnOwnership`** 直接从 `TurnInput` 派生并存入 `ActiveTurnState` / `TurnStream`，决定终态行为（不维护平行状态）。
+- **原子提交与独立投递确认**：
+  - `ThreadTransitionCommit` 携带可选 `worker_effect: Option<WorkerCommitEffect>`：
+    - `ClaimWake { run_ids }`：父线程 `Idle/Ready -> Running { turn_id }` + 写 `WorkerWake` + 将目标 `Pending` run 置为 `Claimed { parent_turn_id }` 落在同一事务；
+    - `SettleRun { run_id, expected_child_turn_id, outcome, settled_at_ms }`：子线程终态跃迁（`Completed`/`Cancelled`/`Failed`/`StoreError` 全覆盖）与 `worker_runs` 结算落在同一事务，彻底杜绝子线程已 `Idle` 而 run 仍 `running` 的崩溃分裂。
+  - `Claimed -> Submitted` / `UncertainDelivery` / `Pending` 回滚走**独立存储操作**（因 `send_turn` 返回 `Ok(stream)` 时父线程保持 `Running`，不涉及线程状态 CAS）：
+    - `ensure_live_session` 阶段确定未发送失败 → 回滚 `Claimed -> Pending` 并置 `hold_auto_wake = 1`；
+    - `send_turn` 返回 `Ok(stream)` → 标记 `Submitted { parent_turn_id }`；
+    - 进入 `send_turn` 后发生断连/错误（如 [codex/session.rs:570,1035](../../crates/harn-agent/src/codex/session.rs#L570) 写入 stdin 后报 `SessionClosed`）→ **禁止静默自动重放**，标为 `UncertainDelivery { parent_turn_id }` + 父线程 `Error` + `hold_auto_wake = 1`，留待用户显式重试（保留 [annotations.rs:356](../../crates/harn-daemon/src/annotations.rs#L356) 对 `send_message_inner` 返回时机与 `user_event_seq` 的契约）。
 
-```rust
-pub(crate) enum TurnInput {
-    /// 人工直接发送或从 thread_queues 弹出的消息；若父线程处于 Idle 且有未投递的
-    /// 已终态 Worker 结果，则一并作为结构化上下文注入本次 prompt 并原子标记已消费。
-    User {
-        message: QueuedMessage,
-        attached_worker_runs: Vec<WorkerRunDigest>,
-    },
-    /// 派发给 Worker 子线程的任务简报（写入 EventKind::WorkerBrief）。
-    WorkerBrief {
-        batch_id: WorkerBatchId,
-        run_id: WorkerRunId,
-        parent_thread_id: ThreadId,
-        brief: String,
-        paths: Vec<String>,
-        readonly_hint: bool,
-    },
-    /// 一批或多批已就绪 Worker 结果汇总唤醒父线程（写入 EventKind::WorkerWake）。
-    WorkerWake {
-        runs: Vec<WorkerRunDigest>,
-    },
-}
-```
-- `WorkerBrief` 构造发给 Provider 的实际 prompt 时，包含结构化任务头、聚焦路径列表与（`inherit` 模式下）简短只读约束；时间线仅展示简洁 `WorkerBrief` 事件，不伪造用户气泡。
-- `WorkerWake` 在同一存储事务内完成：① 父线程状态跃迁 `Idle/Ready -> Running { turn_id }`；② 写入 `EventKind::WorkerWake`；③ 将本次携带的全部 `run_id` 更新 `delivered_to_turn_id = turn_id`。确保崩溃恢复不会丢失或重复投递已消费结果。
+### 5.2 关闭单事务 `Running` 启动缝隙与 `ProjectionHub` 防死锁
+- **关闭取消竞态（[thread_runtime.rs:362-374](../../crates/harn-daemon/src/runtime/thread_runtime.rs#L362-L374)）**：`dispatch_worker_batch` 在单事务提交子线程 `Running { child_turn_id }` 后、释放派发屏障/锁之前，立即在 `ThreadRuntime` 中为全部子线程注册 `ActiveTurnPhase::Launching`（与现有 [launch.rs:268](../../crates/harn-daemon/src/runtime/turn/launch.rs#L268) 一致），确保任何并发 `thread.cancel_turn` 或 `workspace.remove` 都确定性路由给 `CancelOwner::Launcher`，不会误落入 `CancelOwner::Caller`。子线程异步启动任务纳入 daemon-owned work 管理。
+- **`ProjectionHub` 不可重入铁律**：`projection_barrier` 为写优先 `RwLock`，`worker_dispatch` 绝不可在已持 `catalog()`（`barrier.read()`）时重入 `append()`（再次 `barrier.read()`）。在 `ProjectionHub` 提供单次 `barrier.read()` 下的组合锁序（`catalog_publish_lock` → `event_append_lock`）一次性提交并广播新子线程、`WorkerDispatched` 与 `worker.batch_changed`。
 
-### 4.2 唯一调度仲裁器 `schedule_next_turn_locked(thread_id)`
-取代分散在 `runtime/turn/stream.rs`、`runtime/turn/launch.rs` 与 `runtime/queue.rs` 的多处续跑逻辑（队列 `Resume` 与 `worker.wake_now` 也统一走此路径）：
+### 5.3 唯一调度仲裁器 `schedule_next_turn_locked(thread_id)` 与同构终态规则
+- **调用时机（仅 3 处）**：① 线程到达 `CompletedCommitted`；② 任意子 run 在**全部退出路径**（正常完成、启动失败、取消、EOF、存储兜底）结算并释放 `lock_thread(child)` 后再获取 `lock_thread(parent)`；③ 用户显式队列 `Resume` 或手动 `worker.wake_now`。
+- **锁顺序铁律**：任意代码路径**永不同时持有两把 `lock_thread`**；**绝不在持有 `lock_catalog_mutation()` 时获取 `lock_thread()`**。
+- **仲裁优先级（确定性规则）**：
+  1. 自动调度仅接受 `Idle | Ready`（`Error` 态排除在自动调度之外，仅允许人工显式 `Resume` 或 `wake_now` 重试）；若 `thread.hold_auto_wake == true`（且非显式 `wake_now`），返回 `None`；
+  2. 查询所有就绪的 **`Auto`** batch（不含 `running`、不含 `uncertain_delivery`、至少 1 条 `pending`）：若非空，合并为 **1 次 `TurnInput::WorkerWake`** 并 claim；
+  3. 否则，若当前**不存在任何 `running` 的 `Auto` 子 run**，且 `thread_queue` 未暂停且非空：弹出队首 claim **`TurnInput::User`**（保证 `Queue next` 自然排在活跃 `Auto` Worker 与自动汇总之后；`Manual` 批次绝不阻塞队列）；
+  4. 否则返回 `None`。
+- **同构 `TurnCompleted` 规则（保持 5 态 `ThreadStatus` 不变）**：
+  1. 若本线程有未完结的 **`Auto` 子 run**（`running` 或 `pending`）→ 转入 **`Idle`**（不发假 `Ready`）；若自身亦为上级 `WorkerRun`，暂不向上交卷（同构预留深度 ≥ 2）；
+  2. 否则，若本次回合为 `WorkerRun`：
+     - `wake_mode == Auto` → 子线程转入 **`Idle`**，单事务提交 `SettleRun`，释放子锁后锁父线程广播 `worker.batch_changed` 并调用 `schedule_next_turn_locked(parent)`；
+     - `wake_mode == Manual` → 子线程转入 **`Ready`**（通知人类核对），单事务提交 `SettleRun`，释放子锁后广播 `worker.batch_changed`（不自动唤醒父线程）；
+  3. 否则（人工直发 / 队列出队 / `WorkerWake` 最终汇总）→ 转入 **`Ready`**。
 
-**调用时机（仅 3 处）**：
-1. 线程正常到达 `TurnCompleted`；
-2. 任意子 run 落入终态（完成/失败/取消/被删）——**先释放 `lock_thread(child)`，再获取 `lock_thread(parent)`**；
-3. 用户点击队列 `Resume` 或手动 `worker.wake_now`。
-
-**锁顺序铁律（结构上杜绝死锁）**：
-- 任意代码路径**永不同时持有两把 `lock_thread`**；
-- **绝不在持有 `lock_catalog_mutation()` 时获取 `lock_thread()`**（`workspace.rs` 等目录删除路径必须先处理线程/run，再获取 `lock_catalog_mutation()` 提交删除并广播）。
-
-**仲裁优先级（确定性规则）**：
-1. 若线程状态不在 `{Idle, Ready}`，或 `thread.hold_auto_wake == true`（除非本次是显式 `wake_now` / 人工发送清除挂起），直接返回 `None`；
-2. 查询该线程所有**可自动唤醒的 batch**（或 `wake_now` 指定的已终态子集）：若非空，将所有就绪且 `delivered_to_turn_id IS NULL` 的 run 合并为 **1 次 `TurnInput::WorkerWake`** 并 claim；
-3. 否则，若该线程当前**不存在任何 `state = 'running'` 的子 run**，且 `thread_queue` 未暂停且非空：弹出队首 claim **`TurnInput::User`**（保证人类 `Queue next` 自然排在所有等待中的 Worker 与父线程汇总之后）；
-4. 否则返回 `None`。
-
-### 4.3 同构 `TurnCompleted` 终态规则（保持 5 态 `ThreadStatus` 不变）
-在 [runtime/turn.rs](../../crates/harn-daemon/src/runtime/turn.rs#L158-L226) 的 `commit_terminal_locked`（`TurnEnd::Completed`）及 [runtime/turn/stream.rs](../../crates/harn-daemon/src/runtime/turn/stream.rs#L94-L99) 的 `TurnStep::CompletedCommitted` 续跑路径中按统一规则判定目标状态与交卷时机（继续遵守 `3df95ae` 确立的 commit-first 原子落盘不变量）：
-1. 检查当前线程是否有**未完结的子 run**（`running` 或已就绪未投递）：
-   - **有** → 本线程转入 **`ThreadStatus::Idle`**（不发假 `Ready` 通知，UI 派生显示 `Waiting for workers (m/n)`）；若本线程自身也是某个上级 `worker_run` 的执行者，**暂不向上级交卷**（为未来深度 ≥ 2 保持完全同构！）。
-   - **无** →
-     - 若本次回合是由 `TurnInput::WorkerBrief` 驱动的：转入 **`ThreadStatus::Idle`**（不触发未读完成提醒），提交该 `worker_run` 终态，释放 `lock_thread(child)` 后再锁父线程追加 `EventKind::WorkerCompleted`、广播 `worker.batch_changed` 并调用 `schedule_next_turn_locked(parent)`；
-     - 否则（人工直接发起的根线程或人工直接对子线程追问的回合）：转入 **`ThreadStatus::Ready`**。
-2. 历史队列副作用已于 `R2`（`94ed6c5`）收口为显式 `QueueMutation::{Unchanged, Replace, Pause}`，仅在显式取消（`TurnCancelled`）、错误（`TurnFailed`）或重启中断时暂停 `thread_queue`，正常 `Running -> Idle` 保持队列不变。
-
-### 4.4 拒审空输出、取消、删除与重启恢复
-- **拒审空输出识别（[Spike 4 §3.4](../spikes/spike4-worker-dispatch.md#34-spike-4--write-protection-reality-check)）**：在 [thread_runtime.rs](../../crates/harn-daemon/src/runtime/thread_runtime.rs) 的 `ActiveTurnState` 记录 `denied_tool_count: u32`。若 `WorkerBrief` 回合正常结束但 `final_text` 为空且 `denied_tool_count > 0`（如 `agy` 拒审后 0 字结束），在 `outcome_json` 写入 `empty_after_denial: true`，并在 `WorkerWake` 摘要中显式告知父线程 *“Worker ended without output after a tool permission was denied”*，绝不误报为评审通过。
-- **回合间 `worker.stop_all`**：在 `lock_thread(parent)` 下置 `hold_auto_wake = 1`（先立围栏阻止新唤醒），取消父线程活跃回合（若有），收集其全部 `running` 子 run 后释放父锁，逐个取消对应子线程（含阻塞在 `NeedsDecision` 的回合），并将子 run 落为 `cancelled`。下次用户主动发消息或点 `Wake now` 时自动清除 `hold_auto_wake`。
-- **删除工作区/线程清理（对齐 [workspace.rs](../../crates/harn-daemon/src/workspace.rs#L695-L721) 与 [`teardown_workspaces`](../../crates/harn-daemon/src/workspace.rs#L748-L769)）**：在 `teardown_sessions_for_threads(&thread_ids)` 之后、`lock_catalog_mutation()` 之前执行 Worker 清理：
-  - 若被删线程包含活跃子 Worker：先将其 `running` run 置为 `cancelled (worker_removed)`，释放后唤醒父线程 join，避免父 batch 永久挂死；
-  - 若被删线程包含父线程（含 `KeepChildren` 场景）：先置 `hold_auto_wake = 1` 并取消其活跃子 run，再由 Turso 删除与 `ON DELETE SET NULL` 解除关联。
-- **Daemon 重启恢复**：启动恢复阶段扫描 `worker_runs WHERE state = 'running'`，统一标记为 `failed (daemon_restarted)`；对所有存在未投递结果或中断 run 的父线程置 `hold_auto_wake = 1`，保留全部已完成的结果在数据库与 UI 卡片中，由用户决定是否点 `Wake now` 继续汇总，绝不静默重跑带副作用的操作。
+### 5.4 拒审空输出、取消、删除与无条件重启恢复
+- **拒审空输出与完整结果采集**：`ActiveTurnState` 记录 `denied_tool_count: u32` 与本回合已提交的 `UsageReported` 增量；结果提取兼容 Codex `final_answer` 与无 phase 标记的 ACP 助手输出，按 `WorkerResultSummary::{Text, EmptyAfterDenial, Empty}` 明确落库。
+- **`worker.stop_all`**：在 `lock_thread(parent)` 下置 `hold_auto_wake = 1`（并广播 `ThreadHoldAutoWakeUpdated`）、暂停父线程队列（即使父线程当前为 `Idle`）、取消父线程活跃回合（若有），收集其活跃子 run 后释放父锁，按 `(run_id, child_turn_id)` 经既有取消归属路径逐个取消子线程。
+- **删除工作区/线程（对齐 [workspace.rs:697-769](../../crates/harn-daemon/src/workspace.rs#L697-L769)）**：先立 `guard_removing` 围栏（阻止并发新派发）→ `teardown_sessions_for_threads` 停活跃会话 → **在可失败的磁盘删除之前**结算全部受影响残留 `running` run（避免磁盘删失败留下孤儿 run）→ 删磁盘 → 单事务删 DB → 释放锁后再调度跨工作区存活父线程。
+- **无条件启动恢复（修复 [writer/thread.rs:591](../../crates/harn-store/src/writer/thread.rs#L591) 早退漏洞）**：启动恢复**不得**在 `targets.is_empty()`（无活跃线程）时早退，必须无条件执行：① 将全部 `worker_runs WHERE state = 'running'` 结算为 `Failed(daemon_restarted)`；② 将全部 `delivery_state = 'claimed'` 转为 `UncertainDelivery`；③ 对存在未消费或不确定投递 `Auto` run 的父线程置 `hold_auto_wake = 1`，保留全部已完成结果供用户显式决定 `Wake now`，绝不静默重跑。
 
 ---
 
-## 5. 驱动升级与默认权限策略
+## 6. 驱动升级与默认权限策略
 
-### 5.1 评审默认模式与诚实标签（4 家开箱可用）
-Slice 1 `workspace_mode = "inherit"` 自动按目标实例探测到的可用模式选择最克制默认值，并在 `worker_list_targets` 与设置页展示诚实说明：
-
-| `DriverKind` | `inherit` 默认模式 | `protection_note` 诚实标签 |
+### 6.1 评审默认模式与诚实标签（4 家开箱可用）
+| `DriverKind` | Slice 1 评审默认模式 | `protection_note` 诚实标签 |
 | :--- | :--- | :--- |
 | `codex` | `ask`（`on-request` × `read-only` × `user`） | `Sandboxed read-only (prompts on escalation)` |
 | `qwen` | `dontAsk`（未声明则退回 `default`） | `Blocks writes & shell (subject to saved Qwen rules)` |
 | `agy` | `default` | `Prompts before edits & commands` |
 | `cursor`（`cursor-agent`） | `plan` | `Advisory read-only (no runtime shell block)` |
-| 未来新增 ACP 驱动 | 若声明 `"default"` 则用之，否则沿用安全默认 | `Provider-managed permissions` |
 
-Slice 2 `workspace_mode = "new_child"` 沿用该实例默认工作模式，绝不静默提升至 `full-access` / `yolo`。
-
-### 5.2 两项驱动小升级（基于 Spike 4 实测）
-1. **Codex（[crates/harn-agent/src/codex/](../../crates/harn-agent/src/codex/)）**：**待 Slice 1 落地**
-   - 在 `SessionStartSpec` 增加内部专属字段（如 `worker_bridge: Option<WorkerBridgeSpec>`），由 Codex 启动器编码为 `-c mcp_servers.harn_workers={..., env_vars=[...], required=true, startup_readiness="connection"}` 并仅向子进程注入 env（避免破坏公共 `McpServerSpec` 语义）。
-   - 在 [translator/approvals.rs](../../crates/harn-agent/src/codex/translator/approvals.rs#L134-L167) 识别 `mcpServer/elicitation/request`：当 `mode == "form"` 且 `_meta.codex_approval_kind == "mcp_tool_call"` 时，映射为现有 `ApprovalAction::ToolCall` + `ApprovalRequested`（提取 `serverName`、`_meta.tool_name`、`_meta.tool_params`、`message`，按 `_meta.persist` 暴露 `AllowOnce` / `AllowForSession` / `Decline`）；回复 `{"action": "accept", "content": {}, ...}` 或 `{"action": "decline", "content": null}`；其他非 `mcp_tool_call` 表单/URL elicitation 暂保持 `-32601`。
-2. **ACP（[crates/harn-agent/src/acp/driver.rs](../../crates/harn-agent/src/acp/driver.rs#L346-L428)）**：**✅ 已在 Batch R3（`9bf70d0`）落地**
-   - `configure_session` 切换权限模式时，已优先调用 ACP v1 标准的 `session/set_config_option(category=Mode)`（响应缺失 `configOptions` 时 fail-closed），仅当驱动未声明 `Mode` config option 时回退 `session/set_mode`；
-   - 无论新建还是 `session/resume` / `session/load`，均统一重新执行并校验目标模式（修复 `qwen` 续聊后静默回退 `"auto"`）。
+### 6.2 驱动升级清单
+1. **Codex（[crates/harn-agent/src/codex/](../../crates/harn-agent/src/codex/)）— PR 2（`W1.2`）落地**：
+   - `SessionStartSpec` 增加内部专属 `worker_bridge: Option<WorkerBridgeSpec>`，编码为 `-c mcp_servers.harn_workers={..., env_vars=["HARN_WORKER_BOOTSTRAP"], required=true, startup_readiness="connection"}` 并仅经子进程 `.env(...)` 传 token（`argv`/`stderr`/Debug 零明文）。
+   - [translator/approvals.rs](../../crates/harn-agent/src/codex/translator/approvals.rs#L134-L167) 识别 `mcpServer/elicitation/request`（仅限 `mode == "form"` 且 `_meta.codex_approval_kind == "mcp_tool_call"`），使用独立 `PendingServerRequestKind::McpElicitation` 变体（不假定存在 `item_id`），按 `_meta.persist` 映射允许的持久化选项并正确编码 `{"action": "accept", "content": {}, ...}` / `{"action": "decline", "content": null}`；其他表单/URL elicitation 保持 `-32601`。
+2. **ACP（[crates/harn-agent/src/acp/driver.rs](../../crates/harn-agent/src/acp/driver.rs)）**：
+   - `session/set_config_option(Mode)` 优先 + 续聊重设模式 **✅ 已在 `R3` 完成**；
+   - PR 2（`W1.2`）补齐将 `SessionStartSpec.worker_bridge` 转为 `acp::McpServer::Stdio` + `EnvVariable("HARN_WORKER_BOOTSTRAP", token)` 注入。
 
 ---
 
-## 6. Web 前端状态与交互（对齐 `1e641a9` 纯 TS 外部 Store）
+## 7. Web 前端状态与交互
 
-1. **状态与同步（[catalogReducer.ts](../../apps/web/src/state/catalogReducer.ts) & [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)）**
-   - `CatalogState` 新增 `workerBatches: Record<ThreadId, WorkerBatchSummary[]>`（与 `queues` 同构）：
-     - `applyCatalogSnapshot` 重置为 `{}`，由紧随其后（且在 `subscribe_events` `RpcResponse` 之前送达）的 `worker.batch_changed` 批量水合；
-     - `project_removed` 与 `workspaces_removed` 同步执行 `omitKeys(state.workerBatches, removedThreadIds)`；
-     - 收到 `CatalogChangedNotification::ThreadUpserted` 插入新子线程时，不抢占当前 `activeThreadByWs` 焦点。
-   - **Diff 刷新修正**：在 `workbenchController.ts` 的 `NOTIF_EVENT_APPENDED` 分支中，当 `kind === "turn_completed"` 且 `workspace_id === this.activeWorkspaceId` 时即触发静默 Diff 刷新（不再只依赖 `ThreadStatus::Ready`）。
+1. **状态与无闪烁原子同步（[catalogReducer.ts](../../apps/web/src/state/catalogReducer.ts) & [workbenchController.ts](../../apps/web/src/state/workbenchController.ts)）**
+   - `CatalogState` 新增 `workerBatches: Record<ThreadId, WorkerBatchSummary[]>`（与 `queues` 同构），删除项目/工作区同步 `omitKeys`，插入 `Worker` 子线程不抢占 `activeThreadByWs`。
+   - 保留独立有界 `thread.queue_changed` 与 `worker.batch_changed` 帧，在 live lag recovery 收到 `catalog.snapshot` 后缓存后续投影直到 **`projection.snapshot_end`** 再一次性原子提交，消灭中间闪烁。
+   - **Diff 刷新修正**：`NOTIF_EVENT_APPENDED` 收到 `turn_completed` 且匹配当前活跃工作区即触发静默 Diff 刷新（不再只依赖 `ThreadStatus::Ready`）。
 2. **对话舞台与导航体验**
-   - **父线程 `WorkRail`**：`WorkerDispatched` / `WorkerCompleted`（与活跃 `workerBatches` 实时合并）渲染紧凑的 **Worker Batch 卡片**，逐行显示目标实例、brief 摘要、实时状态（运行中 / 待审批 / 完成 / 失败 / 拒审空输出），点击直达对应子线程（Slice 2 支持跨工作区跳转）。
-   - **时间线事件样式**：`WorkerBrief` 渲染为子线程顶部的简洁任务标头（附可点击返回父线程链接）；`WorkerWake` 渲染为父线程内的可折叠分隔条（如 `2 workers finished · View summaries`），不占人工对话气泡视觉权重。
-   - **单槽 Live Status 条**：父线程在 `Idle` 且存在活跃子 run（或 `hold_auto_wake` 且有未消费结果）时显示 `Waiting for workers (1/2)`，附 **`Wake now (1 ready)`** 与 **`Stop all`** 操作；人类 `Queue next` 列表展示 `After workers` 标签。
-   - **线程栏 1 层分组**：`kind === "worker"` 线程按 `parent_thread_id` 紧贴父线程下方缩进展示（带紧凑状态点）；用户切入后可正常审批、查看轨迹或直接人工追问。
-   - **注意力计数与跳转（`FocusCounts` / `Mod+J` / `Mod+K`）**：子线程 `NeedsDecision` 仅由子线程计入 `FocusCounts` 并冒泡至 `Mod+J` 轮询与 `Mod+K`（Search & Jump）置顶列表，父线程卡片镜像显示 `Needs approval → Open worker` 深链；子线程交卷落 `Idle`，仅父线程最终交付亮 `Ready`。
-   - **设置页**：每个 Provider 实例展示 `Allow as worker` 开关与一行诚实的 `protection_note`。
+   - **独立 Worker Batch 卡片（放在 `WorkRail` 外部！）**：[TimelineStream.tsx:248,342](../../apps/web/src/components/stage/TimelineStream.tsx#L248) 在回合完成后会自动折叠 `WorkRail`，因此 `WorkerDispatched` 对应的 Worker Batch 卡片**必须渲染在 `WorkRail` 外部**（与 `HandoffCard` 同级），按 `batch_id` 实时合并 `workerBatches`（历史 batch 按需经 `worker.status` 加载），逐行展示目标实例、brief 摘要、实时状态（运行中 / `Needs approval → Open worker` / 完成 / 失败 / `EmptyAfterDenial`），点击直达对应子线程与精确 `child_turn_id`。
+   - **时间线事件样式**：`WorkerBrief` 渲染为子线程顶部简洁任务标头（附返回父线程链接）；`WorkerWake` 渲染为父线程可折叠分隔条（含 `UncertainDelivery` 显式重试提示）。
+   - **单槽 Live Status 条**：父线程 `Idle` 且存在活跃/挂起 `Auto` run 时显示 `Waiting for workers (m/n)` + **`Wake now`** + **`Stop all`**；`Queue next` 项显示 `After workers` 标签。
+   - **线程栏 1 层分组与快捷键**：`Worker` 子线程紧贴父线程下方缩进展示并同步更新数字快捷键映射；子线程 `NeedsDecision` 仅由子线程计入 `FocusCounts` 冒泡至 `Mod+J`/`Mod+K`。
+   - **设置页**：每个 Provider 实例展示 `Allow as worker` 开关（经 `WorkerAccess`）与一行诚实的 `protection_note`。
 
 ---
 
-## 7. 垂直切片拆解与验收
+## 8. 垂直切片（5-PR 实施计划）与验收
 
-> **前置基础**：[全产品领域重构计划](harn-domain-refactor-plan.md) 的 Tier 1（`R1`–`R4`）与 Tier 2（`T2.1`–`T2.4`）以及后续模块拆分、流式解耦与 commit-first 收敛已全部完成（基线 `add78d6`，`runtime.rs` 已拆出 `runtime/turn/{launch,decisions,stream}.rs` 与 `runtime/stream_hub.rs`），可直接进入 Slice 1。Worker 自身的新增代码按自包含模块落地：`runtime/worker_auth.rs`（`WorkerBridgeAuth`）、`runtime/worker_policy.rs`、`runtime/turn_scheduler.rs`（`TurnInput` + 唯一仲裁器，对接 `runtime/turn/` 与 `TurnStep`）、`runtime/workers.rs`，不向 `runtime.rs` 继续裸塞状态。
+### Slice 1（`W1`）：同工作区并行评审 & 多轮同线程 Re-review（5 个独立全绿 PR）
 
-### Slice 1：同工作区并行评审 & 多轮同线程 Re-review（MVP 核心闭环）
-1. **Store & Protocol**：更新 `0001_init.sql`、`harn-store` 事务 CRUD（含 `claim_worker_wake` 与启动恢复）、`harn-protocol` DTO/通知并执行 `HARN_UPDATE_TS=1 cargo test -p harn-protocol`。
-2. **Agent 驱动**：落地 Codex 私有 bridge overlay + `mcp_tool_call` elicitation（ACP `set_config_option(Mode)` 优先 + resume 模式重设已在 `R3` 完成）。
-3. **Daemon 运行时与桥接**：落地 `TurnInput`、`schedule_next_turn_locked`、`denied_tool_count`、`ConnectionPhase::WorkerBridge`、`harnd mcp-worker-bridge`、`worker.*` RPC、`worker.batch_changed` 投影、删除与重启恢复。
-4. **Web UI**：落地 `catalogReducer` + `workbenchController` Diff 刷新修正 + `WorkRail` Worker 卡片 + 线程栏分组 + `Waiting` 控制条 + 设置页开关。
-5. **验收标准**：
-   - 确定性集成测试：并行 2 Worker 一快一慢 + 1 阻塞审批 + 手动 `Wake now` + 延迟 sibling 再次唤醒 + 同线程 Re-review + `Stop all` + `Queue next` 顺序 + 删子线程解除阻塞 + Turso 重启恢复（`hold_auto_wake` 不重跑）；
-   - 真机端到端验证：主线程（Codex / Agy）并行派发 Codex + Qwen/Agy 评审，验证无多余弹窗、审批冒泡、自动汇总与二轮同线程复审。
+| PR | 范围 | 核心交付 | 验收门禁 |
+| :--- | :--- | :--- | :--- |
+| **`W1.1`** | `harn-protocol` + `harn-store`（+ 全仓最小编译适配） | 锁定 §2 全部领域类型（`WorkerBatchId`/`WorkerRunId`/`ThreadRole`/`WorkerTaskSpec`/`WorkerTaskTarget`/`DispatchOrigin`/`WorkerWakeMode`/`WorkerAccess`/`WorkerProviderSnapshot`/`WorkerRunStatus`/`WorkerRunOutcome`/`WorkerResultSummary`/`WorkerTurnUsage`/`WorkerDeliveryState`/`WorkerCancelReason`、3 个事件变体、`worker.batch_changed`/`projection.snapshot_end`/`ThreadHoldAutoWakeUpdated`、`worker.*` RPC）与 `protocol.ts`；落地 §3 `0001_init.sql`、双部分唯一索引、`writer/worker.rs` 单事务派发与原子 `ThreadTransitionCommit + WorkerCommitEffect`、独立投递状态更新与无条件重启恢复 | `harn-protocol` 往返 + TS 零漂移；`harn-store` 单测覆盖 Turso `NULL`/non-`NULL` 幂等唯一索引、同子线程并发唯一约束、单事务派发+回滚、部分 `wake_now` claim、重启恢复早退修复；全仓 CI 全绿 |
+| **`W1.2`** | `harn-agent` | `SessionStartSpec.worker_bridge`、Codex bridge overlay + 脱敏、Codex `PendingServerRequestKind::McpElicitation`（`mcp_tool_call`）、ACP `stdio` bridge 注入 | Codex 配置脱敏/编码单测、`mcp_tool_call` elicitation 回放/mock 集成测试（批准/拒绝/非 `mcp_tool_call` 回 `-32601`）、ACP stdio bridge 注入测试；CI 全绿 |
+| **`W1.3`** | `harn-daemon`（调度器与编排核心） | `worker_policy.rs`、`turn_scheduler.rs`（`TurnInput` + 派生 `TurnOwnership` + `schedule_next_turn_locked`）、`workers.rs`、`ProjectionHub` 单屏障组合锁序 + `projection.snapshot_end`、`ActiveTurnPhase::Launching` 原子注册、`workspace.rs` 删除围栏与结算顺序、无条件启动恢复接线 | `FakeAgentDriver` 全套确定性集成测试：并行快慢 + 审批冒泡 + `wake_now` 部分唤醒与延迟 sibling 再唤醒 + 同线程 Re-review + `stop_all`（含暂停空闲队列）+ `Queue next` 顺序 + `Manual` 不阻塞父线程 + 拒审空输出 + 删子/删父清理 + Turso 重启恢复与不确定投递不重放 |
+| **`W1.4`** | `harn-daemon`（安全鉴权与 MCP 桥接） | `WorkerBridgeAuth` 预分配代次（`PendingStartup` → `Active` → `revoke`）、`ConnectionPhase::WorkerBridge` 静态白名单与准入复验、`harnd mcp-worker-bridge` 子命令（4 工具 + `server/discover` `-32601`） | token 防重放/启动期握手/代次失效/越权 RPC 拒绝/深度 1 不注入集成测试 + `mcp-worker-bridge` stdio 端到端测试 + 真机 Codex/Agy 跨模型派发与二轮复审实测 |
+| **`W1.5`** | `apps/web` | `catalogReducer` `workerBatches` + `projection.snapshot_end` 原子收口、`turn_completed` Diff 静默刷新、独立于 `WorkRail` 的 Worker Batch 卡片、`WorkerBrief`/`WorkerWake` 时间线样式、`Waiting for workers` 控制条、线程栏 1 层分组与快捷键、设置页 `Allow as worker` + `protection_note` | Vitest（`catalogReducer`、`timelineProjection`、`liveMode`、`conversationUx`）全绿 + 浏览器连真实 `harnd` 全流程验收 |
 
-### Slice 2：隔离并行开发（`new_child` Worktree）与 `harn worker` CLI
-1. **`workspace_mode = "new_child"`**：
-   - 单次 `worker_dispatch` 对整个 batch 捕获同一父 `HEAD` OID（拒绝 unborn HEAD），传 `base_ref_override` 创建子 worktree；
-   - 支持 `base_policy: require_clean | committed_only`（默认 `require_clean`，脏工作区返回有界脏文件列表样本与总数）；
-   - 同 `worker_thread_id` follow-up 复用原 worktree；交卷后保留分支与工作区供人工 Diff/合并，不自动 merge/删除。
-2. **变更统计**：Worker 终态时复用 `harn-vcs` 轻量 summary diff 路径计算相对锁定 `base_oid` 的 `changed_files` 写入 `outcome_json`。
-3. **CLI**：在 `harn-cli` 新增 `harn worker list | dispatch | status | cancel`，直连 `harnd` 同一套 `worker.*` RPC。
+### Slice 2（`W2`）：隔离并行开发（`new_child` Worktree）与 `harn worker` CLI
+1. **`workspace_mode = "new_child"`**：在 `WorkerTaskTarget::NewThread` 增量引入 `workspace_mode` 与 `base_policy: require_clean | committed_only`；单次 `worker_dispatch` 锁定同一父 `HEAD` OID（拒绝 unborn HEAD），复用 `provision_child_worktree` 创建子 worktree，保留分支供人工 Diff/合并。
+2. **变更统计**：Worker 终态复用 `harn-vcs` 轻量 summary diff 路径计算相对 `base_oid` 的 `changed_files` 写入 `WorkerRunOutcome::Completed`。
+3. **CLI**：在 `harn-cli` 新增 `harn worker list | dispatch | status | cancel`，直连同一套 `worker.*` RPC。
 
 ---
 
-## 8. 未来扩展深度 ≥ 2 预留清单（明确不在 MVP 内）
+## 9. 未来扩展深度 ≥ 2 预留清单（明确不在 MVP 内）
 
-由于 `threads.dispatch_depth` 与“无未完结子 run 才向上交卷”的同构规则已在 MVP 落地，未来放开 `MAX_DISPATCH_DEPTH > 1` 时仅需增量补齐以下 3 项治理能力：
+由于 `threads.dispatch_depth` 与“无未完结 `Auto` 子 run 才向上交卷”的同构规则已在 MVP 落地，未来放开 `MAX_DISPATCH_DEPTH > 1` 时仅需增量补齐以下 3 项治理能力：
 1. **整树预算护栏**：增加 `root_thread_id` 与整棵树的最大总 run 数 / 总并发上限，防止多层扇出指数消耗配额；
 2. **递归级联取消**：`worker.stop_all` 沿 `parent_thread_id` 递归取消整棵子树；
 3. **多层树 UI 与审批面包屑**：将标签栏 1 层缩进升级为可折叠树或独立编排面板，注意力跳转（`Mod+K` / 审批项）展示完整祖先路径（如 `Root → Impl → Reviewer`）。

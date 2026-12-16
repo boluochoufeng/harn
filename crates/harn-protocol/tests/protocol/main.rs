@@ -6,3 +6,4 @@ mod diff_annotation;
 mod domain_agent;
 mod events;
 mod rpc_framing;
+mod worker;

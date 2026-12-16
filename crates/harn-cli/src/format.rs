@@ -537,6 +537,11 @@ pub(crate) fn format_event_detail(payload: &EventPayload) -> String {
             Some(ms) => format!("turn_id={} ({ms}ms)", ev.turn_id),
             None => format!("turn_id={}", ev.turn_id),
         },
+        EventPayload::WorkerDispatched(ev) => {
+            format!("{} workers in {}", ev.runs.len(), ev.batch_id)
+        }
+        EventPayload::WorkerBrief(ev) => ev.brief.clone(),
+        EventPayload::WorkerWake(ev) => format!("{} worker results", ev.runs.len()),
         EventPayload::HandoffIn(ev) => ev
             .summary
             .clone()

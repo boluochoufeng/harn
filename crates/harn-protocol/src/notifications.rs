@@ -34,6 +34,26 @@ pub struct CatalogSnapshotNotification {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CatalogChangedNotification {
+    /// Updates dispatch eligibility for one account.
+    ProviderWorkerAccessUpdated {
+        /// Identifies the affected account.
+        instance_id: ProviderInstanceId,
+        /// Reports whether new assignments are allowed.
+        allow_as_worker: bool,
+        /// Records the change in Unix milliseconds.
+        updated_at_ms: i64,
+    },
+    /// Updates automatic result delivery for one parent.
+    ThreadHoldAutoWakeUpdated {
+        /// Identifies the affected parent.
+        thread_id: ThreadId,
+        /// Routes the change by the parent's workspace.
+        workspace_id: WorkspaceId,
+        /// Indicates that automatic delivery is suspended.
+        hold_auto_wake: bool,
+        /// Records the change in Unix milliseconds.
+        updated_at_ms: i64,
+    },
     /// Adds or replaces a project by ID.
     ProjectUpserted {
         /// Supplies the committed project metadata.
@@ -311,3 +331,24 @@ pub struct ThreadQueueChangedNotification {
     /// Replaces earlier revisions of the queue.
     pub queue: crate::thread::ThreadQueue,
 }
+
+/// Publishes a single batch independently of the catalog frame.
+pub const NOTIF_WORKER_BATCH_CHANGED: &str = "worker.batch_changed";
+
+/// Marks the end of a subscription or recovery snapshot.
+pub const NOTIF_PROJECTION_SNAPSHOT_END: &str = "projection.snapshot_end";
+
+/// Replaces a batch in the parent workspace projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkerBatchChangedNotification {
+    /// Identifies the receiving conversation.
+    pub parent_thread_id: ThreadId,
+    /// Routes delivery by the parent's workspace.
+    pub workspace_id: WorkspaceId,
+    /// Supplies the complete current batch.
+    pub batch: crate::WorkerBatchSummary,
+}
+
+/// Completes the coordinated catalog, queue and batch snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProjectionSnapshotEndNotification {}

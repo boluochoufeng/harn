@@ -2,6 +2,8 @@
 
 mod pool;
 mod reads;
+pub(crate) mod worker;
+use crate::writer::{DeliveryUpdate, WorkerWrite};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,8 +12,9 @@ use std::path::Path;
 use std::thread;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, EnvironmentId, EventSeq, FocusCounts, ProjectId,
-    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, EnvironmentId, EventSeq, FocusCounts, ProjectId,
+    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerAccess, WorkerBatchId,
+    WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
 };
 use tokio::sync::{mpsc, oneshot};
 use turso::Builder;
@@ -20,9 +23,9 @@ use crate::codec::map_turso_error;
 use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewThread, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
-    WorkspaceRecord,
+    NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
+    ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
+    ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
 use crate::store::{BoxFuture, Store};
 use crate::writer::{AnnotationWrite, CatalogWrite, ThreadWrite, WriteCommand, run_writer_loop};
@@ -152,6 +155,27 @@ impl TursoStore {
 
         read_pool.clear();
         flush_result
+    }
+
+    fn update_delivery(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+        update: DeliveryUpdate,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let parent_thread_id = parent_thread_id.clone();
+        let parent_turn_id = parent_turn_id.clone();
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Worker(WorkerWrite::Delivery {
+                    parent_thread_id,
+                    parent_turn_id,
+                    update,
+                    reply,
+                })
+            })
+            .await
+        })
     }
 
     async fn send_write<T>(
@@ -516,11 +540,185 @@ impl Store for TursoStore {
         })
     }
 
+    fn set_provider_worker_access(
+        &self,
+        instance_id: &ProviderInstanceId,
+        access: WorkerAccess,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let instance_id = instance_id.clone();
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Worker(WorkerWrite::Access {
+                    instance_id,
+                    access,
+                    updated_at_ms,
+                    reply,
+                })
+            })
+            .await
+        })
+    }
+
+    fn set_thread_hold_auto_wake(
+        &self,
+        thread_id: &ThreadId,
+        hold: AutoWakeHold,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let thread_id = thread_id.clone();
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Worker(WorkerWrite::Hold {
+                    thread_id,
+                    hold,
+                    updated_at_ms,
+                    reply,
+                })
+            })
+            .await
+        })
+    }
+
+    fn dispatch_worker_batch(
+        &self,
+        batch: NewWorkerBatch,
+    ) -> BoxFuture<'_, Result<WorkerDispatch, StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| WriteCommand::Worker(WorkerWrite::Dispatch { batch, reply }))
+                .await
+        })
+    }
+
+    fn confirm_worker_wake_submitted(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.update_delivery(parent_thread_id, parent_turn_id, DeliveryUpdate::Submitted)
+    }
+
+    fn mark_worker_wake_uncertain(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.update_delivery(parent_thread_id, parent_turn_id, DeliveryUpdate::Uncertain)
+    }
+
+    fn release_worker_wake_claim(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+        hold: AutoWakeHold,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.update_delivery(
+            parent_thread_id,
+            parent_turn_id,
+            DeliveryUpdate::Release(hold),
+        )
+    }
+
+    fn settle_worker_runs_for_threads(
+        &self,
+        thread_ids: &[ThreadId],
+        reason: WorkerCancelReason,
+        settled_at_ms: i64,
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>> {
+        let thread_ids = thread_ids.to_vec();
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Worker(WorkerWrite::Teardown {
+                    thread_ids,
+                    reason,
+                    settled_at_ms,
+                    reply,
+                })
+            })
+            .await
+        })
+    }
+
+    fn get_worker_batch(
+        &self,
+        batch_id: &WorkerBatchId,
+    ) -> BoxFuture<'_, Result<Option<WorkerBatchSummary>, StoreError>> {
+        let batch_id = batch_id.clone();
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let batch = worker::batches(guard.connection(), "b.id = ?1", [batch_id.as_str()])
+                .await?
+                .pop();
+            guard.recycle();
+            Ok(batch)
+        })
+    }
+
+    fn list_worker_batches(
+        &self,
+        parent_thread_id: Option<&ThreadId>,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>> {
+        let parent = parent_thread_id.cloned();
+        let workspace = workspace_id.cloned();
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let batches = worker::batches(
+                guard.connection(),
+                "(?1 IS NULL OR b.parent_thread_id = ?1) AND (?2 IS NULL OR t.workspace_id = ?2)",
+                (
+                    parent.as_ref().map(ThreadId::as_str),
+                    workspace.as_ref().map(WorkspaceId::as_str),
+                ),
+            )
+            .await?;
+            guard.recycle();
+            Ok(batches)
+        })
+    }
+
+    fn list_ready_auto_worker_batches(
+        &self,
+        parent_thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>> {
+        let parent = parent_thread_id.clone();
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let batches =
+                worker::batches(guard.connection(), worker::READY_AUTO, [parent.as_str()]).await?;
+            guard.recycle();
+            Ok(batches)
+        })
+    }
+
+    fn has_active_auto_workers(
+        &self,
+        parent_thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let parent = parent_thread_id.clone();
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let mut rows = guard
+                .connection()
+                .query(
+                    "SELECT 1 FROM worker_batches b JOIN worker_runs r ON r.batch_id=b.id
+                WHERE b.parent_thread_id=?1 AND b.wake_mode='auto' AND r.state='running' LIMIT 1",
+                    [parent.as_str()],
+                )
+                .await
+                .map_err(map_turso_error)?;
+            let active = rows.next().await.map_err(map_turso_error)?.is_some();
+            drop(rows);
+            guard.recycle();
+            Ok(active)
+        })
+    }
+
     fn reconcile_interrupted_threads_on_boot(
         &self,
         error_code: &str,
         error_message: &str,
-    ) -> BoxFuture<'_, Result<Vec<ReconciledThread>, StoreError>> {
+    ) -> BoxFuture<'_, Result<ReconciledBoot, StoreError>> {
         let error_code = error_code.to_owned();
         let error_message = error_message.to_owned();
         Box::pin(async move {

@@ -350,6 +350,8 @@ class Phase1TestTransport implements RpcTransport {
         const thread: Thread = {
           id: `thr_created_${this.threads.length + 1}`,
           workspace_id: p.workspace_id,
+          role: { kind: "user" },
+          hold_auto_wake: false,
           parent_thread_id: null,
           provider_instance_id: p.provider_instance_id,
           model_id: p.model_id ?? "gpt-5.4",
@@ -594,6 +596,7 @@ function makeSeed() {
     id: "prov_codex",
     driver_kind: "codex",
     label: "Codex · Work",
+    allow_as_worker: true,
     isolated_home_dir: "~/.harn/homes/codex-work",
     quota_availability: { state: "unknown" },
     quota_snapshot: null,
@@ -798,6 +801,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thrA: Thread = {
       id: "thr_a",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -813,6 +818,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thrB: Thread = {
       id: "thr_b",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -986,6 +993,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const readyThread: Thread = {
       id: "thr_ready",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1130,6 +1139,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thr: Thread = {
       id: "thr_long",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1260,6 +1271,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thr: Thread = {
       id: "thr_wire",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1323,6 +1336,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thrA: Thread = {
       id: "thr_conc_a",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1338,6 +1353,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thrB: Thread = {
       id: "thr_conc_b",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1463,6 +1480,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const readyThread: Thread = {
       id: "thr_paged",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1557,6 +1576,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thr: Thread = {
       id: "thr_repro",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1672,6 +1693,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thr: Thread = {
       id: "thr_cold_launch",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1789,6 +1812,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const thr: Thread = {
       id: "thr_tools_vis",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",
@@ -1972,6 +1997,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     const { project, workspace, instance } = makeSeed();
     const now = Date.now();
     const thr: Thread = {
+      role: { kind: "user" },
+      hold_auto_wake: false,
       id: "thr_slash",
       workspace_id: workspace.id,
       provider_instance_id: instance.id,
@@ -2045,6 +2072,8 @@ describe("Phase 2 conversation traces", () => {
   function traceSeed(status: Thread["status"]) {
     const seed = makeSeed();
     const thread: Thread = {
+      role: { kind: "user" },
+      hold_auto_wake: false,
       id: "trace",
       workspace_id: seed.workspace.id,
       provider_instance_id: seed.instance.id,
@@ -2699,6 +2728,8 @@ describe("Phase 2 conversation traces", () => {
     const thr: Thread = {
       id: "thr_codex_tier1_ui",
       workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
       parent_thread_id: null,
       provider_instance_id: instance.id,
       model_id: "gpt-5.4",

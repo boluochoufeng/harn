@@ -260,7 +260,7 @@ impl TursoStore {
             let mut rows = guard
                 .query_cached(
                     "SELECT id, driver_kind, label, isolated_home_dir, \
-                            quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append \
+                            quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append, allow_as_worker \
                      FROM provider_instances \
                      WHERE id = ?1",
                     [Value::Text(instance_id)],
@@ -287,7 +287,7 @@ impl TursoStore {
             let mut rows = guard
                 .query_cached(
                     "SELECT id, driver_kind, label, isolated_home_dir, \
-                            quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append \
+                            quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append, allow_as_worker \
                      FROM provider_instances \
                      ORDER BY created_at_ms ASC, id ASC",
                     (),
@@ -317,7 +317,7 @@ impl TursoStore {
                     "SELECT id, workspace_id, parent_thread_id, provider_instance_id, model_id, \
                             permission_mode, provider_session_id, title, status, active_turn_id, \
                             pending_approval_id, error_code, error_message, total_input_tokens, \
-                            total_output_tokens, created_at_ms, updated_at_ms \
+                            total_output_tokens, created_at_ms, updated_at_ms, dispatch_depth, hold_auto_wake \
                      FROM threads \
                      WHERE id = ?1",
                     [Value::Text(thread_id)],
@@ -349,7 +349,7 @@ impl TursoStore {
                         "SELECT id, workspace_id, parent_thread_id, provider_instance_id, model_id, \
                                 permission_mode, provider_session_id, title, status, active_turn_id, \
                                 pending_approval_id, error_code, error_message, total_input_tokens, \
-                                total_output_tokens, created_at_ms, updated_at_ms \
+                                total_output_tokens, created_at_ms, updated_at_ms, dispatch_depth, hold_auto_wake \
                          FROM threads \
                          WHERE workspace_id = ?1 \
                          ORDER BY created_at_ms ASC, id ASC",
@@ -362,7 +362,7 @@ impl TursoStore {
                         "SELECT id, workspace_id, parent_thread_id, provider_instance_id, model_id, \
                                 permission_mode, provider_session_id, title, status, active_turn_id, \
                                 pending_approval_id, error_code, error_message, total_input_tokens, \
-                                total_output_tokens, created_at_ms, updated_at_ms \
+                                total_output_tokens, created_at_ms, updated_at_ms, dispatch_depth, hold_auto_wake \
                          FROM threads \
                          ORDER BY created_at_ms ASC, id ASC",
                         (),

@@ -89,6 +89,13 @@ async fn handle_handshake_frame(
         }
     };
 
+    if params.client_kind == ClientKind::WorkerBridge {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("worker bridge connections are not supported"),
+        ));
+    }
+
     if params.protocol_version != PROTOCOL_VERSION {
         let mut error = RpcErrorObject::invalid_params(format!(
             "unsupported protocol_version {}: server requires {PROTOCOL_VERSION}",

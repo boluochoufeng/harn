@@ -17,6 +17,7 @@ mod rpc;
 mod system;
 mod thread;
 mod ts_export;
+mod worker;
 mod workspace;
 
 pub use agent::{
@@ -64,17 +65,18 @@ pub use framing::{BoundedLineReader, LineReadError};
 pub use fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 pub use ids::{
     AnnotationId, ApprovalId, ArtifactId, CheckpointId, EnvironmentId, EventSeq, ProjectId,
-    ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
+    ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
 };
 pub use notifications::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
     FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
-    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
-    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
-    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, QuotaUpdatedNotification, StreamDelta,
-    StreamSnapshotItem, ThreadModelChangedNotification, ThreadQueueChangedNotification,
-    ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
-    ThreadStreamSnapshotNotification,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END,
+    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED,
+    NOTIF_THREAD_STATUS_CHANGED, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT,
+    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
+    StreamDelta, StreamSnapshotItem, ThreadModelChangedNotification,
+    ThreadQueueChangedNotification, ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
+    ThreadStreamSnapshotNotification, WorkerBatchChangedNotification,
 };
 pub use project::{
     METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, Project, ProjectAddParams,
@@ -113,6 +115,19 @@ pub use thread::{
     ThreadSendMessageResult,
 };
 pub use ts_export::render_typescript;
+pub use worker::{
+    AutoWakeHold, DispatchOrigin, METHOD_PROVIDER_SET_WORKER_ACCESS, METHOD_WORKER_CANCEL,
+    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
+    METHOD_WORKER_STOP_ALL, METHOD_WORKER_WAKE_NOW, ProviderSetWorkerAccessParams,
+    ProviderSetWorkerAccessResult, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
+    WorkerCancelParams, WorkerCancelReason, WorkerCancelResult, WorkerDeliveryState,
+    WorkerDispatchParams, WorkerDispatchResult, WorkerDispatchedEvent, WorkerDispatchedRun,
+    WorkerListTargetsParams, WorkerListTargetsResult, WorkerOutcomeKind, WorkerProviderSnapshot,
+    WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerStatusParams,
+    WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskSpec,
+    WorkerTaskTarget, WorkerTurnUsage, WorkerWakeEvent, WorkerWakeItem, WorkerWakeMode,
+    WorkerWakeNowParams, WorkerWakeNowResult,
+};
 pub use workspace::{
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
     METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, Workspace, WorkspaceChildPolicy,

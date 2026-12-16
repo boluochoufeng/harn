@@ -302,6 +302,7 @@ async fn exec_create_provider_instance(
     .map_err(map_turso_error)?;
 
     Ok(ProviderInstanceRecord {
+        allow_as_worker: true,
         id: instance.id,
         driver_kind: instance.driver_kind,
         label: instance.label,

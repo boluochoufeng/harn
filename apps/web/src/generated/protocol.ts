@@ -35,6 +35,15 @@ export const METHOD_THREAD_MARK_READ = "thread.mark_read";
 export const METHOD_THREAD_RESOLVE_APPROVAL = "thread.resolve_approval";
 export const METHOD_THREAD_ANSWER_QUESTION = "thread.answer_question";
 export const METHOD_THREAD_EVENTS = "thread.events";
+export const METHOD_PROVIDER_SET_WORKER_ACCESS = "provider.set_worker_access";
+export const METHOD_WORKER_LIST_TARGETS = "worker.list_targets";
+export const METHOD_WORKER_DISPATCH = "worker.dispatch";
+export const METHOD_WORKER_STATUS = "worker.status";
+export const METHOD_WORKER_CANCEL = "worker.cancel";
+export const METHOD_WORKER_WAKE_NOW = "worker.wake_now";
+export const METHOD_WORKER_STOP_ALL = "worker.stop_all";
+export const NOTIF_WORKER_BATCH_CHANGED = "worker.batch_changed";
+export const NOTIF_PROJECTION_SNAPSHOT_END = "projection.snapshot_end";
 export const NOTIF_CATALOG_SNAPSHOT = "catalog.snapshot";
 export const NOTIF_CATALOG_CHANGED = "catalog.changed";
 export const NOTIF_EVENT_APPENDED = "event.appended";
@@ -500,9 +509,42 @@ plan_type?: string | null, } | { "state": "unauthenticated",
 login_hint?: string | null, } | { "state": "unknown" };
 
 /**
+ * Controls automatic delivery for a parent.
+ */
+export type AutoWakeHold = "hold" | "clear";
+
+/**
  * Updates the most recent [`CatalogSnapshotNotification`] on unfiltered subscriptions.
  */
-export type CatalogChangedNotification = { "kind": "project_upserted",
+export type CatalogChangedNotification = { "kind": "provider_worker_access_updated",
+/**
+ * Identifies the affected account.
+ */
+instance_id: ProviderInstanceId,
+/**
+ * Reports whether new assignments are allowed.
+ */
+allow_as_worker: boolean,
+/**
+ * Records the change in Unix milliseconds.
+ */
+updated_at_ms: number, } | { "kind": "thread_hold_auto_wake_updated",
+/**
+ * Identifies the affected parent.
+ */
+thread_id: ThreadId,
+/**
+ * Routes the change by the parent's workspace.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Indicates that automatic delivery is suspended.
+ */
+hold_auto_wake: boolean,
+/**
+ * Records the change in Unix milliseconds.
+ */
+updated_at_ms: number, } | { "kind": "project_upserted",
 /**
  * Supplies the committed project metadata.
  */
@@ -577,7 +619,7 @@ export type CheckpointId = string;
 /**
  * Kind of client connecting to `harnd`.
  */
-export type ClientKind = "desktop" | "cli";
+export type ClientKind = "desktop" | "cli" | "worker_bridge";
 
 /**
  * Structured action classification reported by the agent for a shell command.
@@ -817,6 +859,15 @@ export type DiffScope = "working_tree" | "against_base";
 export type DiffSide = "old" | "new";
 
 /**
+ * Scopes idempotency to the initiating turn or to explicit requests.
+ */
+export type DispatchOrigin = { "kind": "agent_turn",
+/**
+ * Identifies the initiating turn.
+ */
+source_turn_id: TurnId, } | { "kind": "explicit" };
+
+/**
  * Supported agent runtime driver backend.
  */
 export type DriverKind = "codex" | "agy" | "qwen" | "cursor";
@@ -895,17 +946,17 @@ turn_id?: TurnId | null,
 /**
  * Creation timestamp in Unix epoch milliseconds.
  */
-created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
+created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "worker_dispatched", "payload": WorkerDispatchedEvent } | { "kind": "worker_brief", "payload": WorkerBriefEvent } | { "kind": "worker_wake", "payload": WorkerWakeEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
 
 /**
  * Canonical append-only event discriminator (`events.kind`).
  */
-export type EventKind = "user_message" | "assistant_message" | "reasoning" | "plan_updated" | "agent_activity" | "tool_call" | "tool_result" | "approval_requested" | "approval_resolved" | "question_asked" | "question_answered" | "turn_started" | "turn_completed" | "turn_cancelled" | "handoff_in" | "usage_reported" | "error";
+export type EventKind = "user_message" | "assistant_message" | "reasoning" | "plan_updated" | "agent_activity" | "tool_call" | "tool_result" | "approval_requested" | "approval_resolved" | "question_asked" | "question_answered" | "turn_started" | "turn_completed" | "turn_cancelled" | "handoff_in" | "worker_dispatched" | "worker_brief" | "worker_wake" | "usage_reported" | "error";
 
 /**
  * Strongly-typed canonical event discriminator and payload shared across storage, RPC, CLI, and Web.
  */
-export type EventPayload = { "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent };
+export type EventPayload = { "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "worker_dispatched", "payload": WorkerDispatchedEvent } | { "kind": "worker_brief", "payload": WorkerBriefEvent } | { "kind": "worker_wake", "payload": WorkerWakeEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent };
 
 /**
  * Monotonically increasing canonical event sequence cursor.
@@ -1384,6 +1435,11 @@ project_id: ProjectId,
 removed_workspace_ids: Array<WorkspaceId>, };
 
 /**
+ * Completes the coordinated catalog, queue and batch snapshot.
+ */
+export type ProjectionSnapshotEndNotification = Record<symbol, never>;
+
+/**
  * Original composer attachment retained for history and replay.
  */
 export type PromptAttachment = { "kind": "dom",
@@ -1557,6 +1613,10 @@ error: RpcErrorObject, };
  */
 export type ProviderInstance = {
 /**
+ * Indicates whether the account accepts worker assignments.
+ */
+allow_as_worker: boolean,
+/**
  * Unique provider instance identifier.
  */
 id: ProviderInstanceId,
@@ -1722,6 +1782,28 @@ instance_id: ProviderInstanceId,
  * Replaces the appended instructions. Empty or whitespace-only text clears them.
  */
 system_prompt_append: string, };
+
+/**
+ * Changes an account's dispatch eligibility.
+ */
+export type ProviderSetWorkerAccessParams = {
+/**
+ * Identifies the account.
+ */
+provider_instance_id: ProviderInstanceId,
+/**
+ * Selects the new policy.
+ */
+access: WorkerAccess, };
+
+/**
+ * Reports the committed access change.
+ */
+export type ProviderSetWorkerAccessResult = {
+/**
+ * Records the change in Unix milliseconds.
+ */
+updated_at_ms: number, };
 
 /**
  * User answers submitted for a previously asked question prompt.
@@ -2230,7 +2312,11 @@ protocol_version: number,
 /**
  * Client kind initiating the connection.
  */
-client_kind: ClientKind, };
+client_kind: ClientKind,
+/**
+ * Authenticates a worker bridge on its first frame.
+ */
+bootstrap_token?: string, };
 
 /**
  * Result returned by `harnd` for `system.hello`.
@@ -2304,6 +2390,14 @@ latest_event_seq: EventSeq, };
  * Conversation thread state returned over RPC.
  */
 export type Thread = {
+/**
+ * Distinguishes worker lineage from hand-offs.
+ */
+role: ThreadRole,
+/**
+ * Suspends automatic delivery of worker results.
+ */
+hold_auto_wake: boolean,
 /**
  * Unique thread identifier.
  */
@@ -2454,7 +2548,7 @@ turn_id?: TurnId | null,
 /**
  * Creation timestamp in Unix epoch milliseconds.
  */
-created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
+created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "worker_dispatched", "payload": WorkerDispatchedEvent } | { "kind": "worker_brief", "payload": WorkerBriefEvent } | { "kind": "worker_wake", "payload": WorkerWakeEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
 
 /**
  * Parameters for `thread.events`.
@@ -2616,6 +2710,15 @@ export type ThreadResolveApprovalResult = {
  * Confirms the approval decision was delivered and applied.
  */
 ok: boolean, };
+
+/**
+ * Distinguishes worker lineage from ordinary hand-offs even after the parent is deleted.
+ */
+export type ThreadRole = { "kind": "user" } | { "kind": "worker",
+/**
+ * Counts worker edges from the root.
+ */
+dispatch_depth: number, };
 
 /**
  * Parameters for `thread.send_message`.
@@ -3047,6 +3150,537 @@ diff_stat: string,
  * Repository-relative paths changed against `base_ref` (including uncommitted and untracked files).
  */
 modified_files: Array<string>, };
+
+/**
+ * Controls whether an account accepts dispatches.
+ */
+export type WorkerAccess = "enabled" | "disabled";
+
+/**
+ * Replaces a batch in the parent workspace projection.
+ */
+export type WorkerBatchChangedNotification = {
+/**
+ * Identifies the receiving conversation.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Routes delivery by the parent's workspace.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Supplies the complete current batch.
+ */
+batch: WorkerBatchSummary, };
+
+/**
+ * Identifies one dispatch and its ordered set of assignments.
+ */
+export type WorkerBatchId = string;
+
+/**
+ * Groups assignments in their original order.
+ */
+export type WorkerBatchSummary = {
+/**
+ * Identifies the dispatch.
+ */
+batch_id: WorkerBatchId,
+/**
+ * Identifies the conversation receiving the results.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Routes the batch by the parent's workspace.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Records the initiating turn when present.
+ */
+origin: DispatchOrigin,
+/**
+ * Controls delivery to the parent.
+ */
+wake_mode: WorkerWakeMode,
+/**
+ * Lists assignments in ordinal order.
+ */
+runs: Array<WorkerRunSummary>,
+/**
+ * Records dispatch in Unix milliseconds.
+ */
+created_at_ms: number, };
+
+/**
+ * Starts a child turn with its original instructions.
+ */
+export type WorkerBriefEvent = {
+/**
+ * Identifies the containing batch.
+ */
+batch_id: WorkerBatchId,
+/**
+ * Identifies this assignment.
+ */
+run_id: WorkerRunId,
+/**
+ * Identifies the dispatching conversation.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Supplies the task instructions.
+ */
+brief: string,
+/**
+ * Lists relevant workspace paths.
+ */
+paths: Array<string>,
+/**
+ * Indicates a best-effort read-only request.
+ */
+readonly_hint: boolean, };
+
+/**
+ * Stops a single assignment.
+ */
+export type WorkerCancelParams = {
+/**
+ * Identifies the dispatching conversation.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Selects the exact assignment to stop.
+ */
+run_id: WorkerRunId, };
+
+/**
+ * Identifies the operation that cancelled a run.
+ */
+export type WorkerCancelReason = "user_stop_all" | "worker_cancel" | "workspace_removed" | "parent_removed";
+
+/**
+ * Reports the assignment after cancellation.
+ */
+export type WorkerCancelResult = {
+/**
+ * Supplies the latest result.
+ */
+run: WorkerRunSummary, };
+
+/**
+ * Tracks the delivery attempt that owns a settled result.
+ */
+export type WorkerDeliveryState = { "state": "pending" } | { "state": "claimed",
+/**
+ * Identifies the turn preparing to send.
+ */
+parent_turn_id: TurnId, } | { "state": "uncertain_delivery",
+/**
+ * Identifies the attempt whose submission could not be confirmed.
+ */
+parent_turn_id: TurnId, } | { "state": "submitted",
+/**
+ * Identifies the consuming turn.
+ */
+parent_turn_id: TurnId, };
+
+/**
+ * Requests a batch on behalf of one parent.
+ */
+export type WorkerDispatchParams = {
+/**
+ * Identifies the dispatching conversation.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Orders the assignments in the batch.
+ */
+tasks: Array<WorkerTaskSpec>,
+/**
+ * Controls result delivery.
+ */
+wake_mode: WorkerWakeMode,
+/**
+ * Deduplicates retries within the dispatch origin.
+ */
+idempotency_key?: string, };
+
+/**
+ * Returns the committed dispatch or its replay.
+ */
+export type WorkerDispatchResult = {
+/**
+ * Reports the reserved assignments.
+ */
+batch: WorkerBatchSummary, };
+
+/**
+ * Records the parent's committed dispatch.
+ */
+export type WorkerDispatchedEvent = {
+/**
+ * Links to the batch projection.
+ */
+batch_id: WorkerBatchId,
+/**
+ * Controls delivery of settled results.
+ */
+wake_mode: WorkerWakeMode,
+/**
+ * Lists the reserved turns.
+ */
+runs: Array<WorkerDispatchedRun>, };
+
+/**
+ * Links a parent event to the original assignment.
+ */
+export type WorkerDispatchedRun = {
+/**
+ * Identifies the assignment.
+ */
+run_id: WorkerRunId,
+/**
+ * Identifies the reserved child thread.
+ */
+worker_thread_id: ThreadId,
+/**
+ * Identifies the reserved child turn.
+ */
+child_turn_id: TurnId,
+/**
+ * Identifies the child's workspace.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Captures the selected account.
+ */
+provider: WorkerProviderSnapshot,
+/**
+ * Shows a bounded preview of the assignment.
+ */
+brief_preview: string, };
+
+/**
+ * Requests eligible accounts.
+ */
+export type WorkerListTargetsParams = Record<symbol, never>;
+
+/**
+ * Lists dispatch destinations.
+ */
+export type WorkerListTargetsResult = {
+/**
+ * Supplies eligible accounts.
+ */
+targets: Array<WorkerTarget>, };
+
+/**
+ * Classifies a result in a wake event.
+ */
+export type WorkerOutcomeKind = "completed" | "failed" | "cancelled";
+
+/**
+ * Keeps the account's display information after deletion.
+ */
+export type WorkerProviderSnapshot = {
+/**
+ * Links to the account while it exists.
+ */
+instance_id: ProviderInstanceId | null,
+/**
+ * Identifies the driver at dispatch.
+ */
+driver_kind: DriverKind,
+/**
+ * Preserves the original display name.
+ */
+label: string, };
+
+/**
+ * Distinguishes missing output following denial from ordinary empty output.
+ */
+export type WorkerResultSummary = { "kind": "text",
+/**
+ * Carries the retained answer.
+ */
+text: string,
+/**
+ * Indicates that the answer exceeded the budget.
+ */
+truncated: boolean, } | { "kind": "empty_after_denial",
+/**
+ * Counts denied tool calls in this turn.
+ */
+denied_tool_count: number, } | { "kind": "empty" };
+
+/**
+ * Identifies one assignment across settlement and delivery.
+ */
+export type WorkerRunId = string;
+
+/**
+ * Records the immutable result of one worker turn.
+ */
+export type WorkerRunOutcome = { "kind": "completed",
+/**
+ * Preserves the bounded answer or the reason it is absent.
+ */
+summary: WorkerResultSummary,
+/**
+ * Aggregates committed usage deltas when available.
+ */
+usage: WorkerTurnUsage | null, } | { "kind": "failed",
+/**
+ * Identifies the error category.
+ */
+code: string,
+/**
+ * Explains the failure to the caller.
+ */
+message: string, } | { "kind": "cancelled",
+/**
+ * Identifies the cancellation path.
+ */
+reason: WorkerCancelReason, };
+
+/**
+ * Tracks settlement and subsequent delivery independently of thread status.
+ */
+export type WorkerRunStatus = { "state": "running" } | { "state": "settled",
+/**
+ * Records the child's terminal result.
+ */
+outcome: WorkerRunOutcome,
+/**
+ * Records settlement in Unix milliseconds.
+ */
+settled_at_ms: number,
+/**
+ * Tracks consumption by the parent.
+ */
+delivery: WorkerDeliveryState, };
+
+/**
+ * Projects one assignment independently of later turns on the same child.
+ */
+export type WorkerRunSummary = {
+/**
+ * Identifies this assignment.
+ */
+run_id: WorkerRunId,
+/**
+ * Links to the child while it exists.
+ */
+worker_thread_id: ThreadId | null,
+/**
+ * Retains the original turn even after settlement.
+ */
+child_turn_id: TurnId,
+/**
+ * Preserves the account at dispatch.
+ */
+provider: WorkerProviderSnapshot,
+/**
+ * Contains the assignment instructions.
+ */
+brief: string,
+/**
+ * Reports progress and delivery.
+ */
+status: WorkerRunStatus,
+/**
+ * Records dispatch in Unix milliseconds.
+ */
+created_at_ms: number, };
+
+/**
+ * Queries one parent's batches without consuming results.
+ */
+export type WorkerStatusParams = {
+/**
+ * Identifies the dispatching conversation.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Restricts the query to one historical batch.
+ */
+batch_id?: WorkerBatchId, };
+
+/**
+ * Reports matching batches.
+ */
+export type WorkerStatusResult = {
+/**
+ * Lists the requested projections.
+ */
+batches: Array<WorkerBatchSummary>, };
+
+/**
+ * Suspends the parent and stops active assignments.
+ */
+export type WorkerStopAllParams = {
+/**
+ * Identifies the group to stop.
+ */
+parent_thread_id: ThreadId, };
+
+/**
+ * Reports the assignments selected for cancellation.
+ */
+export type WorkerStopAllResult = {
+/**
+ * Identifies the affected runs.
+ */
+run_ids: Array<WorkerRunId>, };
+
+/**
+ * Describes an eligible account and its current capabilities.
+ */
+export type WorkerTarget = {
+/**
+ * Identifies the account.
+ */
+provider_instance_id: ProviderInstanceId,
+/**
+ * Identifies the agent runtime.
+ */
+driver_kind: DriverKind,
+/**
+ * Displays the account name.
+ */
+label: string,
+/**
+ * Explains the driver's actual permission guarantees.
+ */
+protection_note: string,
+/**
+ * Lists available models and reasoning efforts.
+ */
+models: Array<ModelInfo>,
+/**
+ * Reports current quota availability.
+ */
+quota_availability: QuotaAvailability, };
+
+/**
+ * Describes one assignment in caller order.
+ */
+export type WorkerTaskSpec = {
+/**
+ * Selects the provider or conversation.
+ */
+target: WorkerTaskTarget,
+/**
+ * Supplies the instructions for this turn.
+ */
+brief: string,
+/**
+ * Lists workspace-relative paths relevant to the assignment.
+ */
+paths: Array<string>,
+/**
+ * Overrides the model's default reasoning effort.
+ */
+reasoning_effort?: string, };
+
+/**
+ * Selects exactly one way to start a worker turn.
+ */
+export type WorkerTaskTarget = { "target": "new_thread",
+/**
+ * Identifies the account to launch.
+ */
+provider_instance_id: ProviderInstanceId,
+/**
+ * Overrides the account's default model.
+ */
+model_id?: string, } | { "target": "existing_worker",
+/**
+ * Identifies the child to reuse.
+ */
+worker_thread_id: ThreadId, };
+
+/**
+ * Aggregates committed token deltas for one child turn.
+ */
+export type WorkerTurnUsage = {
+/**
+ * Counts input tokens across requests.
+ */
+input_tokens: number,
+/**
+ * Counts generated tokens across requests.
+ */
+output_tokens: number, };
+
+/**
+ * Starts a parent turn with selected results.
+ */
+export type WorkerWakeEvent = {
+/**
+ * Lists results included in the wake prompt.
+ */
+runs: Array<WorkerWakeItem>, };
+
+/**
+ * Summarizes a settled assignment included in a parent wake.
+ */
+export type WorkerWakeItem = {
+/**
+ * Identifies the containing batch.
+ */
+batch_id: WorkerBatchId,
+/**
+ * Identifies the delivered result.
+ */
+run_id: WorkerRunId,
+/**
+ * Links to the child while it exists.
+ */
+worker_thread_id: ThreadId | null,
+/**
+ * Identifies the original turn.
+ */
+child_turn_id: TurnId,
+/**
+ * Classifies the child's result.
+ */
+outcome_kind: WorkerOutcomeKind,
+/**
+ * Preserves the result text supplied to the parent.
+ */
+summary: string, };
+
+/**
+ * Controls when the parent receives results.
+ */
+export type WorkerWakeMode = "auto" | "manual";
+
+/**
+ * Requests explicit delivery of settled results.
+ */
+export type WorkerWakeNowParams = {
+/**
+ * Identifies the receiving conversation.
+ */
+parent_thread_id: ThreadId,
+/**
+ * Restricts delivery to a single batch.
+ */
+batch_id?: WorkerBatchId,
+/**
+ * Confirms replay of one uncertain attempt.
+ */
+retry_parent_turn_id?: TurnId, };
+
+/**
+ * Identifies the resulting wake.
+ */
+export type WorkerWakeNowResult = {
+/**
+ * Identifies the turn consuming the results.
+ */
+parent_turn_id: TurnId, };
 
 /**
  * Persisted workspace metadata returned over RPC.

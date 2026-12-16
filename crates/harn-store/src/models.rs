@@ -5,8 +5,9 @@ use std::str::FromStr;
 
 use harn_protocol::{
     AnnotationId, AnnotationStatus, AnnotationTransitionActor, ApprovalId, DiffScope, DiffSide,
-    DriverKind, EnvironmentId, EventKind, EventPayload, EventSeq, ParseKindError, ProjectId,
-    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, VcsKind, WorkspaceId,
+    DispatchOrigin, DriverKind, EnvironmentId, EventKind, EventPayload, EventSeq, ParseKindError,
+    ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, VcsKind,
+    WorkerBatchId, WorkerBatchSummary, WorkerRunId, WorkerRunOutcome, WorkerWakeMode, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,6 +194,8 @@ pub struct NewProviderInstance {
 /// Persisted provider account instance row (`provider_instances`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderInstanceRecord {
+    /// Indicates whether the account accepts worker assignments.
+    pub allow_as_worker: bool,
     /// Unique provider instance identifier.
     pub id: ProviderInstanceId,
     /// Agent runtime driver backend.
@@ -215,9 +218,12 @@ pub struct ProviderInstanceRecord {
 
 /// Input specification for inserting a new conversation thread (`threads`).
 ///
-/// Newly created threads always start in [`ThreadStatus::Idle`] with zero accumulated tokens.
+/// Standalone thread creation starts in [`ThreadStatus::Idle`] with zero accumulated tokens.
+/// Dispatch reserves the initial child turn in the same transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewThread {
+    /// Distinguishes worker lineage from hand-offs.
+    pub role: harn_protocol::ThreadRole,
     /// Unique thread identifier.
     pub id: ThreadId,
     /// Owning workspace identifier.
@@ -241,6 +247,10 @@ pub struct NewThread {
 /// Persisted conversation thread row (`threads`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRecord {
+    /// Distinguishes worker lineage from hand-offs.
+    pub role: harn_protocol::ThreadRole,
+    /// Suspends automatic delivery of worker results.
+    pub hold_auto_wake: bool,
     /// Unique thread identifier.
     pub id: ThreadId,
     /// Owning workspace identifier.
@@ -282,6 +292,138 @@ pub struct ThreadTransitionCommit {
     pub event: NewEvent,
     /// Replaces the queue when present and leaves it untouched otherwise.
     pub queue: Option<ThreadQueue>,
+    /// Couples a wake claim or child settlement to this transition.
+    pub worker_effect: Option<WorkerCommitEffect>,
+}
+
+/// Limits which settled results a parent wake may claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WakeClaimMode {
+    /// Claims only results awaiting their first delivery or released before submission.
+    PendingOnly,
+    /// Also permits replay of an explicitly confirmed uncertain attempt.
+    RetryUncertain {
+        /// Identifies the previous parent turn authorized for replay.
+        attempt_turn_id: TurnId,
+    },
+}
+
+/// Binds a worker mutation to a successful thread status comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkerCommitEffect {
+    /// Reserves settled results for the new parent turn.
+    ClaimWake {
+        /// Selects the eligible delivery states for this attempt.
+        mode: WakeClaimMode,
+        /// Identifies the results included in the wake.
+        run_ids: Vec<WorkerRunId>,
+    },
+    /// Settles the assignment owned by the terminating child turn.
+    SettleRun {
+        /// Identifies the reserved assignment.
+        run_id: WorkerRunId,
+        /// Prevents a stale completion from settling another turn.
+        expected_child_turn_id: TurnId,
+        /// Records the terminal result.
+        outcome: WorkerRunOutcome,
+        /// Records settlement in Unix milliseconds.
+        settled_at_ms: i64,
+    },
+}
+
+/// Reserves a fresh thread or reuses an existing child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkerThreadTarget {
+    /// Creates a child in the parent's workspace.
+    NewThread {
+        /// Supplies the preallocated conversation identifier.
+        thread_id: ThreadId,
+        /// Selects the account backing the new conversation.
+        provider_instance_id: ProviderInstanceId,
+        /// Overrides the provider's default model.
+        model_id: Option<String>,
+        /// Selects the driver-native permissions.
+        permission_mode: Option<String>,
+        /// Names the new conversation.
+        title: String,
+    },
+    /// Launches another turn on a previously dispatched child.
+    ExistingWorker(ThreadId),
+}
+
+/// Supplies one prepared assignment for atomic dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorkerRun {
+    /// Identifies the assignment across retries.
+    pub run_id: WorkerRunId,
+    /// Reserves a specific turn before launch.
+    pub child_turn_id: TurnId,
+    /// Selects the conversation to reserve.
+    pub target: WorkerThreadTarget,
+    /// Supplies the full child instructions.
+    pub brief: String,
+    /// Supplies the bounded parent event text.
+    pub brief_preview: String,
+    /// Lists paths included in the briefing.
+    pub paths: Vec<String>,
+    /// Records a best-effort read-only request.
+    pub readonly_hint: bool,
+}
+
+/// Carries a prepared batch into the writer's idempotency boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorkerBatch {
+    /// Identifies the proposed batch on a cache miss.
+    pub batch_id: WorkerBatchId,
+    /// Owns the dispatch and its idempotency namespace.
+    pub parent_thread_id: ThreadId,
+    /// Scopes retries to the initiating turn or explicit caller.
+    pub origin: DispatchOrigin,
+    /// Selects when the parent receives results.
+    pub wake_mode: WorkerWakeMode,
+    /// Identifies repeated requests within the origin.
+    pub request_key: String,
+    /// Detects different normalized parameters under the same key.
+    pub request_hash: String,
+    /// Orders the assignments for storage and event publication.
+    pub runs: Vec<NewWorkerRun>,
+    /// Records dispatch in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Distinguishes fresh reservations from retries that must never launch again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkerDispatch {
+    /// Returns newly reserved turns and their canonical events in sequence order.
+    Created {
+        /// Reports the committed assignments.
+        batch: WorkerBatchSummary,
+        /// Lists newly created children in assignment order.
+        created_threads: Vec<ThreadRecord>,
+        /// Lists previously existing children after reservation in assignment order.
+        reused_threads: Vec<ThreadRecord>,
+        /// Supplies the child briefs followed by the parent dispatch.
+        events: Vec<StoredEvent>,
+    },
+    /// Returns the current projection of an earlier matching request.
+    Replayed(WorkerBatchSummary),
+}
+
+/// Reports all changes made during boot reconciliation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconciledBoot {
+    /// Lists interrupted threads moved to error.
+    pub threads: Vec<ReconciledThread>,
+    /// Counts orphaned assignments failed on restart.
+    pub failed_runs: u64,
+    /// Counts abandoned claims moved to uncertain delivery.
+    pub uncertain_deliveries: u64,
+    /// Counts parents newly suspended for explicit review.
+    pub held_parents: u64,
 }
 
 /// Input event to append to the canonical event stream (`events`).

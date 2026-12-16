@@ -770,6 +770,7 @@ describe("daemon quota availability", () => {
   it("applies runtime limits without replacing the last quota snapshot or timestamp", () => {
     const state = createInitialCatalogState();
     const provider = {
+      allow_as_worker: true,
       id: "p", label: "Work", driver_kind: "codex" as const,
       created_at_ms: 1, updated_at_ms: 2,
       quota_availability: { state: "available" as const },

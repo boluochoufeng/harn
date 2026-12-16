@@ -262,6 +262,7 @@ impl DaemonRuntime {
         let seq = self
             .store
             .transition_thread_status_with_event(ThreadTransitionCommit {
+                worker_effect: None,
                 thread_id: thread_id.clone(),
                 expected: expected.clone(),
                 next: next.clone(),

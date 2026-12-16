@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS provider_instances (
     id                    TEXT PRIMARY KEY,
     driver_kind           TEXT NOT NULL CHECK (driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
     label                 TEXT NOT NULL,
+    allow_as_worker       INTEGER NOT NULL DEFAULT 1 CHECK (allow_as_worker IN (0, 1)),
     isolated_home_dir     TEXT,                -- NULL 表示沿用宿主默认配置目录
     system_prompt_append  TEXT,                -- NULL 表示保留驱动原生系统提示词
     quota_snapshot_json   TEXT,                -- 最新配额/重置时间快照
@@ -66,6 +67,8 @@ CREATE TABLE IF NOT EXISTS provider_instances (
 CREATE TABLE IF NOT EXISTS threads (
     id                      TEXT PRIMARY KEY,
     workspace_id            TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    dispatch_depth          INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_depth >= 0),
+    hold_auto_wake          INTEGER NOT NULL DEFAULT 0 CHECK (hold_auto_wake IN (0, 1)),
     parent_thread_id        TEXT REFERENCES threads(id) ON DELETE SET NULL,
     provider_instance_id    TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE RESTRICT,
     model_id                TEXT CHECK (model_id IS NULL OR length(trim(model_id)) > 0),
@@ -90,6 +93,67 @@ CREATE TABLE IF NOT EXISTS thread_queues (
     paused      INTEGER NOT NULL CHECK (paused IN (0, 1)),
     items_json  TEXT NOT NULL
 ) STRICT;
+
+-- 一次 worker_dispatch 调用形成的固定批次（1 batch = 1 join）
+CREATE TABLE IF NOT EXISTS worker_batches (
+    id                TEXT PRIMARY KEY,
+    parent_thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    source_turn_id    TEXT,                -- AgentTurn 时非空；Explicit (CLI/UI) 时为 NULL
+    wake_mode         TEXT NOT NULL DEFAULT 'auto' CHECK (wake_mode IN ('auto', 'manual')),
+    request_key       TEXT NOT NULL,       -- 幂等键（配合下方双部分唯一索引兼容 NULL）
+    request_hash      TEXT NOT NULL,       -- 规范化参数摘要，用于同 key 参数冲突拒绝
+    created_at_ms     INTEGER NOT NULL
+) STRICT;
+
+-- 批次内的单个子任务执行记录（parent_thread_id 由 worker_batches 推导，避免冗余列）
+CREATE TABLE IF NOT EXISTS worker_runs (
+    id                    TEXT PRIMARY KEY,
+    batch_id              TEXT NOT NULL REFERENCES worker_batches(id) ON DELETE CASCADE,
+    ordinal               INTEGER NOT NULL CHECK (ordinal >= 0),
+    worker_thread_id      TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    child_turn_id         TEXT NOT NULL,   -- 派发单事务预留并在结算后保留的精确子回合 ID
+    provider_instance_id  TEXT REFERENCES provider_instances(id) ON DELETE SET NULL,
+    provider_driver_kind  TEXT NOT NULL CHECK (provider_driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
+    provider_label        TEXT NOT NULL,
+    brief                 TEXT NOT NULL,
+    state                 TEXT NOT NULL CHECK (state IN ('running', 'completed', 'failed', 'cancelled')),
+    outcome_json          TEXT,            -- 严格经 WorkerRunOutcome 编解码；running 时为 NULL
+    delivery_state        TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (delivery_state IN ('pending', 'claimed', 'uncertain_delivery', 'submitted')),
+    delivered_to_turn_id  TEXT,            -- delivery_state != 'pending' 时非空
+    created_at_ms         INTEGER NOT NULL,
+    settled_at_ms         INTEGER,
+    UNIQUE (batch_id, ordinal),
+    CHECK (
+        (state = 'running' AND outcome_json IS NULL AND settled_at_ms IS NULL
+            AND delivery_state = 'pending' AND delivered_to_turn_id IS NULL)
+        OR
+        (state IN ('completed', 'failed', 'cancelled') AND outcome_json IS NOT NULL AND settled_at_ms IS NOT NULL)
+    ),
+    CHECK (
+        (delivery_state = 'pending' AND delivered_to_turn_id IS NULL)
+        OR
+        (delivery_state != 'pending' AND delivered_to_turn_id IS NOT NULL)
+    )
+) STRICT;
+
+-- SQLite/Turso UNIQUE 中 NULL 互不相等，拆成两条部分唯一索引保证 AgentTurn 与 Explicit 幂等均可靠
+CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_batches_idempotency_turn
+    ON worker_batches(parent_thread_id, source_turn_id, request_key)
+    WHERE source_turn_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_batches_idempotency_explicit
+    ON worker_batches(parent_thread_id, request_key)
+    WHERE source_turn_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_worker_batches_parent
+    ON worker_batches(parent_thread_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_delivery
+    ON worker_runs(batch_id, state, delivery_state);
+
+-- 同一子 Worker 线程同时最多只有 1 个 running run，从数据库约束杜绝并发追问踩踏
+CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
+    ON worker_runs(worker_thread_id)
+    WHERE state = 'running' AND worker_thread_id IS NOT NULL;
 
 -- 6. 规范只追加事件流（全局单调递增 seq 作为 SSH 断线重连与前端投影游标）
 CREATE TABLE IF NOT EXISTS events (

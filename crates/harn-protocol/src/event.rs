@@ -314,6 +314,12 @@ pub enum EventPayload {
     TurnCancelled(TurnCancelledEvent),
     /// Deterministic hand-off context injected into a target thread.
     HandoffIn(HandoffInEvent),
+    /// Records a batch on its parent.
+    WorkerDispatched(crate::WorkerDispatchedEvent),
+    /// Starts an assigned child turn.
+    WorkerBrief(crate::WorkerBriefEvent),
+    /// Delivers results to the parent.
+    WorkerWake(crate::WorkerWakeEvent),
     /// Token or context-window usage report recorded for the thread.
     UsageReported(UsageReportedEvent),
     /// Structured runtime or turn error recorded on the thread.
@@ -340,6 +346,9 @@ impl EventPayload {
             Self::TurnCompleted(_) => EventKind::TurnCompleted,
             Self::TurnCancelled(_) => EventKind::TurnCancelled,
             Self::HandoffIn(_) => EventKind::HandoffIn,
+            Self::WorkerDispatched(_) => EventKind::WorkerDispatched,
+            Self::WorkerBrief(_) => EventKind::WorkerBrief,
+            Self::WorkerWake(_) => EventKind::WorkerWake,
             Self::UsageReported(_) => EventKind::UsageReported,
             Self::Error(_) => EventKind::Error,
         }
@@ -368,6 +377,9 @@ impl EventPayload {
             Self::TurnCompleted(p) => serde_json::to_string(p)?,
             Self::TurnCancelled(p) => serde_json::to_string(p)?,
             Self::HandoffIn(p) => serde_json::to_string(p)?,
+            Self::WorkerDispatched(p) => serde_json::to_string(p)?,
+            Self::WorkerBrief(p) => serde_json::to_string(p)?,
+            Self::WorkerWake(p) => serde_json::to_string(p)?,
             Self::UsageReported(p) => serde_json::to_string(p)?,
             Self::Error(p) => serde_json::to_string(p)?,
         };
@@ -405,6 +417,11 @@ impl EventPayload {
             EventKind::TurnCompleted => Self::TurnCompleted(serde_json::from_str(payload_json)?),
             EventKind::TurnCancelled => Self::TurnCancelled(serde_json::from_str(payload_json)?),
             EventKind::HandoffIn => Self::HandoffIn(serde_json::from_str(payload_json)?),
+            EventKind::WorkerDispatched => {
+                Self::WorkerDispatched(serde_json::from_str(payload_json)?)
+            }
+            EventKind::WorkerBrief => Self::WorkerBrief(serde_json::from_str(payload_json)?),
+            EventKind::WorkerWake => Self::WorkerWake(serde_json::from_str(payload_json)?),
             EventKind::UsageReported => Self::UsageReported(serde_json::from_str(payload_json)?),
             EventKind::Error => Self::Error(serde_json::from_str(payload_json)?),
         };

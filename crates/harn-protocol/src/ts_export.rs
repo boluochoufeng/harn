@@ -46,17 +46,18 @@ use crate::event::{
 use crate::fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 use crate::ids::{
     AnnotationId, ApprovalId, ArtifactId, CheckpointId, EnvironmentId, EventSeq, ProjectId,
-    ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
+    ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
 };
 use crate::notifications::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
     FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
-    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
-    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
-    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, QuotaUpdatedNotification, StreamDelta,
-    StreamSnapshotItem, ThreadModelChangedNotification, ThreadQueueChangedNotification,
-    ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
-    ThreadStreamSnapshotNotification,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END,
+    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED,
+    NOTIF_THREAD_STATUS_CHANGED, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT,
+    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
+    StreamDelta, StreamSnapshotItem, ThreadModelChangedNotification,
+    ThreadQueueChangedNotification, ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
+    ThreadStreamSnapshotNotification, WorkerBatchChangedNotification,
 };
 use crate::project::{
     METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, Project, ProjectAddParams,
@@ -91,6 +92,19 @@ use crate::thread::{
     ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
     ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueueParams, ThreadResolveApprovalParams,
     ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult,
+};
+use crate::worker::{
+    AutoWakeHold, DispatchOrigin, METHOD_PROVIDER_SET_WORKER_ACCESS, METHOD_WORKER_CANCEL,
+    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
+    METHOD_WORKER_STOP_ALL, METHOD_WORKER_WAKE_NOW, ProviderSetWorkerAccessParams,
+    ProviderSetWorkerAccessResult, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
+    WorkerCancelParams, WorkerCancelReason, WorkerCancelResult, WorkerDeliveryState,
+    WorkerDispatchParams, WorkerDispatchResult, WorkerDispatchedEvent, WorkerDispatchedRun,
+    WorkerListTargetsParams, WorkerListTargetsResult, WorkerOutcomeKind, WorkerProviderSnapshot,
+    WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerStatusParams,
+    WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskSpec,
+    WorkerTaskTarget, WorkerTurnUsage, WorkerWakeEvent, WorkerWakeItem, WorkerWakeMode,
+    WorkerWakeNowParams, WorkerWakeNowResult,
 };
 use crate::workspace::{
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
@@ -201,6 +215,21 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
         METHOD_THREAD_ANSWER_QUESTION,
     ),
     ("METHOD_THREAD_EVENTS", METHOD_THREAD_EVENTS),
+    (
+        "METHOD_PROVIDER_SET_WORKER_ACCESS",
+        METHOD_PROVIDER_SET_WORKER_ACCESS,
+    ),
+    ("METHOD_WORKER_LIST_TARGETS", METHOD_WORKER_LIST_TARGETS),
+    ("METHOD_WORKER_DISPATCH", METHOD_WORKER_DISPATCH),
+    ("METHOD_WORKER_STATUS", METHOD_WORKER_STATUS),
+    ("METHOD_WORKER_CANCEL", METHOD_WORKER_CANCEL),
+    ("METHOD_WORKER_WAKE_NOW", METHOD_WORKER_WAKE_NOW),
+    ("METHOD_WORKER_STOP_ALL", METHOD_WORKER_STOP_ALL),
+    ("NOTIF_WORKER_BATCH_CHANGED", NOTIF_WORKER_BATCH_CHANGED),
+    (
+        "NOTIF_PROJECTION_SNAPSHOT_END",
+        NOTIF_PROJECTION_SNAPSHOT_END,
+    ),
     ("NOTIF_CATALOG_SNAPSHOT", NOTIF_CATALOG_SNAPSHOT),
     ("NOTIF_CATALOG_CHANGED", NOTIF_CATALOG_CHANGED),
     ("NOTIF_EVENT_APPENDED", NOTIF_EVENT_APPENDED),
@@ -451,6 +480,49 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ThreadEventsParams>();
     collector.collect::<ThreadEvent>();
     collector.collect::<ThreadEventsResult>();
+
+    // Worker dispatch
+    collector.collect::<WorkerBatchId>();
+    collector.collect::<WorkerRunId>();
+    collector.collect::<ThreadRole>();
+    collector.collect::<WorkerTaskSpec>();
+    collector.collect::<WorkerTaskTarget>();
+    collector.collect::<DispatchOrigin>();
+    collector.collect::<WorkerProviderSnapshot>();
+    collector.collect::<WorkerRunStatus>();
+    collector.collect::<WorkerRunOutcome>();
+    collector.collect::<WorkerResultSummary>();
+    collector.collect::<WorkerDeliveryState>();
+    collector.collect::<WorkerWakeMode>();
+    collector.collect::<WorkerAccess>();
+    collector.collect::<AutoWakeHold>();
+    collector.collect::<WorkerCancelReason>();
+    collector.collect::<WorkerOutcomeKind>();
+    collector.collect::<WorkerTurnUsage>();
+    collector.collect::<WorkerRunSummary>();
+    collector.collect::<WorkerBatchSummary>();
+    collector.collect::<WorkerDispatchedRun>();
+    collector.collect::<WorkerDispatchedEvent>();
+    collector.collect::<WorkerBriefEvent>();
+    collector.collect::<WorkerWakeItem>();
+    collector.collect::<WorkerWakeEvent>();
+    collector.collect::<ProviderSetWorkerAccessParams>();
+    collector.collect::<ProviderSetWorkerAccessResult>();
+    collector.collect::<WorkerListTargetsParams>();
+    collector.collect::<WorkerTarget>();
+    collector.collect::<WorkerListTargetsResult>();
+    collector.collect::<WorkerDispatchParams>();
+    collector.collect::<WorkerDispatchResult>();
+    collector.collect::<WorkerStatusParams>();
+    collector.collect::<WorkerStatusResult>();
+    collector.collect::<WorkerCancelParams>();
+    collector.collect::<WorkerCancelResult>();
+    collector.collect::<WorkerWakeNowParams>();
+    collector.collect::<WorkerWakeNowResult>();
+    collector.collect::<WorkerStopAllParams>();
+    collector.collect::<WorkerStopAllResult>();
+    collector.collect::<WorkerBatchChangedNotification>();
+    collector.collect::<ProjectionSnapshotEndNotification>();
 
     // Server push notifications
     collector.collect::<CatalogSnapshotNotification>();

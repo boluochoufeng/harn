@@ -6,16 +6,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, EnvironmentId, EventSeq, FocusCounts, ProjectId,
-    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, EnvironmentId, EventSeq, FocusCounts, ProjectId,
+    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerAccess, WorkerBatchId,
+    WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
 };
 
 use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewThread, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
-    WorkspaceRecord,
+    NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
+    ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
+    ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
 
 /// Heap-allocated `Send` future returned by object-safe [`Store`] methods.
@@ -331,6 +332,131 @@ pub trait Store: Send + Sync {
         event: NewEvent,
     ) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
 
+    /// Updates eligibility for future assignments without changing history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] for a missing account.
+    fn set_provider_worker_access(
+        &self,
+        instance_id: &ProviderInstanceId,
+        access: WorkerAccess,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Changes the automatic delivery gate independently of thread status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] for a missing thread.
+    fn set_thread_hold_auto_wake(
+        &self,
+        thread_id: &ThreadId,
+        hold: AutoWakeHold,
+        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Replays an identical request or atomically reserves every child and appends the events.
+    ///
+    /// # Errors
+    ///
+    /// Rejects conflicting keys, unavailable accounts and busy or unrelated children.
+    fn dispatch_worker_batch(
+        &self,
+        batch: NewWorkerBatch,
+    ) -> BoxFuture<'_, Result<WorkerDispatch, StoreError>>;
+
+    /// Confirms all claims of the accepted parent turn.
+    ///
+    /// # Errors
+    ///
+    /// Rejects attempts with no matching claims.
+    fn confirm_worker_wake_submitted(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Marks a possibly sent attempt uncertain and suspends automatic delivery atomically.
+    ///
+    /// # Errors
+    ///
+    /// Rejects attempts with no matching claims.
+    fn mark_worker_wake_uncertain(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Returns unsent results to pending and applies the chosen parent hold atomically.
+    ///
+    /// # Errors
+    ///
+    /// Rejects attempts with no matching claims.
+    fn release_worker_wake_claim(
+        &self,
+        parent_thread_id: &ThreadId,
+        parent_turn_id: &TurnId,
+        hold: AutoWakeHold,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Cancels running assignments of removed parents or children before disk teardown.
+    ///
+    /// Suspends automatic wakes for removed parents that own cancelled assignments and
+    /// returns each affected batch once, ordered by batch ID, with its final run states.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if any settlement fails.
+    fn settle_worker_runs_for_threads(
+        &self,
+        thread_ids: &[ThreadId],
+        reason: WorkerCancelReason,
+        settled_at_ms: i64,
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>>;
+
+    /// Fetches a single batch with its runs in ordinal order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the projection cannot be decoded.
+    fn get_worker_batch(
+        &self,
+        batch_id: &WorkerBatchId,
+    ) -> BoxFuture<'_, Result<Option<WorkerBatchSummary>, StoreError>>;
+
+    /// Lists newest batches first, filtered by parent thread and parent workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the projections cannot be decoded.
+    fn list_worker_batches(
+        &self,
+        parent_thread_id: Option<&ThreadId>,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>>;
+
+    /// Lists complete automatic batches with pending results and no uncertain attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the projections cannot be decoded.
+    fn list_ready_auto_worker_batches(
+        &self,
+        parent_thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>>;
+
+    /// Checks whether a running automatic assignment blocks queued input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails.
+    fn has_active_auto_workers(
+        &self,
+        parent_thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<bool, StoreError>>;
+
+    /// Fails orphaned runs, quarantines abandoned claims and suspends outstanding automatic results.
     /// Reconciles any threads left in `running` or `needs_decision` after an abnormal daemon exit.
     ///
     /// Transitions each interrupted thread to [`ThreadStatus::Error`] and appends a canonical
@@ -343,7 +469,7 @@ pub trait Store: Send + Sync {
         &self,
         error_code: &str,
         error_message: &str,
-    ) -> BoxFuture<'_, Result<Vec<ReconciledThread>, StoreError>>;
+    ) -> BoxFuture<'_, Result<ReconciledBoot, StoreError>>;
 
     /// Appends a canonical event and returns its strictly monotonic global [`EventSeq`].
     ///
