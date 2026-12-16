@@ -8,10 +8,11 @@ import { useWorkbench } from "@/state/workbenchStore";
 
 const actionClass = "inline-flex h-6 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md px-1.5 hover:bg-[var(--harn-hover)] hover:text-[var(--harn-fg)] disabled:pointer-events-none disabled:opacity-35";
 
-export function QueueBand({ threadId, queue, readOnly }: {
+export function QueueBand({ threadId, queue, readOnly, waitingForWorkers }: {
   threadId: ThreadId;
   queue: ThreadQueue;
   readOnly: boolean;
+  waitingForWorkers: boolean;
 }) {
   const { updateQueue } = useWorkbench();
   const [expanded, setExpanded] = useState(false);
@@ -60,7 +61,7 @@ export function QueueBand({ threadId, queue, readOnly }: {
     );
   }
 
-  const label = `${paused ? "Queue paused" : "Next after this turn"} · ${items.length}`;
+  const label = `${paused ? "Queue paused" : waitingForWorkers ? "After workers" : "Next after this turn"} · ${items.length}`;
   return (
     <section aria-label="Queued messages" className="min-w-0 border-b border-[var(--harn-border)] text-[12px] text-[var(--harn-fg-muted)]">
       <div className="flex h-[27px] items-center">
@@ -68,6 +69,7 @@ export function QueueBand({ threadId, queue, readOnly }: {
           aria-expanded={expanded} aria-label={label} onClick={() => setExpanded(!expanded)}>
           <ChevronRight size={14} className={expanded ? "shrink-0 rotate-90" : "shrink-0"} />
           <span className="shrink-0 font-medium text-[var(--harn-fg)]">{label}</span>
+          {paused && waitingForWorkers && <span className="shrink-0">After workers</span>}
           {!expanded && <span className="ml-1 truncate">{summarizePromptFirstLine(items[0]!.text, "Attachment", 72, items[0]!.context)}</span>}
         </button>
         {!expanded && actions(0)}

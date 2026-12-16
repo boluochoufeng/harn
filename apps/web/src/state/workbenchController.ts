@@ -14,6 +14,11 @@ import {
   METHOD_THREAD_MARK_READ,
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
+  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_WORKER_STATUS,
+  METHOD_WORKER_CANCEL,
+  METHOD_WORKER_WAKE_NOW,
+  METHOD_WORKER_STOP_ALL,
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_REGISTER_LOCAL,
   METHOD_WORKSPACE_REMOVE,
@@ -21,6 +26,8 @@ import {
   NOTIF_CATALOG_SNAPSHOT,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
+  NOTIF_PROJECTION_SNAPSHOT_END,
+  NOTIF_WORKER_BATCH_CHANGED,
   NOTIF_QUOTA_UPDATED,
   NOTIF_THREAD_MODEL_CHANGED,
   NOTIF_THREAD_QUEUE_CHANGED,
@@ -57,6 +64,10 @@ import {
   type ThreadId,
   type ThreadQueue,
   type TurnId,
+  type WorkerAccess,
+  type WorkerBatchId,
+  type WorkerBatchSummary,
+  type WorkerRunId,
   type Workspace,
   type WorkspaceChildPolicy,
   type WorkspaceCreateParams,
@@ -87,6 +98,8 @@ import {
   applyThreadQueueChanged,
   applyThreadStatusChanged,
   createInitialCatalogState,
+  mergeWorkerBatch,
+  type CatalogTransition,
   type CatalogRemovals,
   type CatalogState,
 } from "./catalogReducer";
@@ -158,6 +171,7 @@ export interface WorkbenchSnapshot {
   projects: Project[];
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
+  workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth>;
   threads: Thread[];
@@ -222,6 +236,9 @@ export class WorkbenchController {
 
   private catalog: CatalogState = createInitialCatalogState();
   private booted = false;
+  private pendingResync: { snapshot: CatalogTransition; frames: RpcNotificationEvent[] } | null = null;
+  private readonly workerLoads = new Map<WorkerBatchId, Promise<WorkerBatchSummary | null>>();
+  private readonly refreshedThreads = new Set<ThreadId>();
   private connectionState: ConnectionState = "connecting";
   private connectionError: string | null = null;
   private hello: SystemHelloResult | null = null;
@@ -416,6 +433,7 @@ export class WorkbenchController {
       const targetThread =
         wsThreads.find((t) => t.id === preferredId) ??
         wsThreads.find((t) => t.status.state === "needs_decision") ??
+        wsThreads.find((t) => t.role.kind !== "worker") ??
         wsThreads[0];
       if (targetThread) {
         this.selectThreadInternal(workspaceId, targetThread.id, opts);
@@ -1005,6 +1023,85 @@ export class WorkbenchController {
   readonly probeModel: ProviderHealthStore["probeModel"] = (...args) =>
     this.healthStore.probeModel(...args);
 
+  readonly loadWorkerBatch = (parentThreadId: ThreadId, batchId: WorkerBatchId) => {
+    const existing = this.workerLoads.get(batchId);
+    if (existing) return existing;
+    const generation = this.sessionGen;
+    const previous = this.catalog.workerBatches[parentThreadId]?.find((b) => b.batch_id === batchId);
+    const request = this.transport.call(METHOD_WORKER_STATUS, {
+      parent_thread_id: parentThreadId,
+      batch_id: batchId,
+    }).then(({ batches }) => {
+      if (generation !== this.sessionGen || !this.catalog.threads.some((t) => t.id === parentThreadId)) {
+        return null;
+      }
+      // A live update may have overtaken this historical lookup.
+      const live = this.catalog.workerBatches[parentThreadId]?.find((b) => b.batch_id === batchId);
+      if (live && live !== previous) return live;
+      const batch = batches.find((b) => b.batch_id === batchId);
+      if (!batch) return null;
+      this.catalog = mergeWorkerBatch(this.catalog, batch);
+      this.scheduleEmit();
+      return batch;
+    }).catch((err) => {
+      if (generation === this.sessionGen) this.notify(err instanceof Error ? err.message : "Failed to load workers");
+      return null;
+    }).finally(() => {
+      if (generation === this.sessionGen) this.workerLoads.delete(batchId);
+    });
+    this.workerLoads.set(batchId, request);
+    return request;
+  };
+
+  private async workerAction(request: Promise<unknown>): Promise<boolean> {
+    try {
+      await request;
+      return true;
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : "Worker action failed");
+      return false;
+    }
+  }
+
+  readonly wakeWorkers = (
+    parentThreadId: ThreadId,
+    opts?: { batchId?: WorkerBatchId; retryParentTurnId?: TurnId },
+  ) => this.workerAction(this.transport.call(METHOD_WORKER_WAKE_NOW, {
+    parent_thread_id: parentThreadId,
+    batch_id: opts?.batchId,
+    retry_parent_turn_id: opts?.retryParentTurnId,
+  }));
+
+  readonly stopAllWorkers = (parentThreadId: ThreadId) =>
+    this.workerAction(this.transport.call(METHOD_WORKER_STOP_ALL, { parent_thread_id: parentThreadId }));
+
+  readonly cancelWorkerRun = (parentThreadId: ThreadId, runId: WorkerRunId) =>
+    this.workerAction(this.transport.call(METHOD_WORKER_CANCEL, { parent_thread_id: parentThreadId, run_id: runId }));
+
+  readonly setProviderWorkerAccess = async (
+    instanceId: ProviderInstanceId,
+    access: WorkerAccess,
+  ): Promise<void> => {
+    const generation = this.sessionGen;
+    const { updated_at_ms } = await this.transport.call(METHOD_PROVIDER_SET_WORKER_ACCESS, {
+      provider_instance_id: instanceId,
+      access,
+    }).catch((err) => {
+      if (generation === this.sessionGen) {
+        this.notify(err instanceof Error ? err.message : "Failed to update worker access");
+      }
+      throw err;
+    });
+    if (generation !== this.sessionGen) return;
+    this.catalog = applyCatalogChanged(this.catalog, {
+      kind: "provider_worker_access_updated",
+      instance_id: instanceId,
+      allow_as_worker: access === "enabled",
+      updated_at_ms,
+    }).state;
+    this.scheduleEmit();
+  };
+
   readonly setProviderSystemPrompt = async (
     instanceId: ProviderInstanceId,
     append: string,
@@ -1151,6 +1248,7 @@ export class WorkbenchController {
       if (this.sessionGen !== myGen) return;
       this.batch(() => {
         this.connectionState = "error";
+        this.pendingResync = null;
         this.connectionError = reason;
         this.threadStream.clearLiveStreams();
         if (!sessionTransport.extensions) {
@@ -1162,6 +1260,9 @@ export class WorkbenchController {
     });
 
     this.teardownSession = () => {
+      this.pendingResync = null;
+      this.workerLoads.clear();
+      this.refreshedThreads.clear();
       this.sessionGen += 1;
       unsubNotif();
       unsubClose?.();
@@ -1282,30 +1383,43 @@ export class WorkbenchController {
     notif: RpcNotificationEvent,
     sessionTransport: RpcTransport,
   ): void {
-    // Suppress emissions while `!this.booted` so boot/reconnect projection bursts
-    // emit once atomically when `startSession` flips `this.booted = true`.
-    const prevSuppressed = this.emitSuppressed;
-    if (!this.booted) {
-      this.emitSuppressed = true;
+    if (this.booted && notif.method === NOTIF_CATALOG_SNAPSHOT) {
+      this.pendingResync = { snapshot: applyCatalogSnapshot(this.catalog, notif.params), frames: [] };
+      return;
     }
+    if (notif.method === NOTIF_PROJECTION_SNAPSHOT_END) {
+      const pending = this.pendingResync;
+      if (!pending) return;
+      this.pendingResync = null;
+      this.batch(() => {
+        this.catalog = pending.snapshot.state;
+        this.cleanupRemovedSelection(pending.snapshot.removed);
+        for (const frame of pending.frames) this.applyNotification(frame, sessionTransport);
+        this.healthStore.pruneToIds(new Set(this.catalog.providerInstances.map((i) => i.id)));
+        this.syncSelectionAndSideEffects();
+        this.restoreUnverifiedPendingSends(sessionTransport);
+        this.scheduleEmit();
+      });
+      return;
+    }
+    if (this.pendingResync) {
+      this.pendingResync.frames.push(notif);
+      return;
+    }
+
+    this.applyNotification(notif, sessionTransport);
+  }
+
+  private applyNotification(notif: RpcNotificationEvent, sessionTransport: RpcTransport): void {
+    // Initial subscription frames stay hidden until startSession finishes booting.
+    const prevSuppressed = this.emitSuppressed;
+    if (!this.booted) this.emitSuppressed = true;
     try {
       switch (notif.method) {
         case NOTIF_CATALOG_SNAPSHOT: {
-          this.batch(() => {
-            const transition = applyCatalogSnapshot(this.catalog, notif.params);
-            this.catalog = transition.state;
-            this.cleanupRemovedSelection(transition.removed);
-
-            if (this.booted) {
-              const survivingProvIds = new Set(this.catalog.providerInstances.map((i) => i.id));
-              this.healthStore.pruneToIds(survivingProvIds);
-              this.syncSelectionAndSideEffects();
-              this.scheduleEmit();
-            }
-          });
-          if (this.booted) {
-            this.restoreUnverifiedPendingSends(sessionTransport);
-          }
+          const snapshot = applyCatalogSnapshot(this.catalog, notif.params);
+          this.catalog = snapshot.state;
+          this.cleanupRemovedSelection(snapshot.removed);
           break;
         }
 
@@ -1333,6 +1447,12 @@ export class WorkbenchController {
 
         case NOTIF_EVENT_APPENDED:
           this.threadStream.ingestNotificationEvent(notif.params);
+          if (
+            notif.params.kind === "turn_completed" &&
+            this.refreshCompletedDiff(notif.params.workspace_id, sessionTransport)
+          ) {
+            this.refreshedThreads.add(notif.params.thread_id);
+          }
           break;
 
         case NOTIF_THREAD_MODEL_CHANGED:
@@ -1340,8 +1460,11 @@ export class WorkbenchController {
           this.scheduleEmit();
           break;
 
+        case NOTIF_WORKER_BATCH_CHANGED:
         case NOTIF_THREAD_QUEUE_CHANGED: {
-          const next = applyThreadQueueChanged(this.catalog, notif.params);
+          const next = notif.method === NOTIF_WORKER_BATCH_CHANGED
+            ? mergeWorkerBatch(this.catalog, notif.params.batch)
+            : applyThreadQueueChanged(this.catalog, notif.params);
           if (next !== this.catalog) {
             this.catalog = next;
             this.scheduleEmit();
@@ -1375,18 +1498,9 @@ export class WorkbenchController {
               updatedThread,
             );
           }
-          if (
-            transitionedToReady &&
-            this.booted &&
-            this.connectionState === "connected" &&
-            workspace_id === this.activeWorkspaceId
-          ) {
-            void this.diffStore.fetchDiffAndAnnotations(
-              workspace_id,
-              this.diffStore.getState().diffScope,
-              sessionTransport,
-              { silent: true },
-            );
+          const alreadyRefreshed = this.refreshedThreads.delete(thread_id);
+          if (transitionedToReady && !alreadyRefreshed) {
+            this.refreshCompletedDiff(workspace_id, sessionTransport);
           }
           break;
         }
@@ -1408,6 +1522,19 @@ export class WorkbenchController {
     } finally {
       this.emitSuppressed = prevSuppressed;
     }
+  }
+
+  private refreshCompletedDiff(workspaceId: WorkspaceId, transport: RpcTransport): boolean {
+    if (!this.booted || this.connectionState !== "connected" || workspaceId !== this.activeWorkspaceId) {
+      return false;
+    }
+    void this.diffStore.fetchDiffAndAnnotations(
+      workspaceId,
+      this.diffStore.getState().diffScope,
+      transport,
+      { silent: true },
+    );
+    return true;
   }
 
   private selectThreadInternal(
@@ -1593,7 +1720,9 @@ export class WorkbenchController {
     ) {
       return picked;
     }
-    return this.catalog.threads.find((t) => t.workspace_id === this.activeWorkspaceId)?.id ?? null;
+    const inWorkspace = (t: Thread) => t.workspace_id === this.activeWorkspaceId;
+    return this.catalog.threads.find((t) => inWorkspace(t) && t.role.kind !== "worker")?.id ??
+      this.catalog.threads.find(inWorkspace)?.id ?? null;
   }
 
   private getActiveDraftKey(): string | null {
@@ -1678,6 +1807,7 @@ export class WorkbenchController {
       projects: this.catalog.projects,
       workspaces: this.catalog.workspaces,
       providerInstances: this.catalog.providerInstances,
+      workerBatches: this.catalog.workerBatches,
       sessionModels: this.catalog.sessionModels,
       providerHealthById: this.healthStore.getHealthById(),
       threads: this.catalog.threads,

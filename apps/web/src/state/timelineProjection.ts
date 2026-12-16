@@ -19,6 +19,12 @@ import type {
   ToolCallInput,
   ToolCallKind,
   UsageReport,
+  ThreadId,
+  WorkerBatchId,
+  WorkerDispatchedRun,
+  WorkerRunId,
+  WorkerWakeItem,
+  WorkerWakeMode,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
 import { truncateCodePoints } from "@/lib/format";
@@ -79,6 +85,31 @@ export type WorkRailStep =
     };
 
 export type TimelineItem =
+  | {
+      kind: "worker_dispatched";
+      seq: EventSeq;
+      batchId: WorkerBatchId;
+      wakeMode: WorkerWakeMode;
+      runs: WorkerDispatchedRun[];
+      createdAtMs: number;
+    }
+  | {
+      kind: "worker_brief";
+      seq: EventSeq;
+      batchId: WorkerBatchId;
+      runId: WorkerRunId;
+      parentThreadId: ThreadId;
+      brief: string;
+      paths: string[];
+      readonlyHint: boolean;
+      createdAtMs: number;
+    }
+  | {
+      kind: "worker_wake";
+      seq: EventSeq;
+      runs: WorkerWakeItem[];
+      createdAtMs: number;
+    }
   | {
       kind: "user";
       context?: PromptContext;
@@ -544,7 +575,7 @@ function appendEventToPartition(
     return;
   }
 
-  if (ev.kind === "user_message" || buckets.length === 0) {
+  if (ev.kind === "user_message" || ev.kind === "worker_dispatched" || buckets.length === 0) {
     const key = `seq:${ev.seq}`;
     const bucket: TurnBucket = { turnKey: key, turnId: null, events: [ev] };
     bucketByKey.set(key, bucket);
@@ -739,11 +770,49 @@ function applyTurnEvents(
 
       case "turn_started": {
         state.hasTurnStarted = true;
-        if (!state.userItem) {
+        if (!state.userItem && !state.bodyItems.some(
+          (item) => item.kind === "worker_brief" || item.kind === "worker_wake",
+        )) {
           state.startedAtMs = ev.created_at_ms;
         }
         break;
       }
+
+      case "worker_dispatched":
+        state.bodyItems.push({
+          kind: ev.kind,
+          seq: ev.seq,
+          batchId: ev.payload.batch_id,
+          wakeMode: ev.payload.wake_mode,
+          runs: ev.payload.runs,
+          createdAtMs: ev.created_at_ms,
+        });
+        break;
+
+      case "worker_brief":
+        if (!state.userItem) state.startedAtMs = ev.created_at_ms;
+        state.bodyItems.push({
+          kind: ev.kind,
+          seq: ev.seq,
+          batchId: ev.payload.batch_id,
+          runId: ev.payload.run_id,
+          parentThreadId: ev.payload.parent_thread_id,
+          brief: ev.payload.brief,
+          paths: ev.payload.paths,
+          readonlyHint: ev.payload.readonly_hint,
+          createdAtMs: ev.created_at_ms,
+        });
+        break;
+
+      case "worker_wake":
+        if (!state.userItem) state.startedAtMs = ev.created_at_ms;
+        state.bodyItems.push({
+          kind: ev.kind,
+          seq: ev.seq,
+          runs: ev.payload.runs,
+          createdAtMs: ev.created_at_ms,
+        });
+        break;
 
       case "handoff_in": {
         state.bodyItems.push({

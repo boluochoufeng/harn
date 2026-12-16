@@ -38,6 +38,15 @@ function findMatches(projection: ProjectedTimeline, override: ProjectedTurn | nu
       case "assistant":
         add(item.seq, item.text);
         break;
+      case "worker_dispatched":
+        add(item.seq, item.runs.flatMap((r) => [r.provider.label, r.brief_preview]).join("\n"));
+        break;
+      case "worker_brief":
+        add(item.seq, [item.brief, ...item.paths].join("\n"));
+        break;
+      case "worker_wake":
+        add(item.seq, item.runs.map((r) => r.summary).join("\n"));
+        break;
       case "handoff_in":
         add(item.seq, [item.sourceThreadTitle, item.summary, item.snapshotPath].join("\n"));
         break;

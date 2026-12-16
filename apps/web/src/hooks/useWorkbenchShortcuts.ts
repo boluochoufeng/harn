@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { orderWorkspaceThreads } from "@/lib/workerThreads";
 import { useWorkbench } from "@/state/workbenchStore";
 
 /**
@@ -107,7 +108,7 @@ export function useWorkbenchShortcuts(): void {
         if (wb.activeWorkspaceId) {
           const wsThreads = wb.threads.filter((t) => t.workspace_id === wb.activeWorkspaceId);
           const idx = Number(key) - 1;
-          const target = wsThreads[idx];
+          const target = orderWorkspaceThreads(wsThreads)[idx];
           if (target) {
             event.preventDefault();
             wb.selectThread(wb.activeWorkspaceId, target.id);

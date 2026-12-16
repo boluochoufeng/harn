@@ -20,6 +20,7 @@ import type {
 import { useClickOutside } from "@/hooks/useClickOutside";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ContextRing } from "./ContextRing";
+import { summarizeAutoWorkers } from "@/lib/workerThreads";
 import { QueueBand } from "./QueueBand";
 import { PromptAttachments } from "./PromptAttachments";
 import type { StageDiffJumpInput } from "./ReportedEdits";
@@ -486,7 +487,13 @@ export const Composer = memo(function Composer({
         }}
       >
         {activeThread && wb.activeQueue && wb.activeQueue.items.length > 0 && (
-          <QueueBand key={activeThread.id} threadId={activeThread.id} queue={wb.activeQueue} readOnly={isEnvReadOnly} />
+          <QueueBand
+            key={activeThread.id}
+            threadId={activeThread.id}
+            queue={wb.activeQueue}
+            readOnly={isEnvReadOnly}
+            waitingForWorkers={summarizeAutoWorkers(wb.workerBatches[activeThread.id]).hasWaitingAutoWorkers}
+          />
         )}
         {wb.composerChips.length > 0 && (
           <PromptAttachments

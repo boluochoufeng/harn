@@ -32,7 +32,8 @@ import type {
 import type { PendingTurnSend } from "@/state/types";
 import { useWorkbench } from "@/state/workbenchStore";
 import { InlineDecisionCard } from "./InlineDecisionCard";
-import { LiveStatusBar } from "./LiveStatusBar";
+import { WorkerBatchCard, WorkerBrief, WorkerWake } from "./WorkerBatchCard";
+import { LiveStatusBar, WorkerStatusBar } from "./LiveStatusBar";
 import { PromptAttachments } from "./PromptAttachments";
 import { ReportedEdits, type StageDiffJumpInput } from "./ReportedEdits";
 import { PlanHeader, WorkRail } from "./WorkRail";
@@ -335,6 +336,14 @@ const TurnArticle = memo(function TurnArticle({
 
             if (item.kind === "handoff_in") {
               return <HandoffCard key={`ho_${item.seq}`} item={item} />;
+            }
+
+            if (item.kind === "worker_dispatched" && activeThreadId) {
+              return <WorkerBatchCard key={item.seq} item={item} parentThreadId={activeThreadId} readOnly={isEnvReadOnly} />;
+            }
+            if (item.kind === "worker_brief") return <WorkerBrief key={item.seq} item={item} />;
+            if (item.kind === "worker_wake") {
+              return <WorkerWake key={item.seq} item={item} matched={matchSeq === item.seq} />;
             }
 
             if (item.kind === "work_rail") {
@@ -933,12 +942,14 @@ export function TimelineStream({
         <InlineDecisionCard threadId={activeThread.id} decision={projection.activeDecision} />
       )}
 
-      {effectiveLiveState && (
+      {effectiveLiveState ? (
         <LiveStatusBar
           liveState={effectiveLiveState}
           isDetached={isDetached}
           onJumpToLatest={onJumpToLatest}
         />
+      ) : activeThread && (activeThread.status.state === "idle" || activeThread.status.state === "error") && (
+        <WorkerStatusBar thread={activeThread} readOnly={isEnvReadOnly} />
       )}
 
       {selectionMenu && (

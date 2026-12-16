@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   ChevronDown,
+  CornerDownRight,
   ExternalLink,
   FileDiff,
   MoreHorizontal,
@@ -14,6 +15,7 @@ import { StatusGlyph } from "@/components/ui/StatusGlyph";
 import type { Thread } from "@/generated/protocol";
 import { useClickOutside } from "@/hooks/useClickOutside";
 import { driverDisplayName } from "@/lib/driver";
+import { orderWorkspaceThreads } from "@/lib/workerThreads";
 import { formatClock } from "@/lib/format";
 import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import type { ProjectedTurn } from "@/state/timelineProjection";
@@ -35,6 +37,13 @@ function turnStatusState(turn: ProjectedTurn): Thread["status"]["state"] {
 }
 
 function firstPromptLine(turn: ProjectedTurn): string {
+  if (!turn.userItem) {
+    for (const item of turn.items) {
+      if (item.kind === "worker_brief") return summarizePromptFirstLine(item.brief, "Worker task", 52);
+      if (item.kind === "worker_wake") return `Worker results · ${item.runs.length}`;
+      if (item.kind === "worker_dispatched") return `Workers dispatched · ${item.runs.length}`;
+    }
+  }
   return summarizePromptFirstLine(turn.userItem?.text ?? "", `Turn ${turn.index}`, 52, turn.userItem?.context);
 }
 
@@ -162,7 +171,9 @@ export function StageHeader({
               </button>
             )}
 
-            {wsThreads.map((t, idx) => {
+            {orderWorkspaceThreads(wsThreads).map((t, idx) => {
+              const isChildWorker = t.role.kind === "worker" &&
+                wsThreads.some((parent) => parent.id === t.parent_thread_id);
               const isTabActive = !wb.composingNewThread && t.id === activeThread?.id;
               const prov = showProviderHints
                 ? wb.providerInstances.find((p) => p.id === t.provider_instance_id)
@@ -185,8 +196,9 @@ export function StageHeader({
                     fontWeight: 500,
                   }}
                 >
+                  {isChildWorker && <CornerDownRight size={12} className="text-[var(--harn-fg-muted)]" />}
                   <StatusGlyph state={t.status.state} />
-                  <span>{t.title}</span>
+                  <span className={isChildWorker ? "max-w-40 truncate text-[12px]" : undefined}>{t.title}</span>
                   {prov && (
                     <span
                       className="hidden text-[11px] font-normal xl:inline"

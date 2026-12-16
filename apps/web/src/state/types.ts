@@ -32,6 +32,10 @@ import type {
   ThreadQueue,
   ThreadStatus,
   TurnId,
+  WorkerAccess,
+  WorkerBatchId,
+  WorkerBatchSummary,
+  WorkerRunId,
   Workspace,
   WorkspaceChildPolicy,
   WorkspaceCreateParams,
@@ -222,6 +226,7 @@ export interface WorkbenchContextValue {
   projects: Project[];
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
+  workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   probeModel: (
     instanceId: ProviderInstanceId,
@@ -380,6 +385,11 @@ export interface WorkbenchContextValue {
     label: string;
     isolation: HomeIsolation;
   }) => Promise<ProviderInstance>;
+  loadWorkerBatch: (parentThreadId: ThreadId, batchId: WorkerBatchId) => Promise<WorkerBatchSummary | null>;
+  wakeWorkers: (parentThreadId: ThreadId, opts?: { batchId?: WorkerBatchId; retryParentTurnId?: TurnId }) => Promise<boolean>;
+  stopAllWorkers: (parentThreadId: ThreadId) => Promise<boolean>;
+  cancelWorkerRun: (parentThreadId: ThreadId, runId: WorkerRunId) => Promise<boolean>;
+  setProviderWorkerAccess: (instanceId: ProviderInstanceId, access: WorkerAccess) => Promise<void>;
   setProviderSystemPrompt: (instanceId: ProviderInstanceId, append: string) => Promise<void>;
   probeProviderHealth: (instanceId?: ProviderInstanceId) => Promise<ProviderInstanceHealth[]>;
   refreshQuotas: (instanceId?: ProviderInstanceId) => Promise<string | null>;

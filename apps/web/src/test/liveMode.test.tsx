@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
+import { workerBatch } from "./workerFixtures";
 import { SpatialSidebar } from "@/components/sidebar/SpatialSidebar";
 import { WorkspaceStage } from "@/components/stage/WorkspaceStage";
 import { useThreadEvents, useThreadLiveStream, useWorkbench, WorkbenchProvider } from "@/state/workbenchStore";
@@ -19,6 +20,7 @@ import {
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
   METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_SET_WORKER_ACCESS,
   METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_PROVIDER_PROBE_HEALTH,
   METHOD_PROVIDER_REFRESH_QUOTA,
@@ -37,6 +39,8 @@ import {
   METHOD_WORKSPACE_REMOVE,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
+  NOTIF_PROJECTION_SNAPSHOT_END,
+  NOTIF_WORKER_BATCH_CHANGED,
   NOTIF_EVENT_APPENDED,
   NOTIF_FOCUS_COUNTS_CHANGED,
   NOTIF_QUOTA_UPDATED,
@@ -330,6 +334,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         provider_instances: this.instances.map((i) => ({ ...i })),
       },
     });
+    this.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
   }
 
   pushCatalogChanged(change: CatalogChangedNotification): void {
@@ -534,6 +539,7 @@ class FakeGate1LiveTransport implements RpcTransport {
             this.emit(notif);
           }
         }
+        this.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
         return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
       }
       case METHOD_FS_LIST_DIR: {
@@ -1167,6 +1173,8 @@ class FakeGate1LiveTransport implements RpcTransport {
         });
         return { instance: { ...instance } } as RpcMethodMap[M]["result"];
       }
+      case METHOD_PROVIDER_SET_WORKER_ACCESS:
+        return { updated_at_ms: now } as RpcMethodMap[M]["result"];
       case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
         const index = this.instances.findIndex((item) => item.id === p.instance_id);
@@ -1525,6 +1533,7 @@ class ControllableWebSocket {
         threads: [],
         provider_instances: [],
       });
+      this.pushNotification(NOTIF_PROJECTION_SNAPSHOT_END, {});
       return;
     }
     if (req.method === METHOD_PROJECT_LIST) {
@@ -1628,6 +1637,144 @@ describe("WebSocket transport selection & URL resolution", () => {
 });
 
 describe("Live Gate 1 mode without MockTransport extensions", () => {
+  it("commits a lag recovery burst in one emission and keeps worker children behind the active root", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace], instances: [instance],
+    });
+    const controller = new WorkbenchController(transport);
+    controller.connect(transport);
+    try {
+      await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      const parent = await controller.createThread({ workspaceId: workspace.id, providerInstanceId: instance.id });
+      const child: Thread = {
+        ...parent, id: "child", parent_thread_id: parent.id, role: { kind: "worker", dispatch_depth: 1 },
+      };
+      transport.pushCatalogChanged({ kind: "thread_upserted", thread: child });
+      expect(controller.getSnapshot().activeThreadId).toBe(parent.id);
+      const route = { workspace_id: workspace.id, thread_id: parent.id };
+      transport.emit({
+        method: NOTIF_THREAD_QUEUE_CHANGED,
+        params: { ...route, queue: { revision: 9, paused: false, items: [{ text: "old" }] } },
+      });
+      const before = controller.getSnapshot();
+      expect(before.activeQueue?.revision).toBe(9);
+      const changed = vi.fn();
+      controller.subscribe(changed);
+      transport.emit({
+        method: NOTIF_CATALOG_SNAPSHOT,
+        params: { projects: [project], workspaces: [workspace], threads: [child, parent], provider_instances: [instance] },
+      });
+      const queue = { revision: 2, paused: true, items: [{ text: "new" }] };
+      transport.emit({ method: NOTIF_THREAD_QUEUE_CHANGED, params: { ...route, queue } });
+      const batch = workerBatch(parent.id);
+      transport.emit({
+        method: NOTIF_WORKER_BATCH_CHANGED,
+        params: { parent_thread_id: parent.id, workspace_id: workspace.id, batch },
+      });
+      const streamChanged = vi.fn();
+      controller.threadStream.subscribeThreadEvents(child.id, streamChanged);
+      transport.emit({
+        method: NOTIF_THREAD_STATUS_CHANGED,
+        params: { ...route, thread_id: child.id, status: { state: "running", turn_id: "child-turn" } },
+      });
+      transport.emit({
+        method: NOTIF_THREAD_STREAM_SNAPSHOT,
+        params: {
+          ...route, thread_id: child.id, turn_id: "child-turn", updated_at_ms: 10,
+          items: [{ kind: "assistant_message", item_id: "a", started_at_ms: 9, text: "Restored" }],
+        },
+      });
+      expect(streamChanged).not.toHaveBeenCalled();
+      expect(changed).not.toHaveBeenCalled();
+      expect(controller.getSnapshot()).toBe(before);
+      transport.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(controller.getSnapshot()).toMatchObject({
+        activeQueue: queue, workerBatches: { [parent.id]: [batch] }, activeThreadId: parent.id,
+      });
+      expect(streamChanged).toHaveBeenCalledTimes(1);
+      expect(controller.threadStream.getThreadLiveStreamSnapshot(child.id)?.items[0]).toMatchObject({ text: "Restored" });
+
+      transport.emit({
+        method: NOTIF_CATALOG_SNAPSHOT,
+        params: { projects: [], workspaces: [], threads: [], provider_instances: [] },
+      });
+      transport.simulateDisconnect("interrupted resync");
+      transport.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
+      expect(controller.getSnapshot().activeThreadId).toBe(parent.id);
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("silently refreshes the active diff on worker completion to idle and only once on completion to ready", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace], instances: [instance],
+    });
+    const controller = new WorkbenchController(transport);
+    controller.connect(transport);
+    try {
+      await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      const parent = await controller.createThread({ workspaceId: workspace.id, providerInstanceId: instance.id });
+      transport.pushCatalogChanged({
+        kind: "thread_upserted",
+        thread: { ...parent, id: "child", parent_thread_id: parent.id, role: { kind: "worker", dispatch_depth: 1 } },
+      });
+      for (const [thread_id, state, seq] of [["child", "idle", 1], [parent.id, "ready", 2]] as const) {
+        const turn_id = `turn-${seq}`;
+        transport.pushThreadStatus(thread_id, { state: "running", turn_id });
+        const count = transport.workspaceDiffParams.length;
+        transport.pushThreadEvent({
+          thread_id, turn_id, seq, created_at_ms: seq, kind: "turn_completed", payload: { turn_id },
+        });
+        expect(transport.workspaceDiffParams).toHaveLength(count + 1);
+        expect(controller.getSnapshot().diffLoading).toBe(false);
+        transport.pushThreadStatus(thread_id, { state });
+        expect(transport.workspaceDiffParams).toHaveLength(count + 1);
+      }
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("ignores a worker access response after its session is torn down", async () => {
+    const { instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({ instances: [instance] });
+    const controller = new WorkbenchController(transport);
+    controller.connect(transport);
+    await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+    const update = controller.setProviderWorkerAccess(instance.id, "disabled");
+    controller.disconnect();
+    const changed = vi.fn();
+    controller.subscribe(changed);
+    await update;
+    expect(changed).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().providerInstances[0]?.allow_as_worker).toBe(true);
+  });
+
+  it("shows provider-specific worker protection and applies access before a catalog echo", async () => {
+    const { instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({ instances: [instance] });
+    const call = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const toggle = await screen.findByRole("switch", { name: /Allow as worker/ });
+    expect(screen.getByText("Sandboxed read-only (prompts on escalation)")).toBeVisible();
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(call).toHaveBeenCalledWith(METHOD_PROVIDER_SET_WORKER_ACCESS, {
+      provider_instance_id: instance.id, access: "disabled",
+    });
+    act(() => transport.pushCatalogChanged({
+      kind: "provider_worker_access_updated", instance_id: instance.id,
+      allow_as_worker: true, updated_at_ms: Date.now(),
+    }));
+    expect(toggle).toBeChecked();
+  });
+
   it("prunes pending scroll, turn and focus navigation when a thread disappears", async () => {
     const { project, workspace, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
