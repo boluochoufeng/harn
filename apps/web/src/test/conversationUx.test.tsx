@@ -1,5 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as contextRing from "@/components/stage/ContextRing";
+import * as stageHeader from "@/components/stage/StageHeader";
+import * as stageConfig from "@/components/stage/useStageComposerConfig";
+import * as feedback from "@/hooks/useCopyFeedback";
 import App from "@/App";
 import { MarkdownContent } from "@/components/ui/MarkdownContent";
 import {
@@ -2094,6 +2098,171 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.queryByText("Verify")).toBeNull();
     update([]);
     await waitFor(() => expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull());
+  });
+
+  function renderLiveTrace(turns: string[]) {
+    const { now, project, workspace, instance, thread } = traceSeed({ state: "running", turn_id: "t" });
+    const base = { thread_id: thread.id, workspace_id: workspace.id, turn_id: "t", created_at_ms: now };
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
+      events: turns.map((turn_id, index) => ({
+        ...base, turn_id, seq: index + 1, kind: "user_message", payload: { text: `Question ${turn_id}` },
+      })),
+    });
+    const { container } = render(<App transport={transport} />);
+    const viewport = () => container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")!;
+    return { transport, base, now, viewport };
+  }
+
+  it("isolates pure deltas after a snapshot precedes history and quotes the full pending answer", async () => {
+    const stage = vi.spyOn(stageConfig, "useStageComposerConfig");
+    const header = vi.spyOn(stageHeader, "StageHeader");
+    const composerRing = vi.spyOn(contextRing, "ContextRing");
+    const copyHooks = vi.spyOn(feedback, "useCopyFeedback");
+    const intervals = vi.spyOn(window, "setInterval");
+    try {
+      const { transport, base, now, viewport } = renderLiveTrace(["old"]);
+      await screen.findByText("Question old");
+      expect(screen.queryByLabelText("Turn 2 of 2")).toBeNull();
+      act(() => transport.emit({
+        method: NOTIF_THREAD_STREAM_SNAPSHOT,
+        params: { ...base, updated_at_ms: now + 100, items: [
+          { kind: "assistant_message", item_id: "a", text: "Partial", started_at_ms: now },
+        ] },
+      }));
+      expect(screen.getByLabelText("Turn 2 of 2")).toBeVisible();
+      expect(screen.getByText("Partial")).toBeVisible();
+      for (const spy of [stage, header, composerRing]) expect(spy).toHaveBeenCalled();
+      vi.clearAllMocks();
+      vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+      act(() => transport.emit({
+        method: NOTIF_THREAD_STREAM_DELTA,
+        params: { ...base, created_at_ms: now + 200, delta: {
+          kind: "assistant_message", item_id: "a", delta: " answer still arriving",
+        } },
+      }));
+      act(() => vi.advanceTimersToNextFrame());
+      for (const spy of [stage, header, composerRing]) expect(spy).not.toHaveBeenCalled();
+      // Only the active TurnArticle runs its copy hook. The settled article stays memoized.
+      expect(copyHooks).toHaveBeenCalledTimes(1);
+      expect(intervals).not.toHaveBeenCalledWith(expect.any(Function), 1000);
+      const scroll = viewport();
+      fireEvent.click(screen.getByLabelText(/Context window usage/));
+      fireEvent.click(screen.getByText("New draft from selection"));
+      expect(viewport()).toBe(scroll);
+      fireEvent.click(screen.getByTitle("Inspect From Test trace"));
+      expect(screen.getByText("Partial answer still arriving")).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("finds hidden live commentary, opens reasoning and reveals an unpainted answer match", async () => {
+    const { transport, base, now, viewport } = renderLiveTrace(["t"]);
+    await screen.findByText("Question t");
+    const snapshot = (answer: string) => act(() => transport.emit({
+      method: NOTIF_THREAD_STREAM_SNAPSHOT,
+      params: { ...base, updated_at_ms: now, items: [
+        { kind: "assistant_message", item_id: "a", phase: "commentary", text: "Earlier progress", started_at_ms: now },
+        { kind: "assistant_message", item_id: "b", phase: "commentary", text: "Later progress", started_at_ms: now },
+        { kind: "reasoning", item_id: "c", summary_parts: ["Thinking\nSecret detail"], started_at_ms: now },
+        { kind: "assistant_message", item_id: "d", text: answer, started_at_ms: now },
+      ] },
+    }));
+    snapshot("Partial");
+    expect(screen.queryByText("Earlier progress")).toBeNull();
+    const scroll = viewport();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const input = screen.getByLabelText("Find in thread");
+    const search = (value: string) => fireEvent.change(input, { target: { value } });
+    search("Earlier progress");
+    expect(screen.getByText("Earlier progress").closest("[data-trace-seq]")).toHaveAttribute("data-thread-hit");
+    search("Secret detail");
+    expect(screen.getByRole("button", { name: "Thinking" })).toHaveAttribute("aria-expanded", "true");
+    snapshot("Partial unseen suffix");
+    expect(screen.queryByText(/unseen suffix/)).toBeNull();
+    search("unseen suffix");
+    expect(screen.getByText("Partial unseen suffix").closest("[data-trace-seq]")).toHaveAttribute("data-thread-hit");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(viewport()).toBe(scroll);
+  });
+
+  it("keeps following a bottom clamp on settle but detaches on a small upward scroll", async () => {
+    const { viewport, transport, base } = renderLiveTrace(["t"]);
+    await screen.findByText("Question t");
+    const scroll = viewport();
+    let height = 12068;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 765 },
+      scrollHeight: { get: () => height },
+    });
+    scroll.scrollTop = height - scroll.clientHeight;
+    fireEvent.scroll(scroll);
+    await act(async () => {
+      transport.emitEvent({ ...base, kind: "turn_completed", payload: { turn_id: "t" } });
+      transport.pushThreadStatus(base.thread_id, { state: "ready" });
+    });
+
+    // Chromium clamps before ResizeObserver runs and may round to a fractional CSS pixel.
+    height -= 58;
+    scroll.scrollTop = height - scroll.clientHeight - 0.5;
+    fireEvent.scroll(scroll);
+    expect(screen.queryByText("Jump to latest")).toBeNull();
+
+    scroll.scrollTop -= 5;
+    fireEvent.scroll(scroll);
+    expect(screen.getByText("Jump to latest")).toBeVisible();
+    height -= 20;
+    scroll.scrollTop = height - scroll.clientHeight;
+    fireEvent.scroll(scroll);
+    expect(screen.getByText("Jump to latest")).toBeVisible();
+
+    fireEvent.click(screen.getByText("Jump to latest"));
+    height -= 20;
+    scroll.scrollTop = height - scroll.clientHeight - 5;
+    fireEvent.scroll(scroll);
+    expect(screen.getByText("Jump to latest")).toBeVisible();
+  });
+
+  it("measures the visible tail while following and ignores only clamped jump echoes", async () => {
+    const { viewport } = renderLiveTrace(["1", "2", "3", "t"]);
+    await screen.findByText("Question t");
+    const scroll = viewport();
+    const [first, second, tall, short] = scroll.querySelectorAll<HTMLElement>("[data-turn-key]");
+    const oldRect = vi.spyOn(first!, "getBoundingClientRect");
+    second!.getBoundingClientRect = () => new DOMRect(0, -200, 300, 100);
+    tall!.getBoundingClientRect = () => new DOMRect(0, -400, 300, 700);
+    tall!.querySelector("[data-turn-prompt]")!.getBoundingClientRect = () => new DOMRect(0, -400, 300, 50);
+    short!.getBoundingClientRect = () => new DOMRect(0, 320, 300, 50);
+    scroll.getBoundingClientRect = () => new DOMRect(0, 0, 300, 400);
+    let top = 0;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { value: 1000 },
+      scrollTop: { get: () => top, set: (n) => { top = Math.min(n, 500); } },
+    });
+    fireEvent.wheel(scroll, { deltaY: -1 });
+    expect(screen.getByLabelText("Turn 3 of 4")).toBeVisible();
+    oldRect.mockClear();
+    fireEvent.click(screen.getAllByText("Jump to latest")[0]!);
+    expect(top).toBe(500);
+    await Promise.resolve();
+    fireEvent.scroll(scroll);
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(screen.getByTitle("Jump back to start of this turn")).toHaveTextContent("Question 3");
+    expect(screen.getByLabelText("Turn 4 of 4")).toBeVisible();
+    expect(oldRect).not.toHaveBeenCalled();
+    top = 490;
+    fireEvent.scroll(scroll);
+    expect(screen.getByLabelText("Turn 3 of 4")).toBeVisible();
+    expect(oldRect).toHaveBeenCalled();
+    top = 565;
+    fireEvent.scroll(scroll);
+    expect(screen.getByLabelText("Turn 3 of 4")).toBeVisible();
+    top = 580;
+    fireEvent.scroll(scroll);
+    expect(screen.getByLabelText("Turn 4 of 4")).toBeVisible();
   });
 
   it("keeps the assistant bubble mounted when interrupted text is saved", async () => {

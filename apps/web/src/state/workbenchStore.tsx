@@ -190,19 +190,30 @@ export function useThreadEvents(threadId: ThreadId | null): readonly ThreadEvent
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-export function useThreadLiveStream(threadId: ThreadId | null): LiveThreadStream | null {
+function useLiveSnapshot<T>(
+  hookName: string,
+  threadId: ThreadId | null,
+  select: (live: LiveThreadStream | null) => T,
+): T {
   const store = useContext(ThreadEventsContext);
   if (!store) {
-    throw new Error("useThreadLiveStream must be used inside WorkbenchProvider");
+    throw new Error(`${hookName} must be used inside WorkbenchProvider`);
   }
   const subscribe = useCallback(
     (onStoreChange: () => void) =>
       threadId ? store.subscribeThreadEvents(threadId, onStoreChange) : NOOP_SUBSCRIBE(),
     [store, threadId],
   );
-  const getSnapshot = useCallback(
-    () => (threadId ? store.getThreadLiveStreamSnapshot(threadId) : null),
-    [store, threadId],
-  );
+  const getSnapshot = () => select(threadId ? store.getThreadLiveStreamSnapshot(threadId) : null);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useThreadLiveStream(threadId: ThreadId | null): LiveThreadStream | null {
+  return useLiveSnapshot("useThreadLiveStream", threadId, (live) => live);
+}
+
+export function useLiveTurnPresence(threadId: ThreadId | null, turnId: string | null) {
+  return useLiveSnapshot("useLiveTurnPresence", turnId ? threadId : null, (live) =>
+    live?.turnId === turnId ? turnId : null,
+  );
 }

@@ -248,11 +248,13 @@ const TurnArticle = memo(function TurnArticle({
   const collapsed = hasWorkRail && !(workExpandedOverride ?? (turn.outcome !== "completed" || manualOpen));
   const earlierExpanded = workExpandedOverride === true;
   const earlierRows = new Set([...hidden].filter(seq => !open[seq] && seq !== matchSeq));
-  const finalAnswers = turn.items.filter(
-    (it): it is Extract<(typeof turn.items)[number], { kind: "assistant" }> =>
-      it.kind === "assistant" && it.phase === "final_answer",
-  );
-  const copyableAnswer = finalAnswers.map((a) => a.text).join("\n\n").trim();
+  const copyableAnswer = turn.settled
+    ? turn.items
+        .filter((it): it is Extract<TimelineItem, { kind: "assistant" }> =>
+          it.kind === "assistant" && it.phase === "final_answer",
+        )
+        .map((a) => a.text).join("\n\n").trim()
+    : "";
   const showFooter = turn.settled && turn.items.length > 0;
 
   const handleCopyAnswer = () => {
@@ -386,7 +388,7 @@ const TurnArticle = memo(function TurnArticle({
                   <div className="min-w-0 flex-1">
                     <MarkdownContent
                       content={item.text}
-                      streaming={item.streaming}
+                      streaming={item.streaming && item.seq !== matchSeq}
                       variant={isCommentary ? "commentary" : "final"}
                     />
                     {item.incomplete && (
@@ -688,6 +690,8 @@ interface SelectionMenuState {
 }
 
 export function TimelineStream({
+  override,
+  matchTurnKey,
   matchSeq,
   promptPart,
   activeThread,
@@ -705,6 +709,8 @@ export function TimelineStream({
 }: {
   activeThread: Thread | null;
   projection: ProjectedTimeline;
+  override: ProjectedTurn | null;
+  matchTurnKey?: string;
   matchSeq?: number;
   promptPart?: number | "body";
   pendingSend: PendingTurnSend | null;
@@ -851,7 +857,7 @@ export function TimelineStream({
 
   const hasAnyContent =
     projection.preambleItems.length > 0 || projection.turns.length > 0 || pendingSend !== null;
-  const decisionRenderedInsideTurn = projection.turns.some((t) => t.activeDecision !== null);
+  const decisionRenderedInsideTurn = projection.activeDecision && projection.turns.some((t) => t.activeDecision !== null);
 
   return (
     <div
@@ -876,8 +882,9 @@ export function TimelineStream({
         return <HandoffCard key={`pre_${item.seq}`} item={item} />;
       })}
 
-      {projection.turns.map((turn) => {
-        const matched = matchSeq !== undefined && matchSeq >= turn.firstSeq && matchSeq <= turn.lastSeq;
+      {projection.turns.map((base) => {
+        const turn = override?.turnKey === base.turnKey ? override : base;
+        const matched = matchTurnKey === turn.turnKey;
         const reactKey =
           visualTurnKeys[turn.turnKey] ??
           visualTurnKeys[`seq:${turn.firstSeq}`] ??

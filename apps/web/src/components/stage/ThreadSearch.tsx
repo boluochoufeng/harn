@@ -3,17 +3,18 @@ import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { parsePromptAttachments } from "@/lib/promptAttachments";
 import { cleanOutput } from "@/lib/workTrace";
 import { describeCommandAction, formatToolArguments, summarizeToolStep } from "@/lib/toolSummary";
-import type { ProjectedTimeline, TimelineItem } from "@/state/timelineProjection";
+import type { ProjectedTimeline, ProjectedTurn, TimelineItem } from "@/state/timelineProjection";
 
-function findMatches(projection: ProjectedTimeline, query: string) {
-  const hits: { seq: number; occurrence: number; promptPart?: number | "body" }[] = [];
+function findMatches(projection: ProjectedTimeline, override: ProjectedTurn | null, query: string) {
+  let turnKey: string | undefined;
+  const hits: { turnKey?: string; seq: number; occurrence: number; promptPart?: number | "body" }[] = [];
   const needle = query.toLowerCase();
   if (!needle) return hits;
   const add = (seq: number, text: string, promptPart?: number | "body") => {
     const lower = text.toLowerCase();
     let occurrence = 0;
     for (let i = lower.indexOf(needle); i !== -1; i = lower.indexOf(needle, i + needle.length)) {
-      hits.push({ seq, occurrence: occurrence++, promptPart });
+      hits.push({ turnKey, seq, occurrence: occurrence++, promptPart });
     }
   };
   const visit = (item: TimelineItem) => {
@@ -87,7 +88,9 @@ function findMatches(projection: ProjectedTimeline, query: string) {
     }
   };
   projection.preambleItems.forEach(visit);
-  for (const turn of projection.turns) {
+  for (const base of projection.turns) {
+    const turn = override?.turnKey === base.turnKey ? override : base;
+    turnKey = turn.turnKey;
     if (turn.userItem) visit(turn.userItem);
     if (turn.plan) {
       add(turn.plan.seq, [turn.plan.explanation, ...turn.plan.steps.map((entry) => entry.step)].join("\n"));
@@ -160,6 +163,7 @@ export interface ThreadSearchOrigin {
 export function useThreadSearch(
   threadId: string | null,
   projection: ProjectedTimeline,
+  override: ProjectedTurn | null,
   scroll: RefObject<HTMLDivElement | null>,
   following: RefObject<boolean>,
   origin: RefObject<ThreadSearchOrigin | null>,
@@ -168,7 +172,7 @@ export function useThreadSearch(
   const [query, setQuery] = useState<string | null>(null);
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  const matches = useMemo(() => findMatches(projection, query ?? ""), [projection, query]);
+  const matches = useMemo(() => findMatches(projection, override, query ?? ""), [projection, override, query]);
   const current = Math.min(index, Math.max(matches.length - 1, 0));
   const match = matches[current];
   const move = (delta: number) => {
@@ -211,6 +215,7 @@ export function useThreadSearch(
     return () => window.removeEventListener("keydown", onKey, true);
   }, [threadId, scroll, origin, following]);
 
+  const turnKey = match?.turnKey;
   const seq = match?.seq;
   const occurrence = match?.occurrence;
   const promptPart = match?.promptPart;
@@ -235,7 +240,7 @@ export function useThreadSearch(
       delete target.dataset.threadHit;
       if (typeof Highlight !== "undefined") CSS.highlights.delete("thread-hit");
     };
-  }, [threadId, scroll, origin, following, restoreScroll, query, seq, occurrence, promptPart]);
+  }, [threadId, scroll, origin, following, restoreScroll, query, turnKey, seq, occurrence, promptPart]);
 
   const bar = query !== null && (
     <div
@@ -281,5 +286,5 @@ export function useThreadSearch(
       </button>
     </div>
   );
-  return { bar, seq, promptPart };
+  return { bar, turnKey, seq, promptPart };
 }

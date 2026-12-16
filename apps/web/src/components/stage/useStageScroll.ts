@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Thread } from "@/generated/protocol";
 import { summarizePromptFirstLine } from "@/lib/promptAttachments";
 import type { ProjectedTimeline } from "@/state/timelineProjection";
@@ -9,6 +9,10 @@ import type { ThreadSearchOrigin } from "./ThreadSearch";
 const STICKY_BOTTOM_THRESHOLD_PX = 48;
 /** Tighter downward re-attach threshold so small upward wheel nudges never snap back. */
 const REATTACH_BOTTOM_THRESHOLD_PX = 24;
+
+function maxScrollTop(el: HTMLDivElement): number {
+  return Math.max(0, el.scrollHeight - el.clientHeight);
+}
 
 interface PromptBreadcrumb {
   turnKey: string;
@@ -40,12 +44,21 @@ export function useStageScroll(
   const contentRef = useRef<HTMLDivElement | null>(null);
   const followByThreadRef = useRef(new Map<string, boolean>());
   const isFollowingRef = useRef(true);
-  const programmaticScrollRef = useRef(false);
+  const programmaticScrollRef = useRef<number | null>(null);
+  const disclosureRafRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
+  const lastMaxScrollTopRef = useRef(0);
   const scrollMetricsRafRef = useRef<number | null>(null);
   const [isFollowing, setIsFollowing] = useState(true);
   const [visibleTurnIndex, setVisibleTurnIndex] = useState(1);
   const [promptBreadcrumb, setPromptBreadcrumb] = useState<PromptBreadcrumb | null>(null);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current!;
+    programmaticScrollRef.current = null;
+    lastScrollTopRef.current = el.scrollTop;
+    lastMaxScrollTopRef.current = maxScrollTop(el);
+  }, [activeThreadId]);
 
   const updateFollowingState = useCallback((next: boolean) => {
     isFollowingRef.current = next;
@@ -60,13 +73,13 @@ export function useStageScroll(
     return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
   }, []);
 
-  const scrollProgrammatically = useCallback((el: HTMLDivElement, targetTop: number) => {
-    programmaticScrollRef.current = true;
-    el.scrollTop = targetTop;
-    lastScrollTopRef.current = targetTop;
-    queueMicrotask(() => {
-      programmaticScrollRef.current = false;
-    });
+  const scrollProgrammatically = useCallback((el: HTMLDivElement, target: number | HTMLElement) => {
+    if (typeof target === "number") el.scrollTop = target;
+    else target.scrollIntoView?.({ behavior: "auto", block: "start" });
+    // Scroll events arrive asynchronously and the browser may clamp or round the write.
+    programmaticScrollRef.current = el.scrollTop;
+    lastScrollTopRef.current = el.scrollTop;
+    lastMaxScrollTopRef.current = maxScrollTop(el);
   }, []);
 
   const handleDisclosureClick = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -74,16 +87,20 @@ export function useStageScroll(
     const el = event.currentTarget;
     const threadId = activeThreadId;
     // Measure the user's disclosure before ResizeObserver follows the new bottom.
-    requestAnimationFrame(() => {
+    if (disclosureRafRef.current !== null) cancelAnimationFrame(disclosureRafRef.current);
+    disclosureRafRef.current = requestAnimationFrame(() => {
+      disclosureRafRef.current = null;
       if (threadId !== activeThreadIdRef.current || searchOrigin.current) return;
       lastScrollTopRef.current = el.scrollTop;
+      lastMaxScrollTopRef.current = maxScrollTop(el);
       updateFollowingState(isScrollNearBottom(el, REATTACH_BOTTOM_THRESHOLD_PX));
     });
   };
 
   const alignScrollToBottom = useCallback(
     (el: HTMLDivElement) => {
-      scrollProgrammatically(el, Math.max(0, el.scrollHeight - el.clientHeight));
+      const target = maxScrollTop(el);
+      if (el.scrollTop !== target) scrollProgrammatically(el, target);
     },
     [scrollProgrammatically],
   );
@@ -126,6 +143,7 @@ export function useStageScroll(
   turnsRef.current = projection.turns;
 
   const computeScrollOverlays = useCallback(() => {
+    if (searchOrigin.current) return;
     const scrollEl = scrollRef.current;
     const turns = turnsRef.current;
     if (!scrollEl || showNewThreadBrief || turns.length === 0) {
@@ -134,44 +152,49 @@ export function useStageScroll(
     }
 
     const viewportRect = scrollEl.getBoundingClientRect();
-    const turnEls = scrollEl.querySelectorAll<HTMLElement>("[data-turn-key]");
-    if (turnEls.length === 0) {
-      setPromptBreadcrumb(null);
-      return;
+    const top = viewportRect.top + 32;
+    let current: Element | null = null;
+    let height = 0;
+    if (isFollowingRef.current) {
+      // Pending sends, the live status and the selection menu can trail the last article.
+      const timeline = contentRef.current?.firstElementChild;
+      for (let el = timeline?.lastElementChild; el; el = el.previousElementSibling) {
+        if (!el.hasAttribute("data-turn-key")) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom <= top) break;
+        current = el;
+        height = rect.height;
+      }
+    } else {
+      for (const el of scrollEl.querySelectorAll<HTMLElement>("[data-turn-key]")) {
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom > top) {
+          current = el;
+          height = rect.height;
+          break;
+        }
+      }
     }
+    const turnIndex = current ? Number(current.getAttribute("data-turn-index")) : turns.length;
+    if (!isFollowingRef.current) setVisibleTurnIndex(turnIndex);
 
-    let currentIdx = turns.length;
     let nextBreadcrumb: PromptBreadcrumb | null = null;
-
-    for (const el of turnEls) {
-      const rect = el.getBoundingClientRect();
-      if (rect.bottom > viewportRect.top + 32) {
-        const idxAttr = Number(el.getAttribute("data-turn-index") ?? "1");
-        if (Number.isFinite(idxAttr) && idxAttr >= 1) {
-          currentIdx = idxAttr;
-        }
-        const promptEl = el.querySelector<HTMLElement>("[data-turn-prompt]");
-        const turnKey = el.getAttribute("data-turn-key") ?? "";
-        const tallEnough = rect.height > Math.max(240, viewportRect.height * 0.85);
-        if (promptEl && tallEnough) {
-          const promptRect = promptEl.getBoundingClientRect();
-          if (promptRect.bottom < viewportRect.top + 4) {
-            const turn = turns.find((t) => t.turnKey === turnKey);
-            nextBreadcrumb = {
-              turnKey,
-              turnIndex: idxAttr,
-              summary: summarizePromptFirstLine(turn?.userItem?.text ?? "", `Turn ${idxAttr}`, 84, turn?.userItem?.context),
-            };
-          }
-        }
-        break;
+    if (current && height > Math.max(240, viewportRect.height * 0.85)) {
+      const prompt = current.querySelector<HTMLElement>("[data-turn-prompt]");
+      if (prompt && prompt.getBoundingClientRect().bottom < viewportRect.top + 4) {
+        const { turnKey, userItem } = turns[turnIndex - 1]!;
+        nextBreadcrumb = {
+          turnKey,
+          turnIndex,
+          summary: summarizePromptFirstLine(userItem?.text ?? "", `Turn ${turnIndex}`, 84, userItem?.context),
+        };
       }
     }
 
-    setVisibleTurnIndex(currentIdx);
     setPromptBreadcrumb((prev) => {
       if (
         prev?.turnKey === nextBreadcrumb?.turnKey &&
+        prev?.turnIndex === nextBreadcrumb?.turnIndex &&
         prev?.summary === nextBreadcrumb?.summary
       ) {
         return prev;
@@ -179,6 +202,10 @@ export function useStageScroll(
       return nextBreadcrumb;
     });
   }, [showNewThreadBrief]);
+
+  useLayoutEffect(() => {
+    if (!isFollowing) computeScrollOverlays();
+  }, [isFollowing, computeScrollOverlays]);
 
   const scheduleScrollOverlays = useCallback(() => {
     if (scrollMetricsRafRef.current !== null) return;
@@ -199,7 +226,7 @@ export function useStageScroll(
     if (!scrollEl || !contentEl || typeof ResizeObserver === "undefined") return;
 
     const ro = new ResizeObserver(() => {
-      if (isFollowingRef.current && !hasActiveTimelineSelection()) {
+      if (isFollowingRef.current && !searchOrigin.current && !hasActiveTimelineSelection()) {
         alignScrollToBottom(scrollEl);
       }
       scheduleScrollOverlays();
@@ -264,14 +291,7 @@ export function useStageScroll(
             (el) => el.getAttribute("data-turn-key") === turnKey,
           ) ?? null;
         updateFollowingState(false);
-        if (target) {
-          programmaticScrollRef.current = true;
-          target.scrollIntoView?.({ behavior: "auto", block: "start" });
-          queueMicrotask(() => {
-            programmaticScrollRef.current = false;
-            computeScrollOverlaysRef.current();
-          });
-        }
+        if (target) scrollProgrammatically(scrollEl, target);
       }
       computeScrollOverlaysRef.current();
       return;
@@ -289,7 +309,7 @@ export function useStageScroll(
     updateFollowingState(savedFollow);
 
     if (savedFollow) {
-      if (!hasActiveTimelineSelection()) {
+      if (!searchOrigin.current && !hasActiveTimelineSelection()) {
         alignScrollToBottom(scrollEl);
       }
     } else {
@@ -350,9 +370,7 @@ export function useStageScroll(
     if (!turnNode) return;
 
     updateFollowingState(false);
-    programmaticScrollRef.current = true;
-    turnNode.scrollIntoView?.({ behavior: "auto", block: "start" });
-    lastScrollTopRef.current = scrollEl.scrollTop;
+    scrollProgrammatically(scrollEl, turnNode);
 
     const highlightTarget =
       turnNode.querySelector<HTMLElement>("[data-turn-prompt]") ?? turnNode;
@@ -380,10 +398,7 @@ export function useStageScroll(
     }, 900);
 
     clearPendingTurnJump(jump.nonce);
-    queueMicrotask(() => {
-      programmaticScrollRef.current = false;
-      computeScrollOverlaysRef.current();
-    });
+    computeScrollOverlaysRef.current();
   }, [
     activeThreadId,
     wb.pendingTurnJump,
@@ -391,6 +406,7 @@ export function useStageScroll(
     projection.turns,
     showNewThreadBrief,
     updateFollowingState,
+    scrollProgrammatically,
     clearPendingTurnJump,
     notify,
   ]);
@@ -409,7 +425,7 @@ export function useStageScroll(
   useEffect(() => {
     const scrollEl = scrollRef.current;
     if (!scrollEl || showNewThreadBrief) return;
-    if (isFollowingRef.current && !hasActiveTimelineSelection()) {
+    if (isFollowingRef.current && !searchOrigin.current && !hasActiveTimelineSelection()) {
       alignScrollToBottom(scrollEl);
     }
   }, [
@@ -435,11 +451,12 @@ export function useStageScroll(
 
   useEffect(() => {
     return () => {
-      if (scrollMetricsRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(scrollMetricsRafRef.current);
-      }
+      if (scrollMetricsRafRef.current !== null) cancelAnimationFrame(scrollMetricsRafRef.current);
+      if (disclosureRafRef.current !== null) cancelAnimationFrame(disclosureRafRef.current);
+      scrollMetricsRafRef.current = null;
+      disclosureRafRef.current = null;
     };
-  }, []);
+  }, [activeThreadId, showNewThreadBrief]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -451,7 +468,13 @@ export function useStageScroll(
       saveThreadScrollTop(tid, el.scrollTop);
     }
 
-    if (!programmaticScrollRef.current) {
+    const maxTop = maxScrollTop(el);
+    // Settling can clamp the viewport before ResizeObserver runs, with fractional scrollTop on HiDPI.
+    const shrunkToBottom =
+      isFollowingRef.current && maxTop < lastMaxScrollTopRef.current && maxTop - el.scrollTop <= 1;
+    const isEcho = programmaticScrollRef.current === el.scrollTop;
+    programmaticScrollRef.current = null;
+    if (!isEcho && !shrunkToBottom) {
       const delta = el.scrollTop - lastScrollTopRef.current;
       const near = isScrollNearBottom(el);
       if (delta < -2) {
@@ -470,6 +493,7 @@ export function useStageScroll(
       }
     }
     lastScrollTopRef.current = el.scrollTop;
+    lastMaxScrollTopRef.current = maxTop;
 
     if (isScrollNearBottom(el)) {
       checkOutcomeVisibilityAndMarkRead();
@@ -514,14 +538,10 @@ export function useStageScroll(
       const target = el.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(turnKey)}"]`);
       if (!target) return;
       updateFollowingState(false);
-      programmaticScrollRef.current = true;
-      target.scrollIntoView({ behavior: "auto", block: "start" });
-      queueMicrotask(() => {
-        programmaticScrollRef.current = false;
-        computeScrollOverlays();
-      });
+      scrollProgrammatically(el, target);
+      computeScrollOverlays();
     },
-    [updateFollowingState, computeScrollOverlays],
+    [updateFollowingState, scrollProgrammatically, computeScrollOverlays],
   );
 
   return {

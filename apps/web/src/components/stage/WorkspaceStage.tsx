@@ -1,12 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { ArrowDown, CornerLeftUp } from "lucide-react";
 import { truncateCodePoints } from "@/lib/format";
 import {
+  overlayLiveTurn,
   projectThreadTimelineIncremental,
   TimelineProjectionCache,
   type ProjectedTimeline,
+  type ProjectedTurn,
 } from "@/state/timelineProjection";
-import { useThreadEvents, useThreadLiveStream, useWorkbench } from "@/state/workbenchStore";
+import { useLiveTurnPresence, useThreadEvents, useThreadLiveStream, useWorkbench } from "@/state/workbenchStore";
 import { Composer, type MentionableFile } from "./Composer";
 import { NewThreadCanvas } from "./NewThreadCanvas";
 import type { StageDiffJumpInput } from "./ReportedEdits";
@@ -23,6 +34,7 @@ const EMPTY_PROJECTION: ProjectedTimeline = {
   activeDecision: null,
   latestUsage: null,
   activeTurnLive: null,
+  activeIndexes: null,
 };
 
 function summarizeSelectionLabel(text: string): string {
@@ -77,7 +89,17 @@ export function WorkspaceStage() {
   } = composerConfig;
   const activeThreadId = activeThread?.id ?? null;
   const activeEvents = useThreadEvents(activeThreadId);
-  const liveStream = useThreadLiveStream(activeThreadId);
+  const status = activeThread?.status;
+  const runningId = status?.state === "running" || status?.state === "needs_decision" ? status.turn_id : null;
+  const missingTurnId = useMemo(() => {
+    if (!runningId) return null;
+    for (let i = activeEvents.length - 1; i >= 0; i -= 1) {
+      if (activeEvents[i]!.turn_id === runningId) return null;
+    }
+    return runningId;
+  }, [activeEvents, runningId]);
+  const liveTurnId = useLiveTurnPresence(activeThreadId, missingTurnId);
+  const overrideRef = useRef<ProjectedTurn | null>(null);
 
   // Show TimelineStream immediately when submitting from NewThreadCanvas (zero white flash).
   const showNewThreadBrief = isComposingNew && !wb.pendingSend;
@@ -103,11 +125,11 @@ export function WorkspaceStage() {
       projectionCacheByThreadRef.current.set(activeThread.id, cache);
     }
     return projectThreadTimelineIncremental(cache, activeEvents, activeThread.status, {
-      liveStream,
+      liveTurnId,
       driverLabel: driverDisplayLabel,
       statusUpdatedAtMs: activeThread.updated_at_ms,
     });
-  }, [activeEvents, activeThread, driverDisplayLabel, liveStream]);
+  }, [activeEvents, activeThread, driverDisplayLabel, liveTurnId]);
 
   const activeEnv = wb.environments.find(
     (env) =>
@@ -188,31 +210,8 @@ export function WorkspaceStage() {
   const ctxUsed = projection.latestUsage?.context_used_tokens ?? null;
   const ctxWin = projection.latestUsage?.context_window_tokens ?? null;
 
-  const {
-    scrollRef,
-    contentRef,
-    searchOrigin,
-    isFollowing,
-    isFollowingRef,
-    visibleTurnIndex,
-    promptBreadcrumb,
-    turnsRef,
-    scrollProgrammatically,
-    updateFollowingState,
-    handleScroll,
-    handleWheel,
-    handleDisclosureClick,
-    handleJumpToLatest,
-    handleJumpToTurn,
-  } = useStageScroll(wb, activeThread, projection, showNewThreadBrief);
-  const search = useThreadSearch(
-    showNewThreadBrief || wb.activeModal ? null : activeThreadId,
-    projection,
-    scrollRef,
-    isFollowingRef,
-    searchOrigin,
-    scrollProgrammatically,
-  );
+  const scroll = useStageScroll(wb, activeThread, projection, showNewThreadBrief);
+  const { scrollRef, isFollowing, visibleTurnIndex, turnsRef, updateFollowingState, handleJumpToTurn } = scroll;
 
   const handleJumpToDiff = useCallback(
     (req: StageDiffJumpInput) => {
@@ -298,8 +297,9 @@ export function WorkspaceStage() {
     }
     // Fall back to the latest final assistant summary so continuation always works with one click.
     const turns = turnsRef.current;
+    const override = overrideRef.current;
     for (let i = turns.length - 1; i >= 0; i -= 1) {
-      const turn = turns[i]!;
+      const turn = override?.turnKey === turns[i]!.turnKey ? override : turns[i]!;
       const finalAns = [...turn.items]
         .reverse()
         .find(
@@ -414,13 +414,6 @@ export function WorkspaceStage() {
     !isSelectedUnauth &&
     (wb.composerDraft.trim().length > 0 || wb.composerChips.length > 0);
 
-  const showFloatingJumpPill =
-    !search.bar &&
-    !isFollowing &&
-    !showNewThreadBrief &&
-    Boolean(wb.booted && wb.activeWorkspace) &&
-    (projection.turns.length > 0 || Boolean(wb.pendingSend));
-
   return (
     <main
       className="harn-stage-container relative flex min-w-0 flex-1 flex-col overflow-hidden"
@@ -447,110 +440,41 @@ export function WorkspaceStage() {
 
       <StageConnectionBanners activeEnv={activeEnv} />
 
-      {/* Reading viewport container (owns scroll + temporary 24px prompt breadcrumb + jump pill) */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {search.bar}
-        {promptBreadcrumb && (
-          <div
-            className="harn-stage-gutter z-20 shrink-0"
-            style={{
-              background: "var(--harn-canvas)",
-              borderBottom: "1px solid var(--harn-border)",
+      <ReadingViewport
+        scroll={scroll}
+        base={projection}
+        driverLabel={driverDisplayLabel}
+        overrideRef={overrideRef}
+        timeline={{
+          activeThread,
+          pendingSend: wb.pendingSend,
+          visualTurnKeys: wb.visualTurnKeys,
+          isEnvReadOnly,
+          alternateSameDriver,
+          onQuoteSelection: handleQuoteSelection,
+          onNewTabFromSelection: handleNewTabFromSelection,
+          onUseInNextReply: handleUseInNextReply,
+          onJumpToDiff: handleJumpToDiff,
+        }}
+      >
+        {!wb.booted || !wb.activeWorkspace ? (
+          <StageOnboardingHero />
+        ) : showNewThreadBrief ? (
+          <NewThreadCanvas
+            effectiveHealth={effectiveHealth}
+            isSelectedUnauth={isSelectedUnauth}
+            diffStatus={diffStatus}
+            diffFilesCount={diffFilesCount}
+            diffAdd={diffAdd}
+            diffDel={diffDel}
+            openNotesCount={openNotesCount}
+            onSelectPrompt={(prompt) => {
+              wb.setComposerDraft(prompt);
+              textareaRef.current?.focus();
             }}
-          >
-            <div className="harn-stage-col flex h-[24px] items-center">
-              <button
-                type="button"
-                onClick={() => handleJumpToTurn(promptBreadcrumb.turnKey)}
-                title="Jump back to start of this turn"
-                className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-[4px] px-1 text-[11.5px] hover:bg-[var(--harn-hover)]"
-                style={{ color: "var(--harn-fg-muted)" }}
-              >
-                <CornerLeftUp size={11} className="shrink-0" />
-                <span className="harn-mono shrink-0">Turn {promptBreadcrumb.turnIndex}</span>
-                <span>·</span>
-                <span className="truncate" style={{ color: "var(--harn-fg-2)" }}>
-                  {promptBreadcrumb.summary}
-                </span>
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div
-          ref={scrollRef}
-          onClick={handleDisclosureClick}
-          onScroll={handleScroll}
-          onWheel={handleWheel}
-          className="harn-scroll harn-stage-gutter min-h-0 flex-1 overflow-y-auto py-6"
-        >
-          <div ref={contentRef}>
-            {!wb.booted || !wb.activeWorkspace ? (
-              <StageOnboardingHero />
-            ) : showNewThreadBrief ? (
-              <NewThreadCanvas
-                effectiveHealth={effectiveHealth}
-                isSelectedUnauth={isSelectedUnauth}
-                diffStatus={diffStatus}
-                diffFilesCount={diffFilesCount}
-                diffAdd={diffAdd}
-                diffDel={diffDel}
-                openNotesCount={openNotesCount}
-                onSelectPrompt={(prompt) => {
-                  wb.setComposerDraft(prompt);
-                  textareaRef.current?.focus();
-                }}
-              />
-            ) : (
-              <TimelineStream
-                matchSeq={search.seq}
-                promptPart={search.promptPart}
-                activeThread={activeThread}
-                projection={projection}
-                pendingSend={wb.pendingSend}
-                visualTurnKeys={wb.visualTurnKeys}
-                isEnvReadOnly={isEnvReadOnly}
-                alternateSameDriver={alternateSameDriver}
-                isDetached={!search.bar && !isFollowing}
-                onJumpToLatest={handleJumpToLatest}
-                onQuoteSelection={handleQuoteSelection}
-                onNewTabFromSelection={handleNewTabFromSelection}
-                onUseInNextReply={handleUseInNextReply}
-                onJumpToDiff={handleJumpToDiff}
-              />
-            )}
-          </div>
-        </div>
-
-        {/* Floating Jump to latest / Review approval pill 8px above Composer dock (spec §6) */}
-        {showFloatingJumpPill && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 flex justify-center">
-            <button
-              type="button"
-              onClick={handleJumpToLatest}
-              className="pointer-events-auto inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-[background-color,transform] duration-100 active:scale-95"
-              style={
-                projection.activeDecision
-                  ? {
-                      background: "var(--harn-canvas)",
-                      border: "1px solid var(--harn-decision-bd)",
-                      color: "var(--harn-decision-fg)",
-                      boxShadow: "var(--harn-popover-shadow)",
-                    }
-                  : {
-                      background: "var(--harn-canvas)",
-                      border: "1px solid var(--harn-border-strong)",
-                      color: "var(--harn-fg)",
-                      boxShadow: "var(--harn-popover-shadow)",
-                    }
-              }
-            >
-              <span>{projection.activeDecision ? "Review approval" : "Jump to latest"}</span>
-              <ArrowDown size={12} />
-            </button>
-          </div>
-        )}
-      </div>
+          />
+        ) : null}
+      </ReadingViewport>
 
       <Composer
         textareaRef={textareaRef}
@@ -569,5 +493,150 @@ export function WorkspaceStage() {
         onNewDraftFromSelection={handleNewDraftFromContextRing}
       />
     </main>
+  );
+}
+
+function ReadingViewport({
+  scroll,
+  base,
+  driverLabel,
+  overrideRef,
+  timeline,
+  children,
+}: {
+  scroll: ReturnType<typeof useStageScroll>;
+  base: ProjectedTimeline;
+  driverLabel: string;
+  overrideRef: RefObject<ProjectedTurn | null>;
+  timeline: Omit<ComponentProps<typeof TimelineStream>, "projection" | "override" | "isDetached" | "onJumpToLatest">;
+  children: ReactNode;
+}) {
+  const wb = useWorkbench();
+  const { activeThread } = timeline;
+  const activeThreadId = activeThread?.id ?? null;
+  const live = useThreadLiveStream(activeThreadId);
+  const overlay = useMemo(
+    () => activeThread && overlayLiveTurn(base, live, activeThread.status, driverLabel),
+    [base, live, activeThread, driverLabel],
+  );
+  const override = overlay?.activeTurn ?? null;
+  const projection = overlay ? { ...base, activeTurnLive: overlay.activeTurnLive } : base;
+  useLayoutEffect(() => {
+    overrideRef.current = override;
+    return () => { overrideRef.current = null; };
+  }, [activeThreadId, override, overrideRef]);
+
+  const {
+    scrollRef,
+    contentRef,
+    searchOrigin,
+    isFollowing,
+    isFollowingRef,
+    promptBreadcrumb,
+    scrollProgrammatically,
+    handleScroll,
+    handleWheel,
+    handleDisclosureClick,
+    handleJumpToLatest,
+    handleJumpToTurn,
+  } = scroll;
+  const search = useThreadSearch(
+    children || wb.activeModal ? null : activeThreadId,
+    base,
+    override,
+    scrollRef,
+    isFollowingRef,
+    searchOrigin,
+    scrollProgrammatically,
+  );
+
+  const showFloatingJumpPill =
+    !search.bar &&
+    !isFollowing &&
+    !children &&
+    (projection.turns.length > 0 || Boolean(wb.pendingSend));
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      {search.bar}
+      {promptBreadcrumb && (
+        <div
+          className="harn-stage-gutter z-20 shrink-0"
+          style={{
+            background: "var(--harn-canvas)",
+            borderBottom: "1px solid var(--harn-border)",
+          }}
+        >
+          <div className="harn-stage-col flex h-[24px] items-center">
+            <button
+              type="button"
+              onClick={() => handleJumpToTurn(promptBreadcrumb.turnKey)}
+              title="Jump back to start of this turn"
+              className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-[4px] px-1 text-[11.5px] hover:bg-[var(--harn-hover)]"
+              style={{ color: "var(--harn-fg-muted)" }}
+            >
+              <CornerLeftUp size={11} className="shrink-0" />
+              <span className="harn-mono shrink-0">Turn {promptBreadcrumb.turnIndex}</span>
+              <span>·</span>
+              <span className="truncate" style={{ color: "var(--harn-fg-2)" }}>
+                {promptBreadcrumb.summary}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        onClick={handleDisclosureClick}
+        onScroll={handleScroll}
+        onWheel={handleWheel}
+        className="harn-scroll harn-stage-gutter min-h-0 flex-1 overflow-y-auto py-6"
+      >
+        <div ref={contentRef}>
+          {children ?? (
+            <TimelineStream
+              {...timeline}
+              matchTurnKey={search.turnKey}
+              matchSeq={search.seq}
+              promptPart={search.promptPart}
+              projection={projection}
+              override={override}
+              isDetached={!search.bar && !isFollowing}
+              onJumpToLatest={handleJumpToLatest}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Floating Jump to latest / Review approval pill 8px above Composer dock (spec §6) */}
+      {showFloatingJumpPill && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 flex justify-center">
+          <button
+            type="button"
+            onClick={handleJumpToLatest}
+            className="pointer-events-auto inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-[background-color,transform] duration-100 active:scale-95"
+            style={
+              projection.activeDecision
+                ? {
+                    background: "var(--harn-canvas)",
+                    border: "1px solid var(--harn-decision-bd)",
+                    color: "var(--harn-decision-fg)",
+                    boxShadow: "var(--harn-popover-shadow)",
+                  }
+                : {
+                    background: "var(--harn-canvas)",
+                    border: "1px solid var(--harn-border-strong)",
+                    color: "var(--harn-fg)",
+                    boxShadow: "var(--harn-popover-shadow)",
+                  }
+            }
+          >
+            <span>{projection.activeDecision ? "Review approval" : "Jump to latest"}</span>
+            <ArrowDown size={12} />
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
