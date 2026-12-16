@@ -1,4 +1,10 @@
 import { useEffect, useRef } from "react";
+import {
+  ESCAPE_LAYER_GLOBAL,
+  ESCAPE_LAYER_MODAL,
+  ESCAPE_LAYER_POPOVER,
+  useEscapeLayer,
+} from "@/hooks/useEscapeLayer";
 import { orderWorkspaceThreads } from "@/lib/workerThreads";
 import { useWorkbench } from "@/state/workbenchStore";
 
@@ -9,41 +15,41 @@ export function useWorkbenchShortcuts(): void {
   const wb = useWorkbench();
   const lastEscRef = useRef<number>(0);
 
+  useEscapeLayer(Boolean(wb.activeModal), ESCAPE_LAYER_MODAL, () => {
+    wb.setActiveModal(null);
+  });
+
+  useEscapeLayer(wb.quotaPopoverOpen, ESCAPE_LAYER_POPOVER, () => {
+    wb.setQuotaPopoverOpen(false);
+  });
+
+  useEscapeLayer(true, ESCAPE_LAYER_GLOBAL, () => {
+    if (wb.composingNewThread) {
+      wb.cancelNewThreadDraft();
+      return true;
+    }
+    if (
+      wb.activeThread &&
+      (wb.activeThread.status.state === "running" ||
+        wb.activeThread.status.state === "needs_decision")
+    ) {
+      const now = Date.now();
+      if (now - lastEscRef.current < 650) {
+        void wb.cancelTurn(wb.activeThread.id);
+        lastEscRef.current = 0;
+      } else {
+        lastEscRef.current = now;
+        wb.notify("Press Esc again to interrupt active turn");
+      }
+      return true;
+    }
+    return false;
+  });
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
-
-      // Esc: Close modals/popovers/new draft, or double-Esc interrupts active turn
-      if (event.key === "Escape") {
-        if (wb.activeModal) {
-          wb.setActiveModal(null);
-          return;
-        }
-        if (wb.quotaPopoverOpen) {
-          wb.setQuotaPopoverOpen(false);
-          return;
-        }
-        if (wb.composingNewThread) {
-          wb.cancelNewThreadDraft();
-          return;
-        }
-        if (
-          wb.activeThread &&
-          (wb.activeThread.status.state === "running" ||
-            wb.activeThread.status.state === "needs_decision")
-        ) {
-          const now = Date.now();
-          if (now - lastEscRef.current < 650) {
-            void wb.cancelTurn(wb.activeThread.id);
-            lastEscRef.current = 0;
-          } else {
-            lastEscRef.current = now;
-            wb.notify("Press Esc again to interrupt active turn");
-          }
-        }
-        return;
-      }
 
       // Mod+K: Command Palette (surfaces pending attention items at top)
       if (mod && !event.shiftKey && key === "k") {

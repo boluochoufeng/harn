@@ -160,6 +160,10 @@
   .harn-stage-gutter {
     padding-inline: 24px;
   }
+
+  .harn-turn-tick-rail {
+    display: none;
+  }
 }
 
 @container harn-stage (max-width: 680px) {

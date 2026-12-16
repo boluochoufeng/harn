@@ -18,6 +18,7 @@ import type {
   Thread,
 } from "@/generated/protocol";
 import { useClickOutside } from "@/hooks/useClickOutside";
+import { ESCAPE_LAYER_POPOVER, useEscapeLayer } from "@/hooks/useEscapeLayer";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ContextRing } from "./ContextRing";
 import { summarizeAutoWorkers } from "@/lib/workerThreads";
@@ -148,14 +149,24 @@ export const Composer = memo(function Composer({
   const isComposingRef = useRef(false);
 
   const closeMenu = useCallback(() => setOpenMenu(null), []);
-  useClickOutside(menuHostRef, openMenu !== null, closeMenu);
+  const effectiveOpenMenu: ComposerMenuKind =
+    configLocked && (openMenu === "model" || openMenu === "mode") ? null : openMenu;
+  useClickOutside(menuHostRef, effectiveOpenMenu !== null, closeMenu);
+  useEscapeLayer(effectiveOpenMenu !== null, ESCAPE_LAYER_POPOVER, closeMenu);
 
-  // Reset recall & mention state when switching threads or draft keys.
+  // Reset recall, mention & popover state when switching threads or draft keys.
   useEffect(() => {
+    setOpenMenu(null);
     setHistoryIdx(null);
     setMentionDismissedAt(null);
     setMentionIdx(0);
   }, [wb.activeDraftKey]);
+
+  useEffect(() => {
+    if (configLocked) {
+      setOpenMenu((current) => (current === "model" || current === "mode" ? null : current));
+    }
+  }, [configLocked]);
 
   // Auto-grow textarea between 2 and 8 lines (capped at 30% of viewport height).
   useEffect(() => {
@@ -556,8 +567,8 @@ export const Composer = memo(function Composer({
               <button
                 type="button"
                 disabled={configLocked}
-                onClick={() => !configLocked && setOpenMenu(openMenu === "model" ? null : "model")}
-                aria-expanded={openMenu === "model"}
+                onClick={() => !configLocked && setOpenMenu(effectiveOpenMenu === "model" ? null : "model")}
+                aria-expanded={effectiveOpenMenu === "model"}
                 title={
                   configLocked
                     ? "Persisted thread model & account are fixed in Gate 1 (start a new thread to change)"
@@ -565,7 +576,7 @@ export const Composer = memo(function Composer({
                 }
                 className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12.5px] font-medium transition-[background-color,color] duration-100 hover:bg-[var(--harn-hover)] disabled:cursor-default disabled:opacity-75 disabled:hover:bg-transparent"
                 style={{
-                  background: openMenu === "model" ? "var(--harn-hover)" : "transparent",
+                  background: effectiveOpenMenu === "model" ? "var(--harn-hover)" : "transparent",
                   color: "var(--harn-fg-2)",
                 }}
               >
@@ -578,7 +589,7 @@ export const Composer = memo(function Composer({
                 {!configLocked && <ChevronDown size={12} style={{ opacity: 0.7 }} />}
               </button>
 
-              {!configLocked && openMenu === "model" && (
+              {effectiveOpenMenu === "model" && (
                 <div
                   role="menu"
                   aria-label="Select provider and model"
@@ -708,13 +719,13 @@ export const Composer = memo(function Composer({
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() => setOpenMenu(openMenu === "effort" ? null : "effort")}
-                  aria-expanded={openMenu === "effort"}
+                  onClick={() => setOpenMenu(effectiveOpenMenu === "effort" ? null : "effort")}
+                  aria-expanded={effectiveOpenMenu === "effort"}
                   aria-label={`Reasoning effort: ${selectedEffortLabel}`}
                   title="Reasoning effort (applies to next turn)"
                   className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12.5px] font-medium transition-[background-color,color] duration-100 hover:bg-[var(--harn-hover)]"
                   style={{
-                    background: openMenu === "effort" ? "var(--harn-hover)" : "transparent",
+                    background: effectiveOpenMenu === "effort" ? "var(--harn-hover)" : "transparent",
                     color: "var(--harn-fg-2)",
                   }}
                 >
@@ -723,7 +734,7 @@ export const Composer = memo(function Composer({
                   <ChevronDown size={12} style={{ opacity: 0.7 }} />
                 </button>
 
-                {openMenu === "effort" && (
+                {effectiveOpenMenu === "effort" && (
                   <div
                     role="menu"
                     aria-label="Reasoning effort"
@@ -759,8 +770,8 @@ export const Composer = memo(function Composer({
               <button
                 type="button"
                 disabled={configLocked}
-                onClick={() => !configLocked && setOpenMenu(openMenu === "mode" ? null : "mode")}
-                aria-expanded={openMenu === "mode"}
+                onClick={() => !configLocked && setOpenMenu(effectiveOpenMenu === "mode" ? null : "mode")}
+                aria-expanded={effectiveOpenMenu === "mode"}
                 title={
                   configLocked
                     ? "Persisted thread permission mode is fixed in Gate 1 (start a new thread to change)"
@@ -768,7 +779,7 @@ export const Composer = memo(function Composer({
                 }
                 className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12.5px] font-medium transition-[background-color,color] duration-100 hover:bg-[var(--harn-hover)] disabled:cursor-default disabled:opacity-75 disabled:hover:bg-transparent"
                 style={{
-                  background: openMenu === "mode" ? "var(--harn-hover)" : "transparent",
+                  background: effectiveOpenMenu === "mode" ? "var(--harn-hover)" : "transparent",
                   color: "var(--harn-fg-2)",
                 }}
               >
@@ -776,7 +787,7 @@ export const Composer = memo(function Composer({
                 {!configLocked && <ChevronDown size={12} style={{ opacity: 0.7 }} />}
               </button>
 
-              {!configLocked && openMenu === "mode" && (
+              {effectiveOpenMenu === "mode" && (
                 <div
                   role="menu"
                   aria-label="Permission mode"

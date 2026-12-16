@@ -1092,10 +1092,15 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     });
     expect(transport.markReadThreadIds).toHaveLength(0);
 
-    // Turn X of Y index appears for multi-turn thread.
-    fireEvent.click(screen.getByRole("button", { name: /Turn 2 of 2/i }));
+    // Side Turn Tick Rail appears for multi-turn thread and reveals Turn index on hover.
+    const rail = screen.getByRole("navigation", { name: /Turn 2 of 2/i });
+    expect(rail).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Turn 2 of 2/i })).toBeNull();
+    fireEvent.mouseEnter(rail);
     expect(screen.getByRole("menu", { name: "Turn index" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /First turn question/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Turn index" })).toBeNull();
 
     // Becoming visible marks the ready thread read once outcome is in view.
     Object.defineProperty(document, "visibilityState", {
@@ -1992,10 +1997,9 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     expect(screen.getByRole("button", { name: /View work/i })).toBeInTheDocument();
     expect(screen.queryByText(/1 failed/)).toBeNull();
 
-    const timing = screen.getByRole("button", { name: "Timing & usage" });
-    fireEvent.click(timing);
-    expect(screen.getByRole("dialog", { name: "Turn timing and token delta" })).toHaveTextContent("2s");
-    fireEvent.click(timing);
+    // Footer omits the old `Timing & usage` popover and `delta` labels; duration sits in `Worked for 2s`.
+    expect(screen.queryByRole("button", { name: "Timing & usage" })).toBeNull();
+    expect(screen.queryByText(/delta/i)).toBeNull();
 
     const summary = screen.getByRole("button", { name: "Worked for 2s" });
     fireEvent.click(summary);
@@ -3185,5 +3189,219 @@ describe("Phase 2 conversation traces", () => {
 
     fireEvent.change(searchInput, { target: { value: '"prompt": "Audit migration tests"' } });
     expect(screen.getByText("1 / 1")).toBeInTheDocument();
+  });
+
+  it("renders flat turn footer telemetry, places WorkerBrief ahead of Earlier work, and closes Composer menus on Escape before cancelling draft", async () => {
+    const { now, project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const childThread: Thread = {
+      ...thread,
+      id: "thr_worker_layout",
+      role: { kind: "worker", dispatch_depth: 1 },
+      parent_thread_id: thread.id,
+      title: "Review worker",
+      status: { state: "running", turn_id: "wt1" },
+    };
+    const workerStepEvents: ThreadEvent[] = ["w1", "w2", "w3", "w4"].flatMap<ThreadEvent>((id, idx) => [
+      {
+        seq: 12 + idx * 2, thread_id: childThread.id, turn_id: "wt1", created_at_ms: now - 2_500 + idx * 100,
+        kind: "tool_call",
+        payload: { tool_call_id: id, kind: "command_execution", input: { kind: "command", command: `echo ${id}` } },
+      },
+      {
+        seq: 13 + idx * 2, thread_id: childThread.id, turn_id: "wt1", created_at_ms: now - 2_450 + idx * 100,
+        kind: "tool_result",
+        payload: { tool_call_id: id, kind: "command_execution", status: "completed", output: "ok" },
+      },
+    ]);
+    const events: ThreadEvent[] = [
+      // Turn 1: no WorkRail -> direct duration + flat token usage in footer.
+      {
+        seq: 1, thread_id: thread.id, turn_id: "t1", created_at_ms: now - 10_000,
+        kind: "user_message", payload: { text: "Direct answer turn" },
+      },
+      {
+        seq: 2, thread_id: thread.id, turn_id: "t1", created_at_ms: now - 7_500,
+        kind: "assistant_message", payload: { item_id: "a1", phase: "final_answer", text: "Done directly." },
+      },
+      {
+        seq: 3, thread_id: thread.id, turn_id: "t1", created_at_ms: now - 7_400,
+        kind: "usage_reported",
+        payload: {
+          delta_input_tokens: 1200,
+          delta_output_tokens: 340,
+          usage: { scope: "incremental", input_tokens: 1200, output_tokens: 340, total_tokens: 1540 },
+        },
+      },
+      {
+        seq: 4, thread_id: thread.id, turn_id: "t1", created_at_ms: now - 7_300,
+        kind: "turn_completed", payload: { turn_id: "t1", duration_ms: 2_700 },
+      },
+      // Turn 2: with WorkRail -> `Worked for 4s` above, footer shows `View work` + flat usage without duplicating duration.
+      {
+        seq: 5, thread_id: thread.id, turn_id: "t2", created_at_ms: now - 5_000,
+        kind: "user_message", payload: { text: "Tool-backed turn" },
+      },
+      {
+        seq: 6, thread_id: thread.id, turn_id: "t2", created_at_ms: now - 4_500,
+        kind: "tool_call",
+        payload: { tool_call_id: "tc_1", kind: "command_execution", input: { kind: "command", command: "cargo check" } },
+      },
+      {
+        seq: 7, thread_id: thread.id, turn_id: "t2", created_at_ms: now - 2_000,
+        kind: "tool_result",
+        payload: { tool_call_id: "tc_1", kind: "command_execution", status: "completed", output: "ok" },
+      },
+      {
+        seq: 8, thread_id: thread.id, turn_id: "t2", created_at_ms: now - 1_200,
+        kind: "assistant_message", payload: { item_id: "a2", phase: "final_answer", text: "Checks green." },
+      },
+      {
+        seq: 9, thread_id: thread.id, turn_id: "t2", created_at_ms: now - 1_100,
+        kind: "usage_reported",
+        payload: {
+          delta_input_tokens: 261_000,
+          delta_output_tokens: 5_800,
+          usage: { scope: "incremental", input_tokens: 261_000, output_tokens: 5_800, total_tokens: 266_800 },
+        },
+      },
+      {
+        seq: 10, thread_id: thread.id, turn_id: "t2", created_at_ms: now - 1_000,
+        kind: "turn_completed", payload: { turn_id: "t2", duration_ms: 4_000 },
+      },
+      // Worker child thread without a user prompt: WorkerBrief must render before Earlier work.
+      {
+        seq: 11, thread_id: childThread.id, turn_id: "wt1", created_at_ms: now - 3_000,
+        kind: "worker_brief",
+        payload: {
+          batch_id: "b1",
+          run_id: "r1",
+          parent_thread_id: thread.id,
+          brief: "Audit auth middleware",
+          paths: ["src/auth.rs"],
+          readonly_hint: true,
+        },
+      },
+      ...workerStepEvents,
+    ];
+    const transport = new Phase1TestTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+      threads: [thread, childThread],
+      events,
+    });
+
+    render(<App transport={transport} />);
+    await screen.findByText("Checks green.");
+
+    // Turn 1 footer: direct duration + flat usage, no popover or delta labels.
+    expect(screen.getByText("2.7s")).toBeVisible();
+    expect(screen.getByText("1.2k in · 340 out")).toBeVisible();
+    // Turn 2 footer: `View work` + flat usage, duration shown once above in `Worked for 4s`.
+    expect(screen.getByRole("button", { name: "Worked for 4s" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "View work" })).toBeVisible();
+    expect(screen.getByText("261k in · 5.8k out")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Timing & usage" })).toBeNull();
+    expect(screen.queryByText(/delta/i)).toBeNull();
+
+    // Opening a new-thread draft + permission menu: first Escape closes only the menu, second Escape cancels draft cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "New thread tab" }));
+    const modeBtn = await screen.findByRole("button", { name: "Approve for me" });
+    fireEvent.click(modeBtn);
+    expect(screen.getByRole("menu", { name: "Permission mode" })).toBeVisible();
+    expect(modeBtn).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Permission mode" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Workspace brief" })).toBeVisible();
+    expect(modeBtn).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await screen.findByText("Checks green.");
+    expect(screen.queryByRole("region", { name: "Workspace brief" })).toBeNull();
+    const lockedModeBtn = screen.getByRole("button", { name: "Read-only" });
+    expect(lockedModeBtn).toBeDisabled();
+    expect(lockedModeBtn).toHaveAttribute("aria-expanded", "false");
+
+    // Switch to worker child thread: WorkerBrief must precede `Earlier work · 1` in DOM order.
+    fireEvent.click(screen.getByTitle(/Review worker/i));
+    const brief = await screen.findByText("Audit auth middleware");
+    const earlier = await screen.findByRole("button", { name: "Earlier work · 1" });
+    expect(brief.compareDocumentPosition(earlier) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps clamped turn jumps anchored inside the inner scroller and resolves stacked Escape layers in strict order", async () => {
+    const { formatTokensCompact } = await import("@/lib/format");
+    expect(formatTokensCompact(99_949)).toBe("99.9k");
+    expect(formatTokensCompact(99_950)).toBe("100k");
+    expect(formatTokensCompact(99_999)).toBe("100k");
+    expect(formatTokensCompact(999_499)).toBe("999k");
+    expect(formatTokensCompact(999_500)).toBe("1.0M");
+    expect(formatTokensCompact(999_999)).toBe("1.0M");
+
+    const { viewport } = renderLiveTrace(["1", "2", "3", "4", "5", "6", "7"]);
+    await screen.findByText("Question 7");
+    const scroll = viewport();
+    const articles = Array.from(scroll.querySelectorAll<HTMLElement>("[data-turn-key]"));
+    expect(articles).toHaveLength(7);
+
+    let scrollTop = 500;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { value: 900 },
+      scrollTop: { get: () => scrollTop, set: (n) => { scrollTop = Math.max(0, Math.min(500, n)); } },
+    });
+    scroll.getBoundingClientRect = () => new DOMRect(0, 44, 900, 400);
+    articles.forEach((article, idx) => {
+      article.getBoundingClientRect = () => new DOMRect(0, 44 + 24 + idx * 120 - scrollTop, 760, 100);
+    });
+
+    const scrollIntoViewSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+    try {
+      // Jumping to Turn 7 (latest, clamped at bottom) stays following and never calls unconstrained scrollIntoView.
+      fireEvent.click(screen.getByRole("button", { name: /Jump to turn 7/i }));
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole("navigation", { name: "Turn 7 of 7" })).toBeVisible();
+      expect(screen.queryByText("Jump to latest")).toBeNull();
+
+      // Jumping to Turn 6 (clamped at bottom where Turn 4 is at top of viewport) keeps Turn 6 highlighted across scroll echo.
+      fireEvent.click(screen.getByRole("button", { name: /Jump to turn 6/i }));
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole("navigation", { name: "Turn 6 of 7" })).toBeVisible();
+      fireEvent.scroll(scroll);
+      await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+      expect(screen.getByRole("navigation", { name: "Turn 6 of 7" })).toBeVisible();
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+
+    // Stacked Escape #1: Ctrl+F search + hovered TurnTickRail -> first Esc closes only Turn index, second closes search.
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchInput = await screen.findByLabelText("Find in thread");
+    fireEvent.change(searchInput, { target: { value: "Question" } });
+    fireEvent.mouseEnter(screen.getByRole("navigation", { name: /Turn 6 of 7/i }));
+    expect(screen.getByRole("menu", { name: "Turn index" })).toBeVisible();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Turn index" })).toBeNull();
+    expect(screen.getByLabelText("Find in thread")).toHaveValue("Question");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByLabelText("Find in thread")).toBeNull();
+
+    // Stacked Escape #2: Thread actions menu + Mod+K modal -> first Esc closes modal, second closes Thread actions.
+    fireEvent.click(screen.getByRole("button", { name: "Thread actions" }));
+    expect(screen.getByRole("menu", { name: "Active thread actions" })).toBeVisible();
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.getByRole("dialog", { name: "Search & Jump" })).toBeVisible();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Search & Jump" })).toBeNull();
+    expect(screen.getByRole("menu", { name: "Active thread actions" })).toBeVisible();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Active thread actions" })).toBeNull();
   });
 });

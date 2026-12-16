@@ -24,6 +24,7 @@ import type { StageDiffJumpInput } from "./ReportedEdits";
 import { StageHeader } from "./StageHeader";
 import { useThreadSearch } from "./ThreadSearch";
 import { TimelineStream } from "./TimelineStream";
+import { TurnTickRail } from "./TurnTickRail";
 import { StageConnectionBanners, StageOnboardingHero } from "./StageEmptyStates";
 import { useStageComposerConfig } from "./useStageComposerConfig";
 import { useStageScroll } from "./useStageScroll";
@@ -211,7 +212,7 @@ export function WorkspaceStage() {
   const ctxWin = projection.latestUsage?.context_window_tokens ?? null;
 
   const scroll = useStageScroll(wb, activeThread, projection, showNewThreadBrief);
-  const { scrollRef, isFollowing, visibleTurnIndex, turnsRef, updateFollowingState, handleJumpToTurn } = scroll;
+  const { scrollRef, turnsRef, updateFollowingState } = scroll;
 
   const handleJumpToDiff = useCallback(
     (req: StageDiffJumpInput) => {
@@ -425,9 +426,6 @@ export function WorkspaceStage() {
         isEnvReadOnly={isEnvReadOnly}
         diffAdd={diffAdd}
         diffDel={diffDel}
-        turns={projection.turns}
-        visibleTurnIndex={isFollowing ? Math.max(1, projection.turns.length) : visibleTurnIndex}
-        onJumpToTurn={handleJumpToTurn}
       />
 
       {/* Neutral focus target for Mod+J focus jumps */}
@@ -532,6 +530,7 @@ function ReadingViewport({
     searchOrigin,
     isFollowing,
     isFollowingRef,
+    visibleTurnIndex,
     promptBreadcrumb,
     scrollProgrammatically,
     handleScroll,
@@ -591,7 +590,7 @@ function ReadingViewport({
         onClick={handleDisclosureClick}
         onScroll={handleScroll}
         onWheel={handleWheel}
-        className="harn-scroll harn-stage-gutter min-h-0 flex-1 overflow-y-auto py-6"
+        className="harn-scroll harn-stage-gutter relative min-h-0 flex-1 overflow-y-auto py-6"
       >
         <div ref={contentRef}>
           {children ?? (
@@ -608,6 +607,14 @@ function ReadingViewport({
           )}
         </div>
       </div>
+
+      {!children && (
+        <TurnTickRail
+          turns={base.turns}
+          activeTurnIndex={isFollowing ? Math.max(1, base.turns.length) : visibleTurnIndex}
+          onJumpToTurn={handleJumpToTurn}
+        />
+      )}
 
       {/* Floating Jump to latest / Review approval pill 8px above Composer dock (spec §6) */}
       {showFloatingJumpPill && (

@@ -20,6 +20,7 @@ import { InlineCodeText } from "@/components/ui/InlineCodeText";
 import { MarkdownContent } from "@/components/ui/MarkdownContent";
 import type { PromptContext, ProviderInstance, Thread } from "@/generated/protocol";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
+import { ESCAPE_LAYER_POPOVER, useEscapeLayer } from "@/hooks/useEscapeLayer";
 import { formatClock, formatCountdown, formatTokensCompact } from "@/lib/format";
 import { parsePromptAttachments, promptContext } from "@/lib/promptAttachments";
 import type {
@@ -80,6 +81,10 @@ function HandoffCard({
       )}
     </div>
   );
+}
+
+function isLeadingTurnTrigger(item: TimelineItem): boolean {
+  return item.kind === "worker_brief" || item.kind === "worker_wake" || item.kind === "handoff_in";
 }
 
 function formatDurationCompact(ms: number): string {
@@ -236,7 +241,6 @@ const TurnArticle = memo(function TurnArticle({
 }: TurnArticleProps) {
   const [workExpandedOverride, setWorkExpandedOverride] = useState<boolean | undefined>(undefined);
   const [planOpen, setPlanOpen] = useState(false);
-  const [telemetryOpen, setTelemetryOpen] = useState(false);
   const { copiedKey: copiedAnswerKey, copy: copyAnswer } = useCopyFeedback();
   const copiedAnswer = copiedAnswerKey !== null;
 
@@ -257,6 +261,17 @@ const TurnArticle = memo(function TurnArticle({
         .map((a) => a.text).join("\n\n").trim()
     : "";
   const showFooter = turn.settled && turn.items.length > 0;
+  const showDurationAbove =
+    turn.settled && hasWorkRail && !turn.plan && turn.durationMs !== null && turn.durationMs > 0;
+  const showFooterDuration = turn.durationMs !== null && !showDurationAbove;
+  const hasTurnUsage = turn.usageDeltaInput > 0 || turn.usageDeltaOutput > 0;
+
+  let bodyStart = 0;
+  while (bodyStart < turn.items.length && isLeadingTurnTrigger(turn.items[bodyStart]!)) {
+    bodyStart += 1;
+  }
+  const leadingItems = bodyStart > 0 ? turn.items.slice(0, bodyStart) : [];
+  const bodyItems = bodyStart > 0 ? turn.items.slice(bodyStart) : turn.items;
 
   const handleCopyAnswer = () => {
     if (!copyableAnswer) return;
@@ -283,6 +298,19 @@ const TurnArticle = memo(function TurnArticle({
         />
       )}
 
+      {leadingItems.map((item) => {
+        if (item.kind === "handoff_in") {
+          return <HandoffCard key={`ho_${item.seq}`} item={item} />;
+        }
+        if (item.kind === "worker_brief") {
+          return <WorkerBrief key={item.seq} item={item} />;
+        }
+        if (item.kind === "worker_wake") {
+          return <WorkerWake key={item.seq} item={item} matched={matchSeq === item.seq} />;
+        }
+        return null;
+      })}
+
       {turn.plan && (
         <PlanHeader
           plan={turn.plan}
@@ -291,7 +319,7 @@ const TurnArticle = memo(function TurnArticle({
         />
       )}
 
-      {turn.items.length > 0 && (
+      {bodyItems.length > 0 && (
         <div className="flex w-full flex-col gap-3">
           {turn.settled && hasWorkRail && !turn.plan && (
             <button
@@ -317,7 +345,7 @@ const TurnArticle = memo(function TurnArticle({
               Earlier work · {earlierRows.size}
             </button>
           )}
-          {turn.items.map((item) => {
+          {bodyItems.map((item) => {
             if (item.kind === "user") {
               return (
                 <UserPromptBlock
@@ -591,58 +619,7 @@ const TurnArticle = memo(function TurnArticle({
       )}
       {showFooter && (
         <footer className="relative flex h-[24px] items-center justify-between gap-2 text-[12px]">
-          <div className="flex items-center gap-2" style={{ color: "var(--harn-fg-muted)" }}>
-            {turn.durationMs !== null && (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setTelemetryOpen((v) => !v)}
-                  aria-expanded={telemetryOpen}
-                  className="harn-mono inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.5 text-[11.5px] hover:bg-[var(--harn-hover)]"
-                  style={{ color: "var(--harn-fg-muted)" }}
-                >
-                  <Clock size={11} />
-                  <span>{hasWorkRail ? "Timing & usage" : `${formatDurationCompact(turn.durationMs)} elapsed`}</span>
-                </button>
-                {telemetryOpen && (
-                  <div
-                    role="dialog"
-                    aria-label="Turn timing and token delta"
-                    className="harn-mono absolute bottom-7 left-0 z-30 flex w-[220px] flex-col gap-1 rounded-[8px] p-2.5 text-[11.5px]"
-                    style={{
-                      background: "var(--harn-canvas)",
-                      border: "1px solid var(--harn-border-strong)",
-                      boxShadow: "var(--harn-popover-shadow)",
-                      color: "var(--harn-fg-2)",
-                    }}
-                  >
-                    <div className="flex justify-between">
-                      <span>Duration</span>
-                      <span style={{ color: "var(--harn-fg)" }}>
-                        {formatDurationCompact(turn.durationMs)}
-                      </span>
-                    </div>
-                    {turn.usageDeltaInput > 0 || turn.usageDeltaOutput > 0 ? (
-                      <>
-                        <div className="flex justify-between">
-                          <span>Input delta</span>
-                          <span>{formatTokensCompact(turn.usageDeltaInput)}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>Output delta</span>
-                          <span>{formatTokensCompact(turn.usageDeltaOutput)}</span>
-                        </div>
-                      </>
-                    ) : (
-                      <div style={{ color: "var(--harn-fg-muted)" }}>
-                        No per-turn token delta reported
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
+          <div className="flex min-w-0 items-center gap-1.5" style={{ color: "var(--harn-fg-muted)" }}>
             {hasWorkRail && (
               <button
                 type="button"
@@ -654,6 +631,28 @@ const TurnArticle = memo(function TurnArticle({
                 <Wrench size={11} />
                 <span>{collapsed ? "View work" : "Hide work"}</span>
               </button>
+            )}
+
+            {showFooterDuration && (
+              <>
+                {hasWorkRail && <span aria-hidden="true">·</span>}
+                <span className="harn-mono inline-flex items-center gap-1 px-0.5 text-[11.5px]">
+                  <Clock size={11} />
+                  <span>{formatDurationCompact(turn.durationMs!)}</span>
+                </span>
+              </>
+            )}
+
+            {hasTurnUsage && (
+              <>
+                {(hasWorkRail || showFooterDuration) && <span aria-hidden="true">·</span>}
+                <span
+                  className="harn-mono truncate text-[11.5px]"
+                  title={`Input: ${turn.usageDeltaInput.toLocaleString()} · Output: ${turn.usageDeltaOutput.toLocaleString()}`}
+                >
+                  {formatTokensCompact(turn.usageDeltaInput)} in · {formatTokensCompact(turn.usageDeltaOutput)} out
+                </span>
+              </>
             )}
           </div>
 
@@ -815,6 +814,10 @@ export function TimelineStream({
     setSelectionMenu({ text, x: clampedX, y: clampedY, sourceTurnId });
   }, []);
 
+  useEscapeLayer(selectionMenu !== null, ESCAPE_LAYER_POPOVER, () => {
+    setSelectionMenu(null);
+  });
+
   useEffect(() => {
     const onSelectionChange = () => {
       const sel = window.getSelection();
@@ -822,16 +825,9 @@ export function TimelineStream({
         setSelectionMenu(null);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setSelectionMenu(null);
-      }
-    };
     document.addEventListener("selectionchange", onSelectionChange);
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("selectionchange", onSelectionChange);
-      window.removeEventListener("keydown", onKeyDown);
     };
   }, []);
 

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
+import { ESCAPE_LAYER_SEARCH, useEscapeLayer } from "@/hooks/useEscapeLayer";
 import { parsePromptAttachments } from "@/lib/promptAttachments";
 import { describeCommandAction, formatToolArguments, summarizeToolStep } from "@/lib/toolSummary";
 import type { ProjectedTimeline, ProjectedTurn, TimelineItem } from "@/state/timelineProjection";
@@ -191,14 +192,14 @@ export function useThreadSearch(
   useEffect(() => {
     setQuery(null);
   }, [threadId]);
+  useEscapeLayer(query !== null, ESCAPE_LAYER_SEARCH, () => {
+    setQuery(null);
+  });
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!threadId || !scroll.current) return;
-      if (event.key === "Escape" && origin.current) {
-        event.preventDefault();
-        event.stopPropagation();
-        setQuery(null);
-      } else if (
+      if (
         (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "f" &&
         !event.shiftKey &&

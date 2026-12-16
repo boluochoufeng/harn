@@ -49,6 +49,7 @@ export function useStageScroll(
   const lastScrollTopRef = useRef(0);
   const lastMaxScrollTopRef = useRef(0);
   const scrollMetricsRafRef = useRef<number | null>(null);
+  const pinnedTurnIndexRef = useRef<number | null>(null);
   const [isFollowing, setIsFollowing] = useState(true);
   const [visibleTurnIndex, setVisibleTurnIndex] = useState(1);
   const [promptBreadcrumb, setPromptBreadcrumb] = useState<PromptBreadcrumb | null>(null);
@@ -56,6 +57,7 @@ export function useStageScroll(
   useLayoutEffect(() => {
     const el = scrollRef.current!;
     programmaticScrollRef.current = null;
+    pinnedTurnIndexRef.current = null;
     lastScrollTopRef.current = el.scrollTop;
     lastMaxScrollTopRef.current = maxScrollTop(el);
   }, [activeThreadId]);
@@ -74,8 +76,15 @@ export function useStageScroll(
   }, []);
 
   const scrollProgrammatically = useCallback((el: HTMLDivElement, target: number | HTMLElement) => {
-    if (typeof target === "number") el.scrollTop = target;
-    else target.scrollIntoView?.({ behavior: "auto", block: "start" });
+    if (typeof target === "number") {
+      el.scrollTop = target;
+    } else {
+      // Scroll ONLY `el` (never outer `overflow-hidden` wrappers) and match `py-6` (24px) top inset.
+      const elRect = el.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const desiredTop = el.scrollTop + (targetRect.top - elRect.top) - 24;
+      el.scrollTop = Math.max(0, desiredTop);
+    }
     // Scroll events arrive asynchronously and the browser may clamp or round the write.
     programmaticScrollRef.current = el.scrollTop;
     lastScrollTopRef.current = el.scrollTop;
@@ -175,18 +184,27 @@ export function useStageScroll(
         }
       }
     }
-    const turnIndex = current ? Number(current.getAttribute("data-turn-index")) : turns.length;
+    const computedTurnIndex = current ? Number(current.getAttribute("data-turn-index")) : turns.length;
+    const turnIndex =
+      !isFollowingRef.current && pinnedTurnIndexRef.current !== null
+        ? Math.max(1, Math.min(turns.length, pinnedTurnIndexRef.current))
+        : computedTurnIndex;
     if (!isFollowingRef.current) setVisibleTurnIndex(turnIndex);
 
     let nextBreadcrumb: PromptBreadcrumb | null = null;
     if (current && height > Math.max(240, viewportRect.height * 0.85)) {
       const prompt = current.querySelector<HTMLElement>("[data-turn-prompt]");
       if (prompt && prompt.getBoundingClientRect().bottom < viewportRect.top + 4) {
-        const { turnKey, userItem } = turns[turnIndex - 1]!;
+        const { turnKey, userItem } = turns[computedTurnIndex - 1]!;
         nextBreadcrumb = {
           turnKey,
-          turnIndex,
-          summary: summarizePromptFirstLine(userItem?.text ?? "", `Turn ${turnIndex}`, 84, userItem?.context),
+          turnIndex: computedTurnIndex,
+          summary: summarizePromptFirstLine(
+            userItem?.text ?? "",
+            `Turn ${computedTurnIndex}`,
+            84,
+            userItem?.context,
+          ),
         };
       }
     }
@@ -475,6 +493,7 @@ export function useStageScroll(
     const isEcho = programmaticScrollRef.current === el.scrollTop;
     programmaticScrollRef.current = null;
     if (!isEcho && !shrunkToBottom) {
+      pinnedTurnIndexRef.current = null;
       const delta = el.scrollTop - lastScrollTopRef.current;
       const near = isScrollNearBottom(el);
       if (delta < -2) {
@@ -513,6 +532,7 @@ export function useStageScroll(
     (e: React.WheelEvent<HTMLDivElement>) => {
       const el = scrollRef.current;
       if (!el) return;
+      pinnedTurnIndexRef.current = null;
       if (e.deltaY < 0 && el.scrollHeight > el.clientHeight + 4) {
         if (isFollowingRef.current) {
           updateFollowingState(false);
@@ -524,6 +544,7 @@ export function useStageScroll(
 
   const handleJumpToLatest = useCallback(() => {
     const el = scrollRef.current;
+    pinnedTurnIndexRef.current = null;
     updateFollowingState(true);
     if (el) {
       alignScrollToBottom(el);
@@ -537,11 +558,29 @@ export function useStageScroll(
       if (!el) return;
       const target = el.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(turnKey)}"]`);
       if (!target) return;
-      updateFollowingState(false);
+      const targetIndex = Number(target.getAttribute("data-turn-index"));
+      const turns = turnsRef.current;
       scrollProgrammatically(el, target);
+      if (targetIndex === turns.length && isScrollNearBottom(el)) {
+        pinnedTurnIndexRef.current = null;
+        updateFollowingState(true);
+        setVisibleTurnIndex(targetIndex);
+        checkOutcomeVisibilityAndMarkRead();
+        computeScrollOverlays();
+        return;
+      }
+      pinnedTurnIndexRef.current = Number.isFinite(targetIndex) ? targetIndex : null;
+      updateFollowingState(false);
+      if (Number.isFinite(targetIndex)) setVisibleTurnIndex(targetIndex);
       computeScrollOverlays();
     },
-    [updateFollowingState, scrollProgrammatically, computeScrollOverlays],
+    [
+      scrollProgrammatically,
+      isScrollNearBottom,
+      updateFollowingState,
+      checkOutcomeVisibilityAndMarkRead,
+      computeScrollOverlays,
+    ],
   );
 
   return {

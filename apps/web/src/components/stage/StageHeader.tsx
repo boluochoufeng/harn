@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpRight,
-  ChevronDown,
   CornerDownRight,
   ExternalLink,
   FileDiff,
@@ -14,38 +13,10 @@ import {
 import { StatusGlyph } from "@/components/ui/StatusGlyph";
 import type { Thread } from "@/generated/protocol";
 import { useClickOutside } from "@/hooks/useClickOutside";
+import { ESCAPE_LAYER_POPOVER, useEscapeLayer } from "@/hooks/useEscapeLayer";
 import { driverDisplayName } from "@/lib/driver";
 import { orderWorkspaceThreads } from "@/lib/workerThreads";
-import { formatClock } from "@/lib/format";
-import { summarizePromptFirstLine } from "@/lib/promptAttachments";
-import type { ProjectedTurn } from "@/state/timelineProjection";
 import { useWorkbench } from "@/state/workbenchStore";
-
-function turnStatusState(turn: ProjectedTurn): Thread["status"]["state"] {
-  switch (turn.outcome) {
-    case "running":
-      return "running";
-    case "needs_decision":
-      return "needs_decision";
-    case "error":
-      return "error";
-    case "completed":
-      return "ready";
-    default:
-      return "idle";
-  }
-}
-
-function firstPromptLine(turn: ProjectedTurn): string {
-  if (!turn.userItem) {
-    for (const item of turn.items) {
-      if (item.kind === "worker_brief") return summarizePromptFirstLine(item.brief, "Worker task", 52);
-      if (item.kind === "worker_wake") return `Worker results · ${item.runs.length}`;
-      if (item.kind === "worker_dispatched") return `Workers dispatched · ${item.runs.length}`;
-    }
-  }
-  return summarizePromptFirstLine(turn.userItem?.text ?? "", `Turn ${turn.index}`, 52, turn.userItem?.context);
-}
 
 export function StageHeader({
   wsThreads,
@@ -53,18 +24,12 @@ export function StageHeader({
   isEnvReadOnly,
   diffAdd,
   diffDel,
-  turns,
-  visibleTurnIndex,
-  onJumpToTurn,
 }: {
   wsThreads: Thread[];
   activeThread: Thread | null;
   isEnvReadOnly: boolean;
   diffAdd: number;
   diffDel: number;
-  turns: readonly ProjectedTurn[];
-  visibleTurnIndex: number;
-  onJumpToTurn?: (turnKey: string) => void;
 }) {
   const wb = useWorkbench();
   const [tabContextMenu, setTabContextMenu] = useState<{
@@ -73,14 +38,10 @@ export function StageHeader({
     y: number;
   } | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [turnIndexOpen, setTurnIndexOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
-  const turnIndexRef = useRef<HTMLDivElement | null>(null);
 
   const closeMoreMenu = useCallback(() => setMoreMenuOpen(false), []);
-  const closeTurnIndex = useCallback(() => setTurnIndexOpen(false), []);
   useClickOutside(moreMenuRef, moreMenuOpen, closeMoreMenu);
-  useClickOutside(turnIndexRef, turnIndexOpen, closeTurnIndex);
 
   useEffect(() => {
     if (!tabContextMenu) return;
@@ -89,9 +50,15 @@ export function StageHeader({
     return () => document.removeEventListener("mousedown", onDown);
   }, [tabContextMenu]);
 
-  useEffect(() => {
-    setTurnIndexOpen(false);
+  const closeHeaderMenus = useCallback(() => {
     setMoreMenuOpen(false);
+    setTabContextMenu(null);
+  }, []);
+  useEscapeLayer(moreMenuOpen || Boolean(tabContextMenu), ESCAPE_LAYER_POPOVER, closeHeaderMenus);
+
+  useEffect(() => {
+    setMoreMenuOpen(false);
+    setTabContextMenu(null);
   }, [activeThread?.id, wb.composingNewThread]);
 
   const prevOriginWs = wb.prevJumpOrigin
@@ -111,8 +78,6 @@ export function StageHeader({
 
   const distinctProviders = new Set(wsThreads.map((t) => t.provider_instance_id));
   const showProviderHints = distinctProviders.size > 1;
-  const showTurnIndex = !wb.composingNewThread && Boolean(activeThread) && turns.length > 1;
-  const clampedTurnIndex = Math.max(1, Math.min(turns.length, visibleTurnIndex));
 
   return (
     <>
@@ -300,70 +265,6 @@ export function StageHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {showTurnIndex && (
-            <div ref={turnIndexRef} className="relative mr-0.5">
-              <button
-                type="button"
-                onClick={() => setTurnIndexOpen((v) => !v)}
-                aria-expanded={turnIndexOpen}
-                aria-label={`Turn ${clampedTurnIndex} of ${turns.length}`}
-                title="Jump to turn in this thread"
-                className="harn-mono inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11.5px] hover:bg-[var(--harn-hover)]"
-                style={{
-                  background: turnIndexOpen ? "var(--harn-active)" : "transparent",
-                  color: "var(--harn-fg-muted)",
-                }}
-              >
-                <span>
-                  Turn {clampedTurnIndex} of {turns.length}
-                </span>
-                <ChevronDown size={11} />
-              </button>
-
-              {turnIndexOpen && (
-                <div
-                  role="menu"
-                  aria-label="Turn index"
-                  className="harn-scroll absolute right-0 top-8 z-50 flex max-h-[300px] w-[300px] flex-col gap-0.5 overflow-y-auto rounded-[10px] p-1"
-                  style={{
-                    background: "var(--harn-canvas)",
-                    border: "1px solid var(--harn-border-strong)",
-                    boxShadow: "var(--harn-popover-shadow)",
-                  }}
-                >
-                  {turns.map((turn) => (
-                    <button
-                      key={turn.turnKey}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setTurnIndexOpen(false);
-                        onJumpToTurn?.(turn.turnKey);
-                      }}
-                      className="flex cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--harn-hover)]"
-                      style={{
-                        background:
-                          turn.index === clampedTurnIndex ? "var(--harn-active)" : "transparent",
-                        color: "var(--harn-fg)",
-                      }}
-                    >
-                      <span className="inline-flex min-w-0 items-center gap-1.5">
-                        <StatusGlyph state={turnStatusState(turn)} />
-                        <span className="harn-mono shrink-0 text-[11px]" style={{ color: "var(--harn-fg-muted)" }}>
-                          #{turn.index}
-                        </span>
-                        <span className="truncate">{firstPromptLine(turn)}</span>
-                      </span>
-                      <span className="harn-mono shrink-0 text-[10.5px]" style={{ color: "var(--harn-fg-muted)" }}>
-                        {formatClock(turn.startedAtMs)}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
           <button
             type="button"
             onClick={() => {

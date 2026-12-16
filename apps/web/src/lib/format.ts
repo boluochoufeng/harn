@@ -10,7 +10,8 @@ export function formatCountdown(resetsAtMs?: number | null): string {
 }
 
 export function formatTokensCompact(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 999_500) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 99_950) return `${Math.round(count / 1000)}k`;
   if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
   return String(count);
 }
