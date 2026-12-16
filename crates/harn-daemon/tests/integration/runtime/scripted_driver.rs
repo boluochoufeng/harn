@@ -42,6 +42,10 @@ pub(super) type RecordedQuestionAnswer = (ApprovalId, BTreeMap<String, Vec<Strin
 
 #[derive(Debug, Default)]
 pub(super) struct FakeDriverTelemetry {
+    /// Makes one submission fail after the driver receives the prompt.
+    pub(super) fail_next_send: std::sync::atomic::AtomicBool,
+    /// Counts cancellation requests that lose their acknowledgement.
+    pub(super) cancel_errors_remaining: AtomicUsize,
     pub(super) finish: Arc<Notify>,
     pub(super) start_specs: Mutex<Vec<SessionStartSpec>>,
     pub(super) sent_prompts: Mutex<Vec<String>>,
@@ -290,6 +294,9 @@ impl AgentSession for ScriptedFakeSession {
             .lock()
             .expect("sent_efforts mutex poisoned")
             .push(reasoning_effort);
+        if self.telemetry.fail_next_send.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { Err(DriverError::SessionClosed) });
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let signals = ScriptedSignals {
             finish: Arc::clone(&self.telemetry.finish),
@@ -344,6 +351,19 @@ impl AgentSession for ScriptedFakeSession {
             return Box::pin(async move { Err(DriverError::UnknownTurn { turn_id }) });
         }
         self.cancel_notify.notify_one();
+        if self
+            .telemetry
+            .cancel_errors_remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Box::pin(async {
+                Err(DriverError::RateLimited {
+                    message: "cancel failed".into(),
+                    reset_at_ms: None,
+                })
+            });
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -378,7 +398,45 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
         provider_turn_id: Some(format!("prov_{turn_id}")),
     }));
 
-    match prompt.as_str() {
+    let directive = prompt
+        .strip_prefix("Review only. Do not modify files or repository state.\n\n")
+        .unwrap_or(&prompt);
+    match directive {
+        "worker_usage" => emit_dedup_usage_and_finish(&tx, turn_id),
+        "worker_acp" => {
+            let _ = tx.send(Ok(DriverEvent::AssistantMessageCompleted {
+                turn_id: turn_id.clone(),
+                item_id: "acp".into(),
+                text: "ACP result".into(),
+                phase: None,
+            }));
+            let _ = tx.send(Ok(DriverEvent::TurnCompleted {
+                turn_id,
+                duration_ms: None,
+            }));
+        }
+        "worker_denied" => {
+            let _ = tx.send(Ok(DriverEvent::ToolCallCompleted {
+                turn_id: turn_id.clone(),
+                tool_call_id: "denied".into(),
+                kind: ToolCallKind::CommandExecution,
+                result: ToolCallResult {
+                    auto_review: None,
+                    final_input: None,
+                    status: ToolCallStatus::Declined,
+                    output: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    file_changes: Vec::new(),
+                },
+            }));
+            let _ = tx.send(Ok(DriverEvent::TurnCompleted {
+                turn_id,
+                duration_ms: None,
+            }));
+        }
+        "worker_eof" => {}
+
         "approval_and_question" => {
             script_approval_and_question(&tx, turn_id, &signals.approval, &signals.question).await;
         }

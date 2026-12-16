@@ -7,12 +7,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use super::turn::{TurnInput, TurnOwnership};
 use harn_agent::AgentSession;
 use harn_protocol::{
     ApprovalId, EventKind, RpcErrorKind, RpcErrorObject, ThreadId, ThreadModelChangedNotification,
-    TurnId,
+    TurnId, WorkerCancelReason,
 };
-use harn_store::ThreadRecord;
+use harn_store::{NewWorkerBatch, Store, StoreError, ThreadRecord, WorkerDispatch};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
@@ -46,6 +47,8 @@ pub(crate) struct ThreadRuntime {
 struct ActiveTurnState {
     turn_id: TurnId,
     cancel_requested: bool,
+    ownership: TurnOwnership,
+    cancel_reason: Option<WorkerCancelReason>,
     phase: ActiveTurnPhase,
 }
 
@@ -207,8 +210,51 @@ impl ThreadRuntime {
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
+        input: &TurnInput,
     ) -> ActiveTurnCountGuard {
-        self.active_turns.lock().await.insert(
+        self.claim_locked(
+            &mut *self.active_turns.lock().await,
+            thread_id,
+            turn_id,
+            input,
+        )
+    }
+
+    /// Keeps cancellation and teardown behind the reservation until every child has an owner.
+    pub(super) async fn reserve_workers(
+        &self,
+        store: &dyn Store,
+        batch: NewWorkerBatch,
+        inputs: &[TurnInput],
+    ) -> Result<(WorkerDispatch, Vec<ActiveTurnCountGuard>), StoreError> {
+        let mut active = self.active_turns.lock().await;
+        let dispatch = store.dispatch_worker_batch(batch).await?;
+        let guards = match &dispatch {
+            WorkerDispatch::Created { batch, .. } => batch
+                .runs
+                .iter()
+                .zip(inputs)
+                .map(|(run, input)| {
+                    let child = run
+                        .worker_thread_id
+                        .as_ref()
+                        .expect("reserved workers exist at dispatch commit");
+                    self.claim_locked(&mut active, child, &run.child_turn_id, input)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok((dispatch, guards))
+    }
+
+    fn claim_locked(
+        &self,
+        active: &mut HashMap<ThreadId, ActiveTurnState>,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: &TurnInput,
+    ) -> ActiveTurnCountGuard {
+        active.insert(
             thread_id.clone(),
             ActiveTurnState {
                 turn_id: turn_id.clone(),
@@ -216,6 +262,8 @@ impl ThreadRuntime {
                     launch_done: Arc::new(Notify::new()),
                 },
                 cancel_requested: false,
+                ownership: TurnOwnership::from(input),
+                cancel_reason: None,
             },
         );
         self.active_turn_count.fetch_add(1, Ordering::AcqRel);
@@ -307,9 +355,9 @@ impl ThreadRuntime {
         }
 
         // Keep the phase and task registry consistent without holding either lock over driver I/O.
+        let mut active = self.active_turns.lock().await;
         let mut tasks = self.turn_tasks.lock().await;
         let launch_done = {
-            let mut active = self.active_turns.lock().await;
             let Some(state) = active
                 .get_mut(&turn.thread_id)
                 .filter(|state| state.turn_id == turn.turn_id)
@@ -331,6 +379,7 @@ impl ThreadRuntime {
         let handle = tokio::spawn(runtime.consume_turn_stream(turn));
         tasks.insert(turn_id, (thread_id, handle));
         drop(tasks);
+        drop(active);
         // Notify only after registering the handle so waking teardown is guaranteed to observe and
         // drain this consumer task.
         launch_done.notify_waiters();
@@ -358,8 +407,27 @@ impl ThreadRuntime {
             })
     }
 
+    /// Reads the exact generation's terminal metadata while the thread is locked.
+    pub(super) async fn ownership(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+    ) -> Option<(TurnOwnership, Option<WorkerCancelReason>)> {
+        self.active_turns
+            .lock()
+            .await
+            .get(thread)
+            .filter(|state| state.turn_id == *turn)
+            .map(|state| (state.ownership.clone(), state.cancel_reason))
+    }
+
     /// Requests cancellation without exposing an idle thread before the owner finishes.
-    pub(super) async fn request_cancel(&self, thread: &ThreadId, turn: &TurnId) -> CancelOwner {
+    pub(super) async fn request_cancel_with_reason(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+        reason: Option<WorkerCancelReason>,
+    ) -> CancelOwner {
         let mut active = self.active_turns.lock().await;
         let Some(state) = active
             .get_mut(thread)
@@ -368,6 +436,7 @@ impl ThreadRuntime {
             return CancelOwner::Caller;
         };
         state.cancel_requested = true;
+        state.cancel_reason = state.cancel_reason.or(reason);
         match state.phase {
             ActiveTurnPhase::Launching { .. } => CancelOwner::Launcher,
             ActiveTurnPhase::Streaming { .. } => CancelOwner::Consumer,
@@ -504,6 +573,8 @@ impl ThreadRuntime {
         for thread_id in thread_ids {
             loop {
                 let notified = {
+                    // A parent wake or user claim may already have passed the removal fence.
+                    let _guard = self.lock_thread(thread_id).await;
                     let mut active = self.active_turns.lock().await;
                     let Some(state) = active.get_mut(thread_id) else {
                         break;
@@ -512,6 +583,7 @@ impl ThreadRuntime {
                         break;
                     };
                     state.cancel_requested = true;
+                    state.cancel_reason = Some(WorkerCancelReason::WorkspaceRemoved);
                     // Register while the phase is locked so promotion cannot wake us too early.
                     Arc::clone(launch_done).notified_owned()
                 };
@@ -535,6 +607,7 @@ impl ThreadRuntime {
             for thread_id in thread_ids {
                 if let Some(state) = active.get_mut(thread_id) {
                     state.cancel_requested = true;
+                    state.cancel_reason = Some(WorkerCancelReason::WorkspaceRemoved);
                     out.insert(thread_id.clone(), state.turn_id.clone());
                 }
             }

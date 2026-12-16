@@ -197,6 +197,31 @@ impl DaemonRuntime {
                 Ok(queue)
             }
             QueueMutationOutcome::ResumeAndClaim(mut queue) => {
+                let active = self
+                    .store
+                    .has_active_auto_workers(&thread.id)
+                    .await
+                    .map_err(|e| map_store_error(&e))?;
+                // Explicit resume can run held or errored queues once active workers finish.
+                if active
+                    || (!thread.hold_auto_wake
+                        && matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Ready)
+                        && !self
+                            .store
+                            .list_ready_auto_worker_batches(&thread.id)
+                            .await
+                            .map_err(|e| map_store_error(&e))?
+                            .is_empty())
+                {
+                    self.save_queue_locked(&thread.id, &thread.workspace_id, queue.clone())
+                        .await
+                        .map_err(|e| map_store_error(&e))?;
+                    if let Some(claim) = self.schedule_next_turn_locked(&thread.id).await {
+                        drop(guard);
+                        self.launch_turn(claim).await?;
+                    }
+                    return Ok(queue);
+                }
                 let claim = self.claim_queue_head_locked(thread, &mut queue).await?;
                 drop(guard);
                 self.launch_turn(claim).await?;
@@ -205,7 +230,8 @@ impl DaemonRuntime {
         }
     }
 
-    async fn load_queue(&self, id: &ThreadId) -> Result<ThreadQueue, StoreError> {
+    /// Loads the current queue revision or the initial empty queue.
+    pub(super) async fn load_queue(&self, id: &ThreadId) -> Result<ThreadQueue, StoreError> {
         Ok(self
             .store
             .thread_queues(Some(id))
@@ -214,7 +240,8 @@ impl DaemonRuntime {
             .unwrap_or_default())
     }
 
-    async fn claim_queue_head_locked(
+    /// Reserves the oldest queued input and commits the remaining items.
+    pub(super) async fn claim_queue_head_locked(
         &self,
         thread: ThreadRecord,
         queue: &mut ThreadQueue,
@@ -222,41 +249,6 @@ impl DaemonRuntime {
         let message = queue.items.remove(0);
         self.claim_thread_for_launch_locked(thread, message, Some(queue.clone()))
             .await
-    }
-
-    pub(super) async fn claim_after_success_locked(
-        &self,
-        id: &ThreadId,
-        workspace_id: &WorkspaceId,
-    ) -> Option<ClaimedTurn> {
-        let result = async {
-            let mut queue = self
-                .load_queue(id)
-                .await
-                .map_err(|err| map_store_error(&err))?;
-            if queue.paused || queue.items.is_empty() {
-                return Ok(None);
-            }
-            let thread = self.load_thread(id).await?;
-            if thread.status != ThreadStatus::Ready {
-                return Ok(None);
-            }
-            queue.revision += 1;
-            self.claim_queue_head_locked(thread, &mut queue)
-                .await
-                .map(Some)
-        }
-        .await;
-        match result {
-            Ok(claim) => claim,
-            Err(err) => {
-                tracing::warn!(%id, error = ?err, "could not claim queue head");
-                if let Err(err) = self.pause_queue_locked(id, workspace_id).await {
-                    tracing::error!(%id, error = %err, "could not pause queue");
-                }
-                None
-            }
-        }
     }
 
     pub(super) async fn queue_to_pause(

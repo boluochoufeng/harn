@@ -1,10 +1,12 @@
 //! Orders projection writes and broadcasts against the subscriber resync boundary.
 
 use harn_protocol::{
-    CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
-    FocusCountsChangedNotification, QuotaUpdatedNotification, ThreadId,
-    ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification, ThreadStatus,
-    ThreadStatusChangedNotification, ThreadStreamSnapshotNotification, WorkspaceId,
+    AutoWakeHold, CatalogChangedNotification, CatalogSnapshotNotification,
+    EventAppendedNotification, FocusCountsChangedNotification, ProjectionSnapshotEndNotification,
+    QuotaUpdatedNotification, ThreadId, ThreadModelChangedNotification, ThreadQueue,
+    ThreadQueueChangedNotification, ThreadStatus, ThreadStatusChangedNotification,
+    ThreadStreamSnapshotNotification, WorkerBatchChangedNotification, WorkerBatchSummary,
+    WorkspaceId,
 };
 use harn_store::{Store, StoreError};
 use tokio::sync::{
@@ -19,8 +21,9 @@ use crate::events::{BroadcastEnvelope, BroadcastMessage, EventBus};
 
 /// Coordinates database commits with the corresponding subscriber notifications.
 ///
-/// Lock order: `projection_barrier` -> `event_append_lock` / `catalog_publish_lock` ->
-/// `focus_publish_lock` / `in_flight_lock`. Live deltas take only the synchronous
+/// Acquire project, one thread, projection barrier, catalog, append, then focus or
+/// runtime state locks in that order. Never reenter the writer-preferring barrier.
+/// Live deltas take only the synchronous
 /// `in_flight_lock`, which never spans an await. While holding `projection_barrier.write()`,
 /// `snapshot` also acquires `ThreadRuntime::sessions`, `SessionSlot::read`, and
 /// `Quotas::quota_tracker`.
@@ -59,7 +62,36 @@ pub(super) struct EventOrder<'a> {
     _guard: MutexGuard<'a, ()>,
 }
 
+/// Releases append before catalog and finally the enclosing barrier.
+pub(super) struct DispatchOrder<'a> {
+    _append: MutexGuard<'a, ()>,
+    _catalog: MutexGuard<'a, ()>,
+}
+
+fn batch_message(batch: WorkerBatchSummary) -> BroadcastMessage {
+    BroadcastMessage::WorkerBatchChanged(WorkerBatchChangedNotification {
+        parent_thread_id: batch.parent_thread_id.clone(),
+        workspace_id: batch.workspace_id.clone(),
+        batch,
+    })
+}
+
 impl ProjectionHub {
+    /// Orders one dispatch against both catalog changes and canonical events.
+    pub(super) async fn catalog_and_append(&self) -> Publication<'_, DispatchOrder<'_>> {
+        let barrier = self.projection_barrier.read().await;
+        let catalog = self.catalog_publish_lock.lock().await;
+        let append = self.event_append_lock.lock().await;
+        Publication {
+            hub: self,
+            _order: DispatchOrder {
+                _append: append,
+                _catalog: catalog,
+            },
+            _barrier: barrier,
+        }
+    }
+
     /// Starts an empty bus with independent ordering for events, catalog and focus counts.
     pub(super) fn new() -> Self {
         Self {
@@ -196,13 +228,61 @@ impl ProjectionHub {
                 .into_iter()
                 .map(BroadcastMessage::QuotaUpdated),
         );
+        out.extend(
+            store
+                .list_worker_batches(None, workspace_filter)
+                .await?
+                .into_iter()
+                .map(batch_message),
+        );
+        out.push(BroadcastMessage::ProjectionSnapshotEnd(
+            ProjectionSnapshotEndNotification {},
+        ));
         let cut_bus_seq = self.event_bus.current_seq();
         let (cut_stream_seq, snapshots) = streams.snapshot_for_workspace(workspace_filter);
         Ok((cut_bus_seq, cut_stream_seq, out, snapshots))
     }
 }
 
+impl Publication<'_, DispatchOrder<'_>> {
+    /// Announces a new child before its first event.
+    pub(super) fn publish_child(&self, thread: harn_protocol::Thread) {
+        self.hub
+            .event_bus
+            .publish_catalog_changed(CatalogChangedNotification::ThreadUpserted { thread });
+    }
+    /// Publishes a child reservation before the group's focus update.
+    pub(super) fn publish_status(&self, thread: &harn_store::ThreadRecord) {
+        self.hub
+            .event_bus
+            .publish_thread_status(ThreadStatusChangedNotification {
+                thread_id: thread.id.clone(),
+                workspace_id: thread.workspace_id.clone(),
+                status: thread.status.clone(),
+            });
+    }
+    /// Preserves event sequence order for the entire dispatch.
+    pub(super) fn publish_event(&self, event: EventAppendedNotification) {
+        self.hub.event_bus.publish_event(event);
+    }
+}
+
 impl Publication<'_, CatalogOrder<'_>> {
+    /// Reflects the committed automatic delivery gate in the thread catalog.
+    pub(crate) fn publish_hold(
+        &self,
+        thread: &harn_store::ThreadRecord,
+        hold: AutoWakeHold,
+        updated_at_ms: i64,
+    ) {
+        self.publish_catalog_changed(CatalogChangedNotification::ThreadHoldAutoWakeUpdated {
+            thread_id: thread.id.clone(),
+            workspace_id: thread.workspace_id.clone(),
+            hold_auto_wake: hold == AutoWakeHold::Hold,
+            updated_at_ms,
+        });
+    }
+
     /// Publishes the committed catalog change before releasing the catalog lock.
     pub(crate) fn publish_catalog_changed(&self, change: CatalogChangedNotification) {
         self.hub.event_bus.publish_catalog_changed(change);
@@ -217,6 +297,11 @@ impl Publication<'_, EventOrder<'_>> {
 }
 
 impl<Order> Publication<'_, Order> {
+    /// Publishes the current batch to subscribers in its parent's workspace.
+    pub(crate) fn publish_worker_batch(&self, batch: WorkerBatchSummary) {
+        self.hub.event_bus.publish(batch_message(batch));
+    }
+
     /// Recomputes the focus aggregate in the same order as its notifications.
     pub(crate) async fn publish_focus(&self, store: &dyn Store) {
         let _focus_guard = self.hub.focus_publish_lock.lock().await;

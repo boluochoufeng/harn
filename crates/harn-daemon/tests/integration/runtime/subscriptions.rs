@@ -124,6 +124,10 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
         sub.next_notification().await.method,
         NOTIF_FOCUS_COUNTS_CHANGED
     );
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
+    );
 
     // 1. Fill `sub`'s Unix socket send/recv buffer so its writer blocks while `sub` is idle.
     let _ = send_message(&mut ctrl, &thr.id, "lag_fill").await;
@@ -210,6 +214,10 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
         }
     }
 
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
+    );
     let fresh = create_thread(&mut ctrl, &ws_id, &prov.id, Some("After recovery")).await;
     let change = sub.next_notification().await;
     assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
@@ -320,13 +328,14 @@ async fn collect_ws_notifications(
 ) -> Vec<EventSeq> {
     let mut seen_seqs = Vec::new();
     let mut seen_set = HashSet::new();
+    let mut saw_snapshot_end = false;
     let mut saw_second_complete = false;
     let mut saw_status_ready = false;
     let mut saw_focus = false;
     let mut saw_quota = false;
 
     let deadline = time::Instant::now() + Duration::from_secs(5);
-    while !(saw_second_complete && saw_status_ready && saw_focus && saw_quota) {
+    while !(saw_snapshot_end && saw_second_complete && saw_status_ready && saw_focus && saw_quota) {
         assert!(
             time::Instant::now() < deadline,
             "timed out collecting push notifications"
@@ -374,6 +383,10 @@ async fn collect_ws_notifications(
                     serde_json::from_value(params).expect("quota.updated must deserialize");
                 assert_eq!(&q.provider_instance_id, prov_id);
                 saw_quota = true;
+            }
+            harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END => {
+                assert!(!saw_snapshot_end && saw_focus && saw_status_ready);
+                saw_snapshot_end = true;
             }
             other => panic!("unexpected notification method {other}"),
         }

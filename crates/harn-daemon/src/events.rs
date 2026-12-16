@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 use harn_protocol::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
     FocusCounts, FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
-    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
-    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END,
+    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED,
+    NOTIF_THREAD_STATUS_CHANGED, NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification,
     QuotaUpdatedNotification, RpcNotification, ThreadModelChangedNotification,
-    ThreadQueueChangedNotification, ThreadStatusChangedNotification, WorkspaceId,
+    ThreadQueueChangedNotification, ThreadStatusChangedNotification,
+    WorkerBatchChangedNotification, WorkspaceId,
 };
 use tokio::sync::broadcast;
 
@@ -36,6 +38,10 @@ pub(crate) enum BroadcastMessage {
     ThreadStatusChanged(ThreadStatusChangedNotification),
     FocusCountsChanged(FocusCountsChangedNotification),
     QuotaUpdated(QuotaUpdatedNotification),
+    /// Routes one assignment group by its parent workspace.
+    WorkerBatchChanged(WorkerBatchChangedNotification),
+    /// Ends the entire projection burst, including live streams.
+    ProjectionSnapshotEnd(ProjectionSnapshotEndNotification),
 }
 
 impl BroadcastMessage {
@@ -52,7 +58,10 @@ impl BroadcastMessage {
             Self::ThreadModelChanged(notif) => &notif.workspace_id == target,
             Self::ThreadQueueChanged(notif) => &notif.workspace_id == target,
             Self::ThreadStatusChanged(notif) => &notif.workspace_id == target,
-            Self::FocusCountsChanged(_) | Self::QuotaUpdated(_) => true,
+            Self::WorkerBatchChanged(notif) => &notif.workspace_id == target,
+            Self::ProjectionSnapshotEnd(_)
+            | Self::FocusCountsChanged(_)
+            | Self::QuotaUpdated(_) => true,
         }
     }
 
@@ -85,6 +94,14 @@ impl BroadcastMessage {
             )),
             Self::FocusCountsChanged(notif) => Ok(RpcNotification::new(
                 NOTIF_FOCUS_COUNTS_CHANGED,
+                Some(serde_json::to_value(notif)?),
+            )),
+            Self::WorkerBatchChanged(notif) => Ok(RpcNotification::new(
+                NOTIF_WORKER_BATCH_CHANGED,
+                Some(serde_json::to_value(notif)?),
+            )),
+            Self::ProjectionSnapshotEnd(notif) => Ok(RpcNotification::new(
+                NOTIF_PROJECTION_SNAPSHOT_END,
                 Some(serde_json::to_value(notif)?),
             )),
             Self::QuotaUpdated(notif) => Ok(RpcNotification::new(

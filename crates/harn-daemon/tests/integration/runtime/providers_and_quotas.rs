@@ -505,6 +505,10 @@ async fn stale_slow_probe_cannot_rollback_newer_force_refresh_or_refresh_quota()
         .await
         .expect("expected initial focus.counts_changed on subscribe");
     assert_eq!(initial_focus.method, NOTIF_FOCUS_COUNTS_CHANGED);
+    assert_eq!(
+        sub.next_notification().await.method,
+        harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
+    );
 
     let inst = c1
         .call::<_, ProviderAddInstanceResult>(

@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use harn_agent::{DriverError, DriverEvent, EventStream, TurnFailureKind};
 use harn_protocol::{
-    ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent, DriverKind,
-    EventAppendedNotification, EventPayload, ProviderInstanceId, QuestionAskedEvent, ThreadId,
-    ThreadStreamDeltaNotification, TurnId, UsageReportedEvent, WorkspaceId,
+    ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent, AssistantMessagePhase,
+    DriverKind, EventAppendedNotification, EventPayload, ProviderInstanceId, QuestionAskedEvent,
+    ThreadId, ThreadStreamDeltaNotification, ToolCallStatus, TurnId, UsageReportedEvent,
+    WorkerResultSummary, WorkerRunOutcome, WorkerTurnUsage, WorkspaceId,
 };
 use harn_store::{NewEvent, StoreError};
 
@@ -21,25 +22,88 @@ use crate::runtime::quotas::QuotaCommitOrder;
 use crate::runtime::thread_runtime::{
     ActiveTurnCountGuard, SessionSlot, close_session_bounded, take_slot_if_generation,
 };
+use crate::runtime::workers::{MAX_RESULT_SUMMARY_BYTES, truncate_utf8};
 use crate::runtime::{DaemonRuntime, PendingDecisionItem};
 
+/// Accumulates only the current assignment's committed output and usage.
+#[derive(Default)]
+pub(super) struct WorkerResult {
+    answer: Option<WorkerResultSummary>,
+    final_answer: bool,
+    denied_tool_count: u32,
+    usage: Option<WorkerTurnUsage>,
+}
+
+impl WorkerResult {
+    fn observe(&mut self, event: &DriverEvent) {
+        match event {
+            DriverEvent::AssistantMessageCompleted { text, phase, .. }
+                if !text.trim().is_empty()
+                    && (*phase == Some(AssistantMessagePhase::FinalAnswer)
+                        || (phase.is_none() && !self.final_answer)) =>
+            {
+                let (text, truncated) = truncate_utf8(text, MAX_RESULT_SUMMARY_BYTES);
+                self.answer = Some(WorkerResultSummary::Text { text, truncated });
+                self.final_answer = phase.is_some();
+            }
+            DriverEvent::ToolCallCompleted { result, .. }
+                if result.status == ToolCallStatus::Declined =>
+            {
+                self.denied_tool_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Converts final text, denied tools and committed deltas into a durable outcome.
+    pub(super) fn outcome(self) -> WorkerRunOutcome {
+        let summary = self.answer.unwrap_or(if self.denied_tool_count > 0 {
+            WorkerResultSummary::EmptyAfterDenial {
+                denied_tool_count: self.denied_tool_count,
+            }
+        } else {
+            WorkerResultSummary::Empty
+        });
+        WorkerRunOutcome::Completed {
+            summary,
+            usage: self.usage,
+        }
+    }
+}
+
+/// Owns a submitted turn until the provider stream terminates.
 pub(in crate::runtime) struct TurnStream {
+    /// Collects output only for a worker assignment.
+    pub(super) result: Option<WorkerResult>,
+    /// Identifies the conversation receiving committed events.
     pub(in crate::runtime) thread_id: ThreadId,
+    /// Routes live updates to workspace subscribers.
     pub(super) workspace_id: WorkspaceId,
+    /// Attributes usage and quota changes to the selected account.
     pub(super) instance_id: ProviderInstanceId,
+    /// Classifies driver failures and quota reports.
     pub(super) driver_kind: DriverKind,
+    /// Attributes usage to the configured model.
     pub(super) model_id: Option<String>,
+    /// Scopes cumulative usage baselines to this session.
     pub(super) provider_session_id: Option<String>,
+    /// Guards terminal writes against later turns.
     pub(in crate::runtime) turn_id: TurnId,
+    /// Allows generation-checked eviction on stream failure.
     pub(in crate::runtime) slot: SessionSlot,
+    /// Prevents evicting a replacement session.
     pub(in crate::runtime) session_generation: u64,
+    /// Yields provider events until terminal convergence.
     pub(super) stream: EventStream,
+    /// Keeps the active count elevated throughout consumption.
     pub(super) turn_guard: ActiveTurnCountGuard,
 }
 
 impl DaemonRuntime {
+    /// Commits provider events and schedules any successor after a successful turn.
     pub(in crate::runtime) async fn consume_turn_stream(self: Arc<Self>, turn: TurnStream) {
         let TurnStream {
+            mut result,
             thread_id,
             workspace_id,
             instance_id,
@@ -89,12 +153,13 @@ impl DaemonRuntime {
                 }
             };
             let guard = self.threads.lock_thread(&thread_id).await;
-            match self.handle_driver_event_locked(&ctx, event).await {
+            match self
+                .handle_driver_event_locked(&ctx, event, &mut result)
+                .await
+            {
                 Ok(TurnStep::Continue) => {}
                 Ok(TurnStep::CompletedCommitted) if !*shutdown_rx.borrow() => {
-                    break self
-                        .claim_after_success_locked(&thread_id, &workspace_id)
-                        .await;
+                    break self.schedule_next_turn_locked(&thread_id).await;
                 }
                 Ok(TurnStep::CompletedCommitted | TurnStep::Stopped) => break None,
                 Err(_) => {
@@ -121,21 +186,15 @@ impl DaemonRuntime {
         drop(stream);
         drop(turn_guard);
         if let Some(claim) = next_launch {
-            if *shutdown_rx.borrow() {
-                let _thread_guard = self.threads.lock_thread(&thread_id).await;
-                self.threads
-                    .cleanup_active_turn(&thread_id, &claim.turn_id)
-                    .await;
-            } else if let Err(err) = self.launch_turn(claim).await {
-                tracing::warn!(%thread_id, error = ?err, "queued turn failed to launch");
-            }
+            self.spawn_launch(claim);
         }
     }
 
     async fn handle_driver_event_locked(
-        &self,
+        self: &Arc<Self>,
         ctx: &TurnEventContext<'_>,
         event: DriverEvent,
+        result: &mut Option<WorkerResult>,
     ) -> Result<TurnStep, StoreError> {
         let (thread_id, workspace_id, turn_id) = (ctx.thread_id, ctx.workspace_id, ctx.turn_id);
         if !self.threads.is_streaming(ctx.thread_id, ctx.turn_id).await {
@@ -165,6 +224,9 @@ impl DaemonRuntime {
             }
             self.append_and_broadcast_event(thread_id, workspace_id, turn_id, payload)
                 .await?;
+            if let Some(result) = result {
+                result.observe(&event);
+            }
             return Ok(TurnStep::Continue);
         }
 
@@ -251,7 +313,8 @@ impl DaemonRuntime {
                 }
             }
             DriverEvent::UsageReported { usage, .. } => {
-                self.handle_usage_reported(ctx, usage).await;
+                self.handle_usage_reported(ctx, usage, result.as_mut())
+                    .await;
             }
             DriverEvent::QuotaUpdated { snapshot } => {
                 self.quotas
@@ -271,7 +334,7 @@ impl DaemonRuntime {
                         thread_id,
                         workspace_id,
                         turn_id,
-                        TurnEnd::Completed(duration_ms),
+                        TurnEnd::Completed(duration_ms, result.take()),
                     )
                     .await);
             }
@@ -281,7 +344,7 @@ impl DaemonRuntime {
                         thread_id,
                         workspace_id,
                         turn_id,
-                        TurnEnd::Cancelled(duration_ms),
+                        TurnEnd::Cancelled(duration_ms, None),
                     )
                     .await);
             }
@@ -297,7 +360,7 @@ impl DaemonRuntime {
     }
 
     async fn handle_turn_failed_locked(
-        &self,
+        self: &Arc<Self>,
         ctx: &TurnEventContext<'_>,
         failure: harn_agent::TurnFailure,
     ) {
@@ -347,6 +410,7 @@ impl DaemonRuntime {
         &self,
         ctx: &TurnEventContext<'_>,
         usage: harn_protocol::UsageReport,
+        result: Option<&mut WorkerResult>,
     ) {
         let delta = {
             let ledger = self
@@ -381,6 +445,14 @@ impl DaemonRuntime {
             .await
         {
             Ok(seq) => {
+                if let Some(result) = result {
+                    let usage = result.usage.get_or_insert(WorkerTurnUsage {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    });
+                    usage.input_tokens = usage.input_tokens.saturating_add(delta.input_tokens);
+                    usage.output_tokens = usage.output_tokens.saturating_add(delta.output_tokens);
+                }
                 self.usage_ledger
                     .lock()
                     .expect("usage ledger mutex poisoned")
@@ -406,7 +478,7 @@ impl DaemonRuntime {
     }
 
     async fn handle_stream_error(
-        &self,
+        self: &Arc<Self>,
         ctx: &TurnEventContext<'_>,
         slot: &SessionSlot,
         session_generation: u64,
@@ -452,7 +524,7 @@ impl DaemonRuntime {
             .cancel_requested(ctx.thread_id, Some(ctx.turn_id))
             .await;
         let end = if cancel_requested {
-            TurnEnd::Cancelled(None)
+            TurnEnd::Cancelled(None, None)
         } else {
             TurnEnd::Failed(error)
         };

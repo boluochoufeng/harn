@@ -2,14 +2,18 @@
 
 mod decisions;
 mod launch;
+mod scheduler;
 mod stream;
 
+use super::workers::{MAX_RESULT_SUMMARY_BYTES, truncate_utf8};
 use harn_protocol::{
     DriverKind, ErrorEvent, EventAppendedNotification, EventPayload, EventSeq, ProviderInstanceId,
     ThreadId, ThreadQueue, ThreadStatus, TurnCancelledEvent, TurnCompletedEvent, TurnId,
+    WorkerCancelReason, WorkerDeliveryState, WorkerRunOutcome, WorkerRunStatus, WorkerWakeMode,
     WorkspaceId,
 };
-use harn_store::{NewEvent, StoreError, ThreadTransitionCommit};
+use harn_store::{NewEvent, StoreError, ThreadTransitionCommit, WorkerCommitEffect};
+use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
 
 use super::DaemonRuntime;
@@ -18,6 +22,9 @@ use super::thread_runtime::{SessionSlot, close_session_bounded, take_slot_if_gen
 use crate::ids::now_unix_ms;
 
 pub(super) use launch::ClaimedTurn;
+#[cfg(test)]
+pub(super) use scheduler::WakeSubmission;
+pub(super) use scheduler::{TurnInput, TurnOwnership};
 pub(super) use stream::TurnStream;
 
 /// Selects the queue write included in a turn transaction.
@@ -39,6 +46,8 @@ pub(super) struct TurnTransition<'a> {
     pub(super) payload: EventPayload,
     /// Keeps dispatch and pause decisions atomic with the status change.
     pub(super) queue: QueueMutation,
+    /// Commits worker ownership changes with the corresponding history entry.
+    pub(super) worker_effect: Option<WorkerCommitEffect>,
 }
 
 struct TurnEventContext<'a> {
@@ -58,8 +67,8 @@ enum TurnStep {
 }
 
 enum TurnEnd {
-    Completed(Option<u64>),
-    Cancelled(Option<u64>),
+    Completed(Option<u64>, Option<stream::WorkerResult>),
+    Cancelled(Option<u64>, Option<WorkerCancelReason>),
     Failed(ErrorEvent),
     StoreError,
 }
@@ -77,13 +86,14 @@ fn terminal_error(code: &str, message: String) -> ErrorEvent {
 }
 
 impl DaemonRuntime {
+    /// Releases the exact turn's launch or stream state and transient content.
     async fn clear_turn_locked(&self, thread_id: &ThreadId, turn_id: &TurnId) {
         self.threads.cleanup_active_turn(thread_id, turn_id).await;
         self.streams.clear_turn(thread_id, turn_id);
     }
 
     async fn abort_stream_locked(
-        &self,
+        self: &Arc<Self>,
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
         turn_id: &TurnId,
@@ -103,7 +113,7 @@ impl DaemonRuntime {
     }
 
     async fn finish_turn_locked(
-        &self,
+        self: &Arc<Self>,
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
         turn_id: &TurnId,
@@ -122,14 +132,14 @@ impl DaemonRuntime {
     }
 
     async fn converge_turn_locked(
-        &self,
+        self: &Arc<Self>,
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
         turn_id: &TurnId,
         mut end: TurnEnd,
     ) -> Result<TurnStep, StoreError> {
         loop {
-            let completing = matches!(end, TurnEnd::Completed(_));
+            let completing = matches!(end, TurnEnd::Completed(..));
             match self
                 .commit_terminal_locked(thread_id, workspace_id, turn_id, end)
                 .await
@@ -156,7 +166,7 @@ impl DaemonRuntime {
     }
 
     async fn commit_terminal_locked(
-        &self,
+        self: &Arc<Self>,
         thread_id: &ThreadId,
         workspace_id: &WorkspaceId,
         turn_id: &TurnId,
@@ -169,10 +179,36 @@ impl DaemonRuntime {
             return Ok(None);
         }
 
-        if matches!(end, TurnEnd::Cancelled(_) | TurnEnd::Failed(_)) {
+        if matches!(end, TurnEnd::Cancelled(..) | TurnEnd::Failed(_)) {
             self.flush_partial_in_flight_locked(thread_id, workspace_id, turn_id)
                 .await;
         }
+        let (ownership, reason) = match self.threads.ownership(thread_id, turn_id).await {
+            Some(meta) => meta,
+            None => {
+                // A caller-owned cancellation can outlive a drained consumer.
+                let mut ownership = TurnOwnership::User;
+                if current.role.is_worker()
+                    && let Some(parent) = &current.parent_thread_id
+                {
+                    for batch in self.store.list_worker_batches(Some(parent), None).await? {
+                        if let Some(run) = batch.runs.into_iter().find(|run| {
+                            run.child_turn_id == *turn_id
+                                && matches!(run.status, WorkerRunStatus::Running)
+                        }) {
+                            ownership = TurnOwnership::WorkerBrief {
+                                batch_id: batch.batch_id,
+                                run_id: run.run_id,
+                                parent_thread_id: parent.clone(),
+                                wake_mode: batch.wake_mode,
+                            };
+                            break;
+                        }
+                    }
+                }
+                (ownership, None)
+            }
+        };
         let failed = |error: ErrorEvent| {
             (
                 ThreadStatus::Error {
@@ -184,30 +220,93 @@ impl DaemonRuntime {
                 TurnStep::Stopped,
             )
         };
+        let mut result = None;
+        let mut cancel_reason = reason;
         let (next, payload, queue, step) = match end {
-            TurnEnd::Completed(duration_ms) => (
-                ThreadStatus::Ready,
-                EventPayload::TurnCompleted(TurnCompletedEvent {
-                    turn_id: turn_id.clone(),
-                    duration_ms,
-                }),
-                QueueMutation::Unchanged,
-                TurnStep::CompletedCommitted,
-            ),
-            TurnEnd::Cancelled(duration_ms) => (
-                ThreadStatus::Idle,
-                EventPayload::TurnCancelled(TurnCancelledEvent {
-                    turn_id: turn_id.clone(),
-                    duration_ms,
-                }),
-                QueueMutation::Pause,
-                TurnStep::Stopped,
-            ),
+            TurnEnd::Completed(duration_ms, metrics) => {
+                result = metrics;
+                let outstanding = self
+                    .store
+                    .list_worker_batches(Some(thread_id), None)
+                    .await?
+                    .iter()
+                    .any(|batch| {
+                        batch.wake_mode == WorkerWakeMode::Auto
+                            && batch.runs.iter().any(|run| {
+                                matches!(
+                                    run.status,
+                                    WorkerRunStatus::Running
+                                        | WorkerRunStatus::Settled {
+                                            delivery: WorkerDeliveryState::Pending,
+                                            ..
+                                        }
+                                )
+                            })
+                    });
+                let idle = outstanding
+                    || matches!(
+                        ownership,
+                        TurnOwnership::WorkerBrief {
+                            wake_mode: WorkerWakeMode::Auto,
+                            ..
+                        }
+                    );
+                (
+                    if idle {
+                        ThreadStatus::Idle
+                    } else {
+                        ThreadStatus::Ready
+                    },
+                    EventPayload::TurnCompleted(TurnCompletedEvent {
+                        turn_id: turn_id.clone(),
+                        duration_ms,
+                    }),
+                    QueueMutation::Unchanged,
+                    TurnStep::CompletedCommitted,
+                )
+            }
+            TurnEnd::Cancelled(duration_ms, requested) => {
+                cancel_reason = cancel_reason.or(requested);
+                (
+                    ThreadStatus::Idle,
+                    EventPayload::TurnCancelled(TurnCancelledEvent {
+                        turn_id: turn_id.clone(),
+                        duration_ms,
+                    }),
+                    QueueMutation::Pause,
+                    TurnStep::Stopped,
+                )
+            }
             TurnEnd::Failed(error) => failed(error),
             TurnEnd::StoreError => failed(terminal_error(
                 "store_error",
                 "failed to persist turn".to_owned(),
             )),
+        };
+        let worker_effect = if let TurnOwnership::WorkerBrief { run_id, .. } = &ownership {
+            let outcome = match &payload {
+                EventPayload::TurnCompleted(_) => result
+                    .expect("a completed worker stream tracks its result")
+                    .outcome(),
+                EventPayload::TurnCancelled(_) => WorkerRunOutcome::Cancelled {
+                    reason: cancel_reason.unwrap_or(WorkerCancelReason::WorkerCancel),
+                },
+                EventPayload::Error(error) => WorkerRunOutcome::Failed {
+                    code: error.code.clone(),
+                    message: truncate_utf8(&error.message, MAX_RESULT_SUMMARY_BYTES).0,
+                },
+                _ => unreachable!(
+                    "terminal transitions have a completion, cancellation or error event"
+                ),
+            };
+            Some(WorkerCommitEffect::SettleRun {
+                run_id: run_id.clone(),
+                expected_child_turn_id: turn_id.clone(),
+                outcome,
+                settled_at_ms: now_unix_ms(),
+            })
+        } else {
+            None
         };
         self.transition_status_with_event_and_broadcast(
             thread_id,
@@ -218,10 +317,38 @@ impl DaemonRuntime {
                 turn_id: turn_id.clone(),
                 payload,
                 queue,
+                worker_effect,
             },
             self.clear_turn_locked(thread_id, turn_id),
         )
         .await?;
+        if let TurnOwnership::WorkerBrief {
+            batch_id,
+            parent_thread_id,
+            ..
+        } = ownership
+        {
+            let runtime = Arc::clone(self);
+            let child = thread_id.clone();
+            let workspace = workspace_id.clone();
+            // Fence the finishing critical section without ever nesting two thread locks.
+            if let Err(error) = self.spawn_owned_background(async move {
+                drop(runtime.threads.lock_thread(&child).await);
+                // Graceful cancellation may settle before teardown reaches its residual sweep.
+                if runtime.workspaces.guards.is_removing(&workspace) {
+                    match runtime.store.get_workspace(&workspace).await {
+                        Ok(Some(ws)) => {
+                            drop(runtime.workspaces.guards.lock_project(&ws.project_id).await)
+                        }
+                        Ok(None) => {}
+                        Err(error) => return runtime.shutdown_on_store_error(error),
+                    }
+                }
+                runtime.worker_settled(&parent_thread_id, &batch_id).await;
+            }) {
+                tracing::debug!(?error, "leaving settled worker for boot reconciliation");
+            }
+        }
         Ok(Some(step))
     }
 
@@ -244,6 +371,7 @@ impl DaemonRuntime {
             turn_id,
             payload,
             queue,
+            worker_effect,
         } = transition;
         let queue = match queue {
             QueueMutation::Unchanged => None,
@@ -262,7 +390,7 @@ impl DaemonRuntime {
         let seq = self
             .store
             .transition_thread_status_with_event(ThreadTransitionCommit {
-                worker_effect: None,
+                worker_effect,
                 thread_id: thread_id.clone(),
                 expected: expected.clone(),
                 next: next.clone(),

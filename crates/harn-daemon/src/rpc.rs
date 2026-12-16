@@ -507,7 +507,10 @@ where
         }
     };
 
-    for msg in projections {
+    let (end, frames) = projections
+        .split_last()
+        .expect("every snapshot ends with a projection boundary");
+    for msg in frames {
         if !send_notification(transport, msg.to_notification()).await {
             return false;
         }
@@ -518,6 +521,7 @@ where
 
     sub.send_stream_snapshots(transport, cut_stream_seq, stream_snapshots)
         .await
+        && send_notification(transport, end.to_notification()).await
 }
 
 /// Processes a single incoming transport frame; returns `false` if the connection must close.

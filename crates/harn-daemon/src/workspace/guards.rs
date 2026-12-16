@@ -15,7 +15,7 @@ pub(crate) struct WorkspaceGuards {
 }
 
 /// Holds exclusive access to a project's workspace lifecycle.
-pub(super) struct ProjectLockGuard {
+pub(crate) struct ProjectLockGuard {
     project_id: ProjectId,
     _lock: OwnedMutexGuard<()>,
 }
@@ -39,7 +39,7 @@ impl Drop for RemovingWorkspacesGuard<'_> {
 
 impl WorkspaceGuards {
     /// Serializes lifecycle changes within a project.
-    pub(super) async fn lock_project(&self, project_id: &ProjectId) -> ProjectLockGuard {
+    pub(crate) async fn lock_project(&self, project_id: &ProjectId) -> ProjectLockGuard {
         let lock = {
             let mut map = self.project_locks.lock().await;
             Arc::clone(

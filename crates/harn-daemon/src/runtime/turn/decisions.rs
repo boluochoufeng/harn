@@ -8,7 +8,8 @@ use harn_protocol::{
     ApprovalId, ApprovalResolution, ApprovalResolvedEvent, EventKind, EventPayload,
     QuestionAnsweredEvent, RpcErrorKind, RpcErrorObject, ThreadAnswerQuestionParams,
     ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadId,
-    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadStatus, TurnId, WorkspaceId,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadStatus, TurnId,
+    WorkerCancelReason, WorkspaceId,
 };
 use harn_store::{StoreError, ThreadRecord};
 
@@ -212,6 +213,7 @@ impl DaemonRuntime {
             thread_id,
             workspace_id,
             TurnTransition {
+                worker_effect: None,
                 expected: &ThreadStatus::Running {
                     turn_id: turn_id.clone(),
                 },
@@ -252,6 +254,7 @@ impl DaemonRuntime {
                 thread_id,
                 workspace_id,
                 TurnTransition {
+                    worker_effect: None,
                     expected: &ThreadStatus::NeedsDecision {
                         turn_id: turn_id.clone(),
                         approval_id: approval_id.clone(),
@@ -292,62 +295,78 @@ impl DaemonRuntime {
             };
 
             runtime
-                .pause_queue_locked(&thread.id, &thread.workspace_id)
-                .await
-                .map_err(|err| map_store_error(&err))?;
-            let owner = runtime.threads.request_cancel(&thread.id, turn_id).await;
-
-            // While launching, the `thread_send_message` owner checks `cancel_requested` and owns
-            // convergence cleanly without detaching the slot or prematurely exposing `Idle`.
-            if owner == CancelOwner::Launcher {
-                return Ok(ThreadCancelTurnResult { ok: true });
-            }
-
-            let maybe_slot = runtime.threads.get_existing_session_slot(&thread.id).await;
-            let cancel_outcome = if let Some(slot) = maybe_slot {
-                let guard = slot.read().await;
-                if let Some(record) = guard.as_ref() {
-                    Some((record.generation, record.session.cancel_turn(turn_id).await))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let closed_generation = match cancel_outcome {
-                None | Some((_, Ok(()) | Err(DriverError::UnknownTurn { .. }))) => None,
-                Some((generation, Err(DriverError::SessionClosed))) => Some(generation),
-                Some((_, Err(err))) => return Err(map_driver_error(&err)),
-            };
-            // A live consumer owns buffered terminal events, including after UnknownTurn.
-            if owner == CancelOwner::Caller {
-                let result = runtime
-                    .converge_turn_locked(
-                        &thread.id,
-                        &thread.workspace_id,
-                        turn_id,
-                        TurnEnd::Cancelled(None),
-                    )
-                    .await
-                    .map_err(|error| {
-                        let rpc_error = map_store_error(&error);
-                        runtime.shutdown_on_store_error(error);
-                        rpc_error
-                    });
-                if let Some(generation) = closed_generation
-                    && let Some(session) = runtime
-                        .threads
-                        .take_session_if_generation(&thread.id, generation)
-                        .await
-                {
-                    drop(thread_guard);
-                    close_session_bounded(&thread.id, session).await;
-                }
-                result?;
-            }
+                .cancel_locked(&thread, turn_id, None, thread_guard)
+                .await?;
             Ok(ThreadCancelTurnResult { ok: true })
         })
         .await
+    }
+
+    /// Signals only the active generation selected by the caller under its thread lock.
+    pub(in crate::runtime) async fn cancel_locked(
+        self: &Arc<Self>,
+        thread: &ThreadRecord,
+        turn_id: &TurnId,
+        reason: Option<WorkerCancelReason>,
+        thread_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), RpcErrorObject> {
+        self.pause_queue_locked(&thread.id, &thread.workspace_id)
+            .await
+            .map_err(|err| map_store_error(&err))?;
+        let owner = self
+            .threads
+            .request_cancel_with_reason(&thread.id, turn_id, reason)
+            .await;
+
+        // While launching, the `thread_send_message` owner checks `cancel_requested` and owns
+        // convergence cleanly without detaching the slot or prematurely exposing `Idle`.
+        if owner == CancelOwner::Launcher {
+            return Ok(());
+        }
+
+        let maybe_slot = self.threads.get_existing_session_slot(&thread.id).await;
+        let cancel_outcome = if let Some(slot) = maybe_slot {
+            let guard = slot.read().await;
+            if let Some(record) = guard.as_ref() {
+                Some((record.generation, record.session.cancel_turn(turn_id).await))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let closed_generation = match cancel_outcome {
+            None | Some((_, Ok(()) | Err(DriverError::UnknownTurn { .. }))) => None,
+            Some((generation, Err(DriverError::SessionClosed))) => Some(generation),
+            Some((_, Err(err))) => return Err(map_driver_error(&err)),
+        };
+        // A live consumer owns buffered terminal events, including after UnknownTurn.
+        if owner == CancelOwner::Caller {
+            let result = self
+                .converge_turn_locked(
+                    &thread.id,
+                    &thread.workspace_id,
+                    turn_id,
+                    TurnEnd::Cancelled(None, reason),
+                )
+                .await
+                .map_err(|error| {
+                    let rpc_error = map_store_error(&error);
+                    self.shutdown_on_store_error(error);
+                    rpc_error
+                });
+            if let Some(generation) = closed_generation
+                && let Some(session) = self
+                    .threads
+                    .take_session_if_generation(&thread.id, generation)
+                    .await
+            {
+                drop(thread_guard);
+                close_session_bounded(&thread.id, session).await;
+            }
+            result?;
+        }
+        Ok(())
     }
 }
