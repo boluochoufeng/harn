@@ -950,7 +950,7 @@ describe("dual-channel thread streams", () => {
         }],
       },
     });
-    expect(projection.turns[0]?.items[0]).toMatchObject({ pace: false });
+    expect(projection.turns[0]?.items[0]).toMatchObject({ pace: true });
     expect(projection.activeTurnLive).toMatchObject({ kind: "updating", label: "Updating you" });
   });
 

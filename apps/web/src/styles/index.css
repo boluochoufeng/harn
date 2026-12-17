@@ -143,6 +143,30 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .harn-md[data-word-fade] [data-word] {
+    transition: color 300ms ease-out;
+
+    @starting-style {
+      color: transparent;
+    }
+  }
+
+  .harn-md[data-word-fade] :is(a, .harn-md-inline-code) {
+    transition: opacity 300ms ease-out, text-decoration-color 100ms var(--harn-ease);
+
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
+  .harn-md[data-block-fade] > :is(div, pre, table, hr) {
+    transition: opacity 300ms ease-out;
+
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
   .harn-live-tail {
     display: flex;
     align-items: flex-end;

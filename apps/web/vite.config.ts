@@ -8,7 +8,10 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: { timeline: ["./src/components/stage/TimelineStream.tsx"] },
+        manualChunks: {
+          markdown: ["react-markdown", "remark-gfm", "remark-cjk-friendly", "remend"],
+          timeline: ["./src/components/stage/TimelineStream.tsx"],
+        },
       },
     },
   },

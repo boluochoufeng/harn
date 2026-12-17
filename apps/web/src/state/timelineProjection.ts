@@ -1217,7 +1217,7 @@ export function overlayLiveTurn(
     lastActivityAtMs: Math.max(turn.lastActivityAtMs, live.updatedAtMs),
   };
   const activeTurnLive = deriveActiveTurnLive(status, activeTurn, projection.activeDecision, { driverLabel });
-  if (activeTurnLive?.kind === "writing" && latestAssistant && !turn.settled) {
+  if ((activeTurnLive?.kind === "writing" || activeTurnLive?.kind === "updating") && latestAssistant && !turn.settled) {
     latestAssistant.pace = true;
   }
   if (activeTurnLive && activeTurn.plan) activeTurnLive.plan = activeTurn.plan;

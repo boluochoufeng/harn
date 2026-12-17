@@ -2357,6 +2357,87 @@ describe("Phase 2 conversation traces", () => {
     return { transport, base, now, viewport };
   }
 
+  it("paces the very first burst after creating an empty thread", async () => {
+    const { project, workspace, instance, now } = makeSeed();
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [],
+    });
+    const { container } = render(<App transport={transport} />);
+    const input = await screen.findByPlaceholderText(/Ask Codex/i);
+    fireEvent.change(input, { target: { value: "My first prompt" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(transport.sentMessages).toHaveLength(1));
+    const thread_id = transport.sentMessages[0]!.thread_id;
+    const turn_id = "trn_1";
+    act(() => transport.pushThreadStatus(thread_id, { state: "running", turn_id }));
+    vi.useFakeTimers();
+    try {
+      const text = "字".repeat(88);
+      act(() => transport.emit({
+        method: NOTIF_THREAD_STREAM_DELTA,
+        params: {
+          thread_id, workspace_id: workspace.id, turn_id, created_at_ms: now,
+          delta: { kind: "assistant_message", item_id: "first", delta: text },
+        },
+      }));
+      act(() => vi.advanceTimersToNextFrame());
+      const reply = container.querySelector(".harn-md[data-word-fade]")!;
+      expect(reply.textContent).toBe("");
+      act(() => vi.advanceTimersByTime(100));
+      expect(reply.textContent!.length).toBeGreaterThan(0);
+      expect(reply.textContent!.length).toBeLessThan(text.length);
+      act(() => vi.advanceTimersByTime(700));
+      expect(reply.textContent).toBe(text);
+      expect(reply.querySelector("[data-word]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows background replies immediately on switch and glides new commentary until a snapshot", async () => {
+    const { project, workspace, instance, thread, now } = traceSeed({ state: "running", turn_id: "t" });
+    const second = { ...thread, id: "other", title: "Other thread", updated_at_ms: now - 1 };
+    const base = { workspace_id: workspace.id, turn_id: "t", created_at_ms: now };
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread, second],
+      events: [thread, second].map((entry, i) => ({
+        ...base, thread_id: entry.id, seq: i + 1, kind: "user_message", payload: { text: "Prompt " + i },
+      })),
+    });
+    const { container } = render(<App transport={transport} />);
+    await screen.findByText("Prompt 0");
+    const delta = (item_id: string, delta: string) => act(() => transport.emit({
+      method: NOTIF_THREAD_STREAM_DELTA,
+      params: { ...base, thread_id: second.id, delta: { kind: "assistant_message", item_id, phase: "commentary", delta } },
+    }));
+    delta("background", "Already running");
+    await act(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+    fireEvent.click(screen.getByTitle(/Other thread \(right-click/i));
+    await screen.findByText("Prompt 1");
+    expect(screen.getByText("Already running").closest(".harn-md")).not.toHaveAttribute("data-word-fade");
+    vi.useFakeTimers();
+    try {
+      const text = "中".repeat(80);
+      delta("new-update", text);
+      act(() => vi.advanceTimersToNextFrame());
+      const reply = container.querySelector(".harn-md-commentary[data-word-fade]")!;
+      expect(reply.textContent).toBe("");
+      act(() => vi.advanceTimersByTime(90));
+      expect(reply.querySelector("[data-word]")).toBeTruthy();
+      act(() => transport.emit({
+        method: NOTIF_THREAD_STREAM_SNAPSHOT,
+        params: { ...base, thread_id: second.id, updated_at_ms: now, items: [
+          { kind: "assistant_message", item_id: "new-update", phase: "commentary", text, started_at_ms: now },
+          { kind: "assistant_message", item_id: "existing", text: "Existing answer", started_at_ms: now },
+        ] },
+      }));
+      expect(screen.getByText("Existing answer").closest(".harn-md")).not.toHaveAttribute("data-word-fade");
+      expect(container.querySelector("[data-word-group]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("isolates pure deltas after a snapshot precedes history and quotes the full pending answer", async () => {
     const stage = vi.spyOn(stageConfig, "useStageComposerConfig");
     const header = vi.spyOn(stageHeader, "StageHeader");

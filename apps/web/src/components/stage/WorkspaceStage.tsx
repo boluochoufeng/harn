@@ -506,7 +506,7 @@ function ReadingViewport({
   base: ProjectedTimeline;
   driverLabel: string;
   overrideRef: RefObject<ProjectedTurn | null>;
-  timeline: Omit<ComponentProps<typeof TimelineStream>, "projection" | "override" | "isDetached" | "onJumpToLatest">;
+  timeline: Omit<ComponentProps<typeof TimelineStream>, "projection" | "override" | "snapshotGen" | "isDetached" | "onJumpToLatest">;
   children: ReactNode;
 }) {
   const wb = useWorkbench();
@@ -601,6 +601,7 @@ function ReadingViewport({
               promptPart={search.promptPart}
               projection={projection}
               override={override}
+              snapshotGen={live?.snapshotGen ?? 0}
               isDetached={!search.bar && !isFollowing}
               onJumpToLatest={handleJumpToLatest}
             />

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -203,6 +203,7 @@ const UserPromptBlock = memo(function UserPromptBlock({
 });
 
 interface TurnArticleProps {
+  revealFromStartId?: string;
   turn: ProjectedTurn;
   matchSeq?: number;
   promptPart?: number | "body";
@@ -222,6 +223,7 @@ interface TurnArticleProps {
 }
 
 const TurnArticle = memo(function TurnArticle({
+  revealFromStartId,
   turn,
   matchSeq,
   promptPart,
@@ -426,6 +428,9 @@ const TurnArticle = memo(function TurnArticle({
                     <MarkdownContent
                       content={item.text}
                       streaming={item.streaming}
+                      revealKey={activeThreadId ? `${activeThreadId}:${item.itemId}` : undefined}
+                      revealFromStart={item.itemId === revealFromStartId}
+                      flush={item.seq === matchSeq}
                       pace={item.pace && item.seq !== matchSeq}
                       snapshotGen={item.snapshotGen}
                       variant={isCommentary ? "commentary" : "final"}
@@ -700,6 +705,7 @@ interface SelectionMenuState {
 }
 
 export function TimelineStream({
+  snapshotGen,
   override,
   matchTurnKey,
   matchSeq,
@@ -720,6 +726,7 @@ export function TimelineStream({
   activeThread: Thread | null;
   projection: ProjectedTimeline;
   override: ProjectedTurn | null;
+  snapshotGen: number;
   matchTurnKey?: string;
   matchSeq?: number;
   promptPart?: number | "body";
@@ -735,6 +742,19 @@ export function TimelineStream({
   onJumpToDiff: (req: StageDiffJumpInput) => void;
 }) {
   const wb = useWorkbench();
+  // Only the last committed live turn can establish that a reply began in this viewport.
+  const readyId = activeThread && wb.loadedThreadIds.has(activeThread.id) ? activeThread.id : null;
+  const baseline = useRef<{ id: string | null; snapshotGen: number; turn: ProjectedTurn | null }>(null);
+  const prior = baseline.current;
+  const latest = override?.items.find(item => item.kind === "assistant" && item.streaming && item.pace);
+  const revealFromStartId = readyId && prior?.id === readyId &&
+    (snapshotGen === 0 || snapshotGen === prior.snapshotGen) && latest?.kind === "assistant" &&
+    !prior.turn?.items.some(item => item.kind === "assistant" && item.itemId === latest.itemId)
+    ? latest.itemId : undefined;
+  useLayoutEffect(() => {
+    baseline.current = { id: readyId, snapshotGen, turn: override };
+  }, [readyId, snapshotGen, override]);
+
   const {
     updateThreadLocalConfig,
     markThreadRead,
@@ -901,6 +921,7 @@ export function TimelineStream({
           <TurnArticle
             key={reactKey}
             turn={turn}
+            revealFromStartId={turn === override ? revealFromStartId : undefined}
             matchSeq={matched ? matchSeq : undefined}
             promptPart={matched ? promptPart : undefined}
             activeThreadId={activeThread?.id ?? null}

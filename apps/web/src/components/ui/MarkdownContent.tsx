@@ -3,19 +3,20 @@ import {
   isValidElement,
   memo,
   useContext,
-  useLayoutEffect,
   useMemo,
-  useRef,
-  useState,
   type ReactNode,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
+import remend from "remend";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkGfm from "remark-gfm";
 import { parseCodeFenceInfo } from "./syntaxHighlight";
 import { CodeBlock } from "./CodeBlock";
-import { fenceAfterLine, revealOffset, unclosedFence } from "./markdownReveal";
+import { fenceAfterLine, unclosedFence } from "./markdownReveal";
+import { rehypeWordFade, WordGroup, type FadeHold } from "./markdownWordFade";
+import { useMarkdownReveal } from "./useMarkdownReveal";
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly];
 const StreamingFenceContext = createContext(false);
 
 /**
@@ -59,15 +60,17 @@ function hasReferenceDefinitions(source: string): boolean {
 
 /** Bound repeated GFM work while leaving the newest siblings in the mutable tail. */
 const LIST_BATCH_SIZE = 10;
+/** Limit the mutable tail of lists with long review comments to about 1 KiB of text. */
+const LIST_BATCH_CHARS = 1024;
 
 function simpleListCuts(lines: string[]): number[] {
-  if (lines.length <= LIST_BATCH_SIZE) return [];
   const cuts: number[] = [];
   const first = /^([*+-]|(\d{1,9})([.)])) /.exec(lines[0]!);
   if (!first) return [];
   const start = Number(first[2]);
   const marker = first[3] ?? first[1]!;
   let offset = 0;
+  let batchStart = 0;
   for (const [i, line] of lines.entries()) {
     const expected = first[2] ? `${start + i}${marker}` : marker;
     // A partially typed marker cannot confirm a new group yet.
@@ -80,27 +83,49 @@ function simpleListCuts(lines: string[]): number[] {
       /^(?:(?:\*\s*){3,}|(?:-\s*){3,})$/.test(line) ||
       /`{3,}|~{3,}/.test(body)
     ) return [];
-    if (i && i % LIST_BATCH_SIZE === 0) cuts.push(offset);
+    if (i - batchStart >= LIST_BATCH_SIZE || offset - (cuts.at(-1) ?? 0) >= LIST_BATCH_CHARS) {
+      cuts.push(offset);
+      batchStart = i;
+    }
     offset += line.length + 1;
   }
   return cuts;
 }
 
-/**
- * Splits streaming Markdown into offset-anchored top-level chunks so previously closed
- * paragraphs, lists, tables, and code blocks remain memoized while the tail streams.
- */
-export function splitStreamingMarkdownBlocks(source: string, streaming = true): MarkdownChunk[] {
-  if (!source) return [];
-  if (hasReferenceDefinitions(source)) {
-    return [{ offset: 0, text: source, isUnclosedFence: !!unclosedFence(source) }];
-  }
+function createBlockSplitter() {
+  let previous = "";
+  let mode = false;
+  let chunks: MarkdownChunk[] = [];
+  return (source: string, streaming: boolean) => {
+    const tail = chunks.at(-1);
+    const append = tail && streaming === mode && source.startsWith(previous) && !source.includes("\r");
+    const offset = append ? tail.offset : 0;
+    const suffix = source.slice(offset);
+    if (hasReferenceDefinitions(suffix)) {
+      previous = "";
+      chunks = [];
+      return [{ offset: 0, text: source, isUnclosedFence: !!unclosedFence(source) }];
+    }
+    previous = source;
+    mode = streaming;
+    chunks = append ? chunks.slice(0, -1) : [];
+    scanBlocks(suffix, offset, streaming, chunks);
+    return chunks;
+  };
+}
 
+const splitBlocks = createBlockSplitter();
+
+/** Splits Markdown into offset-anchored chunks, reusing closed blocks on append. */
+export function splitStreamingMarkdownBlocks(source: string, streaming = true): MarkdownChunk[] {
+  return splitBlocks(source, streaming);
+}
+
+function scanBlocks(source: string, offset: number, streaming: boolean, chunks: MarkdownChunk[]) {
   const lines = source.split("\n");
-  const chunks: MarkdownChunk[] = [];
-  let chunkStartOffset = 0;
+  let chunkStartOffset = offset;
   let chunkLines: string[] = [];
-  let cursorOffset = 0;
+  let cursorOffset = offset;
 
   let activeFence: string | null = null;
 
@@ -154,8 +179,6 @@ export function splitStreamingMarkdownBlocks(source: string, streaming = true): 
   if (chunkLines.length > 0) {
     flushChunk(activeFence !== null);
   }
-
-  return chunks;
 }
 
 function extractTextContent(node: ReactNode): string {
@@ -190,6 +213,7 @@ function MarkdownPre({ children }: { children?: ReactNode }) {
 // Single stable component map so `<CodeBlock>` never unmounts when fences close or turns settle.
 const MARKDOWN_COMPONENTS: Components = {
   pre: MarkdownPre,
+  span: WordGroup,
   code({ children, className }) {
     return <code className={`harn-md-inline-code ${className ?? ""}`.trim()}>{children}</code>;
   },
@@ -257,19 +281,26 @@ const LIST_BATCH_COMPONENTS: Components = {
   ul: ({ node, ...props }) => <ul {...props} data-list-continues="" />,
 };
 
-const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
-  text,
-  streamingFence,
-  listContinues,
-}: {
+interface BlockProps {
   text: string;
   streamingFence: boolean;
   listContinues?: boolean;
-}) {
+  fadeBase: number;
+  fadeFrom?: number;
+  fadeHold?: FadeHold;
+  fadeSettled: boolean;
+}
+
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
+  text, streamingFence, listContinues, fadeBase, fadeFrom, fadeHold,
+}: BlockProps) {
   return (
     <StreamingFenceContext.Provider value={streamingFence}>
       <Markdown
         remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={fadeFrom === undefined ? [] : [
+          [rehypeWordFade, { base: fadeBase, from: fadeFrom, hold: fadeHold }],
+        ]}
         urlTransform={sanitizeMarkdownUrl}
         components={listContinues ? LIST_BATCH_COMPONENTS : MARKDOWN_COMPONENTS}
       >
@@ -277,142 +308,22 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
       </Markdown>
     </StreamingFenceContext.Provider>
   );
-});
-
-/** Limit expensive unsplittable blocks to roughly eleven parses per second. */
-const HEAVY_TAIL_LENGTH = 4096;
-const HEAVY_TAIL_INTERVAL_MS = 90;
-/** Spreads a typical Codex burst across the gap to the next one, bounding visual latency. */
-const REVEAL_WINDOW_MS = 180;
-
-function useMarkdownReveal(content: string, enabled: boolean, snapshotGen: number) {
-  const root = useRef<HTMLDivElement>(null);
-  const [visible, setVisible] = useState(content);
-  const append = useRef<((next: string, reset: boolean) => void) | null>(null);
-  const previous = useRef({ content, enabled, snapshotGen });
-  const motion = useMemo(
-    () => enabled ? globalThis.matchMedia?.("(prefers-reduced-motion: reduce)") : undefined,
-    [enabled],
-  );
-  const replaced = content !== previous.current.content && !content.startsWith(previous.current.content);
-  const reset = !enabled || motion?.matches || !previous.current.enabled ||
-    snapshotGen !== previous.current.snapshotGen || replaced;
-
-  // One clock per live answer, independent of Markdown chunk boundaries and fence state.
-  useLayoutEffect(() => {
-    if (!enabled) return;
-    let target = content;
-    let shown = target.length;
-    let baseOffset = shown;
-    const arrivals: { added: number; receivedAt: number }[] = [];
-    const mountedAt = performance.now();
-    let lastReveal = -Infinity;
-    let frame: number | null = null;
-    let timer: number | null = null;
-    let held = false;
-    setVisible(target);
-
-    const cancel = () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      if (timer !== null) window.clearTimeout(timer);
-      frame = timer = null;
-    };
-    const flush = () => {
-      cancel();
-      arrivals.length = 0;
-      shown = baseOffset = target.length;
-      lastReveal = performance.now();
-      setVisible(target);
-    };
-    const selectionChanged = () => {
-      const selection = window.getSelection();
-      if (root.current && selection && !selection.isCollapsed &&
-          selection.rangeCount && selection.getRangeAt(0).intersectsNode(root.current)) {
-        held = true;
-        cancel();
-      } else if (held) {
-        held = false;
-        flush();
-      }
-    };
-    const reveal = (now: number) => {
-      frame = null;
-      selectionChanged();
-      if (held) return;
-      while (arrivals.length && now - arrivals[0]!.receivedAt >= REVEAL_WINDOW_MS) {
-        baseOffset += arrivals.shift()!.added;
-      }
-      let ideal = baseOffset;
-      for (const { added, receivedAt } of arrivals) {
-        ideal += added * Math.max(0, now - receivedAt) / REVEAL_WINDOW_MS;
-      }
-      // The first frame timestamp may predate the store commit.
-      const minimum = shown === baseOffset ? shown + 1 : shown;
-      const candidate = Math.min(target.length, Math.max(Math.ceil(ideal), minimum));
-      const offset = revealOffset(target, shown, candidate, baseOffset);
-      if (offset > shown) {
-        shown = offset;
-        lastReveal = now;
-        setVisible(target.slice(0, shown));
-      }
-      if (shown < target.length) {
-        frame = requestAnimationFrame(reveal);
-      } else {
-        arrivals.length = 0;
-        baseOffset = shown;
-      }
-    };
-    append.current = (next, immediate) => {
-      if (immediate) {
-        target = next;
-        flush();
-        return;
-      }
-      // Keep an incomplete UTF-16 pair or CRLF for the following delivery.
-      const complete = next.replace(/[\uD800-\uDBFF\r]$/, "");
-      if (complete === target) return;
-      const added = complete.length - target.length;
-      target = complete;
-      selectionChanged();
-      if (held || shown === target.length) return;
-      const now = performance.now();
-      arrivals.push({ added, receivedAt: now });
-      if (target.length > HEAVY_TAIL_LENGTH &&
-          (splitStreamingMarkdownBlocks(target).at(-1)?.text.length ?? 0) > HEAVY_TAIL_LENGTH) {
-        if (timer !== null) return;
-        cancel();
-        const delay = HEAVY_TAIL_INTERVAL_MS - (now - Math.max(mountedAt, lastReveal));
-        if (delay <= 0) flush();
-        else timer = window.setTimeout(flush, delay);
-        return;
-      }
-      if (timer !== null) cancel();
-      if (frame === null) frame = requestAnimationFrame(reveal);
-    };
-    const resume = () => {
-      if (document.visibilityState === "visible") flush();
-    };
-    motion?.addEventListener("change", flush);
-    document.addEventListener("visibilitychange", resume);
-    document.addEventListener("selectionchange", selectionChanged);
-    return () => {
-      cancel();
-      append.current = null;
-      motion?.removeEventListener("change", flush);
-      document.removeEventListener("visibilitychange", resume);
-      document.removeEventListener("selectionchange", selectionChanged);
-    };
-  }, [enabled, motion, snapshotGen]);
-
-  useLayoutEffect(() => {
-    if (content !== previous.current.content) append.current?.(content, reset);
-    previous.current = { content, enabled, snapshotGen };
-  }, [content, enabled, reset, snapshotGen]);
-  return { root, visible: reset ? content : visible };
-}
+}, (prev, next) =>
+  prev.text === next.text && prev.streamingFence === next.streamingFence &&
+  prev.listContinues === next.listContinues && prev.fadeBase === next.fadeBase &&
+  prev.fadeHold === next.fadeHold &&
+  (prev.fadeFrom === next.fadeFrom ||
+    (next.fadeSettled && prev.fadeFrom !== undefined && next.fadeFrom !== undefined)),
+);
 
 export interface MarkdownContentProps {
   content: string;
+  /** Identifies a reply across viewport remounts. */
+  revealKey?: string;
+  /** Starts newly arrived replies at the beginning of the first burst. */
+  revealFromStart?: boolean;
+  /** Exposes plain text immediately for thread search. */
+  flush?: boolean;
   /** True while tokens are actively appending to this message. */
   streaming?: boolean;
   /** Allows the active writing item to reveal new text over successive frames. */
@@ -423,33 +334,59 @@ export interface MarkdownContentProps {
   variant?: "final" | "commentary";
 }
 
-export const MarkdownContent = memo(function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent(props: MarkdownContentProps) {
+  return <MarkdownReply key={props.revealKey} {...props} />;
+});
+
+function MarkdownReply({
   content,
   streaming = false,
   variant = "final",
   pace = true,
   snapshotGen = 0,
+  revealKey,
+  revealFromStart = false,
+  flush = false,
 }: MarkdownContentProps) {
-  const { root, visible } = useMarkdownReveal(content, streaming && pace && variant === "final", snapshotGen);
-  const chunks = useMemo(() => splitStreamingMarkdownBlocks(visible, streaming), [visible, streaming]);
+  const { root, visible, revealing, keepBlocks, fade, fadeFrom, hold } = useMarkdownReveal({
+    content, streaming, pace, snapshotGen, revealKey, revealFromStart, flush,
+  });
+  const live = streaming || revealing;
+  const split = useMemo(createBlockSplitter, []);
+  const chunks = useMemo(() => split(visible, keepBlocks), [split, visible, keepBlocks]);
   const rootClass = variant === "commentary" ? "harn-md harn-md-commentary" : "harn-md";
-  const tailChunk = chunks[chunks.length - 1];
-  const showProseCaret = streaming && (!tailChunk || !tailChunk.isUnclosedFence);
+  const tailChunk = chunks.at(-1);
+  const showProseCaret = live && !tailChunk?.isUnclosedFence;
+  const tailText = useMemo(() => {
+    if (!tailChunk || !showProseCaret) return tailChunk?.text;
+    return remend(tailChunk.text, { linkMode: "text-only" });
+  }, [tailChunk, showProseCaret]);
 
   return (
-    <div ref={root} className={rootClass}>
-      {chunks.map((chunk, idx) => {
-        const isTail = idx === chunks.length - 1;
+    <div
+      ref={root}
+      className={rootClass}
+      data-word-fade={fade ? "" : undefined}
+      data-block-fade={fade ? "" : undefined}
+    >
+      {chunks.map((chunk) => {
+        const isTail = chunk === tailChunk;
+        const end = chunk.offset + chunk.text.length;
+        const fadeHold = hold && chunk.offset < hold.to && end > hold.from ? hold : undefined;
         return (
           <MemoMarkdownBlock
             key={`md_${chunk.offset}`}
-            text={chunk.text}
+            text={isTail ? tailText! : chunk.text}
             listContinues={chunk.listContinues}
-            streamingFence={streaming && isTail && chunk.isUnclosedFence}
+            streamingFence={live && isTail && chunk.isUnclosedFence}
+            fadeBase={chunk.offset}
+            fadeFrom={fadeFrom !== undefined && (end > fadeFrom || fadeHold) ? fadeFrom : undefined}
+            fadeHold={fadeHold}
+            fadeSettled={!isTail}
           />
         );
       })}
       {showProseCaret && <span className="harn-stream-caret" aria-hidden="true" />}
     </div>
   );
-});
+}
