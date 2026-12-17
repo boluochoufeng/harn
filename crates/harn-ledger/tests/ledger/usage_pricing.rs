@@ -101,6 +101,11 @@ fn usage_ledger_deduplicates_cumulative_reports_per_thread() {
         ledger.thread_usage(&thr_2).unwrap().totals().input_tokens,
         1_400
     );
+    let total = ledger.account_usage(&acct).unwrap().totals();
+    ledger.remove_thread(&thr_1);
+    assert!(!ledger.has_thread(&thr_1));
+    assert!(ledger.has_thread(&thr_2));
+    assert_eq!(ledger.account_usage(&acct).unwrap().totals(), total);
 }
 
 #[test]

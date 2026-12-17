@@ -721,7 +721,17 @@ async fn teardown_preserves_history_after_child_and_account_deletion() {
     );
     for run in &batch.runs {
         store
-            .delete_thread(run.worker_thread_id.as_ref().unwrap())
+            .transition_thread_status(
+                run.worker_thread_id.as_ref().unwrap(),
+                &ThreadStatus::Running {
+                    turn_id: run.child_turn_id.clone(),
+                },
+                ThreadStatus::Idle,
+            )
+            .await
+            .unwrap();
+        store
+            .delete_idle_thread(run.worker_thread_id.as_ref().unwrap())
             .await
             .unwrap();
     }
@@ -931,4 +941,239 @@ async fn schema_enforces_strict_rows_both_partial_keys_and_one_active_child() {
         assert!(conn.execute(sql, ()).await.is_err(), "accepted {sql}");
     }
     conn.execute(insert_run, ()).await.unwrap();
+}
+
+async fn assert_blocked(store: &TursoStore, id: &ThreadId, part: &str) {
+    let err = store
+        .delete_idle_thread(id)
+        .await
+        .expect_err("a blocking worker or active turn must preserve the thread");
+    assert!(
+        matches!(&err,StoreError::InvalidStateTransition{reason,..} if reason.contains(part)),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn delete_checks_status_and_paused_queue_contents() {
+    use harn_protocol::{ApprovalId, QueuedMessage, ThreadQueue};
+    for status in [
+        ThreadStatus::Ready,
+        ThreadStatus::Error {
+            code: "failure".into(),
+            message: "failed".into(),
+        },
+    ] {
+        let (store, seed) = fixture().await;
+        let id = &seed.thread;
+        let turn_id = TurnId::try_new("trn_1").unwrap();
+        let running = ThreadStatus::Running {
+            turn_id: turn_id.clone(),
+        };
+        let decision = ThreadStatus::NeedsDecision {
+            turn_id,
+            approval_id: ApprovalId::try_new("apr_1").unwrap(),
+        };
+        store
+            .transition_thread_status(id, &ThreadStatus::Idle, running.clone())
+            .await
+            .unwrap();
+        assert_blocked(&store, id, "active turn").await;
+        store
+            .transition_thread_status(id, &running, decision.clone())
+            .await
+            .unwrap();
+        assert_blocked(&store, id, "approval").await;
+        store
+            .transition_thread_status(id, &decision, running.clone())
+            .await
+            .unwrap();
+        store
+            .transition_thread_status(id, &running, status)
+            .await
+            .unwrap();
+        for paused in [false, true] {
+            store
+                .save_thread_queue(
+                    id,
+                    ThreadQueue {
+                        revision: 1,
+                        paused,
+                        items: vec![QueuedMessage {
+                            text: "later".into(),
+                            context: None,
+                            reasoning_effort: None,
+                        }],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_blocked(&store, id, "remove queued messages first").await;
+        }
+        store
+            .save_thread_queue(
+                id,
+                ThreadQueue {
+                    revision: 2,
+                    paused: true,
+                    items: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.delete_idle_thread(id).await.unwrap().workspace_id,
+            seed.workspace
+        );
+        assert!(store.thread_queues(None).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn delete_checks_both_worker_roles_and_reloads_reused_child_batches() {
+    let (store, seed) = fixture().await;
+    let batch = dispatch(&store, request(&seed, "z", &["child", "other"])).await;
+    let child = batch.runs[0].worker_thread_id.as_ref().unwrap();
+    store
+        .transition_thread_status_with_event(settlement(&batch.runs[0]))
+        .await
+        .unwrap();
+    assert_blocked(&store, &seed.thread, "1 running worker").await;
+    let second = settlement(&batch.runs[1]);
+    store
+        .transition_thread_status(&second.thread_id, &second.expected, ThreadStatus::Idle)
+        .await
+        .unwrap();
+    assert_blocked(&store, &second.thread_id, "assignment").await;
+    store
+        .settle_worker_runs_for_threads(
+            &[second.thread_id],
+            WorkerCancelReason::WorkspaceRemoved,
+            3500,
+        )
+        .await
+        .unwrap();
+    assert_blocked(&store, &seed.thread, "Wake now").await;
+    let mut req = request(&seed, "a", &["reuse"]);
+    req.runs[0].target = WorkerThreadTarget::ExistingWorker(child.clone());
+    let reused = dispatch(&store, req).await;
+    store
+        .transition_thread_status_with_event(settlement(&reused.runs[0]))
+        .await
+        .unwrap();
+    let deleted = store.delete_idle_thread(child).await.unwrap();
+    assert_eq!(
+        deleted
+            .affected_worker_batches
+            .iter()
+            .map(|b| b.batch_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "z"]
+    );
+    for b in deleted.affected_worker_batches {
+        assert!(b.runs[0].worker_thread_id.is_none());
+        assert_eq!(store.get_worker_batch(&b.batch_id).await.unwrap(), Some(b));
+    }
+}
+
+#[tokio::test]
+async fn delete_worker_delivery_matrix_and_sorted_detach() {
+    for (mode, hold, states, blocked) in [
+        (
+            WorkerWakeMode::Manual,
+            true,
+            ["claimed", "submitted", "submitted"],
+            Some("in flight"),
+        ),
+        (
+            WorkerWakeMode::Auto,
+            false,
+            ["uncertain_delivery", "submitted", "submitted"],
+            Some("retry wake"),
+        ),
+        (WorkerWakeMode::Auto, false, ["submitted"; 3], None),
+        (
+            WorkerWakeMode::Manual,
+            false,
+            ["pending", "uncertain_delivery", "submitted"],
+            None,
+        ),
+        (
+            WorkerWakeMode::Auto,
+            true,
+            ["pending", "uncertain_delivery", "submitted"],
+            None,
+        ),
+    ] {
+        let dir = TempDbDir::new("delete-delivery");
+        let path = dir.db_path();
+        let store = TursoStore::open(&path).await.unwrap();
+        store.migrate().await.unwrap();
+        let seed = seed_minimal_chain(&store).await;
+        let mut req = request(&seed, "batch", &["z", "a", "b"]);
+        req.wake_mode = mode;
+        let batch = dispatch(&store, req).await;
+        for run in &batch.runs {
+            let commit = settlement(run);
+            store
+                .transition_thread_status(&commit.thread_id, &commit.expected, ThreadStatus::Idle)
+                .await
+                .unwrap();
+            store
+                .settle_worker_runs_for_threads(
+                    &[commit.thread_id],
+                    WorkerCancelReason::WorkspaceRemoved,
+                    3000,
+                )
+                .await
+                .unwrap();
+        }
+        if hold {
+            store
+                .set_thread_hold_auto_wake(&seed.thread, AutoWakeHold::Hold, 4000)
+                .await
+                .unwrap();
+        }
+        store.close().await.unwrap();
+        {
+            let (_db, conn) = open_raw_turso(&path).await;
+            for (ordinal, state) in states.into_iter().enumerate() {
+                if state != "pending" {
+                    conn.execute(
+                        "UPDATE worker_runs SET delivery_state=?1, delivered_to_turn_id='wake'
+                         WHERE ordinal=?2",
+                        (state, ordinal as i64),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+        let store = TursoStore::open(&path).await.unwrap();
+        if let Some(reason) = blocked {
+            assert_blocked(&store, &seed.thread, reason).await;
+            continue;
+        }
+        let deleted = store.delete_idle_thread(&seed.thread).await.unwrap();
+        assert_eq!(
+            deleted
+                .detached_child_ids
+                .iter()
+                .map(ThreadId::as_str)
+                .collect::<Vec<_>>(),
+            ["a", "b", "z"]
+        );
+        for id in deleted.detached_child_ids {
+            let child = store.get_thread(&id).await.unwrap().unwrap();
+            assert_eq!(child.parent_thread_id, None);
+            assert_eq!(child.role.dispatch_depth(), 1);
+        }
+        assert!(
+            store
+                .get_worker_batch(&batch.batch_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

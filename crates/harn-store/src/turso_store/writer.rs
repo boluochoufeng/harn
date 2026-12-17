@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use harn_protocol::{EnvironmentId, EventSeq};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, trace};
-use turso::transaction::TransactionBehavior;
+use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{BatchStatement, Connection};
 
 use super::codec::map_turso_error;
@@ -157,6 +157,26 @@ async fn exec_migrate(conn: &mut Connection) -> Result<(), StoreError> {
         .await
         .map_err(map_turso_error)?;
     Ok(())
+}
+
+/// Runs a serialized write, preserving the original error on rollback.
+pub(super) async fn immediate<T>(
+    conn: &mut Connection,
+    operation: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
+    match operation(&tx).await {
+        Ok(result) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(result)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -13,10 +13,10 @@ use harn_protocol::{
 
 use crate::error::StoreError;
 use crate::models::{
-    AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
-    ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
-    ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
+    AnnotationPatch, AnnotationRecord, DeletedThread, EnvironmentRecord, NewAnnotation, NewEvent,
+    NewProject, NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace,
+    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent,
+    ThreadRecord, ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
 
 /// Heap-allocated `Send` future returned by object-safe [`Store`] methods.
@@ -240,12 +240,16 @@ pub trait Store: Send + Sync {
         workspace_id: Option<&WorkspaceId>,
     ) -> BoxFuture<'_, Result<Vec<ThreadRecord>, StoreError>>;
 
-    /// Deletes a thread by identifier, cascading to its canonical event stream.
+    /// Deletes an idle thread and its event stream, returning the committed catalog changes.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] if no thread with `thread_id` exists.
-    fn delete_thread(&self, thread_id: &ThreadId) -> BoxFuture<'_, Result<(), StoreError>>;
+    /// Returns [`StoreError::InvalidStateTransition`] for active turns, queued messages or blocking workers.
+    fn delete_idle_thread(
+        &self,
+        thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<DeletedThread, StoreError>>;
 
     /// Loads the specified queue or all persisted queues for a subscription snapshot.
     ///

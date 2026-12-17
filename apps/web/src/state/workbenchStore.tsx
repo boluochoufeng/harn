@@ -143,6 +143,8 @@ export function WorkbenchProvider({
     listDirectory: controller.listDirectory,
     preflightCreateWorkspace: controller.preflightCreateWorkspace,
     createWorkspace: controller.createWorkspace,
+    getThreadDeleteState: controller.getThreadDeleteState,
+    deleteThread: controller.deleteThread,
     removeWorkspace: controller.removeWorkspace,
     refreshDiff: controller.refreshDiff,
     createDiffAnnotation: controller.createDiffAnnotation,

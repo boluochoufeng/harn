@@ -13,8 +13,8 @@ use harn_protocol::{
     NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, ProbeFreshness, ProjectAddParams,
     ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
     ProviderRefreshQuotaParams, StreamDelta, StreamSnapshotItem, ThreadAnswerQuestionParams,
-    ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadId, ThreadListParams,
-    ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
+    ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadId,
+    ThreadListParams, ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
     ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, Workspace,
     WorkspaceChildPolicy, WorkspaceCreateParams, WorkspaceId, WorkspaceListParams,
     WorkspaceRemoveParams,
@@ -30,8 +30,8 @@ use crate::format::{
     format_tool_call_summary, render_json, render_project_added, render_project_list,
     render_project_removed, render_provider_added, render_provider_list, render_provider_probe,
     render_provider_quota, render_send_result, render_status, render_thread_created,
-    render_thread_events, render_thread_list, render_workspace_created, render_workspace_list,
-    render_workspace_removed,
+    render_thread_deleted, render_thread_events, render_thread_list, render_workspace_created,
+    render_workspace_list, render_workspace_removed,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -377,6 +377,12 @@ async fn run_thread(
                 .thread_cancel_turn(&ThreadCancelTurnParams { thread_id })
                 .await?;
             print_ok_or_json(format, &res, "turn cancel requested")?;
+        }
+        ThreadCommand::Delete { thread_id } => {
+            let res = client
+                .thread_delete(&ThreadDeleteParams { thread_id })
+                .await?;
+            println!("{}", render_thread_deleted(format, &res)?);
         }
         ThreadCommand::MarkRead { thread_id } => {
             let res = client

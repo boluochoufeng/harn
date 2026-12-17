@@ -642,3 +642,45 @@ async fn stdio_bridge_dispatches_replays_reviews_cancels_and_wakes_parent() {
     assert!(mcp.stdout.next_line().await.unwrap().is_none());
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn delete_revokes_unused_tokens_and_connected_bridges() {
+    for connected in [false, true] {
+        let temp = ShortTempDir::new("delbridge");
+        let (server, driver, mut client, parent) = setup(&temp).await;
+        send_message(&mut client, &parent.id, "first").await;
+        wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+        let token = spec(&driver, &parent).bootstrap_token;
+        let params = ThreadDeleteParams {
+            thread_id: parent.id,
+        };
+        let mut bridge = if connected {
+            let mut bridge = connect(&server, &token).await;
+            bridge.call_err(METHOD_THREAD_DELETE, Some(&params)).await;
+            Some(bridge)
+        } else {
+            None
+        };
+        let _: ThreadDeleteResult = client.call(METHOD_THREAD_DELETE, Some(&params)).await;
+        if let Some(bridge) = bridge.as_mut() {
+            bridge
+                .call_err(METHOD_WORKER_LIST_TARGETS, None::<()>)
+                .await;
+        } else {
+            rejected(&server, hello(&token)).await;
+        }
+        server.shutdown().await.unwrap();
+        assert_eq!(
+            driver.telemetry().closed_sessions.load(Ordering::Acquire),
+            1
+        );
+        assert!(
+            driver
+                .telemetry()
+                .cancelled_turns
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

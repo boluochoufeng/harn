@@ -423,11 +423,34 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
     assert_eq!(seq1, EventSeq::new(1));
     assert_eq!(store.latest_event_seq().await.unwrap(), EventSeq::new(1));
 
+    store.close().await.unwrap();
+    {
+        let (_db, conn) = open_raw_turso(&db_path).await;
+        conn.execute(
+            "INSERT INTO checkpoints VALUES ('cp',?1,?2,1,'ref','label',2000)",
+            (seed.workspace.as_str(), seed.thread.as_str()),
+        )
+        .await
+        .unwrap();
+    }
+    let store = TursoStore::open(&db_path).await.unwrap();
     // Deleting the thread cascades its event row, leaving events empty,
     // yet latest_event_seq must not regress below 1.
-    store.delete_thread(&seed.thread).await.unwrap();
+    store.delete_idle_thread(&seed.thread).await.unwrap();
     assert_eq!(store.latest_event_seq().await.unwrap(), EventSeq::new(1));
     store.close().await.unwrap();
+
+    {
+        let (_db, conn) = open_raw_turso(&db_path).await;
+        let mut rows = conn
+            .query(
+                "SELECT id FROM checkpoints WHERE thread_id IS NULL AND event_seq IS NULL",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+    }
 
     // Reopen and append on a new thread: cursor must advance to 2, not reuse 1.
     let reopened = TursoStore::open(&db_path).await.unwrap();

@@ -83,6 +83,15 @@ pub enum CatalogChangedNotification {
         /// Supplies the committed thread state.
         thread: Thread,
     },
+    /// Removes a thread while retaining surviving detached child threads.
+    ThreadRemoved {
+        /// Identifier of the deleted thread.
+        thread_id: ThreadId,
+        /// Workspace that owned the deleted thread.
+        workspace_id: WorkspaceId,
+        /// Surviving child threads whose `parent_thread_id` was cleared.
+        detached_child_ids: Vec<ThreadId>,
+    },
     /// Adds or replaces a provider account by ID.
     ProviderInstanceUpserted {
         /// Supplies the committed account metadata.

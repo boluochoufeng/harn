@@ -1,6 +1,7 @@
 import { useWorkbench } from "@/state/workbenchStore";
 import { AddProjectModal } from "./AddProjectModal";
 import { CommandPaletteModal } from "./CommandPaletteModal";
+import { DeleteThreadModal } from "./DeleteThreadModal";
 import { HandOffModal } from "./HandOffModal";
 import { NewWorkspaceModal } from "./NewWorkspaceModal";
 import { RemoveProjectModal } from "./RemoveProjectModal";
@@ -51,6 +52,8 @@ export function ActiveModals() {
       );
     case "ssh_hub":
       return <SshHubModal onClose={close} />;
+    case "delete_thread":
+      return <DeleteThreadModal key={modal.threadId} threadId={modal.threadId} onClose={close} />;
     case "hand_off":
       return (
         <HandOffModal

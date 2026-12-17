@@ -38,6 +38,7 @@ import type {
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
+  METHOD_THREAD_DELETE,
   METHOD_THREAD_MARK_READ,
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
@@ -122,6 +123,8 @@ import type {
   ThreadId,
   ThreadListParams,
   ThreadListResult,
+  ThreadDeleteParams,
+  ThreadDeleteResult,
   ThreadMarkReadParams,
   ThreadMarkReadResult,
   ThreadResolveApprovalParams,
@@ -231,6 +234,7 @@ export interface RpcMethodMap {
     params: ThreadCancelTurnParams;
     result: ThreadCancelTurnResult;
   };
+  [METHOD_THREAD_DELETE]: { params: ThreadDeleteParams; result: ThreadDeleteResult };
   [METHOD_THREAD_MARK_READ]: { params: ThreadMarkReadParams; result: ThreadMarkReadResult };
   [METHOD_THREAD_RESOLVE_APPROVAL]: {
     params: ThreadResolveApprovalParams;

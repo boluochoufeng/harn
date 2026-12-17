@@ -758,6 +758,17 @@ fn ensure_no_extra_status_columns(
     Ok(())
 }
 
+/// Committed side effects captured atomically when deleting an idle thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedThread {
+    /// Workspace that owned the deleted thread.
+    pub workspace_id: WorkspaceId,
+    /// Surviving child threads whose `parent_thread_id` was cleared by `ON DELETE SET NULL`.
+    pub detached_child_ids: Vec<ThreadId>,
+    /// Surviving parent worker batches whose `worker_thread_id` references were cleared, reloaded post-delete.
+    pub affected_worker_batches: Vec<WorkerBatchSummary>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -61,6 +61,35 @@ export function StageHeader({
     setTabContextMenu(null);
   }, [activeThread?.id, wb.composingNewThread]);
 
+  useEffect(() => {
+    if (tabContextMenu && (isEnvReadOnly || !wsThreads.some((t) => t.id === tabContextMenu.threadId))) {
+      setTabContextMenu(null);
+    }
+  }, [tabContextMenu, wsThreads, isEnvReadOnly]);
+
+  const deleteItem = (threadId: string) => {
+    const { blocker } = wb.getThreadDeleteState(threadId);
+    return (
+      <>
+        <hr className="my-1 border-[var(--harn-border)]" />
+        <button
+          type="button"
+          role="menuitem"
+          title={blocker ?? undefined}
+          disabled={Boolean(blocker)}
+          onClick={() => {
+            closeHeaderMenus();
+            wb.setActiveModal({ kind: "delete_thread", threadId });
+          }}
+          className="cursor-pointer rounded-[6px] px-2.5 py-1.5 text-left text-[12.5px] enabled:hover:bg-[var(--harn-hover)] disabled:cursor-default disabled:opacity-50"
+          style={{ color: "var(--harn-error-fg)" }}
+        >
+          Delete thread...
+        </button>
+      </>
+    );
+  };
+
   const prevOriginWs = wb.prevJumpOrigin
     ? wb.workspaces.find((w) => w.id === wb.prevJumpOrigin?.workspaceId)
     : null;
@@ -258,6 +287,7 @@ export function StageHeader({
                       ⌘N
                     </span>
                   </button>
+                  {deleteItem(activeThread.id)}
                 </div>
               )}
             </div>
@@ -370,7 +400,7 @@ export function StageHeader({
           className="fixed z-50 flex w-[220px] flex-col gap-0.5 rounded-[9px] p-1"
           style={{
             left: Math.min(tabContextMenu.x, window.innerWidth - 236),
-            top: Math.min(tabContextMenu.y + 4, window.innerHeight - 100),
+            top: Math.min(tabContextMenu.y + 4, window.innerHeight - 156),
             background: "var(--harn-canvas)",
             border: "1px solid var(--harn-border-strong)",
             boxShadow: "var(--harn-popover-shadow)",
@@ -405,6 +435,7 @@ export function StageHeader({
               ⌘N
             </span>
           </button>
+          {deleteItem(tabContextMenu.threadId)}
         </div>
       )}
     </>

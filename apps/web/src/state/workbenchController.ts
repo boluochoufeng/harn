@@ -1,3 +1,4 @@
+import { threadDeletionRules } from "@/lib/workerThreads";
 import {
   METHOD_FS_LIST_DIR,
   METHOD_PROJECT_ADD,
@@ -12,6 +13,8 @@ import {
   METHOD_THREAD_CANCEL_TURN,
   METHOD_THREAD_CREATE,
   METHOD_THREAD_MARK_READ,
+  METHOD_THREAD_DELETE,
+  RPC_CODE_NOT_FOUND,
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
   METHOD_PROVIDER_SET_WORKER_ACCESS,
@@ -238,6 +241,7 @@ export class WorkbenchController {
   private booted = false;
   private pendingResync: { snapshot: CatalogTransition; frames: RpcNotificationEvent[] } | null = null;
   private readonly workerLoads = new Map<WorkerBatchId, Promise<WorkerBatchSummary | null>>();
+  private readonly deletedThreadIdsSinceSnapshot = new Set<ThreadId>();
   private readonly refreshedThreads = new Set<ThreadId>();
   private connectionState: ConnectionState = "connecting";
   private connectionError: string | null = null;
@@ -297,6 +301,7 @@ export class WorkbenchController {
       setComposingNewThread: (value) => {
         this.composingNewThread = value;
       },
+      hasWorkspace: (id) => this.catalog.workspaces.some((w) => w.id === id),
       hasThread: (id) => this.catalog.threads.some((t) => t.id === id),
       selectThread: this.selectThread,
       getQueueRevision: (id) => this.catalog.queues[id]?.revision ?? 0,
@@ -725,6 +730,7 @@ export class WorkbenchController {
         action,
       });
       if (this.transport === callTransport) {
+        if (!this.catalog.threads.some((t) => t.id === threadId)) return false;
         const next = applyThreadQueueChanged(this.catalog, { thread_id: threadId, queue });
         if (next !== this.catalog) {
           this.catalog = next;
@@ -883,6 +889,56 @@ export class WorkbenchController {
     });
   };
 
+  readonly getThreadDeleteState = (threadId: ThreadId) => {
+    const thread = this.catalog.threads.find((t) => t.id === threadId);
+    const ws = this.catalog.workspaces.find((w) => w.id === thread?.workspace_id);
+    if (!thread || !ws) {
+      return { blocker: "Thread no longer exists.", undeliveredWorkerCount: 0, detachedChildCount: 0 };
+    }
+    const project = this.catalog.projects.find((p) => p.id === ws.project_id);
+    const env = this.environments.find((e) => e.id === project?.environment_id);
+    const rules = threadDeletionRules(
+      thread, this.catalog.queues[threadId]?.items.length ?? 0, Object.values(this.catalog.workerBatches).flat(),
+    );
+    let blocker = rules.blocker;
+    if (this.connectionState !== "connected" || env?.status === "reconnecting") {
+      blocker = "Reconnect before deleting this thread.";
+    } else if (this.inFlightRemovals.has(`proj:${ws.project_id}`) ||
+               this.inFlightRemovals.has(`ws:${ws.id}`) ||
+               this.inFlightRemovals.has(`thr:${threadId}`)) {
+      blocker = "Removal is already in progress.";
+    } else if (this.threadStream.getState().pendingSendsByThreadId[threadId] ||
+               this.threadStream.hasInFlightSendForThread(threadId)) {
+      blocker = "Wait for the message to finish sending.";
+    }
+    return {
+      blocker,
+      undeliveredWorkerCount: rules.undeliveredWorkerCount,
+      detachedChildCount: this.catalog.threads.filter((t) => t.parent_thread_id === threadId).length,
+    };
+  };
+
+  readonly deleteThread = async (threadId: ThreadId) => {
+    const { blocker } = this.getThreadDeleteState(threadId);
+    if (blocker) throw new Error(blocker);
+    const key = `thr:${threadId}`;
+    this.inFlightRemovals.add(key);
+    this.scheduleEmit();
+    try {
+      return await this.transport.call(METHOD_THREAD_DELETE, { thread_id: threadId });
+    } finally {
+      this.inFlightRemovals.delete(key);
+      this.scheduleEmit();
+    }
+  };
+
+  private hasRemovalConflict(keys: string[]): boolean {
+    return keys.some((key) => this.inFlightRemovals.has(key)) ||
+      this.catalog.threads.some((t) =>
+        this.inFlightRemovals.has(`thr:${t.id}`) && keys.includes(`ws:${t.workspace_id}`),
+      );
+  }
+
   readonly removeWorkspace = async (
     workspaceId: WorkspaceId,
     removeMode: RemoveMode,
@@ -899,11 +955,12 @@ export class WorkbenchController {
     const projectLockKey = targetWs ? `proj:${targetWs.project_id}` : null;
     if (
       (projectLockKey && this.inFlightRemovals.has(projectLockKey)) ||
-      lockKeys.some((k) => this.inFlightRemovals.has(k))
+      this.hasRemovalConflict(lockKeys)
     ) {
       throw new Error("Removal is already in progress for this workspace.");
     }
     for (const k of lockKeys) this.inFlightRemovals.add(k);
+    this.scheduleEmit();
 
     try {
       const res = await this.transport.call(METHOD_WORKSPACE_REMOVE, {
@@ -925,6 +982,7 @@ export class WorkbenchController {
       return res;
     } finally {
       for (const k of lockKeys) this.inFlightRemovals.delete(k);
+      this.scheduleEmit();
     }
   };
 
@@ -943,10 +1001,11 @@ export class WorkbenchController {
           .map((w) => `ws:${w.id}`),
       ]),
     ];
-    if (lockKeys.some((k) => this.inFlightRemovals.has(k))) {
+    if (this.hasRemovalConflict(lockKeys)) {
       throw new Error("Removal is already in progress for this project.");
     }
     for (const k of lockKeys) this.inFlightRemovals.add(k);
+    this.scheduleEmit();
 
     try {
       const res = await this.transport.call(METHOD_PROJECT_REMOVE, {
@@ -958,6 +1017,7 @@ export class WorkbenchController {
       return res;
     } finally {
       for (const k of lockKeys) this.inFlightRemovals.delete(k);
+      this.scheduleEmit();
     }
   };
 
@@ -1000,6 +1060,8 @@ export class WorkbenchController {
       this.scheduleEmit();
       return batch;
     }).catch((err) => {
+      if (err instanceof HarnRpcError && err.code === RPC_CODE_NOT_FOUND &&
+          !this.catalog.threads.some((t) => t.id === parentThreadId)) return null;
       if (generation === this.sessionGen) this.notify(err instanceof Error ? err.message : "Failed to load workers");
       return null;
     }).finally(() => {
@@ -1136,6 +1198,7 @@ export class WorkbenchController {
       );
     }
     const outcome = await this.transport.extensions.handOffThread(req);
+    if (!this.catalog.threads.some((t) => t.id === outcome.thread.id)) return;
     this.selectThread(outcome.workspace.id, outcome.thread.id);
     this.notify(`Hand Off ready (mode reset to ${outcome.effectivePermissionMode ?? "default"})`);
   };
@@ -1219,6 +1282,7 @@ export class WorkbenchController {
       this.pendingResync = null;
       this.workerLoads.clear();
       this.refreshedThreads.clear();
+      this.deletedThreadIdsSinceSnapshot.clear();
       this.sessionGen += 1;
       unsubNotif();
       unsubClose?.();
@@ -1348,8 +1412,7 @@ export class WorkbenchController {
       if (!pending) return;
       this.pendingResync = null;
       this.batch(() => {
-        this.catalog = pending.snapshot.state;
-        this.cleanupRemovedSelection(pending.snapshot.removed);
+        this.installCatalogSnapshot(pending.snapshot);
         for (const frame of pending.frames) this.applyNotification(frame, sessionTransport);
         this.healthStore.pruneToIds(new Set(this.catalog.providerInstances.map((i) => i.id)));
         this.syncSelectionAndSideEffects();
@@ -1366,6 +1429,13 @@ export class WorkbenchController {
     this.applyNotification(notif, sessionTransport);
   }
 
+  private installCatalogSnapshot(snapshot: CatalogTransition): void {
+    this.catalog = snapshot.state;
+    this.deletedThreadIdsSinceSnapshot.clear();
+    this.cleanupRemovedSelection(snapshot.removed);
+    this.threadStream.pruneToLiveThreads(new Set(this.catalog.threads.map((t) => t.id)));
+  }
+
   private applyNotification(notif: RpcNotificationEvent, sessionTransport: RpcTransport): void {
     // Initial subscription frames stay hidden until startSession finishes booting.
     const prevSuppressed = this.emitSuppressed;
@@ -1374,8 +1444,7 @@ export class WorkbenchController {
       switch (notif.method) {
         case NOTIF_CATALOG_SNAPSHOT: {
           const snapshot = applyCatalogSnapshot(this.catalog, notif.params);
-          this.catalog = snapshot.state;
-          this.cleanupRemovedSelection(snapshot.removed);
+          this.installCatalogSnapshot(snapshot);
           break;
         }
 
@@ -1383,6 +1452,7 @@ export class WorkbenchController {
           this.batch(() => {
             const transition = applyCatalogChanged(this.catalog, notif.params);
             this.catalog = transition.state;
+            for (const id of transition.removed.threadIds) this.deletedThreadIdsSinceSnapshot.add(id);
             this.cleanupRemovedSelection(transition.removed);
 
             if (this.booted) {
@@ -1394,14 +1464,17 @@ export class WorkbenchController {
         }
 
         case NOTIF_THREAD_STREAM_DELTA:
+          if (this.deletedThreadIdsSinceSnapshot.has(notif.params.thread_id)) break;
           this.threadStream.ingestStreamDelta(notif.params);
           break;
 
         case NOTIF_THREAD_STREAM_SNAPSHOT:
+          if (this.deletedThreadIdsSinceSnapshot.has(notif.params.thread_id)) break;
           this.threadStream.ingestStreamSnapshot(notif.params);
           break;
 
         case NOTIF_EVENT_APPENDED:
+          if (this.deletedThreadIdsSinceSnapshot.has(notif.params.thread_id)) break;
           this.threadStream.ingestNotificationEvent(notif.params);
           if (
             notif.params.kind === "turn_completed" &&
@@ -1552,7 +1625,7 @@ export class WorkbenchController {
         (modal.kind === "new_workspace" &&
           (projectIds.has(modal.projectId) ||
             (modal.parentWorkspaceId !== undefined && workspaceIds.has(modal.parentWorkspaceId)))) ||
-        (modal.kind === "hand_off" && threadIds.has(modal.threadId));
+        ((modal.kind === "delete_thread" || modal.kind === "hand_off") && threadIds.has(modal.threadId));
       if (shouldClose) {
         this.activeModal = null;
       }
@@ -1602,6 +1675,7 @@ export class WorkbenchController {
       this.activeThreadByWs = nextActiveByWs;
     }
 
+    for (const id of threadIds) this.refreshedThreads.delete(id);
     this.diffStore.pruneRemoved(workspaceIds, threadIds);
     this.threadStream.pruneRemoved(workspaceIds, threadIds);
   }

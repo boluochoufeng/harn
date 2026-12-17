@@ -258,7 +258,7 @@ impl DaemonRuntime {
             .map_err(|e| map_store_error(&e))?;
         let result = async {
             {
-                let publication = self.projections.mutation().await;
+                let publication = self.lock_catalog_mutation().await;
                 if let TurnInput::WorkerWake { runs } = &input {
                     self.publish_wake_batches(&publication, runs).await?;
                 }
@@ -397,7 +397,7 @@ impl DaemonRuntime {
     /// Reloads the result after releasing child and removal locks, then arbitrates parent input.
     pub(crate) async fn worker_settled(self: &Arc<Self>, parent: &ThreadId, id: &WorkerBatchId) {
         let guard = self.threads.lock_thread(parent).await;
-        let publication = self.projections.mutation().await;
+        let publication = self.lock_catalog_mutation().await;
         let batch = match self.store.get_worker_batch(id).await {
             Ok(Some(batch)) => batch,
             Ok(None) => return,

@@ -12,7 +12,7 @@ use harn_protocol::{
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
     METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
-    METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
     ProjectAddResult, ProjectListParams, ProjectListResult, ProjectRemoveParams,
@@ -23,12 +23,12 @@ use harn_protocol::{
     SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
-    ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
-    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult,
-    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame,
-    encode_ndjson_line,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadEventsParams, ThreadEventsResult,
+    ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    decode_frame, encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -288,6 +288,15 @@ impl DaemonClient {
             .await
     }
 
+    /// Waits for bounded driver shutdown after deleting an idle thread.
+    pub(crate) async fn thread_delete(
+        &mut self,
+        params: &ThreadDeleteParams,
+    ) -> Result<ThreadDeleteResult> {
+        self.call(METHOD_THREAD_DELETE, Some(params), DRIVER_RPC_TIMEOUT)
+            .await
+    }
+
     pub(crate) async fn thread_mark_read(
         &mut self,
         params: &ThreadMarkReadParams,
@@ -531,6 +540,24 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn thread_delete_errors_preserve_reasons() {
+        for (kind, code) in [
+            (RpcErrorKind::NotFound, "-32001"),
+            (RpcErrorKind::InvalidStateTransition, "-32002"),
+        ] {
+            let message = format_rpc_error(
+                METHOD_THREAD_DELETE,
+                &RpcErrorObject::from_kind(kind, "thread deletion rejected"),
+            );
+            assert!(
+                message.contains(code)
+                    && message.contains("thread deletion rejected")
+                    && !message.contains("--force")
+            );
+        }
     }
 
     #[test]

@@ -326,7 +326,7 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
     assert_eq!(sent[1].sent_turn_id.as_ref(), Some(&sent_turn));
 
     // Deleting the target thread clears both `sent_thread_id` and `sent_turn_id`.
-    store.delete_thread(&seed.thread).await.unwrap();
+    store.delete_idle_thread(&seed.thread).await.unwrap();
     let after_thread_del = store.get_annotation(&ann_a).await.unwrap().unwrap();
     assert_eq!(after_thread_del.status, AnnotationStatus::Sent);
     assert_eq!(after_thread_del.sent_thread_id, None);

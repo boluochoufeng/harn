@@ -1269,3 +1269,181 @@ async fn workspace_create_survives_client_disconnect_and_shutdown_drain_beyond_5
     drop(verify);
     restarted.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_removal() {
+    use harn_protocol::{
+        CatalogSnapshotNotification, METHOD_THREAD_DELETE, NOTIF_CATALOG_CHANGED,
+        NOTIF_CATALOG_SNAPSHOT, NOTIF_PROJECTION_SNAPSHOT_END, RpcFrame, RpcResponse,
+        ThreadDeleteParams,
+    };
+    for project in [false, true] {
+        let temp = ShortTempDir::new("delclose");
+        let repo = init_git_repo(&temp.path("repo"), "main");
+        let telemetry = Arc::new(TeardownTelemetry::default());
+        let drivers = DriverRegistry::empty()
+            .with_driver(Arc::new(HoldingFakeDriver::new(telemetry.clone())));
+        let vcs = Arc::new(InstrumentedGitVcs::new(telemetry.clone(), Duration::ZERO));
+        let config = DaemonConfig::from_data_dir(temp.data_dir());
+        let server = DaemonServer::start_with_drivers_and_vcs(&config, drivers, vcs)
+            .await
+            .unwrap();
+        let mut client = RpcClient::connect(server.socket_path()).await;
+        let mut sub = RpcClient::connect(server.socket_path()).await;
+        sub.subscribe_catalog().await;
+        let provider: ProviderAddInstanceResult = client
+            .call(
+                METHOD_PROVIDER_ADD_INSTANCE,
+                Some(ProviderAddInstanceParams {
+                    driver_kind: DriverKind::Codex,
+                    label: "test".into(),
+                    isolation: HomeIsolation::Managed,
+                }),
+            )
+            .await;
+        let added: ProjectAddResult = client
+            .call(
+                METHOD_PROJECT_ADD,
+                Some(ProjectAddParams {
+                    root_path: repo.display().to_string(),
+                    name: None,
+                    default_base_ref: None,
+                }),
+            )
+            .await;
+        let project_id = added.project.id;
+        let created: WorkspaceCreateResult = client
+            .call(
+                METHOD_WORKSPACE_CREATE,
+                Some(WorkspaceCreateParams {
+                    project_id: project_id.clone(),
+                    name: None,
+                    mode: WorkspaceCreateMode::NewWorktree {
+                        branch_name: Some("feat/idle".into()),
+                        base_ref: None,
+                        parent_workspace_id: None,
+                    },
+                }),
+            )
+            .await;
+        let workspace_id = created.workspace.id;
+        let thread: ThreadCreateResult = client
+            .call(
+                METHOD_THREAD_CREATE,
+                Some(ThreadCreateParams {
+                    workspace_id: workspace_id.clone(),
+                    provider_instance_id: provider.instance.id,
+                    model_id: None,
+                    permission_mode: Some("auto".into()),
+                    title: None,
+                }),
+            )
+            .await;
+        let thread_id = thread.thread.id;
+        let _: ThreadSendMessageResult = client
+            .call(
+                METHOD_THREAD_SEND_MESSAGE,
+                Some(ThreadSendMessageParams {
+                    thread_id: thread_id.clone(),
+                    text: "complete_ready".into(),
+                    context: None,
+                    reasoning_effort: None,
+                }),
+            )
+            .await;
+        wait_for_focus_counts(
+            &mut sub,
+            FocusCounts {
+                ready: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        *telemetry.close_gate.lock().unwrap() = Some(release.clone());
+        client
+            .send_request(
+                RequestId::Int(91),
+                METHOD_THREAD_DELETE,
+                Some(ThreadDeleteParams {
+                    thread_id: thread_id.clone(),
+                }),
+            )
+            .await;
+        loop {
+            let n = sub.next_notification().await;
+            if n.method == NOTIF_CATALOG_CHANGED && n.params.unwrap()["kind"] == "thread_removed" {
+                break;
+            }
+        }
+        drop(client);
+        time::timeout(Duration::from_secs(3), telemetry.close_entered.notified())
+            .await
+            .unwrap();
+        let mut remove = RpcClient::connect(server.socket_path()).await;
+        if project {
+            remove
+                .send_request(
+                    RequestId::Int(92),
+                    METHOD_PROJECT_REMOVE,
+                    Some(ProjectRemoveParams {
+                        project_id,
+                        expected_workspace_ids: vec![added.workspace.id, workspace_id],
+                        remove_mode: RemoveMode::Force,
+                    }),
+                )
+                .await;
+        } else {
+            remove
+                .send_request(
+                    RequestId::Int(92),
+                    METHOD_WORKSPACE_REMOVE,
+                    Some(WorkspaceRemoveParams {
+                        workspace_id,
+                        remove_mode: RemoveMode::Force,
+                        child_policy: WorkspaceChildPolicy::KeepChildren,
+                    }),
+                )
+                .await;
+        }
+        let mut snapshot = RpcClient::connect(server.socket_path()).await;
+        let _: SystemSubscribeEventsResult = snapshot
+            .call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>)
+            .await;
+        let first = snapshot.next_notification().await;
+        assert_eq!(first.method, NOTIF_CATALOG_SNAPSHOT);
+        let catalog: CatalogSnapshotNotification =
+            serde_json::from_value(first.params.unwrap()).unwrap();
+        assert!(!catalog.threads.iter().any(|t| t.id == thread_id));
+        wait_for_focus_counts(&mut snapshot, FocusCounts::default()).await;
+        assert_eq!(
+            snapshot.next_notification().await.method,
+            NOTIF_PROJECTION_SNAPSHOT_END
+        );
+        assert!(Path::new(&created.workspace.path).exists());
+        assert!(
+            !telemetry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("vcs_remove"))
+        );
+        release.notify_one();
+        assert!(matches!(
+            remove.recv_frame().await,
+            RpcFrame::Response(RpcResponse::Ok { .. })
+        ));
+        server.shutdown().await.unwrap();
+        assert_eq!(telemetry.closed_sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(telemetry.cancelled_turns.load(Ordering::SeqCst), 0);
+        let events = telemetry.events.lock().unwrap();
+        assert!(
+            events.iter().position(|e| e == "close_released").unwrap()
+                < events
+                    .iter()
+                    .position(|e| e.starts_with("vcs_remove"))
+                    .unwrap()
+        );
+    }
+}

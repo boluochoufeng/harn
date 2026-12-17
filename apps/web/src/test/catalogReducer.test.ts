@@ -122,7 +122,7 @@ describe("catalogReducer", () => {
   it("keeps worker batches chronological and preserves identical projections", () => {
     const newer = workerBatch("thr_1");
     const older = { ...newer, batch_id: "older", created_at_ms: 1 };
-    let state = mergeWorkerBatch(createInitialCatalogState(), newer);
+    let state = mergeWorkerBatch({ ...createInitialCatalogState(), threads: [makeThread("thr_1", "ws_1")] }, newer);
     state = mergeWorkerBatch(state, older);
     expect(state.workerBatches.thr_1).toEqual([older, newer]);
     expect(mergeWorkerBatch(state, structuredClone(older))).toBe(state);
@@ -135,6 +135,7 @@ describe("catalogReducer", () => {
     const queue: ThreadQueue = { revision: 3, paused: false, items: [] };
 
     let state = createInitialCatalogState();
+    state.threads = [makeThread("thr_stale", "ws_stale"), makeThread("thr_1", "ws_1")];
     state = applyThreadModelChanged(state, {
       thread_id: "thr_stale",
       workspace_id: "ws_stale",
@@ -143,6 +144,9 @@ describe("catalogReducer", () => {
     state = applyThreadQueueChanged(state, { thread_id: "thr_stale", queue });
 
     state = mergeWorkerBatch(state, workerBatch("thr_1"));
+    expect(state.sessionModels.thr_stale).toBe(model);
+    expect(state.queues.thr_stale).toBe(queue);
+    expect(state.workerBatches.thr_1).toHaveLength(1);
     const p1 = makeProject("prj_1");
     const w1 = makeWorkspace("ws_1", "prj_1");
     const t1 = makeThread("thr_1", "ws_1", {
@@ -203,7 +207,7 @@ describe("catalogReducer", () => {
     });
   });
 
-  it("handles all 7 catalog.changed variants deterministically", () => {
+  it("handles catalog.changed variants deterministically", () => {
     const p1 = makeProject("prj_1", "Alpha");
     const p2 = makeProject("prj_2", "Beta");
     const w1 = makeWorkspace("ws_1", "prj_1");
@@ -231,11 +235,6 @@ describe("catalogReducer", () => {
       thread_id: "thr_1",
       queue: { revision: 1, paused: false, items: [] },
     });
-    state = applyThreadModelChanged(state, {
-      thread_id: "thr_3",
-      workspace_id: "ws_3",
-      model,
-    });
 
     // 1. project_upserted (insert + update in place)
     state = applyCatalogChanged(state, { kind: "project_upserted", project: p2 }).state;
@@ -257,6 +256,12 @@ describe("catalogReducer", () => {
 
     // 3. thread_upserted (insert + update in place)
     state = applyCatalogChanged(state, { kind: "thread_upserted", thread: t3 }).state;
+    state = applyThreadModelChanged(state, {
+      thread_id: "thr_3",
+      workspace_id: "ws_3",
+      model,
+    });
+    expect(state.sessionModels.thr_3).toBe(model);
     expect(state.threads.map((t) => t.id)).toEqual(["thr_1", "thr_2", "thr_3"]);
     state = applyCatalogChanged(state, {
       kind: "thread_upserted",
@@ -339,6 +344,13 @@ describe("catalogReducer", () => {
     expect(state.threads.map((t) => t.id)).toEqual(["thr_2"]);
     expect(state.sessionModels["thr_3"]).toBeUndefined();
     expect(state.workerBatches).toEqual({});
+
+    const threadRemoval = applyCatalogChanged(state, {
+      kind: "thread_removed", thread_id: "thr_2", workspace_id: "ws_2", detached_child_ids: [],
+    });
+    expect(threadRemoval.state.threads).toEqual([]);
+    expect(threadRemoval.state.workspaces).toBe(state.workspaces);
+    expect(threadRemoval.removed.threadIds).toEqual(new Set(["thr_2"]));
   });
 
   it("keeps provider_system_prompt_updated and quota.updated strictly disjoint in both orders", () => {
@@ -441,4 +453,43 @@ describe("catalogReducer", () => {
     });
     expect(state.threads[0]).toMatchObject({ model_id: "o3", permission_mode: "auto" });
   });
+});
+
+it("detaches children and worker links without mutating the prior catalog or accepting stale projections", () => {
+  const parent = makeThread("parent", "ws_1");
+  const child = makeThread("child", "ws_1");
+  const orphan: Thread = {
+    ...makeThread("worker", "ws_1"), role: { kind: "worker", dispatch_depth: 1 }, parent_thread_id: child.id,
+  };
+  const batch = workerBatch(parent.id);
+  const sibling = { ...batch.runs[0]!, worker_thread_id: "other" };
+  batch.runs.push(sibling);
+  const untouched = { ...batch, batch_id: "other", runs: [sibling] };
+  const queue = { revision: 2, paused: false, items: [] };
+  const state = {
+    ...createInitialCatalogState(), threads: [parent, child, orphan],
+    sessionModels: { child: null }, queues: { child: queue },
+    workerBatches: { parent: [batch, untouched], child: [workerBatch(child.id)], worker: [untouched] },
+  };
+  const change = {
+    kind: "thread_removed" as const, thread_id: child.id, workspace_id: "ws_1", detached_child_ids: [orphan.id],
+  };
+  const { state: next, removed } = applyCatalogChanged(state, change);
+  expect(removed.threadIds).toEqual(new Set([child.id]));
+  expect(next.threads).toEqual([parent, { ...orphan, parent_thread_id: null }]);
+  expect(next.sessionModels).toEqual({});
+  expect(next.queues).toEqual({});
+  expect(next.workerBatches.child).toBeUndefined();
+  expect(next.workerBatches.worker).toBe(state.workerBatches.worker);
+  expect(next.workerBatches.parent?.[1]).toBe(untouched);
+  expect(next.workerBatches.parent?.[0]?.runs[1]).toBe(sibling);
+  expect(next.workerBatches.parent?.[0]?.runs[0]?.worker_thread_id).toBeNull();
+  expect(batch.runs[0]?.worker_thread_id).toBe(child.id);
+  expect(applyCatalogChanged(next, change)).toEqual({ state: next, removed });
+  const route = { thread_id: child.id, workspace_id: "ws_1" };
+  const model: ModelInfo = { id: "late", display_name: "Late", is_default: true, reasoning_efforts: { state: "unsupported" } };
+  expect(applyThreadModelChanged(next, { ...route, model })).toBe(next);
+  expect(applyThreadModelChanged(next, { ...route, model: null })).toBe(next);
+  expect(applyThreadQueueChanged(next, { ...route, queue })).toBe(next);
+  expect(mergeWorkerBatch(next, workerBatch(child.id))).toBe(next);
 });

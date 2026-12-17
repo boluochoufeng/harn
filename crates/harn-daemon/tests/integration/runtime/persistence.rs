@@ -1,6 +1,7 @@
 //! Exercises turn commit failures, subscriber visibility, and recovery on the real store.
 
 mod fault_store;
+mod thread_delete;
 mod worker_teardown;
 
 use std::fs;
@@ -104,7 +105,7 @@ async fn failed_turn(fault: Fault, prompt: &str) {
     let driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = driver.telemetry();
     let close_gate = matches!(fault, Fault::Append(_)).then(|| driver.pause_next_close());
-    let (server, store, mut client, thread) = start(&temp, driver, fault).await;
+    let (server, store, mut client, thread) = start(&temp, driver, fault.clone()).await;
     let id = thread.id;
     let _: SystemSubscribeEventsResult = client
         .call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>)
@@ -269,7 +270,10 @@ async fn failed_turn(fault: Fault, prompt: &str) {
             "injected completion failure".into(),
             "injected terminal failure".into(),
         ],
-        Fault::UsageDelta(_) | Fault::RequireDecisionCompletion | Fault::SeparateWorkerCheckout => {
+        Fault::ReadGate(_)
+        | Fault::UsageDelta(_)
+        | Fault::RequireDecisionCompletion
+        | Fault::SeparateWorkerCheckout => {
             unreachable!()
         }
     };

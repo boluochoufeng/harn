@@ -9,20 +9,23 @@ use harn_protocol::{
     WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
 };
 use harn_store::{
-    AnnotationPatch, AnnotationRecord, BoxFuture, EnvironmentRecord, NewAnnotation, NewEvent,
-    NewProject, NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
-    ProviderInstanceRecord, ReconciledBoot, Store, StoreError, StoredEvent, StoredWorkspaceEvent,
-    ThreadRecord, ThreadTransitionCommit, TursoStore, WorkerDispatch, WorkspaceRecord,
+    AnnotationPatch, AnnotationRecord, BoxFuture, DeletedThread, EnvironmentRecord, NewAnnotation,
+    NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace,
+    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, Store, StoreError, StoredEvent,
+    StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit, TursoStore, WorkerDispatch,
+    WorkspaceRecord,
 };
 
-/// Selects the write boundary exercised by one daemon instance.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// Selects the read or write boundary exercised by one daemon instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Fault {
     Append(EventKind),
     UsageDelta(u64),
     Completion,
     Outage,
     RequireDecisionCompletion,
+    /// Leaves writes unaffected while a test pauses reads.
+    ReadGate(Arc<ReadGates>),
     /// Projects worker children into the removal fixture's separate checkout.
     SeparateWorkerCheckout,
 }
@@ -34,6 +37,39 @@ pub(super) struct FaultInjectingStore {
     pub(super) inner: Arc<TursoStore>,
     /// Determines which writes are intercepted.
     pub(super) fault: Fault,
+}
+
+/// Coordinates one-shot read barriers shared with the test caller.
+#[derive(Debug, Default)]
+pub(super) struct ReadGates {
+    /// Pauses after loading a batch for publication.
+    pub(super) batch_gate: std::sync::Mutex<Option<ReadGate>>,
+    /// Pauses the next lookup of the specified thread.
+    pub(super) thread_gate: std::sync::Mutex<Option<(ThreadId, ReadGate)>>,
+}
+
+impl PartialEq for ReadGates {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for ReadGates {}
+
+/// Suspends one completed read before returning its result.
+#[derive(Debug, Default)]
+pub(super) struct ReadGate {
+    /// Signals that the store has captured the old projection.
+    pub(super) entered: Arc<tokio::sync::Notify>,
+    /// Lets the caller receive the captured projection.
+    pub(super) release: Arc<tokio::sync::Notify>,
+}
+
+impl ReadGate {
+    async fn pause(self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
 }
 
 macro_rules! delegate {
@@ -112,6 +148,47 @@ impl Store for FaultInjectingStore {
         self.inner.list_threads(workspace_id)
     }
 
+    fn get_worker_batch(
+        &self,
+        id: &WorkerBatchId,
+    ) -> BoxFuture<'_, Result<Option<WorkerBatchSummary>, StoreError>> {
+        let read = self.inner.get_worker_batch(id);
+        let Fault::ReadGate(gates) = &self.fault else {
+            return read;
+        };
+        Box::pin(async move {
+            let batch = read.await?;
+            let gate = gates
+                .batch_gate
+                .lock()
+                .expect("test gate mutex must remain unpoisoned")
+                .take();
+            if let Some(gate) = gate {
+                gate.pause().await;
+            }
+            Ok(batch)
+        })
+    }
+
+    fn get_thread(&self, id: &ThreadId) -> BoxFuture<'_, Result<Option<ThreadRecord>, StoreError>> {
+        let read = self.inner.get_thread(id);
+        let Fault::ReadGate(gates) = &self.fault else {
+            return read;
+        };
+        let gate = gates
+            .thread_gate
+            .lock()
+            .expect("test gate mutex must remain unpoisoned")
+            .take_if(|(target, _)| target == id);
+        Box::pin(async move {
+            let thread = read.await?;
+            if let Some((_, gate)) = gate {
+                gate.pause().await;
+            }
+            Ok(thread)
+        })
+    }
+
     delegate! {
         migrate() -> ();
         set_provider_worker_access(instance_id: &ProviderInstanceId, access: WorkerAccess, updated_at_ms: i64) -> ();
@@ -121,7 +198,6 @@ impl Store for FaultInjectingStore {
         mark_worker_wake_uncertain(parent_thread_id: &ThreadId, parent_turn_id: &TurnId) -> ();
         release_worker_wake_claim(parent_thread_id: &ThreadId, parent_turn_id: &TurnId, hold: AutoWakeHold) -> ();
         settle_worker_runs_for_threads(thread_ids: &[ThreadId], reason: WorkerCancelReason, settled_at_ms: i64) -> Vec<WorkerBatchSummary>;
-        get_worker_batch(batch_id: &WorkerBatchId) -> Option<WorkerBatchSummary>;
         list_worker_batches(parent_thread_id: Option<&ThreadId>, workspace_id: Option<&WorkspaceId>) -> Vec<WorkerBatchSummary>;
         list_ready_auto_worker_batches(parent_thread_id: &ThreadId) -> Vec<WorkerBatchSummary>;
         has_active_auto_workers(parent_thread_id: &ThreadId) -> bool;
@@ -144,9 +220,8 @@ impl Store for FaultInjectingStore {
         list_provider_instances() -> Vec<ProviderInstanceRecord>;
         delete_provider_instance(instance_id: &ProviderInstanceId) -> ();
         create_thread(thread: NewThread) -> ThreadRecord;
-        get_thread(thread_id: &ThreadId) -> Option<ThreadRecord>;
 
-        delete_thread(thread_id: &ThreadId) -> ();
+        delete_idle_thread(thread_id: &ThreadId) -> DeletedThread;
         thread_queues(thread_id: Option<&ThreadId>) -> HashMap<ThreadId, ThreadQueue>;
         save_thread_queue(thread_id: &ThreadId, queue: ThreadQueue) -> ();
         transition_thread_status(thread_id: &ThreadId, expected: &ThreadStatus, next: ThreadStatus) -> ();

@@ -32,6 +32,10 @@ pub(super) struct TeardownTelemetry {
     pub(super) started_sessions: AtomicUsize,
     pub(super) cancelled_turns: AtomicUsize,
     pub(super) closed_sessions: AtomicUsize,
+    /// Holds an idle close until the competing removal has been submitted.
+    pub(super) close_gate: Mutex<Option<Arc<Notify>>>,
+    /// Signals that the idle session is waiting for the close gate.
+    pub(super) close_entered: Notify,
     pub(super) events: Mutex<Vec<String>>,
 }
 
@@ -224,7 +228,20 @@ impl AgentSession for HoldingFakeSession {
             .lock()
             .expect("active_tx mutex poisoned")
             .take();
-        Box::pin(async { Ok(()) })
+        let gate = self
+            .telemetry
+            .close_gate
+            .lock()
+            .expect("test gate mutex must remain unpoisoned")
+            .take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                self.telemetry.close_entered.notify_one();
+                gate.notified().await;
+                self.telemetry.record("close_released");
+            }
+            Ok(())
+        })
     }
 }
 

@@ -1,3 +1,4 @@
+import { detachWorker } from "@/lib/workerThreads";
 import type {
   CatalogChangedNotification,
   CatalogSnapshotNotification,
@@ -148,6 +149,38 @@ export function applyCatalogChanged(
     case "thread_upserted":
       next = { ...state, threads: upsertById(state.threads, change.thread) };
       break;
+    case "thread_removed": {
+      const id = change.thread_id;
+      const threadIds = new Set([id]);
+      const detached = new Set(change.detached_child_ids);
+      const threads = state.threads.filter((t) => t.id !== id).map((t) =>
+        t.parent_thread_id === id || detached.has(t.id) ? { ...t, parent_thread_id: null } : t,
+      );
+      let workerBatches = omitKeys(state.workerBatches, threadIds);
+      for (const [parent, batches] of Object.entries(workerBatches)) {
+        let updated = batches;
+        batches.forEach((batch, index) => {
+          const nextBatch = detachWorker(batch, id);
+          if (nextBatch === batch) return;
+          if (updated === batches) updated = batches.slice();
+          updated[index] = nextBatch;
+        });
+        if (updated !== batches) {
+          if (workerBatches === state.workerBatches) workerBatches = { ...workerBatches };
+          workerBatches[parent] = updated;
+        }
+      }
+      return {
+        state: {
+          ...state,
+          threads,
+          workerBatches,
+          sessionModels: omitKeys(state.sessionModels, threadIds),
+          queues: omitKeys(state.queues, threadIds),
+        },
+        removed: { ...EMPTY_CATALOG_REMOVALS, threadIds },
+      };
+    }
     case "provider_instance_upserted":
       next = { ...state, providerInstances: upsertById(state.providerInstances, change.instance) };
       break;
@@ -268,6 +301,7 @@ export function applyThreadModelChanged(
   state: CatalogState,
   notif: ThreadModelChangedNotification,
 ): CatalogState {
+  if (!state.threads.some((t) => t.id === notif.thread_id)) return state;
   return {
     ...state,
     sessionModels: { ...state.sessionModels, [notif.thread_id]: notif.model },
@@ -278,6 +312,7 @@ export function applyThreadQueueChanged(
   state: CatalogState,
   notif: Pick<ThreadQueueChangedNotification, "thread_id" | "queue">,
 ): CatalogState {
+  if (!state.threads.some((t) => t.id === notif.thread_id)) return state;
   const prev = state.queues[notif.thread_id];
   if (prev && prev.revision >= notif.queue.revision) return state;
   return {
@@ -300,6 +335,7 @@ export function applyLocalThreadConfig(
 
 export function mergeWorkerBatch(state: CatalogState, batch: WorkerBatchSummary): CatalogState {
   const parent = batch.parent_thread_id;
+  if (!state.threads.some((t) => t.id === parent)) return state;
   const batches = state.workerBatches[parent] ?? [];
   const index = batches.findIndex((b) => b.batch_id === batch.batch_id);
   const previous = batches[index];

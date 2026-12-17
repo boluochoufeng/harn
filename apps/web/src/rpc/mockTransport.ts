@@ -21,6 +21,7 @@ import {
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
+  METHOD_THREAD_DELETE,
   METHOD_THREAD_MARK_READ,
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
@@ -91,7 +92,7 @@ import {
 import { isDenial } from "@/lib/approval";
 import { driverDisplayName, driverWorkerProtectionNote } from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
-import { summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
+import { detachWorker, threadDeletionRules, summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
 import { collectDescendantWorkspaces, sameWorkspaceIds } from "@/lib/workspaceTree";
 import {
   HarnRpcError,
@@ -299,13 +300,13 @@ export class MockTransport implements RpcTransport {
   private readonly dirtyFilesByWs: Map<WorkspaceId, number>;
   private readonly providerInstances: ProviderInstance[];
   private readonly providerHealth: Map<ProviderInstanceId, ProviderHealthStatus>;
-  private readonly threads: Thread[];
-  private readonly events: ThreadEvent[];
+  private threads: Thread[];
+  private events: ThreadEvent[];
   private readonly pendingDecisions: Map<ThreadId, QueuedDecision[]>;
-  private readonly workerBatches: WorkerBatchSummary[];
+  private workerBatches: WorkerBatchSummary[];
   private readonly queues = new Map<ThreadId, ThreadQueue>();
   private readonly activeTurnTimers = new Map<ThreadId, Set<ReturnType<typeof setTimeout>>>();
-  private readonly annotations: DiffAnnotation[];
+  private annotations: DiffAnnotation[];
   private readonly detachOnNextSendIds = new Set<AnnotationId>();
 
   constructor(options: MockTransportOptions = {}) {
@@ -1441,6 +1442,50 @@ export class MockTransport implements RpcTransport {
         return { ok: true } as RpcMethodMap[M]["result"];
       }
 
+      case METHOD_THREAD_DELETE: {
+        const { thread_id } = params as RpcMethodMap[typeof METHOD_THREAD_DELETE]["params"];
+        const thread = this.requireThread(thread_id);
+        const { blocker } = threadDeletionRules(
+          thread, this.queues.get(thread_id)?.items.length ?? 0, this.workerBatches,
+        );
+        if (blocker) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: blocker,
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        const detached_child_ids = this.threads
+          .filter((t) => t.id !== thread_id && t.parent_thread_id === thread_id)
+          .sort((a, b) => a.created_at_ms - b.created_at_ms || (a.id < b.id ? -1 : 1))
+          .map((t) => t.id);
+        this.threads = this.threads.filter((t) => t.id !== thread_id).map((t) =>
+          t.parent_thread_id === thread_id ? { ...t, parent_thread_id: null } : t,
+        );
+        this.events = this.events.filter((event) => event.thread_id !== thread_id);
+        this.queues.delete(thread_id);
+        this.pendingDecisions.delete(thread_id);
+        this.clearThreadTimers(thread_id);
+        this.activeTurnTimers.delete(thread_id);
+        const affected: WorkerBatchSummary[] = [];
+        this.workerBatches = this.workerBatches
+          .filter((batch) => batch.parent_thread_id !== thread_id)
+          .map((batch) => {
+            const next = detachWorker(batch, thread_id);
+            if (next !== batch) affected.push(next);
+            return next;
+          });
+        this.annotations = this.annotations.map((ann) =>
+          ann.sent_thread_id === thread_id ? { ...ann, sent_thread_id: null, sent_turn_id: null } : ann,
+        );
+        const result = { thread_id, workspace_id: thread.workspace_id, detached_child_ids };
+        this.emit({ method: NOTIF_CATALOG_CHANGED, params: { kind: "thread_removed", ...result } });
+        affected.sort((a, b) => a.batch_id < b.batch_id ? -1 : 1);
+        for (const batch of affected) this.publishWorkerBatch(batch);
+        this.emit({ method: NOTIF_FOCUS_COUNTS_CHANGED, params: this.computeFocusCounts() });
+        return result as RpcMethodMap[M]["result"];
+      }
+
       case METHOD_THREAD_MARK_READ: {
         const p = params as RpcMethodMap[typeof METHOD_THREAD_MARK_READ]["params"];
         const thread = this.requireThread(p.thread_id);
@@ -1958,9 +2003,10 @@ export class MockTransport implements RpcTransport {
     ctxUsed: number,
     ctxWindow: number,
   ): void {
-    thread.total_input_tokens += inDelta;
-    thread.total_output_tokens += outDelta;
-    this.appendEvent(thread, turnId, {
+    const current = this.requireThread(thread.id);
+    current.total_input_tokens += inDelta;
+    current.total_output_tokens += outDelta;
+    this.appendEvent(current, turnId, {
       kind: "usage_reported",
       payload: {
         usage: {
@@ -2050,13 +2096,14 @@ export class MockTransport implements RpcTransport {
   }
 
   private setThreadStatus(thread: Thread, next: ThreadStatus): void {
-    thread.status = next;
-    thread.updated_at_ms = Date.now();
+    const current = this.requireThread(thread.id);
+    current.status = next;
+    current.updated_at_ms = Date.now();
     this.emit({
       method: NOTIF_THREAD_STATUS_CHANGED,
       params: {
-        thread_id: thread.id,
-        workspace_id: thread.workspace_id,
+        thread_id: current.id,
+        workspace_id: current.workspace_id,
         status: next,
       },
     });
@@ -2064,11 +2111,11 @@ export class MockTransport implements RpcTransport {
       method: NOTIF_FOCUS_COUNTS_CHANGED,
       params: this.computeFocusCounts(),
     });
-    const queue = this.queues.get(thread.id);
+    const queue = this.queues.get(current.id);
     if (queue?.items.length && !queue.paused) {
-      if (next.state === "ready") this.runQueueHead(thread, queue);
+      if (next.state === "ready") this.runQueueHead(current, queue);
       if (next.state === "error" || next.state === "idle") {
-        this.publishQueue(thread, { ...queue, revision: queue.revision + 1, paused: true });
+        this.publishQueue(current, { ...queue, revision: queue.revision + 1, paused: true });
       }
     }
   }
@@ -2402,7 +2449,7 @@ export class MockTransport implements RpcTransport {
           workspace_id: targetWs.id,
           role: { kind: "user" },
           hold_auto_wake: false,
-          parent_thread_id: src.id,
+          parent_thread_id: this.threads.some((t) => t.id === src.id) ? src.id : null,
           provider_instance_id: targetProvider.id,
           model_id: req.targetModelId ?? defaultModel?.id,
           permission_mode: effectivePermissionMode,

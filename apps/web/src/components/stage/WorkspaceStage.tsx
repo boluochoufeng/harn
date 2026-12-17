@@ -62,6 +62,12 @@ export function WorkspaceStage() {
 
   // Per-thread incremental projection cache so settled turns preserve object identity.
   const projectionCacheByThreadRef = useRef(new Map<string, TimelineProjectionCache>());
+  useEffect(() => {
+    const live = new Set(wb.threads.map((t) => t.id));
+    for (const id of projectionCacheByThreadRef.current.keys()) {
+      if (!live.has(id)) projectionCacheByThreadRef.current.delete(id);
+    }
+  }, [wb.threads]);
 
   const wsThreads = useMemo(
     () => wb.threads.filter((t) => t.workspace_id === wb.activeWorkspaceId),

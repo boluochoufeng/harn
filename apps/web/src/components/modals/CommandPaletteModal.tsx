@@ -29,6 +29,7 @@ export function CommandPaletteModal({ onClose }: { onClose: () => void }) {
       label: string;
       hint: string;
       statusState?: "idle" | "running" | "needs_decision" | "ready" | "error";
+      disabled?: boolean;
       run: () => void;
     }[] = [
       ...sortedThreads.map((t) => {
@@ -126,6 +127,20 @@ export function CommandPaletteModal({ onClose }: { onClose: () => void }) {
       },
     ];
 
+    const thread = wb.activeThread;
+    const project = wb.projects.find((p) => p.id === wb.activeWorkspace?.project_id);
+    const env = wb.environments.find((e) => e.id === project?.environment_id);
+    if (!wb.composingNewThread && thread && wb.connectionState === "connected" && env?.status !== "reconnecting") {
+      const { blocker } = wb.getThreadDeleteState(thread.id);
+      list.push({
+        id: "act_delete_thread",
+        label: `Delete "${thread.title}"...`,
+        hint: blocker ?? "Thread",
+        disabled: Boolean(blocker),
+        run: () => wb.setActiveModal({ kind: "delete_thread", threadId: thread.id }),
+      });
+    }
+
     const q = query.trim().toLowerCase();
     return q
       ? list.filter((i) => i.label.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q))
@@ -152,8 +167,10 @@ export function CommandPaletteModal({ onClose }: { onClose: () => void }) {
           <button
             key={item.id}
             type="button"
+            disabled={item.disabled}
+            title={item.disabled ? item.hint : undefined}
             onClick={item.run}
-            className="flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-2 text-left text-[13px] transition-[background-color] duration-150 hover:bg-[var(--harn-hover)]"
+            className="flex w-full disabled:opacity-50 disabled:cursor-default cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-2 text-left text-[13px] transition-[background-color] duration-150 enabled:hover:bg-[var(--harn-hover)]"
             style={{ color: "var(--harn-fg)" }}
           >
             <span className="inline-flex min-w-0 items-center gap-2">
@@ -161,7 +178,7 @@ export function CommandPaletteModal({ onClose }: { onClose: () => void }) {
               <span className="truncate">{item.label}</span>
             </span>
             <span
-              className="harn-mono ml-2 shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11px]"
+              className="harn-mono ml-2 max-w-[55%] truncate shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11px]"
               style={{
                 border: "1px solid var(--harn-border)",
                 color: "var(--harn-fg-muted)",

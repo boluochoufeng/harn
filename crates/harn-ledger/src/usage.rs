@@ -328,6 +328,11 @@ impl UsageLedger {
         entry.last_cumulative = merge_cumulative_high_water(entry.last_cumulative, report);
     }
 
+    /// Releases a deleted thread's usage while retaining cumulative account totals.
+    pub fn remove_thread(&mut self, thread_id: &ThreadId) {
+        self.threads.remove(thread_id);
+    }
+
     /// Returns `true` if a usage summary entry has already been initialized for `thread_id`.
     #[must_use]
     pub fn has_thread(&self, thread_id: &ThreadId) -> bool {

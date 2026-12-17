@@ -10,9 +10,10 @@ use harn_protocol::{
     ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
     ProviderListInstancesResult, ProviderProbeHealthResult, ProviderRefreshQuotaResult,
     QuestionItem, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
-    ThreadCreateResult, ThreadEventsResult, ThreadListResult, ThreadSendMessageResult,
-    ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus, ToolResultEvent, Workspace,
-    WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRemoveResult,
+    ThreadCreateResult, ThreadDeleteResult, ThreadEventsResult, ThreadListResult,
+    ThreadSendMessageResult, ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus,
+    ToolResultEvent, Workspace, WorkspaceCreateResult, WorkspaceId, WorkspaceListResult,
+    WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -143,6 +144,31 @@ pub(crate) fn render_workspace_created(
     match format {
         OutputFormat::Json => render_json(res),
         OutputFormat::Human => Ok(format_workspace_line(&res.workspace)),
+    }
+}
+
+/// Formats the removed thread and any surviving children.
+pub(crate) fn render_thread_deleted(
+    format: OutputFormat,
+    res: &ThreadDeleteResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            let mut out = format!(
+                "thread deleted: {} workspace_id={}",
+                res.thread_id, res.workspace_id
+            );
+            if !res.detached_child_ids.is_empty() {
+                let detached: Vec<_> = res
+                    .detached_child_ids
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect();
+                let _ = write!(out, " detached_child_ids=[{}]", detached.join(", "));
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -802,6 +828,32 @@ mod tests {
     use harn_protocol::{EventSeq, FocusCounts};
 
     use super::*;
+
+    #[test]
+    fn renders_deleted_thread_with_optional_children() {
+        let mut res = ThreadDeleteResult {
+            thread_id: harn_protocol::ThreadId::try_new("thr_a").unwrap(),
+            workspace_id: WorkspaceId::try_new("ws_a").unwrap(),
+            detached_child_ids: vec![],
+        };
+        assert_eq!(
+            render_thread_deleted(OutputFormat::Human, &res).unwrap(),
+            "thread deleted: thr_a workspace_id=ws_a"
+        );
+        res.detached_child_ids
+            .push(harn_protocol::ThreadId::try_new("thr_b").unwrap());
+        assert_eq!(
+            render_thread_deleted(OutputFormat::Human, &res).unwrap(),
+            "thread deleted: thr_a workspace_id=ws_a detached_child_ids=[thr_b]"
+        );
+        assert_eq!(
+            serde_json::from_str::<ThreadDeleteResult>(
+                &render_thread_deleted(OutputFormat::Json, &res).unwrap()
+            )
+            .unwrap(),
+            res
+        );
+    }
 
     fn sample_hello() -> SystemHelloResult {
         SystemHelloResult {

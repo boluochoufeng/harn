@@ -17,13 +17,14 @@ use harn_protocol::{
     RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadEvent, ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams,
-    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
-    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ThreadStatusChangedNotification, TurnId, VcsKind, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
-    WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventsParams, ThreadEventsResult,
+    ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult, ThreadStatus, ThreadStatusChangedNotification, TurnId, VcsKind,
+    Workspace, WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams,
+    WorkspaceCreatePreflightParams, WorkspaceCreatePreflightResult, WorkspaceCreateResult,
+    WorkspaceId, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    WorkspaceRemoveResult,
 };
 use serde_json::json;
 
@@ -652,4 +653,36 @@ fn strict_creation_and_removal_wire_contracts() {
     assert_json_round_trip(&harn_protocol::RpcErrorKind::WorkspacesChanged {
         actual_workspace_ids: vec![WorkspaceId::try_new("ws_a").unwrap()],
     });
+}
+
+#[test]
+fn thread_deletion_round_trips_with_and_without_children() {
+    use harn_protocol::CatalogChangedNotification;
+    let thread_id = ThreadId::try_new("thr_1").unwrap();
+    let workspace_id = WorkspaceId::try_new("ws_1").unwrap();
+    assert_json_round_trip(&ThreadDeleteParams {
+        thread_id: thread_id.clone(),
+    });
+    for detached_child_ids in [vec![], vec![ThreadId::try_new("thr_2").unwrap()]] {
+        let result = ThreadDeleteResult {
+            thread_id: thread_id.clone(),
+            workspace_id: workspace_id.clone(),
+            detached_child_ids,
+        };
+        assert_json_round_trip(&result);
+        let mut expected = json!({
+            "thread_id": "thr_1",
+            "workspace_id": "ws_1",
+            "detached_child_ids": result.detached_child_ids,
+        });
+        assert_eq!(serde_json::to_value(&result).unwrap(), expected);
+        expected["kind"] = json!("thread_removed");
+        let change = CatalogChangedNotification::ThreadRemoved {
+            thread_id: thread_id.clone(),
+            workspace_id: workspace_id.clone(),
+            detached_child_ids: result.detached_child_ids,
+        };
+        assert_json_round_trip(&change);
+        assert_eq!(serde_json::to_value(change).unwrap(), expected);
+    }
 }

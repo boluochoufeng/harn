@@ -18,6 +18,11 @@ import {
   METHOD_SYSTEM_HELLO,
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
   METHOD_THREAD_ANSWER_QUESTION,
+  METHOD_THREAD_CREATE,
+  METHOD_THREAD_CANCEL_TURN,
+  METHOD_THREAD_QUEUE,
+  METHOD_THREAD_DELETE,
+  NOTIF_WORKER_BATCH_CHANGED,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
   METHOD_THREAD_MARK_READ,
@@ -2006,5 +2011,160 @@ describe("worker projections", () => {
     });
     expect(summarizeAutoWorkers([{ ...workerBatch("trace"), wake_mode: "manual" }, delivered]))
       .toMatchObject({ hasWaitingAutoWorkers: false, runningCount: 0, totalInActiveCount: 0 });
+  });
+});
+
+describe("MockTransport thread deletion", () => {
+  it("blocks busy targets and publishes sorted detached batches before focus", async () => {
+    const batch = workerBatch("thr_billing", {
+      state: "settled", settled_at_ms: 9, delivery: { state: "pending" },
+      outcome: { kind: "cancelled", reason: "worker_cancel" },
+    });
+    const run = { ...batch.runs[0]!, worker_thread_id: "thr_main" };
+    const transport = new MockTransport({
+      workerBatches: ["z", "a"].map((batch_id) => ({ ...batch, batch_id, runs: [run] })),
+    });
+    const pushed: RpcNotificationEvent[] = [];
+    transport.onNotification((event) => pushed.push(event));
+    for (const thread_id of ["thr_billing", "thr_auth_codex"]) {
+      await expect(transport.call(METHOD_THREAD_DELETE, { thread_id })).rejects.toMatchObject({
+        code: RPC_CODE_INVALID_STATE_TRANSITION,
+      });
+    }
+    await transport.call(METHOD_THREAD_DELETE, { thread_id: "thr_main" });
+    expect(pushed.map((n) => n.method)).toEqual([
+      NOTIF_CATALOG_CHANGED, NOTIF_WORKER_BATCH_CHANGED, NOTIF_WORKER_BATCH_CHANGED, NOTIF_FOCUS_COUNTS_CHANGED,
+    ]);
+    expect(pushed[0]?.params).toMatchObject({ kind: "thread_removed", thread_id: "thr_main" });
+    expect(pushed.slice(1, 3).map((n) => n.params)).toMatchObject(["a", "z"].map((batch_id) => ({
+      batch: { batch_id, runs: [{ worker_thread_id: null }] },
+    })));
+    expect(run.worker_thread_id).toBe("thr_main");
+    await expect(transport.call(METHOD_THREAD_DELETE, { thread_id: "thr_main" }))
+      .rejects.toMatchObject({ code: RPC_CODE_NOT_FOUND });
+    transport.close();
+  });
+
+  it.each(["running", "claimed", "pending", "uncertain_delivery"] as const)(
+    "checks parent worker state %s before deleting",
+    async (state) => {
+      const batch = workerBatch("thr_main", state === "running" ? { state } : {
+        state: "settled", settled_at_ms: 9,
+        delivery: state === "pending" ? { state } : { state, parent_turn_id: "wake" },
+        outcome: { kind: "cancelled", reason: "worker_cancel" },
+      });
+      const transport = new MockTransport({ workerBatches: [batch] });
+      await expect(transport.call(METHOD_THREAD_DELETE, { thread_id: "thr_main" }))
+        .rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+      if (state === "pending" || state === "uncertain_delivery") {
+        await transport.call(METHOD_WORKER_STOP_ALL, { parent_thread_id: "thr_main" });
+        await transport.call(METHOD_THREAD_DELETE, { thread_id: "thr_main" });
+        const pushed: RpcNotificationEvent[] = [];
+        transport.onNotification((event) => pushed.push(event));
+        await transport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, { after_seq: 0 });
+        expect(pushed.some((n) => n.method === NOTIF_WORKER_BATCH_CHANGED)).toBe(false);
+      }
+      transport.close();
+    },
+  );
+
+  it.each(["run tests", "review"])("retains detached Hand Off turns for %s", async (text) => {
+    vi.useFakeTimers();
+    const transport = new MockTransport({ streamDelayMs: 5 });
+    try {
+      const pushed: RpcNotificationEvent[] = [];
+      transport.onNotification((event) => pushed.push(event));
+      const { thread } = await transport.extensions.handOffThread({
+        sourceThreadId: "thr_main", targetProviderInstanceId: "prov_agy",
+        destination: "current_workspace_tab", instruction: "Check this",
+      });
+      const thread_id = thread.id;
+      await transport.call(METHOD_THREAD_SEND_MESSAGE, { thread_id, text });
+      const result = await transport.call(METHOD_THREAD_DELETE, { thread_id: "thr_main" });
+      expect(result.detached_child_ids).toContain(thread_id);
+      await vi.runAllTimersAsync();
+      const current = async () => (await transport.call(METHOD_THREAD_LIST, {})).threads.find((t) => t.id === thread_id)!;
+      if (text === "run tests") {
+        const { status } = await current();
+        if (status.state !== "needs_decision") throw new Error("Expected a live approval");
+        await transport.call(METHOD_THREAD_RESOLVE_APPROVAL, {
+          thread_id, approval_id: status.approval_id, decision: { decision: "allow_once" },
+        });
+        await vi.runAllTimersAsync();
+      }
+      expect(await current()).toMatchObject({ parent_thread_id: null, status: { state: "ready" } });
+      expect((await current()).total_input_tokens).toBeGreaterThan(0);
+      pushed.length = 0;
+      await transport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, { after_seq: 0 });
+      const snapshot = pushed.find((n) => n.method === NOTIF_CATALOG_SNAPSHOT);
+      expect(snapshot?.params.threads.find((t) => t.id === thread_id)).toEqual(await current());
+      expect(pushed.find((n) => n.method === NOTIF_FOCUS_COUNTS_CHANGED)?.params.ready)
+        .toBe(snapshot?.params.threads.filter((t) => t.status.state === "ready").length);
+      await transport.call(METHOD_THREAD_SEND_MESSAGE, { thread_id, text: "again" });
+      await vi.runAllTimersAsync();
+      const last = Math.max(...pushed.map((n) => n.method === NOTIF_EVENT_APPENDED ? n.params.seq : 0));
+      await transport.call(METHOD_THREAD_DELETE, { thread_id });
+      pushed.length = 0;
+      await vi.runAllTimersAsync();
+      expect(pushed).toEqual([]);
+      const sent = await transport.call(METHOD_THREAD_SEND_MESSAGE, { thread_id: "thr_billing_oom", text: "again" });
+      expect(sent.event_seq).toBeGreaterThan(last);
+    } finally {
+      transport.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps sent annotations but drops both backlinks after draining a paused queue", async () => {
+    vi.useFakeTimers();
+    const transport = new MockTransport({ streamDelayMs: 10 });
+    try {
+      const workspace_id = "ws_feat_auth";
+      const { thread } = await transport.call(METHOD_THREAD_CREATE, {
+        workspace_id, provider_instance_id: "prov_agy",
+      });
+      const thread_id = thread.id;
+      const sent = await transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+        workspace_id, target_thread_id: thread_id, annotation_ids: ["ann_1"],
+      });
+      await transport.call(METHOD_THREAD_QUEUE, {
+        thread_id, revision: 0,
+        action: { kind: "enqueue", turn_id: sent.turn_id, message: { text: "later" } },
+      });
+      await transport.call(METHOD_THREAD_CANCEL_TURN, { thread_id });
+      await expect(transport.call(METHOD_THREAD_DELETE, { thread_id }))
+        .rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+      const queue = await transport.call(METHOD_THREAD_QUEUE, { thread_id, revision: 0, action: { kind: "get" } });
+      expect(queue.paused).toBe(true);
+      await transport.call(METHOD_THREAD_QUEUE, {
+        thread_id, revision: queue.revision, action: { kind: "remove", index: 0 },
+      });
+      await transport.call(METHOD_THREAD_DELETE, { thread_id });
+      const { annotations } = await transport.call(METHOD_ANNOTATION_LIST, { workspace_id, reconcile: "skip" });
+      expect(annotations.find((a) => a.id === "ann_1")).toMatchObject({
+        status: "sent", sent_thread_id: null, sent_turn_id: null,
+      });
+      expect(sent.annotations[0]?.sent_thread_id).toBe(thread_id);
+      const events: RpcNotificationEvent[] = [];
+      transport.onNotification((event) => events.push(event));
+      await vi.runAllTimersAsync();
+      expect(events).toEqual([]);
+      await transport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, { after_seq: 0 });
+      expect(events.some((e) => e.method === NOTIF_EVENT_APPENDED && e.params.thread_id === thread_id)).toBe(false);
+    } finally {
+      transport.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("rechecks the Hand Off source after creating a child workspace", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    const handoff = transport.extensions.handOffThread({
+      sourceThreadId: "thr_main", targetProviderInstanceId: "prov_agy",
+      destination: "new_child_worktree", childBranchName: "feat/detach", instruction: "Review",
+    });
+    await transport.call(METHOD_THREAD_DELETE, { thread_id: "thr_main" });
+    expect((await handoff).thread.parent_thread_id).toBeNull();
+    transport.close();
   });
 });

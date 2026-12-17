@@ -196,6 +196,7 @@ export interface ThreadStreamHost {
   isComposingNewThread: () => boolean;
   setComposingNewThread: (value: boolean) => void;
   findThread: (threadId: ThreadId) => Thread | undefined;
+  hasWorkspace: (workspaceId: WorkspaceId) => boolean;
   hasThread: (threadId: ThreadId) => boolean;
   selectThread: (workspaceId: WorkspaceId, threadId: ThreadId) => void;
   getQueueRevision: (threadId: ThreadId) => number;
@@ -330,7 +331,6 @@ export class ThreadStreamStore {
       }
     }
 
-    this.addInFlightSend(draftKey);
     const thread = this.host.findThread(threadId);
     const existingEvents = this.getThreadEventsSnapshot(threadId);
     // Use the global DB high-water mark (`hello.latest_event_seq` + all observed seqs) so
@@ -354,6 +354,7 @@ export class ThreadStreamStore {
 
     // Optimistic clear + pending prompt on next paint before awaiting daemon cold-start.
     this.host.batch(() => {
+      this.addInFlightSend(draftKey);
       this.updateDraft(draftKey, () => EMPTY_DRAFT);
       this.setPendingThreadSend(threadId, pending);
     });
@@ -378,7 +379,6 @@ export class ThreadStreamStore {
     const fullText = serializeComposerPrompt(rawText, chips);
     if (!fullText) return false;
 
-    this.addInFlightSend(draftKey);
     const trimmed = rawText.trim();
     const derivedTitle =
       trimmed.length > 0
@@ -409,6 +409,7 @@ export class ThreadStreamStore {
     // Keep `composingNewThread = true` across `thread.create` when starting on an empty workspace
     // so the pushed `thread_upserted` notification never briefly flashes away `pendingNewSend`.
     this.host.batch(() => {
+      this.addInFlightSend(draftKey);
       this.updateDraft(draftKey, () => EMPTY_DRAFT);
       this.setPendingNewSend(params.workspaceId, pendingNew);
       if (pinnedEmptyComposing) {
@@ -427,8 +428,8 @@ export class ThreadStreamStore {
       });
       created = res.thread;
     } catch (err) {
-      this.deleteInFlightSend(draftKey);
       this.host.batch(() => {
+        this.deleteInFlightSend(draftKey);
         this.clearPendingNewSend(params.workspaceId, localId);
         this.updateDraft(draftKey, (cur) =>
           prependDraftContent(cur, { text: rawText, chips }),
@@ -445,6 +446,25 @@ export class ThreadStreamStore {
       return false;
     }
 
+    const hasWorkspace = this.host.hasWorkspace(params.workspaceId);
+    if (this.host.getTransport() !== callTransport || !hasWorkspace || !this.host.hasThread(created.id)) {
+      this.host.batch(() => {
+        this.deleteInFlightSend(draftKey);
+        if (this.state.pendingNewSendByWs[params.workspaceId]?.localId === localId) {
+          this.clearPendingNewSend(params.workspaceId, localId);
+          if (hasWorkspace) {
+            this.updateDraft(draftKey, (cur) => prependDraftContent(cur, { text: rawText, chips }));
+            if (pinnedEmptyComposing && this.host.getActiveWorkspaceId() === params.workspaceId &&
+                !this.host.getActiveThreadId()) {
+              this.host.setComposingNewThread(false);
+            }
+          }
+        }
+        this.host.notify("The new thread is no longer available. Message was not sent.");
+      });
+      return false;
+    }
+
     const createdDraftKey = threadDraftKey(created.id);
     const pendingOnThread: PendingTurnSend = {
       ...pendingNew,
@@ -452,10 +472,9 @@ export class ThreadStreamStore {
       stage: "sending",
     };
 
-    this.deleteInFlightSend(draftKey);
-    this.addInFlightSend(createdDraftKey);
-
     this.host.batch(() => {
+      this.deleteInFlightSend(draftKey);
+      this.addInFlightSend(createdDraftKey);
       // Transfer follow-up draft edits typed during `thread.create` into the newly created thread.
       const followUpDraft = this.getDraft(draftKey);
       if (followUpDraft.text.length > 0 || followUpDraft.chips.length > 0) {
@@ -545,6 +564,7 @@ export class ThreadStreamStore {
             after_seq: pending.baselineSeq > 0 ? pending.baselineSeq : null,
             limit: 50,
           });
+          if (!this.host.hasThread(threadId)) return false;
           verificationSucceeded = true;
           if (this.host.getTransport() === callTransport && verifyRes.events.length > 0) {
             this.commitEvents(threadId, verifyRes.events);
@@ -570,6 +590,7 @@ export class ThreadStreamStore {
         return false;
       }
 
+      if (!this.host.hasThread(threadId)) return false;
       this.host.batch(() => {
         this.clearPendingThreadSend(threadId, pending.localId);
         if (!persistedBeforeFailure) {
@@ -587,16 +608,23 @@ export class ThreadStreamStore {
     return `pending_${Date.now()}_${++this.localSendSeq}`;
   }
 
+  hasInFlightSendForThread(threadId: ThreadId): boolean {
+    const key = threadDraftKey(threadId);
+    return this.inFlightSendKeys.has(key) || this.inFlightSendKeys.has(`queue:${key}`);
+  }
+
   private hasInFlightSend(key: string): boolean {
     return this.inFlightSendKeys.has(key);
   }
 
   private addInFlightSend(key: string): void {
+    if (this.inFlightSendKeys.has(key)) return;
     this.inFlightSendKeys.add(key);
+    this.host.onStateChange();
   }
 
   private deleteInFlightSend(key: string): void {
-    this.inFlightSendKeys.delete(key);
+    if (this.inFlightSendKeys.delete(key)) this.host.onStateChange();
   }
 
   private isLocalSendPersisted(localId: string): boolean {
@@ -694,7 +722,7 @@ export class ThreadStreamStore {
             after_seq: afterSeq > 0 ? afterSeq : null,
             limit: THREAD_EVENTS_PAGE_LIMIT,
           });
-          if (!isCurrentTransport()) return;
+          if (!isCurrentTransport() || !this.host.hasThread(threadId)) return;
           if (res.events.length === 0) break;
 
           this.commitEvents(threadId, res.events);
@@ -971,12 +999,31 @@ export class ThreadStreamStore {
     });
   }
 
+  pruneToLiveThreads(liveIds: ReadonlySet<ThreadId>): void {
+    const stale = new Set([
+      ...Object.keys(this.eventsByThreadId),
+      ...Object.keys(this.liveStreamByThreadId),
+      ...this.pendingStreamDeltaQueue.keys(),
+      ...this.completions.keys(),
+      ...this.state.loadedThreadIds,
+    ].filter((id) => !liveIds.has(id)));
+    if (stale.size) this.pruneRemoved(new Set(), stale);
+  }
+
   pruneRemoved(
     removedWorkspaceIds: ReadonlySet<WorkspaceId>,
     removedThreadIds: ReadonlySet<ThreadId>,
   ): void {
+    const patch: Partial<ThreadStreamSnapshot> = {};
+    let remainingLoaded: Set<ThreadId> | undefined;
+    const loaded = this.loadedThreadsByTransport.get(this.host.getTransport());
     if (removedThreadIds.size > 0) {
       for (const tid of removedThreadIds) {
+        loaded?.delete(tid);
+        if (this.state.loadedThreadIds.has(tid)) {
+          remainingLoaded ??= new Set(this.state.loadedThreadIds);
+          remainingLoaded.delete(tid);
+        }
         delete this.eventsByThreadId[tid];
         delete this.liveStreamByThreadId[tid];
         this.completions.delete(tid);
@@ -984,10 +1031,9 @@ export class ThreadStreamStore {
         this.markReadSentSeq.delete(tid);
         this.pendingStreamDeltaQueue.delete(tid);
       }
+      if (remainingLoaded) patch.loadedThreadIds = remainingLoaded;
       this.notifyThreadEventListeners(removedThreadIds);
     }
-
-    const patch: Partial<ThreadStreamSnapshot> = {};
 
     let draftsChanged = false;
     const nextDrafts: Record<string, ThreadDraftState> = {};

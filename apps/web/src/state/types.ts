@@ -28,6 +28,7 @@ import type {
   SystemHelloResult,
   SystemStatusResult,
   Thread,
+  ThreadDeleteResult,
   ThreadId,
   ThreadQueue,
   ThreadStatus,
@@ -128,6 +129,7 @@ export type ActiveModal =
   | { kind: "remove_project"; projectId: ProjectId }
   | { kind: "new_workspace"; projectId: ProjectId; parentWorkspaceId?: WorkspaceId }
   | { kind: "remove_workspace"; workspaceId: WorkspaceId }
+  | { kind: "delete_thread"; threadId: ThreadId }
   | { kind: "ssh_hub" }
   | {
       kind: "hand_off";
@@ -393,6 +395,12 @@ export interface WorkbenchContextValue {
     params: WorkspaceCreatePreflightParams,
   ) => Promise<WorkspaceCreatePreflightResult>;
   createWorkspace: (params: WorkspaceCreateParams) => Promise<Workspace>;
+  getThreadDeleteState: (threadId: ThreadId) => {
+    blocker: string | null;
+    undeliveredWorkerCount: number;
+    detachedChildCount: number;
+  };
+  deleteThread: (threadId: ThreadId) => Promise<ThreadDeleteResult>;
   removeWorkspace: (
     workspaceId: WorkspaceId,
     removeMode: RemoveMode,

@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use harn_protocol::{
     AuthStatus, CatalogChangedNotification, McpServerSpec, ProbeFreshness, ProviderHealthStatus,
-    RpcErrorKind, RpcErrorObject, ThreadCreateParams, ThreadCreateResult, ThreadEventsParams,
-    ThreadEventsResult, ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams,
-    ThreadMarkReadResult, ThreadStatus,
+    RpcErrorKind, RpcErrorObject, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
+    ThreadDeleteResult, ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams,
+    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadStatus,
 };
 use harn_store::{NewThread, ProviderInstanceRecord, ThreadRecord};
 use serde::Deserialize;
@@ -167,6 +167,77 @@ impl DaemonRuntime {
                 "unexpected provider health status variant",
             )),
         }
+    }
+
+    /// Deletes an idle thread and publishes its committed side effects even on disconnect.
+    pub(crate) async fn thread_delete(
+        self: &Arc<Self>,
+        params: ThreadDeleteParams,
+    ) -> Result<ThreadDeleteResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            let thread_id = params.thread_id;
+            let initial = runtime.load_thread(&thread_id).await?;
+            let workspace = runtime.load_workspace(&initial.workspace_id).await?;
+            runtime
+                .workspaces
+                .guards
+                .ensure_not_removing(&workspace.id)?;
+            // Keep worktree removal behind session shutdown even after the thread disappears.
+            let _project_guard = runtime
+                .workspaces
+                .guards
+                .lock_project(&workspace.project_id)
+                .await;
+            let current = runtime.load_thread(&thread_id).await?;
+            runtime
+                .workspaces
+                .guards
+                .ensure_not_removing(&current.workspace_id)?;
+            let thread_guard = runtime.threads.lock_thread(&thread_id).await;
+            let catalog = runtime.lock_catalog_mutation().await;
+            if runtime.threads.has_active_turn(&thread_id).await {
+                return Err(RpcErrorObject::from_kind(
+                    RpcErrorKind::InvalidStateTransition,
+                    "cannot delete thread while a turn is active; cancel it first",
+                ));
+            }
+            let deleted = runtime
+                .store
+                .delete_idle_thread(&thread_id)
+                .await
+                .map_err(|err| map_store_error(&err))?;
+            let evicted_slot = runtime.threads.evict_idle_thread(&thread_id).await;
+            runtime.streams.clear_thread(&thread_id);
+            runtime
+                .usage_ledger
+                .lock()
+                .expect("usage ledger mutex poisoned")
+                .remove_thread(&thread_id);
+            catalog.publish_catalog_changed(CatalogChangedNotification::ThreadRemoved {
+                thread_id: thread_id.clone(),
+                workspace_id: deleted.workspace_id.clone(),
+                detached_child_ids: deleted.detached_child_ids.clone(),
+            });
+            for batch in deleted.affected_worker_batches {
+                catalog.publish_worker_batch(batch);
+            }
+            catalog.publish_focus(runtime.store()).await;
+            drop(catalog);
+            if let Some(slot) = evicted_slot {
+                runtime
+                    .threads
+                    .close_evicted_session(&thread_id, slot)
+                    .await;
+            }
+            drop(thread_guard);
+            runtime.threads.remove_thread_lock(&thread_id).await;
+            Ok(ThreadDeleteResult {
+                thread_id,
+                workspace_id: deleted.workspace_id,
+                detached_child_ids: deleted.detached_child_ids,
+            })
+        })
+        .await
     }
 
     pub(crate) async fn thread_mark_read(

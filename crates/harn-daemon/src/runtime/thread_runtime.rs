@@ -166,6 +166,30 @@ impl ThreadRuntime {
         lock.lock_owned().await
     }
 
+    /// Checks both launch reservations and streaming turns.
+    pub(super) async fn has_active_turn(&self, thread_id: &ThreadId) -> bool {
+        self.active_turns.lock().await.contains_key(thread_id)
+    }
+
+    /// Revokes bridge access and detaches a deleted thread under the catalog lock.
+    pub(super) async fn evict_idle_thread(&self, thread_id: &ThreadId) -> Option<SessionSlot> {
+        self.worker_auth.revoke_thread(thread_id);
+        self.sessions.lock().await.remove(thread_id)
+    }
+
+    /// Drains an evicted slot after releasing the catalog lock.
+    pub(super) async fn close_evicted_session(&self, thread_id: &ThreadId, slot: SessionSlot) {
+        let record = slot.write().await.take();
+        if let Some(record) = record {
+            close_session_bounded(thread_id, record.session).await;
+        }
+    }
+
+    /// Forgets a permanently deleted ID even if waiters still own the old lock.
+    pub(super) async fn remove_thread_lock(&self, thread_id: &ThreadId) {
+        self.thread_locks.lock().await.remove(thread_id);
+    }
+
     /// Reclaims unused locks after thread deletion.
     pub(crate) async fn prune_thread_locks(&self, thread_ids: &[ThreadId]) {
         if thread_ids.is_empty() {
@@ -771,5 +795,138 @@ pub(super) async fn close_session_bounded(thread_id: &ThreadId, session: Box<dyn
                 "timed out waiting for agent session close"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::DriverRegistry;
+    use crate::runtime::fault_store::{Fault, FaultInjectingStore, ReadGate, ReadGates};
+    use harn_ledger::AccountHomes;
+    use harn_protocol::{
+        DriverKind, HomeIsolation, ProjectAddParams, ProviderAddInstanceParams, StreamDelta,
+        ThreadCreateParams, ThreadDeleteParams, ThreadStreamDeltaNotification,
+    };
+
+    #[tokio::test]
+    async fn delete_clears_runtime_state_and_forgets_lock_even_with_waiters() {
+        let root = std::env::temp_dir().join(format!("harn-delete-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Arc::new(harn_store::TursoStore::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let gates = Arc::new(ReadGates::default());
+        let gated = Arc::new(FaultInjectingStore {
+            inner: store,
+            fault: Fault::ReadGate(gates.clone()),
+        });
+        let runtime = DaemonRuntime::initialize(
+            gated,
+            DriverRegistry::default_live(),
+            Arc::new(harn_vcs::GitVcs::new()),
+            AccountHomes::new(root.join("accounts")),
+            root.join("worktrees"),
+            tokio::sync::watch::channel(false).0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let provider = runtime
+            .provider_add_instance(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "test".into(),
+                isolation: HomeIsolation::HostDefault,
+            })
+            .await
+            .unwrap()
+            .instance;
+        let workspace = runtime
+            .project_add(ProjectAddParams {
+                root_path: root.display().to_string(),
+                name: None,
+                default_base_ref: Some("main".into()),
+            })
+            .await
+            .unwrap()
+            .workspace;
+        let thread = runtime
+            .thread_create(ThreadCreateParams {
+                workspace_id: workspace.id.clone(),
+                provider_instance_id: provider.id,
+                model_id: None,
+                permission_mode: Some("auto".into()),
+                title: None,
+            })
+            .await
+            .unwrap()
+            .thread;
+        let id = thread.id;
+        runtime
+            .usage_ledger
+            .lock()
+            .unwrap()
+            .seed_thread_cumulative_baseline(&id, Default::default());
+        runtime.streams.push_delta(ThreadStreamDeltaNotification {
+            thread_id: id.clone(),
+            workspace_id: workspace.id,
+            turn_id: TurnId::try_new("turn").unwrap(),
+            created_at_ms: 1,
+            delta: StreamDelta::AssistantMessage {
+                item_id: "m".into(),
+                delta: "content".into(),
+                phase: None,
+            },
+        });
+        assert_eq!(runtime.streams.snapshot_for_workspace(None).1.len(), 1);
+        let slot = runtime.threads.session_slot(&id).await;
+        let read = slot.read().await;
+        let params = ThreadDeleteParams {
+            thread_id: id.clone(),
+        };
+        // Pause one caller after its initial lookup so the other commits first.
+        let gate = ReadGate::default();
+        let (entered, release) = (gate.entered.clone(), gate.release.clone());
+        *gates.thread_gate.lock().unwrap() = Some((id.clone(), gate));
+        let second = tokio::spawn({
+            let runtime = runtime.clone();
+            let params = params.clone();
+            async move { runtime.thread_delete(params).await }
+        });
+        time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let delete = tokio::spawn({
+            let runtime = runtime.clone();
+            let params = params.clone();
+            async move { runtime.thread_delete(params).await }
+        });
+        time::timeout(Duration::from_secs(5), async {
+            while runtime.threads.sessions.lock().await.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let waiter = runtime.threads.lock_thread(&id);
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        release.notify_one();
+        drop(read);
+        delete.await.unwrap().unwrap();
+        assert_eq!(
+            second.await.unwrap().unwrap_err().code,
+            harn_protocol::RPC_CODE_NOT_FOUND
+        );
+        let _guard = waiter.await;
+        assert!(runtime.streams.snapshot_for_workspace(None).1.is_empty());
+        assert!(!runtime.usage_ledger.lock().unwrap().has_thread(&id));
+        assert_eq!(
+            runtime.thread_delete(params).await.unwrap_err().code,
+            harn_protocol::RPC_CODE_NOT_FOUND
+        );
+        assert!(!runtime.threads.thread_locks.lock().await.contains_key(&id));
+        runtime.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -22,10 +22,10 @@ use turso::Builder;
 
 use crate::error::StoreError;
 use crate::models::{
-    AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
-    ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
-    ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
+    AnnotationPatch, AnnotationRecord, DeletedThread, EnvironmentRecord, NewAnnotation, NewEvent,
+    NewProject, NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace,
+    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent,
+    ThreadRecord, ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
 use crate::store::{BoxFuture, Store};
 use codec::map_turso_error;
@@ -417,11 +417,14 @@ impl Store for TursoStore {
         self.list_threads_read(workspace_id)
     }
 
-    fn delete_thread(&self, thread_id: &ThreadId) -> BoxFuture<'_, Result<(), StoreError>> {
+    fn delete_idle_thread(
+        &self,
+        thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<DeletedThread, StoreError>> {
         let thread_id = thread_id.clone();
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Thread(ThreadWrite::DeleteThread { thread_id, reply })
+                WriteCommand::Thread(ThreadWrite::DeleteIdleThread { thread_id, reply })
             })
             .await
         })

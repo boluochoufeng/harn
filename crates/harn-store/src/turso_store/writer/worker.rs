@@ -11,12 +11,12 @@ use harn_protocol::{
 };
 use tokio::sync::oneshot;
 use turso::Connection;
-use turso::transaction::{Transaction, TransactionBehavior};
+use turso::transaction::Transaction;
 
 use super::super::codec::{decode_thread_row, map_turso_error, req_i64, req_text};
 use super::super::worker::batches;
-use super::now_unix_ms;
 use super::thread::{append_events_in_tx, exec_create_thread};
+use super::{immediate, now_unix_ms};
 use crate::{
     NewEvent, NewThread, NewWorkerBatch, ReconciledBoot, StoreError, StoredEvent, WakeClaimMode,
     WorkerCommitEffect, WorkerDispatch, WorkerThreadTarget,
@@ -159,25 +159,6 @@ pub(super) async fn dispatch_worker(conn: &mut Connection, command: WorkerWrite)
     }
 }
 
-async fn immediate<T>(
-    conn: &mut Connection,
-    operation: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, StoreError>,
-) -> Result<T, StoreError> {
-    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
-        .await
-        .map_err(map_turso_error)?;
-    match operation(&tx).await {
-        Ok(result) => {
-            tx.commit().await.map_err(map_turso_error)?;
-            Ok(result)
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
-        }
-    }
-}
-
 async fn set_hold(
     conn: &Connection,
     thread: &ThreadId,
@@ -208,7 +189,8 @@ fn invalid(id: impl ToString, reason: &str) -> StoreError {
     }
 }
 
-async fn batch_by_id(
+/// Reloads a complete batch, rejecting an empty or missing batch.
+pub(super) async fn batch_by_id(
     conn: &Connection,
     id: &WorkerBatchId,
 ) -> Result<WorkerBatchSummary, StoreError> {

@@ -545,6 +545,7 @@ export class DiffAnnotationsStore {
         this.host.getTransport() === callTransport &&
         this.host.getActiveWorkspaceId() === targetWsId &&
         !this.host.isComposingNewThread() &&
+        Boolean(this.host.findThread(input.targetThreadId)) &&
         this.host.getActiveThreadId() === startThreadId
       ) {
         if (startThreadId && input.targetThreadId !== startThreadId && !this.state.diffReviewOrigin) {
@@ -588,6 +589,11 @@ export class DiffAnnotationsStore {
     removedThreadIds: ReadonlySet<ThreadId>,
   ): void {
     const patch: Partial<DiffAnnotationsSnapshot> = {};
+    if (this.state.activeAnnotations.some((ann) =>
+      ann.sent_thread_id != null && removedThreadIds.has(ann.sent_thread_id),
+    )) {
+      patch.activeAnnotations = this.state.activeAnnotations;
+    }
     if (this.state.diffReview && removedWorkspaceIds.has(this.state.diffReview.workspaceId)) {
       patch.diffReview = null;
     }
@@ -605,6 +611,13 @@ export class DiffAnnotationsStore {
   }
 
   private patchState(patch: Partial<DiffAnnotationsSnapshot>): void {
+    if (patch.activeAnnotations) {
+      patch.activeAnnotations = patch.activeAnnotations.map((ann) =>
+        ann.sent_thread_id != null && !this.host.findThread(ann.sent_thread_id)
+          ? { ...ann, sent_thread_id: null, sent_turn_id: null }
+          : ann,
+      );
+    }
     this.state = { ...this.state, ...patch };
     this.host.onStateChange();
   }

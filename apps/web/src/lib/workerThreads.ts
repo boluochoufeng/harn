@@ -53,3 +53,49 @@ export function summarizeAutoWorkers(batches: readonly WorkerBatchSummary[] | un
   const summary = summarizeWorkers(batches?.filter((batch) => batch.wake_mode === "auto") ?? []);
   return { ...summary, hasWaitingAutoWorkers: summary.activeBatches.length > 0 };
 }
+
+export function detachWorker(batch: WorkerBatchSummary, threadId: ThreadId): WorkerBatchSummary {
+  if (!batch.runs.some((run) => run.worker_thread_id === threadId)) return batch;
+  return {
+    ...batch,
+    runs: batch.runs.map((run) =>
+      run.worker_thread_id === threadId ? { ...run, worker_thread_id: null } : run,
+    ),
+  };
+}
+
+export function threadDeletionRules(thread: Thread, queued: number, batches: WorkerBatchSummary[]) {
+  let running = 0;
+  let claimed = false;
+  let pending = 0;
+  let uncertain = 0;
+  let assigned = false;
+  let undeliveredWorkerCount = 0;
+  for (const batch of batches) {
+    for (const run of batch.runs) {
+      if (run.worker_thread_id === thread.id && run.status.state === "running") assigned = true;
+      if (batch.parent_thread_id !== thread.id) continue;
+      if (run.status.state === "running") running++;
+      if (run.status.state === "settled") {
+        const delivery = run.status.delivery.state;
+        if (delivery === "claimed") claimed = true;
+        if (delivery === "pending" || delivery === "uncertain_delivery") {
+          undeliveredWorkerCount++;
+          if (batch.wake_mode !== "auto" || thread.hold_auto_wake) continue;
+          if (delivery === "pending") pending++;
+          else uncertain++;
+        }
+      }
+    }
+  }
+  let blocker = null;
+  if (thread.status.state === "running" || thread.status.state === "needs_decision") {
+    blocker = "Cancel the active turn or resolve the pending approval first.";
+  } else if (queued) blocker = "Remove queued messages first.";
+  else if (running) blocker = "Cancel running workers or choose Stop all first.";
+  else if (claimed) blocker = "Worker wake delivery is in flight.";
+  else if (pending) blocker = "Wait for automatic delivery or choose Wake now.";
+  else if (uncertain) blocker = "Choose Retry wake to confirm delivery. This may resend results.";
+  else if (assigned) blocker = "Cancel the running worker assignment first.";
+  return { blocker, undeliveredWorkerCount };
+}

@@ -295,6 +295,11 @@ impl StreamHub {
         }
     }
 
+    /// Discards live turns belonging to a deleted thread under the catalog barrier.
+    pub(crate) fn clear_thread(&self, thread_id: &ThreadId) {
+        self.lock().turns.retain(|(tid, _), _| tid != thread_id);
+    }
+
     /// Discards live turns whose workspaces were deleted under the catalog barrier.
     pub(crate) fn clear_workspaces(&self, workspace_ids: &[WorkspaceId]) {
         self.lock()

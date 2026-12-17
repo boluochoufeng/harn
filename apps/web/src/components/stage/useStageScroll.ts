@@ -43,6 +43,12 @@ export function useStageScroll(
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const followByThreadRef = useRef(new Map<string, boolean>());
+  useEffect(() => {
+    const live = new Set(wb.threads.map((t) => t.id));
+    for (const id of followByThreadRef.current.keys()) {
+      if (!live.has(id)) followByThreadRef.current.delete(id);
+    }
+  }, [wb.threads]);
   const isFollowingRef = useRef(true);
   const programmaticScrollRef = useRef<number | null>(null);
   const disclosureRafRef = useRef<number | null>(null);

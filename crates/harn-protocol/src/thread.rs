@@ -25,6 +25,9 @@ pub const METHOD_THREAD_SEND_MESSAGE: &str = "thread.send_message";
 /// JSON-RPC method name for cancelling an active or approval-blocked turn.
 pub const METHOD_THREAD_CANCEL_TURN: &str = "thread.cancel_turn";
 
+/// RPC method name for deleting an idle thread and its persisted event stream.
+pub const METHOD_THREAD_DELETE: &str = "thread.delete";
+
 /// JSON-RPC method name for marking a completed or errored thread as read (`Idle`).
 pub const METHOD_THREAD_MARK_READ: &str = "thread.mark_read";
 
@@ -270,6 +273,24 @@ pub struct ThreadCancelTurnParams {
 pub struct ThreadCancelTurnResult {
     /// Confirms the cancellation request was accepted.
     pub ok: bool,
+}
+
+/// Parameters for `thread.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadDeleteParams {
+    /// Target idle thread identifier.
+    pub thread_id: ThreadId,
+}
+
+/// Result returned by `thread.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadDeleteResult {
+    /// Identifier of the deleted thread.
+    pub thread_id: ThreadId,
+    /// Workspace that owned the deleted thread.
+    pub workspace_id: WorkspaceId,
+    /// Surviving child threads whose `parent_thread_id` was cleared, ordered deterministically.
+    pub detached_child_ids: Vec<ThreadId>,
 }
 
 /// Parameters for `thread.mark_read`.

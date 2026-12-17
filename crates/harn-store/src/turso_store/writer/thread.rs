@@ -1,7 +1,8 @@
 //! Thread lifecycle, queue, token usage, boot reconciliation, and event SQL executors.
 
 use harn_protocol::{
-    ErrorEvent, EventPayload, EventSeq, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkspaceId,
+    ErrorEvent, EventPayload, EventSeq, QueuedMessage, ThreadId, ThreadQueue, ThreadStatus, TurnId,
+    WorkerBatchId, WorkspaceId,
 };
 use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
@@ -12,8 +13,8 @@ use super::super::codec::{
 };
 use crate::error::StoreError;
 use crate::models::{
-    NewEvent, NewThread, ReconciledBoot, ReconciledThread, ThreadRecord, ThreadTransitionCommit,
-    encode_thread_status,
+    DeletedThread, NewEvent, NewThread, ReconciledBoot, ReconciledThread, ThreadRecord,
+    ThreadTransitionCommit, encode_thread_status,
 };
 
 use super::now_unix_ms;
@@ -24,9 +25,9 @@ pub(in crate::turso_store) enum ThreadWrite {
         thread: NewThread,
         reply: oneshot::Sender<Result<ThreadRecord, StoreError>>,
     },
-    DeleteThread {
+    DeleteIdleThread {
         thread_id: ThreadId,
-        reply: oneshot::Sender<Result<(), StoreError>>,
+        reply: oneshot::Sender<Result<DeletedThread, StoreError>>,
     },
     TransitionThreadStatus {
         thread_id: ThreadId,
@@ -77,8 +78,12 @@ pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite)
         ThreadWrite::CreateThread { thread, reply } => {
             let _ = reply.send(exec_create_thread(conn, thread, ThreadStatus::Idle).await);
         }
-        ThreadWrite::DeleteThread { thread_id, reply } => {
-            let _ = reply.send(exec_delete_thread(conn, &thread_id).await);
+        ThreadWrite::DeleteIdleThread { thread_id, reply } => {
+            let result = super::immediate(conn, async |tx| {
+                exec_delete_idle_thread(tx, &thread_id).await
+            })
+            .await;
+            let _ = reply.send(result);
         }
         ThreadWrite::TransitionThreadStatus {
             thread_id,
@@ -206,47 +211,165 @@ pub(super) async fn exec_create_thread(
     })
 }
 
-async fn exec_delete_thread(conn: &mut Connection, thread_id: &ThreadId) -> Result<(), StoreError> {
-    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
-        .await
-        .map_err(map_turso_error)?;
-    let result = async {
-        // Clear `sent_turn_id` alongside the FK `ON DELETE SET NULL` on `sent_thread_id` so
-        // deleted threads never leave orphaned turn backlinks on sent annotations.
-        tx.execute(
-            "UPDATE diff_annotations SET sent_turn_id = NULL WHERE sent_thread_id = ?1",
-            [Value::Text(thread_id.as_str().to_owned())],
+async fn exec_delete_idle_thread(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+) -> Result<DeletedThread, StoreError> {
+    let id = thread_id.as_str();
+    let invalid = |reason: String| StoreError::InvalidStateTransition {
+        entity: "thread",
+        id: id.to_owned(),
+        reason,
+    };
+    let mut rows = tx
+        .query(
+            "SELECT workspace_id, status, hold_auto_wake FROM threads WHERE id = ?1",
+            [id],
         )
         .await
         .map_err(map_turso_error)?;
-        let affected = tx
-            .execute(
-                "DELETE FROM threads WHERE id = ?1",
-                [Value::Text(thread_id.as_str().to_owned())],
-            )
-            .await
-            .map_err(map_turso_error)?;
-
-        if affected == 0 {
-            return Err(StoreError::NotFound {
-                entity: "thread",
-                id: thread_id.to_string(),
-            });
-        }
-        Ok(())
+    let row = rows
+        .next()
+        .await
+        .map_err(map_turso_error)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "thread",
+            id: id.to_owned(),
+        })?;
+    drop(rows);
+    let workspace_id = WorkspaceId::try_new(req_text(&row, 0, "threads.workspace_id")?)?;
+    if !matches!(
+        req_text(&row, 1, "threads.status")?.as_str(),
+        "idle" | "ready" | "error"
+    ) {
+        return Err(invalid(
+            "cannot delete thread with an active turn; cancel it or resolve the approval first"
+                .into(),
+        ));
     }
-    .await;
-
-    match result {
-        Ok(()) => {
-            tx.commit().await.map_err(map_turso_error)?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
+    let hold = req_i64(&row, 2, "threads.hold_auto_wake")? != 0;
+    let mut rows = tx
+        .query(
+            "SELECT items_json FROM thread_queues WHERE thread_id = ?1",
+            [id],
+        )
+        .await
+        .map_err(map_turso_error)?;
+    if let Some(row) = rows.next().await.map_err(map_turso_error)? {
+        let items: Vec<QueuedMessage> =
+            serde_json::from_str(&req_text(&row, 0, "thread_queues.items_json")?)?;
+        if !items.is_empty() {
+            return Err(invalid(format!(
+                "cannot delete thread with {} queued message(s); remove queued messages first",
+                items.len()
+            )));
         }
     }
+    drop(rows);
+    let mut rows = tx
+        .query(
+            "SELECT COUNT(CASE WHEN r.state = 'running' THEN 1 END),
+                    COUNT(CASE WHEN r.delivery_state = 'claimed' THEN 1 END),
+                    COUNT(CASE WHEN b.wake_mode = 'auto' AND r.delivery_state = 'pending' THEN 1 END),
+                    COUNT(CASE WHEN b.wake_mode = 'auto' AND r.delivery_state = 'uncertain_delivery' THEN 1 END)
+             FROM worker_runs r JOIN worker_batches b ON b.id = r.batch_id
+             WHERE b.parent_thread_id = ?1",
+            [id],
+        )
+        .await
+        .map_err(map_turso_error)?;
+    let row = rows
+        .next()
+        .await
+        .map_err(map_turso_error)?
+        .expect("an aggregate without GROUP BY always returns one row");
+    drop(rows);
+    let running = req_i64(&row, 0, "running")?;
+    let claimed = req_i64(&row, 1, "claimed")?;
+    let pending = req_i64(&row, 2, "pending")?;
+    let uncertain = req_i64(&row, 3, "uncertain_delivery")?;
+    if running > 0 {
+        return Err(invalid(format!(
+            "cannot delete thread with {running} running worker run(s); cancel or stop workers first"
+        )));
+    }
+    if claimed > 0 {
+        return Err(invalid(
+            "cannot delete thread while worker wake delivery is in flight".into(),
+        ));
+    }
+    if !hold && pending > 0 {
+        return Err(invalid(format!(
+            "cannot delete thread while {pending} automatic worker result(s) await delivery; wait for delivery or run Wake now"
+        )));
+    }
+    if !hold && uncertain > 0 {
+        return Err(invalid(format!(
+            "cannot delete thread while {uncertain} automatic worker result(s) have uncertain delivery; retry wake (may resend results)"
+        )));
+    }
+    let mut rows = tx
+        .query(
+            "SELECT 1 FROM worker_runs WHERE worker_thread_id = ?1 AND state = 'running' LIMIT 1",
+            [id],
+        )
+        .await
+        .map_err(map_turso_error)?;
+    if rows.next().await.map_err(map_turso_error)?.is_some() {
+        return Err(invalid(
+            "cannot delete worker thread while its assignment is running; cancel it first".into(),
+        ));
+    }
+    drop(rows);
+    let mut rows = tx
+        .query(
+            "SELECT id FROM threads WHERE parent_thread_id = ?1 AND id <> ?1
+             ORDER BY created_at_ms ASC, id ASC",
+            [id],
+        )
+        .await
+        .map_err(map_turso_error)?;
+    let mut detached_child_ids = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_turso_error)? {
+        detached_child_ids.push(ThreadId::try_new(req_text(&row, 0, "threads.id")?)?);
+    }
+    let mut rows = tx
+        .query(
+            "SELECT DISTINCT r.batch_id FROM worker_runs r
+             JOIN worker_batches b ON b.id = r.batch_id
+             WHERE r.worker_thread_id = ?1 AND b.parent_thread_id <> ?1
+             ORDER BY r.batch_id ASC",
+            [id],
+        )
+        .await
+        .map_err(map_turso_error)?;
+    let mut affected_batch_ids = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_turso_error)? {
+        affected_batch_ids.push(WorkerBatchId::try_new(req_text(
+            &row,
+            0,
+            "worker_runs.batch_id",
+        )?)?);
+    }
+    // The foreign key clears only the thread half of sent annotation links.
+    tx.execute(
+        "UPDATE diff_annotations SET sent_turn_id = NULL WHERE sent_thread_id = ?1",
+        [id],
+    )
+    .await
+    .map_err(map_turso_error)?;
+    tx.execute("DELETE FROM threads WHERE id = ?1", [id])
+        .await
+        .map_err(map_turso_error)?;
+    let mut affected_worker_batches = Vec::new();
+    for batch_id in affected_batch_ids {
+        affected_worker_batches.push(super::worker::batch_by_id(tx, &batch_id).await?);
+    }
+    Ok(DeletedThread {
+        workspace_id,
+        detached_child_ids,
+        affected_worker_batches,
+    })
 }
 
 async fn exec_transition_thread_status(

@@ -104,15 +104,15 @@ pub use system::{
 };
 pub use thread::{
     DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
-    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
-    METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL,
-    METHOD_THREAD_SEND_MESSAGE, PromptAttachment, PromptContext, QueueAction, QueuedMessage,
-    Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
-    ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadEvent,
-    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
-    ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueue, ThreadQueueParams,
-    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
-    ThreadSendMessageResult,
+    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
+    METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, PromptAttachment, PromptContext,
+    QueueAction, QueuedMessage, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
+    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventsParams, ThreadEventsResult,
+    ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueue,
+    ThreadQueueParams, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
+    ThreadSendMessageParams, ThreadSendMessageResult,
 };
 pub use ts_export::render_typescript;
 pub use worker::{

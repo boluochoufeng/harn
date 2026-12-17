@@ -31,6 +31,7 @@ export const METHOD_THREAD_CREATE = "thread.create";
 export const METHOD_THREAD_QUEUE = "thread.queue";
 export const METHOD_THREAD_SEND_MESSAGE = "thread.send_message";
 export const METHOD_THREAD_CANCEL_TURN = "thread.cancel_turn";
+export const METHOD_THREAD_DELETE = "thread.delete";
 export const METHOD_THREAD_MARK_READ = "thread.mark_read";
 export const METHOD_THREAD_RESOLVE_APPROVAL = "thread.resolve_approval";
 export const METHOD_THREAD_ANSWER_QUESTION = "thread.answer_question";
@@ -573,7 +574,19 @@ detached_child_ids: Array<WorkspaceId>, } | { "kind": "thread_upserted",
 /**
  * Supplies the committed thread state.
  */
-thread: Thread, } | { "kind": "provider_instance_upserted",
+thread: Thread, } | { "kind": "thread_removed",
+/**
+ * Identifier of the deleted thread.
+ */
+thread_id: ThreadId,
+/**
+ * Workspace that owned the deleted thread.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Surviving child threads whose `parent_thread_id` was cleared.
+ */
+detached_child_ids: Array<ThreadId>, } | { "kind": "provider_instance_upserted",
 /**
  * Supplies the committed account metadata.
  */
@@ -2552,6 +2565,32 @@ export type ThreadCreateResult = {
  * Newly created thread initialized in [`ThreadStatus::Idle`].
  */
 thread: Thread, };
+
+/**
+ * Parameters for `thread.delete`.
+ */
+export type ThreadDeleteParams = {
+/**
+ * Target idle thread identifier.
+ */
+thread_id: ThreadId, };
+
+/**
+ * Result returned by `thread.delete`.
+ */
+export type ThreadDeleteResult = {
+/**
+ * Identifier of the deleted thread.
+ */
+thread_id: ThreadId,
+/**
+ * Workspace that owned the deleted thread.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Surviving child threads whose `parent_thread_id` was cleared, ordered deterministically.
+ */
+detached_child_ids: Array<ThreadId>, };
 
 /**
  * Single persisted canonical thread event returned by `thread.events`.

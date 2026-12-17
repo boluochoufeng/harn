@@ -142,7 +142,7 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
     );
 
     // ON DELETE CASCADE: deleting thread removes its events.
-    store.delete_thread(&seed.thread).await.unwrap();
+    store.delete_idle_thread(&seed.thread).await.unwrap();
     assert_eq!(
         store.list_events_after(EventSeq::ZERO, 10).await.unwrap(),
         Vec::new()
@@ -170,7 +170,7 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
 
     // Deleting missing entities returns StoreError::NotFound.
     assert!(matches!(
-        store.delete_thread(&seed.thread).await,
+        store.delete_idle_thread(&seed.thread).await,
         Err(StoreError::NotFound {
             entity: "thread",
             ..

@@ -145,6 +145,11 @@ pub(crate) enum ThreadCommand {
     Cancel {
         thread_id: ThreadId,
     },
+    /// Deletes an idle conversation and its stored history.
+    Delete {
+        /// Identifies the conversation to remove.
+        thread_id: ThreadId,
+    },
     MarkRead {
         thread_id: ThreadId,
     },
@@ -505,6 +510,11 @@ enum ThreadSubcommand {
     Answer(ThreadAnswerArgs),
     #[command(about = "Request cancellation of an active turn")]
     Cancel(ThreadTargetArgs),
+    #[command(
+        visible_aliases = ["delete", "remove"],
+        about = "Delete an idle conversation thread"
+    )]
+    Rm(ThreadTargetArgs),
     #[command(name = "mark-read", about = "Mark a thread's events as read")]
     MarkRead(ThreadTargetArgs),
 }
@@ -913,6 +923,12 @@ fn into_thread_command(command: ThreadSubcommand) -> (OutputFormat, ThreadComman
                 thread_id: args.thread_id,
             },
         ),
+        ThreadSubcommand::Rm(args) => (
+            args.output.format(),
+            ThreadCommand::Delete {
+                thread_id: args.thread_id,
+            },
+        ),
         ThreadSubcommand::MarkRead(args) => (
             args.output.format(),
             ThreadCommand::MarkRead {
@@ -1299,6 +1315,23 @@ mod tests {
                 }),
             })
         );
+    }
+
+    #[test]
+    fn parses_thread_deletion_and_aliases() {
+        for name in ["rm", "delete", "remove"] {
+            assert_eq!(
+                parse_args(os_args(&["thread", name, "thr_1", "--json"])).unwrap(),
+                Command::Run(RunCommand {
+                    format: OutputFormat::Json,
+                    socket: None,
+                    action: Action::Thread(ThreadCommand::Delete {
+                        thread_id: ThreadId::try_new("thr_1").unwrap()
+                    }),
+                })
+            );
+            assert!(parse_args(os_args(&["thread", name])).is_err());
+        }
     }
 
     #[test]

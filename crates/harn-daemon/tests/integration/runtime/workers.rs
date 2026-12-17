@@ -49,7 +49,12 @@ async fn access(client: &mut RpcClient, parent: &Thread, access: WorkerAccess) {
         .await;
 }
 
-fn request(parent: &Thread, mode: WorkerWakeMode, briefs: &[&str]) -> WorkerDispatchParams {
+/// Prepares a dispatch request for a parent and a list of fresh worker briefs.
+pub(super) fn request(
+    parent: &Thread,
+    mode: WorkerWakeMode,
+    briefs: &[&str],
+) -> WorkerDispatchParams {
     WorkerDispatchParams {
         parent_thread_id: parent.id.clone(),
         wake_mode: mode,
@@ -69,21 +74,27 @@ fn request(parent: &Thread, mode: WorkerWakeMode, briefs: &[&str]) -> WorkerDisp
     }
 }
 
-async fn dispatch(client: &mut RpcClient, params: &WorkerDispatchParams) -> WorkerBatchSummary {
+/// Returns the batch committed by a successful dispatch.
+pub(super) async fn dispatch(
+    client: &mut RpcClient,
+    params: &WorkerDispatchParams,
+) -> WorkerBatchSummary {
     client
         .call::<_, WorkerDispatchResult>(METHOD_WORKER_DISPATCH, Some(params))
         .await
         .batch
 }
 
-fn child(batch: &WorkerBatchSummary, i: usize) -> &ThreadId {
+/// Identifies a freshly reserved worker by task position.
+pub(super) fn child(batch: &WorkerBatchSummary, i: usize) -> &ThreadId {
     batch.runs[i]
         .worker_thread_id
         .as_ref()
         .expect("fresh dispatch retains the child link")
 }
 
-async fn wait_status(
+/// Waits for a thread in the parent workspace to reach the expected status.
+pub(super) async fn wait_status(
     client: &mut RpcClient,
     parent: &Thread,
     id: &ThreadId,
@@ -441,6 +452,7 @@ async fn stop_all_holds_idle_parent_and_pauses_queue_even_during_child_launch() 
     entered.notified().await;
     driver.telemetry().finish.notify_one();
     wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    assert_delete_blocked(&mut client, child(&batch, 0)).await;
     let stopped: WorkerStopAllResult = client
         .call(
             METHOD_WORKER_STOP_ALL,
@@ -450,6 +462,7 @@ async fn stop_all_holds_idle_parent_and_pauses_queue_even_during_child_launch() 
         )
         .await;
     assert_eq!(stopped.run_ids, [batch.runs[0].run_id.clone()]);
+    assert_delete_blocked(&mut client, child(&batch, 0)).await;
     release.notify_one();
     wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Idle).await;
     let paused = queue(&mut client, &parent, 0, QueueAction::Get).await;
@@ -658,6 +671,7 @@ async fn cancelling_wake_before_submission_releases_claim_and_holds_parent() {
         second.call_err(METHOD_WORKER_WAKE_NOW, Some(params)),
         async {
             entered.notified().await;
+            assert_delete_blocked(&mut client, &parent.id).await;
             let _: ThreadCancelTurnResult = client
                 .call(
                     METHOD_THREAD_CANCEL_TURN,
@@ -1208,6 +1222,114 @@ async fn interrupted_parent_closes_before_idle_and_wake_resumes_fresh_session() 
                 && spec.existing_session_id.as_deref() == Some("fake_codex_session_1"))
             .count(),
         2
+    );
+    server.shutdown().await.unwrap();
+}
+
+async fn assert_delete_blocked(client: &mut RpcClient, id: &ThreadId) -> String {
+    let error = client
+        .call_err(
+            METHOD_THREAD_DELETE,
+            Some(ThreadDeleteParams {
+                thread_id: id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(error.code, RPC_CODE_INVALID_STATE_TRANSITION);
+    error.message
+}
+
+#[tokio::test]
+async fn delete_rejects_launch_stream_approval_and_interrupt_retirement() {
+    let temp = ShortTempDir::new("delactive");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    driver
+        .telemetry()
+        .restart_after_interrupt
+        .store(true, Ordering::Release);
+    let (entered, start) = driver.pause_next_start();
+    let (closing, release) = driver.pause_next_close();
+    let mut sender = RpcClient::connect(server.socket_path()).await;
+    let (_, ()) = tokio::join!(
+        send_message(&mut sender, &parent.id, "wait_cancel"),
+        async {
+            entered.notified().await;
+            assert!(
+                assert_delete_blocked(&mut client, &parent.id)
+                    .await
+                    .contains("active")
+            );
+            start.notify_one();
+        }
+    );
+    assert_delete_blocked(&mut client, &parent.id).await;
+    let cancel = ThreadCancelTurnParams {
+        thread_id: parent.id.clone(),
+    };
+    let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(&cancel)).await;
+    time::timeout(CHECKPOINT_TIMEOUT, closing.notified())
+        .await
+        .unwrap();
+    assert_delete_blocked(&mut client, &parent.id).await;
+    release.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    send_message(&mut client, &parent.id, "wait_cancel_in_approval").await;
+    wait_for_thread_status(&mut client, &parent.workspace_id, &parent.id, |s| {
+        matches!(s, ThreadStatus::NeedsDecision { .. })
+    })
+    .await;
+    assert_delete_blocked(&mut client, &parent.id).await;
+    let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(cancel)).await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    let _: ThreadDeleteResult = client
+        .call(
+            METHOD_THREAD_DELETE,
+            Some(ThreadDeleteParams {
+                thread_id: parent.id,
+            }),
+        )
+        .await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_deletes_have_one_commit_and_refresh_error_focus() {
+    let temp = ShortTempDir::new("deldouble");
+    let (server, _, mut client, parent) = setup(&temp).await;
+    assert_eq!(
+        client.call_err(METHOD_THREAD_DELETE, None::<()>).await.code,
+        RPC_CODE_INVALID_PARAMS
+    );
+    send_message(&mut client, &parent.id, "rate_limit").await;
+    wait_for_thread_status(&mut client, &parent.workspace_id, &parent.id, |s| {
+        matches!(s, ThreadStatus::Error { .. })
+    })
+    .await;
+    assert_eq!(server.store().focus_counts().await.unwrap().error, 1);
+    let mut second = RpcClient::connect(server.socket_path()).await;
+    let params = ThreadDeleteParams {
+        thread_id: parent.id,
+    };
+    let (a, b) = tokio::join!(
+        client.call_raw(METHOD_THREAD_DELETE, Some(&params)),
+        second.call_raw(METHOD_THREAD_DELETE, Some(&params))
+    );
+    let (RpcResponse::Ok { result, .. }, RpcResponse::Err { error, .. }) =
+        (if matches!(a, RpcResponse::Ok { .. }) {
+            (a, b)
+        } else {
+            (b, a)
+        })
+    else {
+        panic!("only one delete can commit")
+    };
+    assert_eq!(error.code, RPC_CODE_NOT_FOUND);
+    let deleted: ThreadDeleteResult = serde_json::from_value(result).unwrap();
+    assert_eq!(deleted.thread_id, params.thread_id);
+    assert_eq!(deleted.workspace_id, parent.workspace_id);
+    assert_eq!(
+        server.store().focus_counts().await.unwrap(),
+        FocusCounts::default()
     );
     server.shutdown().await.unwrap();
 }

@@ -11,15 +11,16 @@ use harn_protocol::{
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
     METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
     METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN,
-    METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
-    METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
-    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
-    ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
-    ProviderRefreshQuotaParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
-    RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
-    ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadListParams,
+    METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
+    METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL,
+    METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE,
+    PROTOCOL_VERSION, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
+    ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
+    ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse,
+    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadCancelTurnParams,
+    ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadListParams,
     ThreadMarkReadParams, ThreadQueueParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
     WorkspaceCreateParams, WorkspaceCreatePreflightParams, WorkspaceDiffParams,
     WorkspaceListParams, WorkspaceRemoveParams,
@@ -386,6 +387,7 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
         | METHOD_THREAD_QUEUE
         | METHOD_THREAD_SEND_MESSAGE
         | METHOD_THREAD_CANCEL_TURN
+        | METHOD_THREAD_DELETE
         | METHOD_THREAD_MARK_READ
         | METHOD_THREAD_RESOLVE_APPROVAL
         | METHOD_THREAD_ANSWER_QUESTION
@@ -460,6 +462,12 @@ async fn handle_thread_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) ->
         METHOD_THREAD_CANCEL_TURN => {
             dispatch_required_params(req, |params: ThreadCancelTurnParams| {
                 runtime.thread_cancel_turn(params)
+            })
+            .await
+        }
+        METHOD_THREAD_DELETE => {
+            dispatch_required_params(req, |params: ThreadDeleteParams| {
+                runtime.thread_delete(params)
             })
             .await
         }

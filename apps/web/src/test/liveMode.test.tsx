@@ -27,6 +27,8 @@ import {
   METHOD_SYSTEM_HELLO,
   METHOD_SYSTEM_STATUS,
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+  METHOD_THREAD_DELETE,
+  METHOD_THREAD_QUEUE,
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
@@ -92,6 +94,8 @@ import {
   extractAnchorSnapshotFromDiff,
   formatDiffNoteLabel,
 } from "@/lib/promptAttachments";
+import { getWorkspaceAggregateStatus } from "@/state/types";
+import { getWorkspaceDisplayTitle } from "@/lib/workspaceTree";
 import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
 import {
   HarnRpcError,
@@ -178,6 +182,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   private threads: Thread[];
   private events: ThreadEvent[];
   private seq: number;
+  private nextThreadSeq = 1;
   private nextAnnSeq = 1;
   private bootProjectionNotifications: RpcNotificationEvent[];
   private listeners = new Set<(event: RpcNotificationEvent) => void>();
@@ -231,6 +236,10 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.workspaces = [...(opts.workspaces ?? [])];
     this.instances = (opts.instances ?? []).map((i) => ({ ...i }));
     this.threads = (opts.threads ?? []).map((t) => ({ ...t }));
+    for (const thread of this.threads) {
+      const match = /^thr_(\d+)$/.exec(thread.id);
+      if (match) this.nextThreadSeq = Math.max(this.nextThreadSeq, Number(match[1]) + 1);
+    }
     this.events = [...(opts.events ?? [])];
     this.seq = this.events.reduce((max, e) => Math.max(max, e.seq), 0);
     this.bootProjectionNotifications = [...(opts.bootProjectionNotifications ?? [])];
@@ -363,6 +372,12 @@ class FakeGate1LiveTransport implements RpcTransport {
         .filter((w) => !removedSet.has(w.id))
         .map((w) => (detachedSet.has(w.id) ? { ...w, parent_workspace_id: null } : w));
       this.threads = this.threads.filter((t) => !removedSet.has(t.workspace_id));
+    } else if (change.kind === "thread_removed") {
+      const { thread_id } = change;
+      this.threads = this.threads.filter((t) => t.id !== thread_id).map((t) =>
+        t.parent_thread_id === thread_id ? { ...t, parent_thread_id: null } : t,
+      );
+      this.events = this.events.filter((event) => event.thread_id !== thread_id);
     } else if (change.kind === "thread_upserted") {
       const idx = this.threads.findIndex((t) => t.id === change.thread.id);
       if (idx >= 0) this.threads[idx] = { ...change.thread };
@@ -1318,6 +1333,15 @@ class FakeGate1LiveTransport implements RpcTransport {
       case METHOD_THREAD_RESOLVE_APPROVAL:
         this.resolutions.push(params as RpcMethodMap[typeof METHOD_THREAD_RESOLVE_APPROVAL]["params"]);
         return { ok: true } as RpcMethodMap[M]["result"];
+      case METHOD_THREAD_DELETE: {
+        const { thread_id } = params as RpcMethodMap[typeof METHOD_THREAD_DELETE]["params"];
+        const target = this.threads.find((t) => t.id === thread_id);
+        if (!target) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Thread not found" });
+        const detached_child_ids = this.threads.filter((t) => t.parent_thread_id === thread_id).map((t) => t.id);
+        const result = { thread_id, workspace_id: target.workspace_id, detached_child_ids };
+        this.pushCatalogChanged({ kind: "thread_removed", ...result });
+        return result as RpcMethodMap[M]["result"];
+      }
       case METHOD_THREAD_CREATE: {
         if (this.deferredThreadCreateGate) {
           const gate = this.deferredThreadCreateGate;
@@ -1335,7 +1359,7 @@ class FakeGate1LiveTransport implements RpcTransport {
               : "auto"
             : "auto";
         const thread: Thread = {
-          id: `thr_${this.threads.length + 1}`,
+          id: `thr_${this.nextThreadSeq++}`,
           workspace_id: p.workspace_id,
           role: { kind: "user" },
           hold_auto_wake: false,
@@ -7553,5 +7577,490 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       providersLen: 2,
       activeWorkspaceId: workspace.id,
     });
+  });
+});
+
+function deleteFixture() {
+  const { project, workspace, instance, now } = makeBaseSeed();
+  const first: Thread = {
+    id: "thr_1", workspace_id: workspace.id, role: { kind: "user" }, hold_auto_wake: false,
+    parent_thread_id: null, provider_instance_id: instance.id, title: "First conversation",
+    status: { state: "idle" }, total_input_tokens: 0, total_output_tokens: 0,
+    created_at_ms: now, updated_at_ms: now,
+  };
+  const second = { ...first, id: "thr_2", title: "Second conversation", created_at_ms: now + 1 };
+  const seed = { projects: [project], workspaces: [workspace], instances: [instance], threads: [first, second] };
+  const snapshot = { ...seed, provider_instances: [instance] };
+  return { project, workspace, instance, first, second, seed, snapshot };
+}
+
+function removedThread(t: Thread): CatalogChangedNotification {
+  return { kind: "thread_removed", thread_id: t.id, workspace_id: t.workspace_id, detached_child_ids: [] };
+}
+
+function deleteGate() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  return { wait, release };
+}
+
+// Pause after the fake daemon has constructed the response, before the controller sees it.
+function pauseReply(transport: FakeGate1LiveTransport, target: RpcMethodName) {
+  const entered = deleteGate();
+  const gate = deleteGate();
+  const call = transport.call.bind(transport);
+  transport.call = async (method, params) => {
+    const res = await call(method, params);
+    if (method === target) {
+      entered.release();
+      await gate.wait;
+    }
+    return res;
+  };
+  return { entered: entered.wait, release: gate.release };
+}
+
+async function bootDeleteController(transport: FakeGate1LiveTransport) {
+  const controller = new WorkbenchController(transport);
+  controller.connect(transport);
+  await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+  return controller;
+}
+
+describe("thread deletion", () => {
+  it.each(["missed", "removed", "included", "upserted", "workspace gone"])(
+    "checks the installed catalog before transferring a pending creation (%s)", async (scenario) => {
+      const { seed, first, snapshot, workspace, instance } = deleteFixture();
+      const transport = new FakeGate1LiveTransport({ ...seed, threads: [] });
+      const controller = await bootDeleteController(transport);
+      try {
+        const pending = deleteGate();
+        const spy = vi.spyOn(transport, "call").mockImplementationOnce(async () => {
+          await pending.wait;
+          return { thread: first };
+        });
+        controller.setComposerDraft("initial");
+        controller.addComposerChip({ kind: "dom", label: "first", payload: "a" });
+        const send = controller.startThreadAndSend({ workspaceId: workspace.id, providerInstanceId: instance.id });
+        controller.setComposerDraft("follow-up");
+        controller.addComposerChip({ kind: "dom", label: "second", payload: "b" });
+        if (scenario === "removed") {
+          transport.pushCatalogChanged({ kind: "thread_upserted", thread: first });
+          transport.pushCatalogChanged(removedThread(first));
+        }
+        transport.pushCatalogSnapshot({
+          ...snapshot, threads: scenario === "included" ? [first] : [],
+          workspaces: scenario === "workspace gone" ? [] : [workspace],
+        });
+        if (scenario === "upserted") transport.pushCatalogChanged({ kind: "thread_upserted", thread: first });
+        pending.release();
+        const live = scenario === "included" || scenario === "upserted";
+        expect(await send).toBe(live);
+        expect(spy.mock.calls.filter(([m]) => m === METHOD_THREAD_SEND_MESSAGE)).toHaveLength(live ? 1 : 0);
+        const stream = controller.threadStream;
+        const state = stream.getState();
+        expect(state.pendingNewSendByWs).toEqual({});
+        expect(state.pendingSendsByThreadId).toEqual({});
+        expect(stream.hasInFlightSendForThread(first.id)).toBe(false);
+        expect(stream["inFlightSendKeys"].size).toBe(0);
+        if (!live) {
+          expect(state.loadedThreadIds.has(first.id)).toBe(false);
+          expect(state.draftsByKey["thread:thr_1"]).toBeUndefined();
+          if (scenario === "workspace gone") expect(state.draftsByKey).toEqual({});
+          else {
+            expect(state.draftsByKey["new:ws_1"]?.text).toBe("initial\n\nfollow-up");
+            expect(state.draftsByKey["new:ws_1"]?.chips.map((chip) => chip.label)).toEqual(["first", "second"]);
+          }
+        }
+      } finally {
+        controller.disconnect();
+      }
+    },
+  );
+
+  it("installs a resync atomically, preserves early live events and rejects late traffic and history", async () => {
+    const { seed, snapshot, first, second } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    const controller = await bootDeleteController(transport);
+    const stream = controller.threadStream;
+    const route = { thread_id: second.id, workspace_id: second.workspace_id, turn_id: "turn" };
+    const ev: ThreadEvent = {
+      ...route, seq: 10, created_at_ms: 5, kind: "user_message", payload: { text: "late" },
+    };
+    try {
+      const history = pauseReply(transport, METHOD_THREAD_EVENTS);
+      transport.pushThreadEvent(ev);
+      controller.selectThread(second.workspace_id, second.id);
+      await history.entered;
+      const changed = vi.fn();
+      controller.subscribe(changed);
+      transport.emit({ method: NOTIF_CATALOG_SNAPSHOT, params: snapshot });
+      transport.pushCatalogChanged(removedThread(second));
+      expect(stream.getThreadEventsSnapshot(second.id)).toHaveLength(1);
+      expect(changed).not.toHaveBeenCalled();
+      transport.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
+      expect(changed).toHaveBeenCalledTimes(1);
+      history.release();
+      transport.emit({ method: NOTIF_EVENT_APPENDED, params: { ...ev, ...route } });
+      transport.emit({ method: NOTIF_THREAD_STREAM_SNAPSHOT, params: {
+        ...route, updated_at_ms: 11, items: [{ kind: "assistant_message", item_id: "a", text: "late", started_at_ms: 1 }],
+      } });
+      transport.emit({ method: NOTIF_THREAD_STREAM_DELTA, params: {
+        ...route, created_at_ms: 12, delta: { kind: "assistant_message", item_id: "a", delta: "late" },
+      } });
+      await new Promise(requestAnimationFrame);
+      expect(stream.getThreadLiveStreamSnapshot(second.id)).toBeNull();
+      expect(stream.getThreadEventsSnapshot(second.id)).toEqual([]);
+      expect(stream.getState().loadedThreadIds.has(second.id)).toBe(false);
+      expect(controller.getSnapshot().activeThreadId).toBe(first.id);
+      for (const thread_id of ["early", "ghost"]) {
+        transport.emit({ method: NOTIF_EVENT_APPENDED, params: { ...ev, ...route, thread_id } });
+        expect(stream.getThreadEventsSnapshot(thread_id)).toHaveLength(1);
+      }
+      transport.emit({ method: NOTIF_CATALOG_SNAPSHOT, params: {
+        ...snapshot, threads: [first, { ...first, id: "early" }],
+      } });
+      expect(stream.getThreadEventsSnapshot("ghost")).toHaveLength(1);
+      transport.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
+      expect(stream.getThreadEventsSnapshot("ghost")).toEqual([]);
+      expect(stream.getThreadEventsSnapshot("early")).toHaveLength(1);
+      transport.emit({ method: NOTIF_CATALOG_SNAPSHOT, params: { ...snapshot, threads: [] } });
+      transport.simulateDisconnect();
+      transport.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
+      expect(controller.getSnapshot().activeThreadId).toBe(first.id);
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it.each([false, true])("drops late failed-send verification (events=%s)", async (withEvents) => {
+    const { seed, first } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    const controller = await bootDeleteController(transport);
+    try {
+      const verify = deleteGate();
+      transport.setFailNextSend(true);
+      const original = transport.call.bind(transport);
+      const started = deleteGate();
+      transport.call = async <M extends RpcMethodName,>(method: M, params: RpcMethodMap[M]["params"]) => {
+        if (method === METHOD_THREAD_EVENTS) {
+          started.release();
+          await verify.wait;
+          return { events: withEvents ? [{
+            thread_id: first.id, seq: 100, turn_id: "late", kind: "user_message", payload: { text: "other" }, created_at_ms: 1,
+          }] : [] } as RpcMethodMap[M]["result"];
+        }
+        return original(method, params);
+      };
+      const sending = controller.sendMessage(first.id, "unsent");
+      await started.wait;
+      transport.pushCatalogChanged(removedThread(first));
+      verify.release();
+      expect(await sending).toBe(false);
+      expect(controller.threadStream.getThreadEventsSnapshot(first.id)).toEqual([]);
+      expect(controller.threadStream.getState().draftsByKey["thread:thr_1"]).toBeUndefined();
+      expect(controller.threadStream.hasInFlightSendForThread(first.id)).toBe(false);
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it.each(["idle", "diff", "list", "send"])("clears annotation backlinks without restoring deleted targets (%s)", async (scenario) => {
+    const { first, second, seed } = deleteFixture();
+    const ann: DiffAnnotation = {
+      id: "annotation", workspace_id: first.workspace_id, file_path: "src/lib.rs",
+      side: "new", scope: "working_tree", start_line: 1, end_line: 1, hunk_fingerprint: "h",
+      body_md: "note", created_at_ms: 1, updated_at_ms: 1,
+      ...(scenario === "send" ? { status: "open" } : { status: "sent", sent_thread_id: second.id, sent_turn_id: "turn" }),
+    };
+    const transport = new FakeGate1LiveTransport({ ...seed, annotations: [ann] });
+    const controller = await bootDeleteController(transport);
+    try {
+      await waitFor(() => expect(controller.getSnapshot().activeAnnotations).toHaveLength(1));
+      const old = controller.getSnapshot().activeAnnotations[0]!;
+      const gate = scenario === "idle" ? null : pauseReply(transport,
+        scenario === "send" ? METHOD_ANNOTATION_SEND_BATCH :
+        scenario === "list" ? METHOD_ANNOTATION_LIST : METHOD_WORKSPACE_DIFF);
+      const pending = scenario === "send" ?
+        controller.sendAnnotationsBatch({ annotationIds: [ann.id], targetThreadId: second.id }) :
+        gate ? controller.refreshDiff() : null;
+      if (gate) await gate.entered;
+      transport.pushCatalogChanged(removedThread(second));
+      const cleared = { status: "sent", sent_thread_id: null, sent_turn_id: null };
+      if (scenario !== "send") {
+        expect(controller.getSnapshot().activeAnnotations[0]).toMatchObject(cleared);
+        expect(old.sent_thread_id).toBe(second.id);
+      }
+      gate?.release();
+      await pending;
+      expect(controller.getSnapshot().activeAnnotations[0]).toMatchObject(cleared);
+      expect(controller.getSnapshot().diffReviewOrigin).toBeNull();
+      expect(controller.getSnapshot().activeThreadId).toBe(first.id);
+    } finally {
+      controller.disconnect();
+    }
+  });
+});
+
+describe("thread deletion controls", () => {
+  it("emits both edges of queued sends and all removal locks, stopping conflicts at thread_removed", async () => {
+    const { seed, first, workspace, project } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    const controller = await bootDeleteController(transport);
+    try {
+      const states: (string | null)[] = [];
+      controller.subscribe(() => states.push(controller.getThreadDeleteState(first.id).blocker));
+      const call = transport.call.bind(transport);
+      const gate = deleteGate();
+      transport.call = async <M extends RpcMethodName,>(method: M, params: RpcMethodMap[M]["params"]) => {
+        if (method === METHOD_THREAD_QUEUE) {
+          await gate.wait;
+          return { items: [], revision: 1, paused: false } as RpcMethodMap[M]["result"];
+        }
+        return call(method, params);
+      };
+      const sending = controller.sendMessage(first.id, "later", undefined, "turn");
+      expect(states.at(-1)).toMatch(/sending/);
+      await expect(controller.deleteThread(first.id)).rejects.toThrow(/sending/);
+      gate.release();
+      await sending;
+      expect(states.at(-1)).toBeNull();
+
+      const removeWorkspace = () => controller.removeWorkspace(workspace.id, "safe", { kind: "keep_children" });
+      const removeProject = () => controller.removeProject(project.id, "safe", [workspace.id]);
+      for (const action of [removeWorkspace, removeProject, () => controller.deleteThread(first.id)]) {
+        const gate = deleteGate();
+        vi.spyOn(transport, "call").mockImplementationOnce(async () => {
+          await gate.wait;
+          throw new Error("rejected");
+        });
+        states.length = 0;
+        const removing = action();
+        expect(states).toEqual(["Removal is already in progress."]);
+        await expect(controller.deleteThread(first.id)).rejects.toThrow(/in progress/);
+        await expect(removeWorkspace()).rejects.toThrow(/in progress/);
+        await expect(removeProject()).rejects.toThrow(/in progress/);
+        gate.release();
+        await expect(removing).rejects.toThrow("rejected");
+        expect(states).toEqual(["Removal is already in progress.", null]);
+      }
+
+      const slow = pauseReply(transport, METHOD_THREAD_DELETE);
+      const request = controller.deleteThread(first.id);
+      await slow.entered;
+      expect(controller.getSnapshot().activeThreadId).toBe(seed.threads[1]?.id);
+      await removeProject();
+      slow.release();
+      await request;
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("keeps deletion blocked after an echoed send until the actual RPC completes", async () => {
+    const { seed, first } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    const controller = await bootDeleteController(transport);
+    try {
+      const slow = pauseReply(transport, METHOD_THREAD_SEND_MESSAGE);
+      const states: (string | null)[] = [];
+      controller.subscribe(() => states.push(controller.getThreadDeleteState(first.id).blocker));
+      const sending = controller.sendMessage(first.id, "message");
+      await slow.entered;
+      expect(controller.getSnapshot().pendingSend).toBeNull();
+      expect(states.at(-1)).toMatch(/sending/);
+      slow.release();
+      await sending;
+      expect(states.at(-1)).toBeNull();
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("keeps late queue and worker lookup results from recreating removed state", async () => {
+    const { seed, first } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    const controller = await bootDeleteController(transport);
+    try {
+      const gate = deleteGate();
+      vi.spyOn(transport, "call")
+        .mockImplementationOnce(async () => {
+          await gate.wait;
+          return { revision: 1, items: [], paused: false };
+        })
+        .mockImplementationOnce(async () => {
+          await gate.wait;
+          throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "gone" });
+        });
+      const enqueue = controller.sendMessage(first.id, "later", undefined, "turn");
+      const batch = controller.loadWorkerBatch(first.id, "batch");
+      transport.pushCatalogChanged(removedThread(first));
+      gate.release();
+      expect(await enqueue).toBe(false);
+      expect(await batch).toBeNull();
+      expect(controller.getSnapshot().toastMessage).toBeNull();
+      expect(controller.threadStream.getState().draftsByKey["thread:thr_1"]).toBeUndefined();
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("preserves an orphan worker, falls back to the workspace title and never reuses deleted IDs", async () => {
+    const { seed, first, second, workspace, instance } = deleteFixture();
+    const worker: Thread = {
+      ...second, role: { kind: "worker", dispatch_depth: 1 }, parent_thread_id: first.id,
+      status: { state: "ready" },
+    };
+    const transport = new FakeGate1LiveTransport({ ...seed, threads: [first, worker] });
+    const controller = await bootDeleteController(transport);
+    try {
+      await controller.deleteThread(first.id);
+      const { activeThread, threads } = controller.getSnapshot();
+      expect(activeThread).toEqual({ ...worker, parent_thread_id: null });
+      expect(getWorkspaceDisplayTitle(workspace, true, threads)).toBe(workspace.name);
+      expect(getWorkspaceAggregateStatus(threads)).toBe("ready");
+      await controller.deleteThread(second.id);
+      expect(controller.getSnapshot()).toMatchObject({
+        activeThread: null, composingNewThread: false, activeWorkspaceId: workspace.id,
+      });
+      expect(getWorkspaceAggregateStatus(controller.getSnapshot().threads)).toBe("idle");
+      const create = () => controller.createThread({ workspaceId: workspace.id, providerInstanceId: instance.id });
+      const a = await create();
+      const b = await create();
+      await controller.deleteThread(a.id);
+      const c = await create();
+      controller.retryConnection();
+      await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      expect(new Set([first.id, second.id, a.id, b.id, c.id]).size).toBe(5);
+      expect(controller.getSnapshot().threads.map((t) => t.id)).toEqual([b.id, c.id]);
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("opens the inactive tab menu, follows blockers and restores Cancel focus without submitting", async () => {
+    const { second, seed } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    render(<App transport={transport} />);
+    fireEvent.contextMenu(await screen.findByTitle(/Second conversation .*right-click/));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete thread..." }));
+    const modal = screen.getByRole("dialog", { name: "Delete thread" });
+    expect(modal).toHaveTextContent(second.title);
+    const cancel = within(modal).getByRole("button", { name: "Cancel" });
+    const submit = within(modal).getByRole("button", { name: "Delete thread" });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Enter" });
+    expect(transport.calls).not.toContain(METHOD_THREAD_DELETE);
+    submit.focus();
+    act(() => transport.pushThreadStatus(second.id, { state: "running", turn_id: "running" }));
+    expect(submit).toBeDisabled();
+    expect(cancel).toHaveFocus();
+    act(() => transport.pushThreadStatus(second.id, { state: "idle" }));
+    expect(submit).toBeEnabled();
+    for (const revision of [1, 2]) {
+      act(() => transport.emit({
+        method: NOTIF_THREAD_QUEUE_CHANGED,
+        params: { workspace_id: second.workspace_id, thread_id: second.id,
+          queue: { revision, paused: true, items: revision === 1 ? [{ text: "queued" }] : [] } },
+      }));
+      expect(submit.hasAttribute("disabled")).toBe(revision === 1);
+    }
+    const batch = workerBatch(second.id, {
+      state: "settled", settled_at_ms: 9, delivery: { state: "pending" },
+      outcome: { kind: "cancelled", reason: "worker_cancel" },
+    });
+    const run = batch.runs[0]!;
+    if (run.status.state !== "settled") throw new Error("Expected settled fixture");
+    batch.runs.push(
+      { ...run, run_id: "retry", status: { ...run.status, delivery: { state: "uncertain_delivery", parent_turn_id: "wake" } } },
+      { ...run, run_id: "done", status: { ...run.status, delivery: { state: "submitted", parent_turn_id: "wake" } } },
+    );
+    act(() => transport.emit({ method: NOTIF_WORKER_BATCH_CHANGED, params: {
+      batch, parent_thread_id: second.id, workspace_id: second.workspace_id,
+    } }));
+    expect(submit).toBeDisabled();
+    const manual = { ...batch, batch_id: "manual", wake_mode: "manual" as const, runs: [run] };
+    act(() => transport.emit({ method: NOTIF_WORKER_BATCH_CHANGED, params: {
+      batch: manual, parent_thread_id: second.id, workspace_id: second.workspace_id,
+    } }));
+    expect(modal).toHaveTextContent("3 undelivered worker results");
+    act(() => transport.pushCatalogChanged({
+      kind: "thread_hold_auto_wake_updated", thread_id: second.id, workspace_id: second.workspace_id, hold_auto_wake: true, updated_at_ms: 10,
+    }));
+    expect(submit).toBeEnabled();
+    const claimed = {
+      ...run, status: { ...run.status, delivery: { state: "claimed" as const, parent_turn_id: "wake" } },
+    };
+    act(() => transport.emit({ method: NOTIF_WORKER_BATCH_CHANGED, params: {
+      batch: { ...manual, runs: [claimed] }, parent_thread_id: second.id, workspace_id: second.workspace_id,
+    } }));
+    expect(submit).toBeDisabled();
+    expect(modal).toHaveTextContent("2 undelivered worker results");
+    act(() => transport.emit({ method: NOTIF_WORKER_BATCH_CHANGED, params: {
+      batch: manual, parent_thread_id: second.id, workspace_id: second.workspace_id,
+    } }));
+    expect(submit).toBeEnabled();
+    act(() => transport.simulateDisconnect());
+    expect(submit).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete thread" })).toBeEnabled());
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(transport.calls).not.toContain(METHOD_THREAD_DELETE);
+  });
+
+  it("disables blocked palette commands and deletes the last idle tab via thread actions", async () => {
+    const { first, seed } = deleteFixture();
+    const transport = new FakeGate1LiveTransport({ ...seed, threads: [first] });
+    render(<App transport={transport} />);
+    await screen.findByRole("button", { name: "Thread actions" });
+    act(() => transport.pushThreadStatus(first.id, { state: "running", turn_id: "turn" }));
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const command = screen.getByRole("button", { name: /Delete "First conversation"/ });
+    expect(command).toBeDisabled();
+    fireEvent.click(command);
+    expect(screen.getByRole("dialog", { name: "Search & Jump" })).toBeVisible();
+    act(() => transport.pushThreadStatus(first.id, { state: "idle" }));
+    fireEvent.click(command);
+    expect(screen.getByRole("dialog", { name: "Delete thread" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Thread actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete thread..." }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete thread" }));
+    expect(await screen.findByRole("region", { name: "Workspace brief" })).toBeVisible();
+    expect(transport.calls.filter((m) => m === METHOD_THREAD_DELETE)).toHaveLength(1);
+  });
+
+  it.each(["menu", "delete", "handoff"])("closes only the remotely removed target's %s", async (mode) => {
+    const { first, second, seed } = deleteFixture();
+    const third = { ...first, id: "third", title: "Third" };
+    const transport = new FakeGate1LiveTransport({ ...seed, threads: [first, second, third] });
+    render(<App transport={transport} />);
+    fireEvent.contextMenu(await screen.findByTitle(/Second conversation .*right-click/));
+    if (mode !== "menu") {
+      fireEvent.click(screen.getByRole("menuitem", { name: mode === "delete" ? /Delete thread/ : /Hand Off/ }));
+    }
+    const role = mode === "menu" ? "menu" : "dialog";
+    act(() => transport.pushCatalogChanged(removedThread(third)));
+    expect(screen.getByRole(role)).toBeVisible();
+    act(() => transport.pushCatalogChanged(removedThread(second)));
+    expect(screen.queryByRole(role)).toBeNull();
+  });
+
+  it("does not close a replacement modal when an old delete returns NotFound", async () => {
+    const { seed } = deleteFixture();
+    const transport = new FakeGate1LiveTransport(seed);
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Thread actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete thread..." }));
+    const gate = deleteGate();
+    vi.spyOn(transport, "call").mockImplementationOnce(async () => {
+      await gate.wait;
+      throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "gone" });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete thread" }));
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await act(async () => gate.release());
+    expect(screen.getByRole("dialog", { name: "Search & Jump" })).toBeVisible();
   });
 });
