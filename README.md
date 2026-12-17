@@ -4,7 +4,7 @@
 
 **A local-first workbench where different coding agents collaborate on the same codebase — human-steered, vendor-neutral, and private by default.**
 
-> **Pre-release status:** Harn is under active development and currently runs from source (local daemon + Web UI + CLI). Cross-agent async worker dispatch, one-click handoff, built-in terminals, live app preview, SSH remote hosts, and prebuilt desktop installers are on the roadmap.
+> **Pre-release** · Run Harn from source with the Web workbench or CLI. Both connect to `harnd`, which runs agents and owns shared state. We plan to add a native GPUI desktop app while keeping the Web workbench and CLI. See the [client architecture](docs/design/harn-client-architecture.md).
 
 ---
 
@@ -19,6 +19,7 @@
 ### Collaborate across different coding agents in one codebase
 - Works today with **Codex** (native `codex app-server`) as well as **Antigravity** (`agy`), **Qwen Code** (`qwen`), and **Cursor Agent** (`cursor-agent`) over the shared ACP v1 transport, and is built to expand to additional coding agents over time.
 - Run multiple independent conversations (`1:N` tabs) from different agents inside the same Git worktree — for example, implement with one agent while reviewing or refining with another.
+- Dispatch workers to review changes in parallel in the same worktree. The parent thread can resume when the reviews finish.
 - Review changes in one shared Diff view (`Working tree` and `Against base`), leave line or range comments on either side, and batch-send review notes straight to **any** agent thread — with two-way jumps between conversation items and exact diff lines.
 
 ### Parallelize tasks cleanly with Git worktrees
@@ -92,13 +93,15 @@ To run an isolated instance without touching `~/.harn/`, pass `--data-dir` and `
 
 Planned user-facing capabilities not yet implemented:
 
-- **Cross-agent async worker dispatch**: Let a primary agent dispatch parallel worker threads across other configured agents in the same or child worktrees, with automatic aggregated wakeups and live human oversight and approvals.
+- **Isolated worker development** will let workers make changes in child worktrees and report them for review.
 - **One-click cross-agent handoff**: Pass a task directly from one agent to another in the same or a child worktree, with a deterministic context snapshot and automatic permission downgrade for safety.
 - **More coding agents & richer interactions**: Expand to additional agent runtimes and native capabilities (such as native steer, slash commands, and media attachments).
 - **Built-in terminal**: A collapsible human shell per worktree right inside the workbench.
 - **Live app preview & element picker**: Preview local dev servers beside your chat and click UI elements to attach context directly to a prompt.
 - **Remote Linux hosts over SSH**: Connect to remote workspaces over SSH with automatic daemon setup and reconnection.
-- **Native desktop app**: Thin Tauri v2 desktop wrapper (`apps/desktop`) and optional Linux resource limits.
+- **Native desktop app** built with GPUI and GPUI Kit for long conversations, keyboard navigation, and code review.
+- **Web access across devices** for monitoring tasks and handling approvals from smaller screens. Today the Web workbench connects to a local daemon.
+- **Optional Linux resource limits** for workspace processes.
 
 ---
 
@@ -124,7 +127,7 @@ Planned user-facing capabilities not yet implemented:
 │   └── harn-cli/               # Machine-readable `harn` CLI client
 ├── apps/
 │   ├── web/                    # React 19 + TypeScript + Vite workbench UI
-│   └── desktop/                # Placeholder for future Tauri v2 desktop shell
+│   └── desktop/                # Reserved for the native GPUI desktop app
 └── docs/                       # Architecture, product specs, roadmap & spike reports
 ```
 

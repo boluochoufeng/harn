@@ -1,7 +1,12 @@
-# Harn Phase 0 双轨垂直切片实施计划
+# Harn Phase 0 垂直切片实施计划
 
 > **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md) · [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md) · [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) · [harn-protocol-and-schema.md](harn-protocol-and-schema.md)（v0 初始参考草图） · 根工程校验与 Rust 品味见 [AGENTS.md](../../AGENTS.md)
-> **版本**：v1.11（已完成 Spike 1–4、Slice 0、`A1.1`–`A1.3`、`A2.1`、`A2.2a`–`A2.2c`、`A2.3`、`A2.4` PGID、Web `B1`/`B2`/`B3`/`B4.1`、对话 UX Phase 1/2/3A、Domain Refactor Tier 1 & 2、`add78d6` 存储/流式/渲染加固、**Worker Dispatch Slice 1（`W1`）**、UX/流式打磨、Agy ACP `A5`、**工作区生命周期 PR 1（`5b70bd3`）与空闲线程删除 PR 2（`87ab4e3`）**；Checkpoint、`A2.4` cgroups v2 与 Tauri 桌面壳延后；下一优先阶段为 **Worker Dispatch Slice 2（`W2`）**，其后推进 `A3.1`–`A3.3`/`B4.2`、对话 Phase 3B+ 及 `A4`/`B5`/`C1` · 基线 `87ab4e3` · 2026-12-17）
+> **版本**：v1.12（2026-12-18 · 代码基线 `165d75e`）
+>
+> **当前进展**：已交付 Spike 1–4、Slice 0、A1–A2.4（PGID）、Web B1–B4.1、对话 UX Phase 1/2/3A、领域重构 Tier 1/2、W1、Agy A5、工作区与线程生命周期。Checkpoint 和 Linux cgroups v2 延后。
+>
+> **下一步**：客户端按[多客户端架构](harn-client-architecture.md)从 [D0](#track-d) 开始验证原生交互。Worker 派发下一阶段仍为 `W2`，两者可以并行。
+
 
 ---
 
@@ -16,19 +21,19 @@
 
 ---
 
-## 第二部分：Phase 0 双轨子切片与演进计划（每步可审查可验证）
+## 第二部分：Phase 0 子切片与演进计划（每步可审查可验证）
 
 ### 拆分与并行原则
 1. **按单一语义闭环与审查体积拆分（约 400–800 LOC / PR）**：不教条限制单 crate（同一动作的 `harn-protocol` DTO + `harn-store` DAO + `harn-daemon` RPC 合并审查更直观），同时绝不提前创建空壳 crate。
-2. **协议先行，双轨并行**：`Slice 0`（`0.1`–`0.3`）落地后，立刻解锁 **Track A（Rust 后端运行时与 CLI）** 与 **Track B（Tauri 桌面壳与 React Web UI）** 并行推进；双方以 `harn-protocol` + `ts-rs` 导出的 `apps/web/src/generated/protocol.ts` 作为 **Protocol Gate** 同步点，前端绝不手写私自定义协议类型（后端真驱动未就位前优先对接 `FakeAgentDriver` 或类型对齐的薄 `MockTransport`）。
+2. **协议先行**。Track A 落地业务规则，Track B 和 D 按平台接入同一份 `harn-protocol`。Rust 直接复用协议类型，Web 使用 `ts-rs` 导出的 `apps/web/src/generated/protocol.ts`。业务契约变化时同步检查各端，交互功能按需实现。
 3. **每步保持仓库全绿**：每个子切片完成时必须通过 [AGENTS.md](../../AGENTS.md) 全量门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`（前端工程同步运行 `npm run typecheck && npm test && npm run build`），并具备明确的本步可运行验收。
 
 ```text
 [串行底座]  0.1 协议+ts-rs ─▶ 0.2 Turso存储 ─▶ 0.3 最小harnd+CLI
                                                        │
                     ┌──────────────────────────────────┴──────────────────────────────────┐
-                    ▼ Track A: Rust 运行时与 CLI                                           ▼ Track B: Tauri Desktop & Web UI
-            A1.1 Trait+Codex编解码/回放                                             B1 apps/web + Tauri v2 壳(Web✅ / Tauri延后)
+                    ▼ Track A: Rust 运行时与 CLI                                           ▼ Track B: 工作台交互
+            A1.1 Trait+Codex编解码/回放                                             B1 apps/web + 回环 WebSocket ✅
             A1.2 Codex活进程 + harn-ledger                                          B2 三区骨架 + 空间侧栏 + 焦点跳转(Mod+J/K)
             A1.3 线程状态机 + subscribe_events + CLI  ══════ [Gate 1: thread.*] ══▶ B3 1:N Chat + 内联审批 + HUD + 快捷键
             A2.1 共享 ACP 驱动(Agy/Qwen/Cursor)                                             │
@@ -49,11 +54,13 @@
                     └──────────────────────────────────┬──────────────────────────────────┘
                                                        ▼
                                            C1 全量 9 类异常态回归 + 性能/OOM 压测收口
+
+[Track D]  D0 原型 ─▶ D1 连接 ─▶ D2 工作台 ─▶ D3 会话 ─▶ D4 交互 ─▶ D5 审阅 ─▶ D6 桌面交付
 ```
 
 ---
 
-### 启动底座：Slice 0（串行，3 步 · 完成后解锁双轨）
+### 启动底座：Slice 0（串行，3 步 · 已完成）
 
 > 仓库根 [Cargo.toml](../../Cargo.toml)、[clippy.toml](../../clippy.toml) 与 [AGENTS.md](../../AGENTS.md) 已初始化完毕，以下直接进入代码子切片。
 
@@ -82,24 +89,42 @@
 | **`A3.2`** | `harn-protocol` + `crates/harn-agent` + `harn-store` + `harn-daemon` | **Gate 3b**：确定性 Tab Hand Off 装配引擎（零 LLM / 零回溯 MCP）：落盘只读 `~/.harn/snapshots/<id>.md` + `artifacts` 记录、必保首条 User 目标与近期摘要预算裁剪、工具证据 ≤ 4 KB、UTF-8 字符边界截断、动态反引号围栏、`VcsSnapshotFacts` 客观快照、**权限强制降级铁律**（Codex 强制 `read-only`，ACP 经 `session/set_config_option(Mode)` / `session/set_mode` 切至确认模式），支持同工作区或新子 Worktree 落点（新建目标会话按目标实例配置应用 `system_prompt_append` 且不写入快照，不残留源线程的一次性思考强度覆盖）；`thread.hand_off` RPC | 确定性单测全覆盖（预算优先级、嵌套反引号围栏、UTF-8 截断、全权限降级断言、快照文件生成）。**解锁 `B4.2` Hand Off 部分。** |
 | **`A3.3`** | `harn-protocol` + `crates/harn-preview` + `harn-daemon` | **Gate 3c**：轻量本地 HTTP 反向代理（剥离 `X-Frame-Options`/`CSP frame-ancestors`、透传鉴权/拒嵌诊断码处理异常态 #7）；`text/html` 尾注极薄 DOM Picker 脚本（高亮节点、提取 CSS Selector / 截断 `outerHTML` / 关键计算样式经 `postMessage` 回传）；`preview.list_ports/start_proxy/stop_proxy` | `cargo test -p harn-preview`（本地 mock HTTP server 验证头剥离、脚本注入、非 HTML 透传、错误诊断码）。**解锁 `B4.2` Preview 部分。** |
 | **`A4.1`** | CI / 发布构建脚本 | 低版本 glibc 基线环境（`glibc 2.28`/`2.31` 容器或 `cargo-zigbuild`，构建期配 `clang`/`libclang-dev`）产出 `x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu` 单文件 `harnd` 与 SHA-256 清单 | 自动校验 `ldd` 零 `libsqlite3.so`/`libssl.so` 及最高 GLIBC 符号版本合规 |
-| **`A4.2`** | `apps/desktop/src-tauri` + `harn-cli` | **Gate 4**：解析 `~/.ssh/config` → ControlMaster 复用 → 探测 `uname -m` 与远端 `harnd` SHA-256 → `ssh` stdin 流式上传并 `chmod +x` → 启动远端 `harnd` 与 `-L` Unix Socket / Preview 按需端口转发 → 指数退避断线重连（`1s→2s→4s→8s→30s`）+ `after_seq` 增量补齐；精确阶段错误码 `ssh_bootstrap_failed`（异常态 #1/#2）；CLI 补齐 `harn env ls` 与 `--env <alias>` | 回环/Mock SSH 集成测试（首次上传、SHA-256 命中跳过、断线重连 `after_seq` 零丢事件、认证/磁盘失败精准报错）。**解锁 `B5`。** |
+| **`A4.2`** | `apps/desktop` + `harn-cli`（通过 `harn-client` 连接转发后的 Socket） | **Gate 4**：解析 `~/.ssh/config` → ControlMaster 复用 → 探测 `uname -m` 与远端 `harnd` SHA-256 → `ssh` stdin 流式上传并 `chmod +x` → 启动远端 `harnd` 与 `-L` Unix Socket / Preview 按需端口转发 → 指数退避断线重连（`1s→2s→4s→8s→30s`）+ `after_seq` 增量补齐；精确阶段错误码 `ssh_bootstrap_failed`（异常态 #1/#2）；CLI 补齐 `harn env ls` 与 `--env <alias>` | 回环/Mock SSH 集成测试（首次上传、SHA-256 命中跳过、断线重连 `after_seq` 零丢事件、认证/磁盘失败精准报错）。**解锁 `B5`。** |
 
 ---
 
-### Track B：Tauri 桌面壳与 React Web UI（6 步 · 紧跟 Slice 0 并行）
+### Track B：工作台交互
+
+B1–B4.1 已由 React Web 交付，保留现有功能与协议回归。B4.2 和 B5 沿用既有编号，按平台接入。Web 后续优先验证窄屏查看和移动审批，远程接入需独立设计。桌面端原生实现见 [Track D](#track-d)。
 
 | 子切片 | 依赖闸门 | 核心交付 | 验收标准 |
 | :--- | :--- | :--- | :--- |
-| **`B1`** ✅（Web） | Slice 0 | 初始化 `apps/web`（Vite + React + TS，直接 import `src/generated/protocol.ts`）与回环 WebSocket 实时桥接（无头 Linux 环境暂缓 `apps/desktop` Tauri v2 壳）；抽象薄 `RpcTransport`（支持基于 `protocol.ts` 的 `MockTransport` 与实连本地 `harnd` 的 `WebSocketRpcTransport`） | `tsc --noEmit` + 前端单测 + 实时连接本地 `harnd` 验证 `system.*`/`project.*`/`workspace.*`/`provider.*`/`thread.*`（`apps/desktop` 待 GUI 环境补齐） |
+| **`B1`** ✅（Web） | Slice 0 | 初始化 `apps/web`（Vite + React + TS，直接 import `src/generated/protocol.ts`）与回环 WebSocket 实时桥接；抽象薄 `RpcTransport`（支持基于 `protocol.ts` 的 `MockTransport` 与实连本地 `harnd` 的 `WebSocketRpcTransport`） | `tsc --noEmit` + 前端单测 + 实时连接本地 `harnd` 验证 `system.*`/`project.*`/`workspace.*`/`provider.*`/`thread.*` |
 | **`B2`** ✅（Web） | `B1`（Gate 1 & 2a） | 三区布局骨架与纯 TS 外部 Store（经 `catalog.snapshot` / `catalog.changed` 实时同步）；左侧固定空间侧栏（`Environment → Project → Workspace` 父子树形缩进、5 态语义点、添加项目与 `fs.list_dir` 目录选择器、新建 Worktree/现有分支、派生子 Worktree、安全/强制删除确认弹窗含子工作区策略与异常态 #8/#9）；注意力跳转采用 `Mod+J`/`Mod+[` 轮询与 `Mod+K`（Search & Jump）置顶展示 `Needs Decision`/`Error`/`Ready` 线程（保留后端 `FocusCounts` 统计与侧栏状态点，不设顶部 Focus Bar 导航栏，绝不重排侧栏）。已分 `B2a`/`B2b` 切真接入 `workspace.create`/`remove` 与 `project.remove`。 | 前端 Store 与 Live/Mock 回归测试全绿，已接入本地 `harnd` 实时工作区生命周期 |
 | **`B3`** ✅（Web） | Gate 1 + `B2` | 工作区 `1:N` Thread 标签栏；统一 `SettingsModal` 与 Providers 引导/多账号配额 HUD（含 Agy 套餐、模型组额度与实例系统指令设置）；按 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 与 [harn-agy-acp-plan.md](harn-agy-acp-plan.md) 落地对话 UX **Phase 1 & 2** 与 Agy ACP A1–A4：左对齐 Turn 文档流、GFM/代码高亮、`WorkRail` 轨迹与 `Plan`、按模型思考强度选择器、内联审批/追问（`auto_review` 来源标注与敏感回答脱敏）、`Reported edits`/`Captured patch`、`Mod+F` 轨迹检索、托管 `Queue next` 队列、结构化附件回放、异常态卡片与快捷键基线（*`$EDITOR` 外跳待桌面宿主能力接真*） | 前端单测与 Live 回归全绿，已实测 Codex、Cursor ACP 与 Agy `1.5.30` 多轮对话、排队、计划、额度与审批流程 |
 | **`B4.1`** ✅（Web） | Gate 2b + `B2` | 右侧 Diff 审阅面板（`WorkingTree`/`AgainstBase` 切换、文件增删统计与按本轮路径过滤）；`Old`/`New` 双侧行槽 `+`/拖拽与 `Shift` 多行范围批注、失效批注折叠区（异常态 #6）、`Send N notes to ▾` 批量发送；已叠加对话 UX **Phase 3A** 精确 Old/New 行/hunk 跳转、`diff_note` 结构化附件回放、`sent_turn_id` 持久化回链（`View message`）、跨线程 `Back to <Thread>` 原位/草稿恢复与过时/歧义/重连保护（*`$EDITOR` 外跳为占位提示，Checkpoint 随后端延后*） | 前后端单测与双 Agent（Codex + Cursor）同 worktree 实测全绿（含行偏移重定位、改写过期保护、刷新回链与批量防错发） |
-| **`B4.2`** | Gate 3a/3b/3c + `B3` | `Hand Off ↗` 弹窗（目标驱动/账号/模型、同工作区或新子 Worktree、全权限自动降级醒目安全提示与目标交互模式展示）；底部可折叠附属人类 Shell 面板；右侧 Preview 标签页（端口选择/地址栏/刷新/Desktop-Mobile 视口、`Open in System Browser` 逃生按钮、异常态 #7 提示、`Design Mode 🎯` + `PromptAttachment::Dom` Context Chip） | 端到端验收：Codex 改前端 → iframe 点选元素修样式 → Diff 批注发回 → Tab Hand Off 交接 ACP 且权限自动降级 |
-| **`B5`** | Gate 4 + `B2` | `+ Add SSH Host` 列表/手填弹窗、分阶段透明引导进度、侧栏远端环境节点与本地并列展示、`Reconnecting...` 黄色顶标 + 远端工作区只读灰态 + `Reconnect Now`、失败诊断弹窗 | 桌面端选中一台全新 Linux SSH 主机，15 秒内完成首次部署并跑通远端 Chat/Diff/Preview 与断网重连 |
+| **`B4.2`** | Gate 3a/3b/3c + 对应客户端会话视图 | Hand Off 复用服务端规则，Shell 优先接入桌面端，Preview 先验证 Web 点选。交互包括 `Hand Off ↗` 弹窗（目标驱动/账号/模型、同工作区或新子 Worktree、全权限自动降级醒目安全提示与目标交互模式展示）；底部可折叠附属人类 Shell 面板；右侧 Preview 标签页（端口选择/地址栏/刷新/Desktop-Mobile 视口、`Open in System Browser` 逃生按钮、异常态 #7 提示、`Design Mode 🎯` + `PromptAttachment::Dom` Context Chip） | Web 验证 Codex 改前端 → iframe 点选元素修样式 → Diff 批注发回 → Tab Hand Off 交接 ACP，权限由服务端降级。桌面验证 Shell 输入、调整尺寸与关闭。 |
+| **`B5`**（Desktop） | Gate 4 + `D2` | `+ Add SSH Host` 列表/手填弹窗、分阶段透明引导进度、侧栏远端环境节点与本地并列展示、`Reconnecting...` 黄色顶标 + 远端工作区只读灰态 + `Reconnect Now`、失败诊断弹窗 | 桌面端选中一台全新 Linux SSH 主机，15 秒内完成首次部署并跑通远端 Chat/Diff/Preview 与断网重连 |
 
 ---
 
-### 中期地基加固（已完成）与当前优先里程碑：跨 Agent Worker 派发
+### Track D
+
+**GPUI 原生桌面与共享 Rust 客户端（规划中）**。从 [D0 原生窗口验证](harn-gpui-plan.md#d0) 开始，D1 起随实际 RPC 用例引入 `harn-client`。各端职责见[多客户端架构](harn-client-architecture.md)。子任务、联调步骤与验收记录统一维护在 [GPUI 桌面端开发计划](harn-gpui-plan.md)。
+
+| 切片 | 交付 | 如何验收 |
+| --- | --- | --- |
+| D0 · 技术验证 | 在 `apps/desktop` 建立 GPUI + GPUI Kit 原型。先在 macOS 验证，再记录 Linux 图形环境差异。 | 真实窗口中中文选词回车不发送，流式 Markdown 更新时上滚和选区稳定，跨段复制可用，大型 Diff 可滚动并选择行范围。记录样本规模、平台与未通过项。 |
+| D1 · 连接 | 新增 `harn-client`，从 CLI 提取 Unix Socket、握手、类型化请求和错误处理。桌面端显示连接状态。 | 使用隔离数据目录启动 `harnd`，关闭 WebSocket 仍可读取状态。协议不匹配、连接断开可见，I/O 不阻塞窗口。 |
+| D2 · 工作台 | 侧栏、工作区、线程标签、Catalog 订阅、并发请求分发。CLI 切换到共享库并移除重复实现。 | 并发响应按 ID 分发，订阅响应前的推送不丢失。跨端增删同步，CLI 的 `--json`、`--follow` 与退出行为通过回归。 |
+| D3 · 会话 | 历史分页、流式增量、Markdown、工具轨迹与断线重同步。 | 重连恢复进行中的回合，已持久化消息和实时文本不重复。切换线程后阅读位置稳定。 |
+| D4 · 交互 | Composer、模型与权限选择、审批、追问、取消、Queue next、Worker 状态与操作。 | 可完成一次真实 Agent 回合。另一端处理审批后本地不再重复提交，断线后能核对发送结果。 |
+| D5 · 审阅 | Working tree / Against base、双侧范围批注、批量发送和双向跳转。 | 跨线程发送批注可回跳原位置。改写或歧义时提示失效，避免错误定位。 |
+| D6 · 桌面交付 | Provider、配额、设置、原生菜单、窗口与 daemon 生命周期、打包。 | 安装产物可启动并连接守护进程，关闭窗口后任务继续。Desktop 构建无需 Web 产物，CLI 与 daemon 可在无图形依赖环境独立构建。 |
+
+---
+
+### 中期地基加固（已完成）与 Worker 派发里程碑
 
 在完成 `A2.4` PGID 与 `B4.1` 后，项目先完成了启动优化/Catalog 同步及全栈领域地基重构，并将原 V1 规划中的跨 Agent 异步 Worker 派发提前至当前优先阶段（排在 `A3.1`–`A3.3` / `B4.2` 与 `A4` / `B5` 之前）：
 

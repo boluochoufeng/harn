@@ -1,8 +1,8 @@
 # Harn 架构设计文档（Architecture Design Document）
 
 > **项目名称**：**Harn**（CLI：`harn`｜常驻守护进程：`harnd`｜数据目录：`~/.harn/`）
-> **版本**：v1.2（演进中架构总览 · 2026-12-17；对齐代码基线 `87ab4e3`，含一等 `DriverKind`、流式增量与持久化里程碑解耦、Web 工作台优先、跨 Agent Worker Dispatch `W1`、Agy ACP `A5`、工作区生命周期 PR 1 与空闲线程删除 PR 2）
-> **关联文档**：[垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
+> **版本**：v1.3（2026-12-18 · 代码基线 `165d75e` · 多客户端架构与 GPUI 桌面路线）
+> **关联文档**：[多客户端架构与状态归属](harn-client-architecture.md) · [垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 > **开源与隐私宪章**：MIT / Apache-2.0 开源 · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
 
 ---
@@ -30,7 +30,7 @@
 为保持轻量与高可维护性，以下能力**明确排除**（或锁定在低优先级）：
 - **不做 Electron / Node.js 后端**：消除常驻高内存税与多运行时维护成本。
 - **不做 Chat ⇄ PTY 双向切换**：不逆向各家私有 JSONL/SQLite Transcript，不做单写者进程租约锁，不做 `OSC 7501` 终端状态猜测；仅保留完全解耦的附属人类 Shell 面板。
-- **不做交互式 TUI 客户端**：纯结构化 Chat 的核心体验在富交互 GUI（Diff 行级批注、预览元素点选、折叠卡片），命令行只提供机器可读的 `harn --json`。
+- **不做交互式 TUI 客户端**：`harn` 提供轻量命令、流式跟踪和 `--json` 输出，图形工作台负责行级批注、折叠卡片等交互。
 - **不做内嵌代码编辑器（Monaco）**：手改代码一键外跳用户习惯的 `$EDITOR`（Zed / VS Code / Neovim）。
 - **不做自动验证门（Verification Gate）**：不猜项目测试命令、不搞后台自动重试循环。
 - **不做邮件式侧栏规则**：不引入复杂的 `Working 折叠 / Settle / Snooze / Auto-settle` 自动重排，保住空间位置记忆。
@@ -43,16 +43,16 @@
 
 ```mermaid
 flowchart TB
-    subgraph CLIENTS["Thin Clients (Stateless Projections)"]
-        C1["Web Workbench (React 19 + TS + Vite; Tauri v2 Desktop Planned)"]
-        C2["Machine CLI (harn --json)"]
-        C3["V1 Clients (Remote Web / iOS & Android Approval App)"]
+    subgraph CLIENTS["Clients"]
+        WEB["React Web"]
+        CLI["harn CLI"]
+        DESK["GPUI Desktop (planned)"]
     end
 
-    subgraph TRANSPORT["Location-Transparent Typed RPC"]
-        T1["Local: Unix Domain Socket (CLI) + Opt-in Loopback WebSocket (Vite /ws -> Web UI)"]
-        T2["Remote Linux Planned: ~/.ssh/config -> Static harnd -> SSH Forwarded Socket"]
-        T3["V1 Remote: iroh 1.6 QUIC P2P + Self-Hostable iroh-relay"]
+    subgraph TRANSPORT["harn-protocol · JSON-RPC"]
+        WS["Opt-in loopback WebSocket"]
+        UDS["Unix domain socket"]
+        SSH["SSH forwarded socket (planned)"]
     end
 
     subgraph DAEMON["Authoritative Rust Meta-Harness Daemon (harnd)"]
@@ -69,13 +69,18 @@ flowchart TB
         TOP --> P1 & P2 & P3 & P4
     end
 
-    C1 & C2 --> T1 --> DAEMON
-    C1 --> T2 --> DAEMON
-    C3 -.-> T3 -.-> DAEMON
+    WEB --> WS --> DAEMON
+    CLI --> UDS --> DAEMON
+    DESK -.-> UDS
+    DESK -.-> SSH
+    CLI -.-> SSH
+    SSH -.-> DAEMON
 ```
 
+实线为现有连接，虚线为规划中的连接。Rust 客户端将在各自进程内复用 `harn-client`。依赖边界与跨端验收见[多客户端架构](harn-client-architecture.md)。
+
 **核心设计原则**：
-- **客户端完全无状态**：桌面 UI 崩溃、重启或 SSH 断线重连绝不中断远端或本地的 Agent 执行。
+- **业务状态由 `harnd` 统一管理**。客户端提交意图、渲染投影、处理交互，可保留草稿、选区和视图缓存。客户端退出或断线不取消守护进程中的任务。
 - **本地与 SSH 远端 100% 同权（远端 SSH 为规划中）**：设计目标是在远端 Linux 运行与本地相同的静态单二进制 `harnd`，所有结构化 Chat、Diff 批注，以及后续接入的反代预览与 `cgroups v2` 均在远端原生执行，零功能降级。
 - **双层 Harness 分层共存**：尊重用户磁盘上原有的 `.claude` / `.codex` / `CLAUDE.md` / `AGENTS.md` / 原生 MCP 配置绝不篡改；`harnd` 仅在启动会话时叠加公共层（共享 MCP、账号凭据隔离目录、项目级补充指令）。
 
@@ -168,7 +173,7 @@ erDiagram
 **关键数据不变量与 Turso 工程约束**：
 1. **App ID 为主，Provider Session ID 为外键**：`threads.id` 是系统内唯一主键，`provider_session_id` 仅是作用域引用；未来若启用“同线程原地切换 Agent”，只需替换 `provider_instance_id` / `provider_session_id` 并写入一条 `handoff_in` 事件，无需改动表结构。
 2. **语义状态机严分两类结束**：协议 Turn 结束时必须区分 **`needs_decision`**（存在待答澄清提问或待批权限卡片 → 计入 `FocusCounts` 并冒泡至 `Mod+J` / `Mod+K` 注意力跳转，绝不触发下游交接）与 **`ready`**（无阻塞正常完成 → 通知审阅或供下游交接）。
-3. **单进程独占所有权（契合 Turso `COMPAT.md` 边界）**：Turso 不支持与原生 SQLite 在多进程间混合同时读写同一文件；Harn 架构中仅由唯一的 `harnd` 守护进程独占打开 `~/.harn/state.db`，`harn` CLI 与桌面端一律经 RPC 访问。
+3. **单进程独占所有权（契合 Turso `COMPAT.md` 边界）**：Turso 不支持与原生 SQLite 在多进程间混合同时读写同一文件；Harn 架构中仅由唯一的 `harnd` 守护进程独占打开 `~/.harn/state.db`，所有客户端一律经 RPC 访问。
 4. **严格 UTF-8 与标准 SQL 子集**：Turso 文本列强制合法 UTF-8，原始命令输出在落盘 `TEXT` 前统一清洗（或二进制内容存 `BLOB`）；MVP 坚持标准 SQLite 兼容 SQL 并将访问收敛在 `harn-store` Trait 后，保留按需零改动切换回 SQLite 的退路。
 5. **项目与工作区生命周期不变量（`5b70bd3` / `87ab4e3`）**：
    - 保持 `Project → Workspace → N Threads` 模型；`project.add` 接受 Git 仓库或普通目录并原子创建唯一根工作区 `VcsKind::ProjectFolder`（命名兼顾 SSH 远端，不用 `Local`；不可通过 `workspace.remove` 单删；已移除外部目录手动归入 `workspace.register_local`）。
@@ -220,7 +225,7 @@ MVP 零公网端口、零外部 Relay 依赖，直接复用用户本机 `~/.ssh/
 
 ```mermaid
 sequenceDiagram
-    participant UI as Tauri Desktop (Local)
+    participant UI as GPUI Desktop (Local)
     participant SSH as Local ssh (ControlMaster)
     participant HOST as Remote Linux Host
     participant HARND as Remote harnd (glibc 2.28+ Single Binary)
@@ -233,7 +238,7 @@ sequenceDiagram
     SSH->>HARND: Start or attach daemon on ~/.harn/run/harnd.sock
     SSH->>UI: Forward remote Unix socket to local temp socket (-L)
     UI->>HARND: Typed RPC (Chat / Diff / Annotations / Catalog & FocusCounts)
-    opt User opens Preview iframe for remote port P
+    opt User opens Preview for remote port P
         SSH->>UI: On-demand local port forward for harnd reverse-proxy
     end
 ```
@@ -242,14 +247,19 @@ sequenceDiagram
 - **`harn-ledger`（已落地，与通信协议解耦的账本层）**：
   - `AccountHomes` 负责私有 `0700` 隔离账号目录制备与 symlink/TOCTOU 防护，配合 `harn-agent` 的 `IsolatedLaunchSpec` 支持同一 Agent 多账号免登出切换；
   - `QuotaTracker`（含提升至 `harn-protocol` 的 `QuotaAvailability` SSOT）与 `UsageLedger` 采集各账号配额、限流状态与跨驱动 Token/估算成本，驱动侧栏左下角配额 HUD 与设置页展示。
-- **`harn-preview`（规划于 `A3.3`，0 额外 Chromium 内存）**：
+- **`harn-preview`（规划于 `A3.3`）**：
   - 在 `harnd` 侧运行轻量本地 HTTP 反向代理（远端 SSH 经隧道映射到本地），响应头自动剥离 `X-Frame-Options` 与 `CSP frame-ancestors`，并在 `text/html` 响应尾注入极薄 DOM Picker 脚本；
-  - 用标准 `<iframe>` 渲染目标 Dev Server，用户点选任意元素即可抓取 `outerHTML`、关键计算样式、CSS Selector 与可选源码定位属性，一键附入当前 Chat 输入框（通过 `postMessage` 与宿主通信）。
+  - Web 计划通过 `<iframe>` 与 `postMessage` 接收点选的元素信息。桌面端单独验证按需 WebView、独立窗口与系统浏览器方案。点选结果按外部输入校验，预览页面不能直接调用工作台 RPC。
 - **`harn-shell`（规划于 `A3.1`）**：
   - 基于 `portable-pty`（`0.9.0`）的独立普通人类 Shell 面板，按工作区目录启动，与任何 Agent 状态机完全零耦合。
 
-### 4.6 客户端 UI 与交互骨架（`apps/web` + 规划中的 Tauri v2 桌面壳）
-当前优先以本地浏览器 Web 工作台迭代（`harnd` 回环 WebSocket 默认关闭，需 `--ws-listen` 或 `HARN_WS_LISTEN` 开启；Vite 开发服务器将 `/ws` 代理至该端点，且 `harnd` 无 HTTP API），`apps/desktop`（Tauri v2 极薄桌面壳）待后续补齐。布局采用 **空间优先 + 键盘聚焦**：
+### 4.6 客户端定位与交互骨架
+
+- **Desktop** 选用 GPUI + GPUI Kit，定位为原生主力工作台。开发时通过 `harn-client` 直连 Unix Socket，复用已有协议与后台运行时。
+- **Web** 长期保留 React 工作台，后续面向跨设备查看与移动审批。当前仅提供本机接入，`harnd` 回环 WebSocket 默认关闭，需 `--ws-listen` 或 `HARN_WS_LISTEN` 开启。Vite 将 `/ws` 代理至该端点，`harnd` 无 HTTP API。
+- **CLI** 长期保留轻量自动化和诊断入口。客户端无需逐项复制彼此的交互功能。
+
+现有 Web 工作台的布局采用 **空间优先 + 键盘聚焦**：
 - **注意力跳转（无顶部 Focus Bar 导航栏）**：保留后端 `FocusCounts` 统计与侧栏工作区聚合状态点，不设冗余的顶部 Focus Bar；用户通过 **`Mod+J` / `Mod+[`** 在待审批/出错/已完成线程间循环跳转与原位返回，或通过 **`Mod+K`（Search & Jump）** 置顶检索待处理线程，绝不打乱左侧空间顺序。
 - **左侧空间侧栏（Spatial Sidebar）**：按 `Environment → Project → Workspace`（支持 `parent_workspace_id` 树形缩进）固定排布，保住空间肌肉记忆；左下角常驻多账号配额 HUD 与 Settings 入口。
 - **主工作区（Workspace Stage）**：
@@ -260,7 +270,7 @@ sequenceDiagram
 
 ## 5. Cargo Workspace 工程组织与依赖基线
 
-遵循 [harn-domain-refactor-plan.md §1.2](harn-domain-refactor-plan.md#12-crate-边界结论保持当前-7-个-crate重整-harn-daemon-内部模块) 的边界共识，当前仓库保持 **7 个平级/单向依赖的 Rust Crate + `apps/web`**（不提前创建空壳 crate），`harn-shell` / `harn-preview` / `harn-sandbox` 与 `apps/desktop` 待对应 Gate 正式开工时再按需落位：
+[当前 Workspace](../../Cargo.toml) 有 7 个 Rust 成员，另有独立的 `apps/web`。在桌面开发中按实际切片加入 `harn-desktop` 和 `harn-client`，届时共 9 个成员（不计其他规划模块）。单独构建 CLI 和 daemon 不引入图形依赖。方括号表示未来按需新增的 crate。
 
 ```text
 harn/
@@ -273,12 +283,13 @@ harn/
 │   ├── harn-agent/                # AgentDriver Trait + 原生 Codex + 共享 ACP v1 (Agy/Qwen/Cursor) + PGID 回收与隔离启动
 │   ├── harn-daemon/               # 常驻守护进程 harnd（Unix Socket + 可选回环 WS + runtime/{turn,workers,stream_hub}/workspace/annotations/mcp_bridge）
 │   ├── harn-cli/                  # 机器可读 CLI `harn`（status / project / ws / provider / thread，支持 --json）
+│   ├── [harn-client/]             # D1 起：Desktop 与 CLI 共用的 Rust RPC 客户端库
 │   ├── [harn-shell/]              # 规划中 (A3.1)：独立解耦的附属人类 Shell (portable-pty)
 │   ├── [harn-preview/]            # 规划中 (A3.3)：本地 HTTP 反代 + 注入式 DOM Picker (Design Mode)
 │   └── [harn-sandbox/]            # 规划中 (按需延后)：Linux cgroups v2 (systemd-run --user --scope)
 └── apps/
     ├── web/                       # React 19 + TypeScript + Vite 工作台（纯 TS 外部 Store + Catalog 同步）
-    └── desktop/                   # 占位目录：后续 Tauri v2 极薄桌面壳与 SSH 远端引导
+    └── desktop/                   # 占位目录：D0 起开发 harn-desktop（GPUI + GPUI Kit）
 ```
 
 ### 核心依赖核验清单
@@ -288,7 +299,7 @@ harn/
 | 持久化 | `turso` | `0.8.4`（`default-features = false, features = ["pure-rust-crypto"]`） | 已接入 | 嵌入式 SQLite 兼容数据库（运行期零 `libsqlite3.so`、原生异步；构建期需 `clang`/`libclang`） |
 | ACP 协议底座 | `agent-client-protocol` | `5.6.1`（Edition 2024） | 已接入 | 共享 ACP v1 stdio 传输与会话客户端 |
 | ACP 协议类型 | `agent-client-protocol-schema` | `1.22.0` | 已接入 | ACP Wire Schema |
-| 桌面壳 | `tauri` | `2.13.0`（稳定版） | Phase 0 后续 | 极薄跨平台桌面容器（`apps/desktop`） |
+| 原生桌面 | `gpui` / `gpui_platform` / `gpui-kit` | 原型编译组合 `0.3.0` / `0.3.0` / `1.0.0` | D0 待实机验证 | 桌面窗口、组件与交互，尚未加入 Workspace |
 | 附属人类终端 | `portable-pty` | `0.9.0` | Phase 0 后续 | 独立人类辅助 Shell（`harn-shell`） |
 | P2P 远控与 RPC | `iroh` / `irpc` | `1.6.0` / `1.0.0` | V1 | QUIC P2P E2EE 与类型化远程 RPC |
 | 高阶 VCS 后端 | `jj-lib` / `reflink-copy` | `0.47.1` / `0.1.33` | V1 | `JjVcs` 原子撤销与 APFS/Btrfs CoW 克隆 |
@@ -298,16 +309,17 @@ harn/
 ## 6. 分阶段演进路线图与验收标准
 
 ### Phase 0 — MVP（跑通日常高频自用与多 Agent 协作闭环）
-- **已完成交付（基线 `87ab4e3`）**：
+- **已完成交付（基线 `165d75e`）**：
   1. `harn-protocol`（强类型 `EventPayload`、`StreamDelta`/`StreamSnapshotItem`、`QuotaAvailability`、`ts-rs` 自动导出）+ `harn-store`（嵌入式 Turso 独立写线程、`WAL + NORMAL`、group-commit 与热查询缓存）+ `harnd`（Unix Socket + 可选回环 WS 并发 RPC、Catalog 快照/增量同步、`StreamHub` 实时流与持久化里程碑解耦、commit-first 原子回合收敛）+ `harn --json` CLI。
   2. `harn-agent` 四个一等 `DriverKind`（原生 **Codex** 四档显式权限 + 共享 ACP v1 **Antigravity / Qwen Code / Cursor Agent**，含 Agy ACP `A5` `AcpDialect` / drift 诊断 / `elicitation.form` / 中断后重启）、`harn-ledger` 多账号隔离与配额/限流追踪、共享 Unix PGID 进程组回收。
   3. `GitVcs` 与工作区/线程生命周期（`5b70bd3` / `87ab4e3`：`project_folder` 根工作区、linked worktree 创建与 `workspace.preflight_create`、移除快照校验 `-32013`、锁定 worktree 与子模块检查、独立 `thread.delete` / `harn thread rm|delete|remove` / `DeleteThreadModal` 与跨端清理）以及双侧行级/范围批注持久化、重锚定与批量发送。
   4. 跨 Agent 异步 Worker 派发 Slice 1（`W1`，同工作区并行评审与多轮复审，`harnd mcp-worker-bridge`、单事务派发与唤醒仲裁、Web Worker 卡片/线程分组/控制条）。
   5. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、`ReadingViewport` 实时流叠加隔离与自适应单时钟 Markdown 揭示（`350ms` 窗口 / `60ms` 基线步进，约 `17Hz`）、可折叠 `WorkRail`、`TurnTickRail`、`Queue next` 持久化排队、`Ctrl+F` 检索、Diff 审阅与双向跳转），并完成全栈领域重构 Tier 1/2 与 Rust 模块/测试结构收口。
-- **下一优先阶段**：
+- **下一阶段可并行推进**：
+  - 客户端从 [D0 原生交互验证](harn-roadmap-and-agents-guide.md#track-d) 开始。D1–D6 逐步交付共享通信、工作台、会话、审阅与桌面打包。
   - **跨 Agent 异步 Worker 派发 Slice 2（`W2`，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：`new_child` 隔离开发、变更统计与 `harn worker` CLI。
 - **后续 Phase 0 收口**：
-  - 确定性 Tab Hand Off（`A3.2`）、附属人类 Shell（`A3.1`）、轻量反代预览与元素点选（`A3.3`）、SSH 远端静态 `harnd` 自动下发与重连（`A4` / `B5`）、Tauri v2 桌面壳（`apps/desktop`），以及按需启用的 Linux `cgroups v2` 内存封顶与轻量 Checkpoint。
+  - 确定性 Tab Hand Off（`A3.2`）、附属人类 Shell（`A3.1`）、轻量反代预览与元素点选（`A3.3`）、SSH 远端静态 `harnd` 自动下发与重连（`A4` / `B5`），以及按需启用的 Linux `cgroups v2` 内存封顶与轻量 Checkpoint。
 - **验收标准**：本地/SSH 远端各并行 5 个活跃 Worktree 时，`harnd` 自身常驻内存 < 50 MB；SSH 远端与本地功能一致；启用 cgroup 封顶后单工作区 OOM 不影响 SSH 连接与其他工作区。
 
 ### Phase 1 — V1（释放 Meta-Harness 高阶拓扑与跨设备能力）
@@ -316,13 +328,13 @@ harn/
   - **人机共编确定性 DAG 调度器**（AI 产草案 → 人类审改与设断点 → `harnd` 拓扑推进、支持单节点换模型重跑、遇 Git 冲突一键指派 Agent 解冲突）；
   - **同线程原地切 Agent**（基于已预留的 `threads.provider_session_id` 解耦入口按需补齐）与更多原生驱动（如按需接入原生 Claude Code）。
 - **跨设备与高阶运行时**：
-  - `iroh`（`1.6.0`）+ `irpc`（`1.0.0`）P2P E2EE 组网与自托管 Relay + 远端 Web / iOS & Android 审批端；
+  - `iroh`（`1.6.0`）+ `irpc`（`1.0.0`）P2P E2EE 组网与自托管 Relay。优先评估响应式 Web 的远程查看与移动审批，原生移动端暂缓；
   - `JjVcs`（`jj workspace`）高阶可选后端 + APFS/Btrfs CoW Reflink；
   - Agent 自动休眠（Hibernation）+ 按需懒加载 Headless Chromium CDP Sidecar（覆盖反代 iframe 无法处理的复杂鉴权/录屏场景）+ 对外 OAuth MCP Server。
 
 ### Phase 2 — V2（生态扩展）
 - 持久化定时 Workflows、Slack / Linear / GitHub Bots（纯 Markdown `SOUL.md` / `MEMORY.md` 记忆）。
-- 显式授权门控的插件系统、可选原生 **GPUI** 桌面客户端、Windows/WSL 一等公民适配。
+- 显式授权门控的插件系统、Windows/WSL 一等公民适配。
 
 ---
 
@@ -333,5 +345,5 @@ harn/
 | **Turso Pre-1.0 边缘兼容风险** | `turso` 当前处于 `0.8.4`（0.x 阶段），复杂 SQL 或实验性 MVCC 存在边缘 Bug 风险 | 将全部存储逻辑封装在 `harn-store` Trait 后、MVP 仅使用标准 SQLite 兼容 DDL/DML（利用 Turso 兼容 SQLite 文件格式的保证，随时可零业务改动回退），原始非 UTF-8 命令输出提前做 lossy 清洗或存 `BLOB` |
 | **Codex 私有协议变动** | 上游 CLI 更新可能改变 `codex app-server` JSON-RPC 字段格式 | 将所有协议细节严格封闭在 `harn-agent` 独立驱动内，建立 **真实流量 Replay Fixture 回归测试套件**，上游更新第一时间跑通回放；必要时可临时回落到官方 `codex-acp` 适配器 |
 | **SSH 远端多架构分发** | 远端 Linux 存在 `x86_64` / `aarch64` 与不同 glibc 版本差异 | CI 在低版本 glibc 基线环境（如 `glibc 2.28` / `2.31` 容器或 `cargo-zigbuild`）产出 `x86_64/aarch64-unknown-linux-gnu` 单文件 `harnd`（零 `libsqlite3.so` 依赖），下发前做 SHA-256 校验，覆盖绝大多数主流 Linux 发行版；后续若有 Alpine 需求再增补 `musl + mimalloc` 产物 |
-| **Linux Tauri `WebKitGTK` 渲染怪癖** | 部分 Linux + NVIDIA / Wayland 环境可能触发 DMABUF 空白或闪烁 | 桌面壳内置启动环境检测与 `WEBKIT_DISABLE_DMABUF_RENDERER=1` 故障回退开关；重交互组件做虚拟化渲染 |
+| **原生交互与平台差异** | 流式排版可能影响滚动和选区，输入法选词可能误发消息 | 在 D0 使用真实窗口验证中文输入、长会话和大 Diff。Preview 接入时单独验证焦点、裁剪与弹层 |
 | **反代 iframe 对复杂前后端鉴权的局限** | 强依赖 `SameSite=Strict` Cookie、Service Worker 或多层跨域重定向的站点在 iframe 中可能受限 | MVP 明确服务于本地/远端 Dev Server 80% 高频场景，同时提供“在系统浏览器打开”逃生按钮；剩余 20% 复杂场景由 V1 按需 Headless Chromium CDP Sidecar 补齐 |

@@ -4,7 +4,7 @@
 
 **一个本地优先的多 Coding Agent 协作工作台：让不同的编程助手在同一个代码库中协同完成任务——由你掌舵、不绑定单一厂商、本地隐私零遥测。**
 
-> **当前状态（Pre-release）：** Harn 处于积极开发中，目前通过源码在本地运行（本地守护进程 + Web 工作台 + CLI）。跨 Agent 异步 Worker 派发、一键交接、内置终端、本地应用预览、SSH 远端主机与桌面端安装包仍在后续路线图中。
+> **当前状态（Pre-release）**　目前可从源码运行 Web 工作台和 CLI。两者都连接本机 `harnd`，由它执行 Agent 任务并管理共享状态。后续将新增 GPUI 原生桌面端，长期保留 Web 与 CLI。详见[多客户端架构](docs/design/harn-client-architecture.md)。
 
 ---
 
@@ -19,6 +19,7 @@
 ### 让不同 Coding Agent 在同一代码库中协作
 - 当前已支持 **Codex**（原生 `codex app-server`）以及基于共享 ACP v1 驱动的 **Antigravity**（`agy`）、**Qwen Code**（`qwen`）和 **Cursor Agent**（`cursor-agent`），架构上持续面向更多编程 Agent 扩展。
 - 支持在同一个 Git worktree 下开启多个独立对话标签页（`1:N`），可以混合使用不同 Agent 协同推进——例如一个线程负责写代码，另一个线程换别的 Agent 审阅或补充修改。
+- 支持派发多个 Worker 在同一 worktree 中并行审阅，结果汇总后可自动唤醒主线程。
 - 通过统一的 Diff 审阅视图（`Working tree` 与 `Against base`）查看改动，支持在旧/新代码侧划行批注，并把审阅意见一键批量发给**任意** Agent 线程（包括交给另一个 Agent 处理），且支持批注、补丁与 Diff 行之间的双向精确跳转。
 
 ### 基于 Git Worktree 干净地并行推进多任务
@@ -92,13 +93,15 @@ cargo run -p harn-cli -- thread ls --json
 
 以下功能规划中，尚未落地：
 
-- **跨 Agent 异步 Worker 派发（Worker Dispatch）**：允许主线程 Agent 在同 worktree 或子 worktree 中并行派发其他 Agent 线程执行审查或开发任务，全部完成后自动聚合唤醒主线程，过程中随时支持人工围观与审批介入。
+- **Worker 隔离开发**：让 Worker 在各自的子 worktree 中修改代码，汇报变更供用户审阅。
 - **跨 Agent 一键交接（Hand Off）**：在同 worktree 或新建子 worktree 中把任务从 A Agent 直接交接给 B Agent，自动生成确定性上下文快照并强制安全降级权限。
 - **更多 Agent 与原生交互扩展**：持续接入更多 Coding Agent 运行时，并补充原生 Steer、Slash Commands、图片/多媒体附件等能力。
 - **内置终端**：每个 worktree 附带可折叠的人类交互终端。
 - **本地应用预览与页面点选**：在工作台内预览本地开发服务，点选页面元素直接作为上下文发给 Agent。
 - **SSH 远端 Linux 主机**：通过 SSH 自动引导远端守护进程并支持断线重连。
-- **原生桌面客户端**：基于 Tauri v2 的轻量桌面壳（`apps/desktop`）及可选 Linux 资源限制。
+- **原生桌面客户端**：基于 GPUI 和 GPUI Kit 构建主力工作台，重点优化长会话、键盘操作和代码审阅。
+- **Web 跨设备访问**：支持从小屏设备查看任务、处理审批。当前 Web 工作台仅连接本机守护进程。
+- **可选 Linux 资源限制**：限制工作区进程的资源用量。
 
 ---
 
@@ -124,7 +127,7 @@ cargo run -p harn-cli -- thread ls --json
 │   └── harn-cli/               # 机器可读的 harn CLI 客户端
 ├── apps/
 │   ├── web/                    # React 19 + TypeScript + Vite 工作台前端
-│   └── desktop/                # 预留的 Tauri v2 桌面壳目录
+│   └── desktop/                # 预留的 GPUI 原生桌面应用目录
 └── docs/                       # 架构、产品/UX 规格、路线图与技术 Spike 报告
 ```
 

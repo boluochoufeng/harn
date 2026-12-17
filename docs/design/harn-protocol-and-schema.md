@@ -250,14 +250,14 @@ stateDiagram-v2
 
 ---
 
-## 4. 线缆协议规格（`harnd` ↔ Desktop / CLI）
+## 4. 线缆协议规格（`harnd` ↔ Desktop / Web / CLI）
 
-> **迭代说明**：§4.1 帧格式与握手属于稳定不变量；§4.2–§4.4 为开局基线草图，Slice 0 落地 `crates/harn-protocol` 后以 Rust 代码及 `ts-rs` 自动生成的 TS 定义为准。
+> §4.2–§4.4 保留开局草图。现行协议以 [Rust 定义](../../crates/harn-protocol/src/lib.rs) 与自动生成的 TS 绑定为准，订阅顺序见[多客户端架构](harn-client-architecture.md)。
 
 ### 4.1 传输与帧格式
-- **传输层**：本地 Unix Domain Socket（`~/.harn/run/harnd.sock`，权限 `0600`）；远端 SSH 经 `ssh -L` 转发到本机临时 Unix Socket，**线缆协议 100% 相同**。
-- **编解码**：**NDJSON（每行一条 UTF-8 JSON-RPC 2.0 帧）**，单行上限 16 MiB（大文件/大快照一律传路径，不塞进 RPC 帧）。
-- **版本握手**：建立连接后客户端首帧必须发送 `system.hello { protocol_version: 1, client_kind: "desktop" | "cli" }`，版本不匹配时服务端明确拒绝。
+- **Unix Socket** 使用 NDJSON，每行一个 UTF-8 JSON-RPC 2.0 帧。CLI 默认连接 `~/.harn/run/harnd.sock`（权限 `0600`）。规划中的 GPUI 客户端复用同一接口，远端 Linux 计划通过 SSH 转发 Unix Socket。
+- **Web** 通过可选的回环 WebSocket 连接，每条文本消息承载一个 JSON-RPC 帧。两种传输均遵守 `MAX_FRAME_BYTES`（16 MiB）。
+- **版本握手** 首帧必须发送 `system.hello`，携带 `protocol_version` 与 `client_kind`。当前 Web 使用 `desktop`，CLI 使用 `cli`，专用的 `worker_bridge` 另需引导令牌。版本不匹配时服务端拒绝连接。
 
 ```json
 // Request
@@ -301,7 +301,7 @@ stateDiagram-v2
 | **`preview`** | `preview.list_ports` / `start_proxy` / `stop_proxy` | `workspace_id`, `target_port` | 本地反代 URL（含注入 DOM Picker 标记） |
 | **`shell`** | `shell.open` / `write` / `resize` / `close` | `workspace_id`, `shell_id`, `cols`, `rows`, `data_b64` | `shell_id`（独立普通 PTY，与 Agent 零耦合） |
 
-*(说明：`env.*` 的 SSH 主机列表管理与隧道生命周期由本地桌面壳 `apps/desktop` 管理并持久化于本机 `harnd`；一旦隧道连上，桌面壳直接对远端 `harnd` 调用上述同一套方法。)*
+SSH 主机管理与隧道属后续规划。连接建立后，桌面端和 CLI 将通过转发的 Socket 访问远端 `harnd` 的同一套 RPC。
 
 ### 4.3 服务端推送通知（Notifications）
 - `event.appended`：单条规范事件实时增量推送（含全局 `seq`）。

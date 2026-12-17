@@ -4,11 +4,11 @@
 > **版本**：v1.0（初始 Phase 0 MVP 规格基线 · 2026-12-03）
 > **读者**：前端/桌面开发、Rust 后端开发与辅助开发 Agent
 >
-> **演进说明（2026-12-17，对齐 `87ab4e3`）**：本文保留最初的 MVP 产品与异常态契约参考；以下 6 项已随迭代演进，实施时一律以最新架构/专题文档和当前代码为准（不再逐行重写历史基线）：
+> **演进说明（2026-12-18，对齐 `165d75e`）**：本文保留最初的 MVP 产品与异常态契约参考；以下 6 项已随迭代演进，实施时一律以最新架构/专题文档和当前代码为准（不再逐行重写历史基线）：
 > 1. **驱动模型（F3）与权限（F5）**：已收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`（见 [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) `R3.5`）；Codex 权限已重设计为 `read-only` / `workspace-write` / `auto` / `full-access`（已移除 `ask`/`own`）；live 模式下已有线程锁定模型与账号。
 > 2. **注意力导航（F4）**：Web UI 已取消顶部 Focus Bar 导航栏，改为 `Mod+J` / `Mod+[` 轮询跳转与 `Mod+K`（Search & Jump）置顶检索（保留后端 `FocusCounts` 与侧栏状态点）。
 > 3. **跨 Agent 异步 Worker 派发（§1.3）**：Slice 1（`W1`）已落地，Slice 2（`W2`）待实施（见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）。
-> 4. **客户端形态与对话舞台（§1.3）**：当前优先以本地浏览器 Web 工作台（`apps/web`）迭代，`apps/desktop`（Tauri v2）、Checkpoint 与 Linux `cgroups v2` 延后；默认 `Enter` 发送、`Shift+Enter` 换行（`Mod+Enter` 备用）；对话舞台交互细节以 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 为准。
+> 4. **客户端形态与对话舞台（§1.3）**：长期保留 Web 与轻量 CLI，主力桌面端选用 GPUI + GPUI Kit（规划中）。状态归属见[多客户端架构](harn-client-architecture.md)。Checkpoint 与 Linux `cgroups v2` 延后。默认 `Enter` 发送、`Shift+Enter` 换行（`Mod+Enter` 备用）；对话舞台交互细节以 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 为准。
 > 5. **工作区/线程生命周期与 CLI（F2 / §5.2）**：`project.add` 接受 Git 仓库或普通目录并原子建唯一不可单删根 `project_folder`；`workspace.create` 仅建 linked worktree（`NewWorktree` / `ExistingBranchWorktree`，无 `--no-worktree`）；删除使用枚举 `remove_mode`（`safe` / `force`）并校验 `expected_*_ids` 快照（`-32013`）；新增 `thread.delete` / `harn thread rm`（限空闲线程）。实时 CLI 命令面以 [cli.rs](../../crates/harn-cli/src/cli.rs) 为准。
 > 6. **当前 live 模式未实现项（mock-only）**：`F1` SSH 远端下发、`F8` Tab Hand Off、`F9` 轻量预览 / Design Mode、`F10` 附属 Shell 与 `$EDITOR` 外跳在当前 live `harnd` 模式下尚未接入（受 `hasExtensions` 门控）。
 
@@ -146,7 +146,7 @@
 
 以下 9 类真实高频异常必须在 MVP 中显式处理，严禁静默失败或白屏卡死：
 
-| # | 异常场景 | Daemon（`harnd`）行为 | 前端（Tauri UI）明确表现 |
+| # | 异常场景 | Daemon（`harnd`）行为 | 图形客户端表现 |
 | :--- | :--- | :--- | :--- |
 | **1** | **SSH 断线 / 远端休眠** | 远端 `harnd` 与 Agent 进程继续存活不中断；本地隧道断开后进入指数退避重连 | 顶部环境标为黄色 `Reconnecting...`，远端工作区置只读灰态并显示 **Reconnect Now**；重连后按最后 `event.seq` 增量补齐漏收事件 |
 | **2** | **SSH 上传 `harnd` 失败**（无权限/磁盘满/非 Linux/密钥未解锁） | 中止连接，返回结构化错误码与原始 stderr 摘要 | 弹窗精准指出具体失败阶段（认证失败 / 架构不支持 / 远端磁盘不足）及排查命令，不无限转圈 |
