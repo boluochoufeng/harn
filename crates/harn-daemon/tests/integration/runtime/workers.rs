@@ -9,7 +9,10 @@ use super::scripted_driver::{
 use crate::common::{RpcClient, ShortTempDir};
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::*;
-use harn_store::{NewEvent, ThreadTransitionCommit, WakeClaimMode, WorkerCommitEffect};
+use harn_store::{
+    NewEvent, NewWorkerBatch, NewWorkerRun, ThreadTransitionCommit, WakeClaimMode,
+    WorkerCommitEffect, WorkerThreadTarget,
+};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 use tokio::time;
@@ -1331,5 +1334,117 @@ async fn concurrent_deletes_have_one_commit_and_refresh_error_focus() {
         server.store().focus_counts().await.unwrap(),
         FocusCounts::default()
     );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_orphan_cancel_settles_worker_run_after_restarted_session_close() {
+    let temp = ShortTempDir::new("orphan-worker");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    driver
+        .telemetry()
+        .restart_after_interrupt
+        .store(true, Ordering::Release);
+    let (close_entered, release_close) = driver.pause_next_close();
+    let initial = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Manual, &["warm up"]),
+    )
+    .await;
+    let worker_id = child(&initial, 0).clone();
+    wait_status(&mut client, &parent, &worker_id, ThreadStatus::Ready).await;
+
+    let batch_id = WorkerBatchId::try_new("wb_orphan_close").unwrap();
+    let run_id = WorkerRunId::try_new("wr_orphan_close").unwrap();
+    let turn_id = TurnId::try_new("trn_orphan_worker").unwrap();
+    server
+        .store()
+        .dispatch_worker_batch(NewWorkerBatch {
+            batch_id: batch_id.clone(),
+            parent_thread_id: parent.id.clone(),
+            origin: DispatchOrigin::Explicit,
+            wake_mode: WorkerWakeMode::Manual,
+            request_key: "orphan-worker-close".into(),
+            request_hash: "orphan-worker-close".into(),
+            runs: vec![NewWorkerRun {
+                run_id: run_id.clone(),
+                child_turn_id: turn_id.clone(),
+                target: WorkerThreadTarget::ExistingWorker(worker_id.clone()),
+                brief: "orphan".into(),
+                brief_preview: "orphan".into(),
+                paths: vec![],
+                readonly_hint: true,
+            }],
+            created_at_ms: 1,
+        })
+        .await
+        .unwrap();
+
+    let socket_path = server.socket_path().to_path_buf();
+    let cancel_worker = worker_id.clone();
+    let first_cancel = tokio::spawn(async move {
+        let mut caller = RpcClient::connect(&socket_path).await;
+        caller
+            .call::<_, ThreadCancelTurnResult>(
+                METHOD_THREAD_CANCEL_TURN,
+                Some(ThreadCancelTurnParams {
+                    thread_id: cancel_worker,
+                }),
+            )
+            .await
+    });
+    time::timeout(CHECKPOINT_TIMEOUT, close_entered.notified())
+        .await
+        .expect("worker orphan cancel must initiate session close");
+
+    let stop_all: WorkerStopAllResult = time::timeout(
+        CHECKPOINT_TIMEOUT,
+        client.call(
+            METHOD_WORKER_STOP_ALL,
+            Some(WorkerStopAllParams {
+                parent_thread_id: parent.id.clone(),
+            }),
+        ),
+    )
+    .await
+    .expect("worker stop_all must not block on the closing worker session");
+    assert_eq!(stop_all.run_ids, vec![run_id.clone()]);
+    assert_eq!(
+        server
+            .store()
+            .get_thread(&worker_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Running { turn_id }
+    );
+
+    release_close.notify_one();
+    assert!(
+        time::timeout(CHECKPOINT_TIMEOUT, first_cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok
+    );
+    wait_status(&mut client, &parent, &worker_id, ThreadStatus::Idle).await;
+    let batch = server
+        .store()
+        .list_worker_batches(Some(&parent.id), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.batch_id == batch_id)
+        .expect("orphan worker batch must remain persisted");
+    assert!(matches!(
+        &batch.runs[0].status,
+        WorkerRunStatus::Settled {
+            outcome: WorkerRunOutcome::Cancelled {
+                reason: WorkerCancelReason::UserStopAll,
+            },
+            ..
+        }
+    ));
     server.shutdown().await.unwrap();
 }

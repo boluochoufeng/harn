@@ -2,6 +2,62 @@ import { AlertTriangle, FolderPlus, KeyRound, RefreshCw } from "lucide-react";
 import type { EnvironmentInfo } from "@/rpc";
 import { useWorkbench } from "@/state/workbenchStore";
 
+function isNormalizedLoopbackHostname(hostname: string): boolean {
+  if (hostname === "[::1]") return true;
+  if (!/^127(?:\.\d{1,3}){3}$/.test(hostname)) return false;
+  return hostname.split(".").every((octet) => Number(octet) <= 255);
+}
+
+/**
+ * Extracts a normalized loopback `host:port` for an explicit plain `ws://` endpoint matching
+ * `harnd --ws-listen`'s `SocketAddr` loopback contract (`127.0.0.0/8` or `[::1]`, nonzero port),
+ * returning `null` for missing, invalid, non-loopback, `wss://`, portless/`:0`, hostname (e.g.
+ * `localhost`), or same-origin proxied endpoints (where the browser cannot see `HARN_WS_TARGET`).
+ */
+export function resolveDirectListenHost(
+  endpoint: string | null,
+  loc?: Pick<Location, "host">,
+): string | null {
+  if (!endpoint) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "ws:" ||
+    !/^[1-9]\d*$/.test(parsed.port) ||
+    !isNormalizedLoopbackHostname(parsed.hostname)
+  ) {
+    return null;
+  }
+  const normalizedHost = `${parsed.hostname}:${parsed.port}`;
+  const pageLoc = loc ?? (typeof window !== "undefined" ? window.location : undefined);
+  if (pageLoc?.host && normalizedHost === pageLoc.host) {
+    return null;
+  }
+  return normalizedHost;
+}
+
+function DaemonRetryHint({ endpoint }: { endpoint: string | null }) {
+  const listenHost = resolveDirectListenHost(endpoint);
+  if (listenHost) {
+    // Quote bracketed IPv6 so default zsh does not attempt glob expansion.
+    const listenArg = listenHost.startsWith("[") ? `'${listenHost}'` : listenHost;
+    return (
+      <>
+        Start <code className="harn-mono">harnd --ws-listen {listenArg}</code> and retry.
+      </>
+    );
+  }
+  return (
+    <>
+      Start or restart the configured <code className="harn-mono">harnd</code> daemon and retry.
+    </>
+  );
+}
+
 export function StageConnectionBanners({ activeEnv }: { activeEnv?: EnvironmentInfo }) {
   const wb = useWorkbench();
   return (
@@ -19,8 +75,8 @@ export function StageConnectionBanners({ activeEnv }: { activeEnv?: EnvironmentI
           <span className="inline-flex items-center gap-2">
             <AlertTriangle size={14} className="shrink-0" />
             <span>
-              {wb.connectionError ?? "Cannot reach local harnd."} Start{" "}
-              <code className="harn-mono">harnd --ws-listen 127.0.0.1:4869</code> and retry.
+              {wb.connectionError ?? "Cannot reach local harnd."}{" "}
+              <DaemonRetryHint endpoint={wb.transportEndpoint} />
             </span>
           </span>
           <div className="flex items-center gap-2">
@@ -87,11 +143,8 @@ export function StageOnboardingHero() {
         <p className="mt-2 text-[13px] leading-relaxed" style={{ color: "var(--harn-fg-2)" }}>
           {wb.connectionState === "error" ? (
             <>
-              {wb.connectionError ?? "WebSocket handshake failed."} Run{" "}
-              <code className="harn-mono">
-                HARN_HOME=/tmp/harn-dev-home harnd --ws-listen 127.0.0.1:4869
-              </code>{" "}
-              and click Retry.
+              {wb.connectionError ?? "WebSocket handshake failed."}{" "}
+              <DaemonRetryHint endpoint={wb.transportEndpoint} />
             </>
           ) : (
             <>
