@@ -69,6 +69,21 @@ impl SecretRedactor {
         }
     }
 
+    /// Covers both plain and JSON-escaped echoes in provider diagnostics.
+    pub(crate) fn add_secret(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let quoted =
+            serde_json::to_string(value).expect("UTF-8 secrets have a JSON representation");
+        for secret in [value, &quoted[1..quoted.len() - 1]] {
+            if !self.secrets.iter().any(|s| s == secret) {
+                let index = self.secrets.partition_point(|s| s.len() >= secret.len());
+                self.secrets.insert(index, secret.to_owned());
+            }
+        }
+    }
+
     pub(crate) fn redact_str(&self, text: &str) -> String {
         if self.secrets.is_empty() || text.is_empty() {
             return text.to_owned();

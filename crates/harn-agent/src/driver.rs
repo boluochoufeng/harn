@@ -40,6 +40,8 @@ pub enum SandboxLaunchPolicy {
 pub struct DriverInstanceProfile {
     /// Indicates whether this instance accepts saved additional instructions.
     pub accepts_system_prompt_append: bool,
+    /// Requires a fresh runtime before resuming an interrupted session.
+    pub restart_session_after_interrupt: bool,
     /// Indicates whether a probe may select a specific model.
     pub supports_model_scoped_probe: bool,
     /// Supplies the default permission mode when no runtime discovery is needed.

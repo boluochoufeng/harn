@@ -267,6 +267,10 @@ impl DaemonRuntime {
                                 workspace_id: thread.workspace_id,
                                 instance_id: context.provider.id,
                                 driver_kind: context.provider.driver_kind,
+                                restart_session_after_interrupt: context
+                                    .driver
+                                    .instance_profile()
+                                    .restart_session_after_interrupt,
                                 model_id: thread.model_id,
                                 turn_id: turn_id.clone(),
                                 slot,

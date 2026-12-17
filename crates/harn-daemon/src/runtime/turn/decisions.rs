@@ -336,9 +336,18 @@ impl DaemonRuntime {
             None
         };
 
-        let closed_generation = match cancel_outcome {
-            None | Some((_, Ok(()) | Err(DriverError::UnknownTurn { .. }))) => None,
+        let evict = match cancel_outcome {
             Some((generation, Err(DriverError::SessionClosed))) => Some(generation),
+            Some((generation, Ok(()) | Err(DriverError::UnknownTurn { .. })))
+                if owner == CancelOwner::Caller =>
+            {
+                let provider = self.provider_record(&thread.provider_instance_id).await?;
+                self.drivers
+                    .get(provider.driver_kind)
+                    .filter(|driver| driver.instance_profile().restart_session_after_interrupt)
+                    .map(|_| generation)
+            }
+            None | Some((_, Ok(()) | Err(DriverError::UnknownTurn { .. }))) => None,
             Some((_, Err(err))) => return Err(map_driver_error(&err)),
         };
         // A live consumer owns buffered terminal events, including after UnknownTurn.
@@ -356,7 +365,7 @@ impl DaemonRuntime {
                     self.shutdown_on_store_error(error);
                     rpc_error
                 });
-            if let Some(generation) = closed_generation
+            if let Some(generation) = evict
                 && let Some(session) = self
                     .threads
                     .take_session_if_generation(&thread.id, generation)

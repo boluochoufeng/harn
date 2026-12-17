@@ -603,6 +603,9 @@ pub struct QuestionItem {
     /// Whether the user may supply a custom free-text response in addition to listed options.
     #[serde(default)]
     pub allow_other: bool,
+    /// Permits selecting several options in a single answer.
+    #[serde(default)]
+    pub allow_multiple: bool,
     /// Whether the user's answer should be masked as secret input.
     #[serde(default)]
     pub is_secret: bool,

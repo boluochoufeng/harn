@@ -154,6 +154,15 @@ def text(kind, value):
     update(kind, content={"type": "text", "text": value})
 
 
+def elicit(params):
+    send({"method": "elicitation/create", "id": "form", "params": params})
+
+
+def confirmation(**scope):
+    return {"mode": "form", "message": "Continue?", "requestedSchema": {
+        "type": "object", "title": "Check", "properties": {}}, **scope}
+
+
 def prompt(request):
     global turn_number
     turn_number += 1
@@ -165,6 +174,40 @@ def prompt(request):
         time.sleep(30)
         return
     text("agent_thought_chunk", "thinking")
+    if args.scenario == "forms":
+        if value == "unsupported":
+            for params in [
+                confirmation(sessionId="wrong"), confirmation(requestId=-1),
+                {"mode": "url", "sessionId": session_id, "message": "Open",
+                 "url": "https://example.test", "elicitationId": "e"},
+                {"mode": "custom", "message": "Other", "sessionId": session_id},
+                *[{**confirmation(sessionId=session_id), "requestedSchema": {
+                    "type": "object", "properties": {"x": prop}}}
+                  for prop in [{"type": "object"}, {"type": "array", "items": {"type": "other"}}]],
+            ]:
+                elicit(params)
+                read()
+        else:
+            if value.startswith("{"):
+                elicit({"sessionId": session_id, "toolCallId": "tool", "mode": "form",
+                        "message": "Configure", "requestedSchema": json.loads(value)})
+            else:
+                elicit(confirmation(requestId=request["id"]))
+            if value == "finish":
+                reply(request, {"stopReason": "end_turn"})
+                read()
+                return
+            response = read()
+            if response.get("method") == "session/cancel":
+                read()
+                reply(request, {"stopReason": "cancelled"})
+                return
+            if value.startswith("{"):
+                send({"id": request["id"], "error": {"code": -32004,
+                      "message": "echo " + response["result"]["content"]["password"]}})
+                return
+        reply(request, {"stopReason": "end_turn"})
+        return
     if value == "eof":
         print("ACP prompt exited unexpectedly", file=sys.stderr, flush=True)
         sys.exit(0)
@@ -214,11 +257,21 @@ def prompt(request):
             {"optionId": "once", "name": "Allow", "kind": "allow_once"},
             {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
         ]}})
+    if value == "wedged":
+        elicit(confirmation(sessionId=session_id))
     decision = read()
     if decision is None:
         return
     if decision.get("method") == "session/cancel":
         assert decision["params"]["sessionId"] == session_id
+        if value == "wedged":
+            assert read()["result"] == {"action": "cancel"}
+            assert read()["result"]["outcome"] == {"outcome": "cancelled"}
+            # Saturate the event channel before the cancel deadline.
+            for _ in range(300):
+                text("agent_message_chunk", "pending")
+            time.sleep(30)
+            return
         cancelled = read()
         assert cancelled["id"] == request_id
         assert cancelled["result"]["outcome"] == {"outcome": "cancelled"}
@@ -243,6 +296,9 @@ def serve():
         method = frame.get("method")
         params = frame.get("params", {})
         if method == "initialize":
+            if args.scenario == "forms":
+                elicit(confirmation(sessionId=session_id))
+                assert read()["result"] == {"action": "cancel"}
             if args.scenario == "oversized-frame":
                 # Deliberately omit the line terminator so the reader must reject the
                 # frame as it arrives, before buffering the entire line.

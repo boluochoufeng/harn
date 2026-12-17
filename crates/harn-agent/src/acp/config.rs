@@ -34,8 +34,23 @@ impl AcpAgent {
     }
 }
 
+/// Selects vendor-specific behavior beyond standard ACP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AcpDialect {
+    /// Closes streamed output at nonempty usage boundaries.
+    pub(super) usage_ends_model_step: bool,
+    /// Recognizes the native delegation tool.
+    pub(super) classify_invoke_subagent: bool,
+    /// Hides child tool notifications forwarded to the parent.
+    pub(super) filter_forwarded_child_tools: bool,
+    /// Discards the runtime after an interrupted prompt.
+    pub(super) restart_runtime_after_interrupt: bool,
+}
+
 /// Associates an agent's launch command with its ACP extensions.
 pub(super) struct AcpVendorPreset {
+    /// Selects how the session translates this vendor’s events.
+    pub(super) dialect: AcpDialect,
     /// Names the agent CLI on PATH.
     executable: &'static str,
     /// Enables ACP over stdio.
@@ -58,8 +73,20 @@ pub(super) struct AcpVendorPreset {
 impl AcpVendorPreset {
     /// Returns the fixed launch command and capabilities for an adapted agent.
     pub(super) const fn for_agent(agent: AcpAgent) -> Self {
+        let standard = AcpDialect {
+            usage_ends_model_step: false,
+            classify_invoke_subagent: false,
+            filter_forwarded_child_tools: false,
+            restart_runtime_after_interrupt: false,
+        };
         match agent {
             AcpAgent::Agy => Self {
+                dialect: AcpDialect {
+                    usage_ends_model_step: true,
+                    classify_invoke_subagent: true,
+                    filter_forwarded_child_tools: true,
+                    restart_runtime_after_interrupt: true,
+                },
                 executable: "agy",
                 args: &["acp", "--disable-telemetry"],
                 display_name: "Antigravity",
@@ -73,6 +100,7 @@ impl AcpVendorPreset {
                 executable: "qwen",
                 args: &["--acp"],
                 display_name: "Qwen Code",
+                dialect: standard,
                 prompt_accounting: PromptAccounting::Session,
                 accepts_system_prompt_append: false,
                 quota_support: ProviderQuotaSupport::None,
@@ -83,6 +111,7 @@ impl AcpVendorPreset {
                 executable: "cursor-agent",
                 args: &["acp"],
                 display_name: "Cursor Agent",
+                dialect: standard,
                 prompt_accounting: PromptAccounting::Session,
                 accepts_system_prompt_append: false,
                 quota_support: ProviderQuotaSupport::None,

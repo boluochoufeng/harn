@@ -213,6 +213,7 @@ impl AgentDriver for CodexDriver {
         DriverInstanceProfile {
             accepts_system_prompt_append: false,
             supports_model_scoped_probe: false,
+            restart_session_after_interrupt: false,
             static_default_permission_mode: Some(CodexPermissionMode::Auto.mode_id()),
         }
     }

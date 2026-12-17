@@ -192,6 +192,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
                     question: "Continue?".to_owned(),
                     options: vec![],
                     allow_other: true,
+                    allow_multiple: false,
                     is_secret: false,
                 }],
             }),

@@ -157,7 +157,11 @@ impl Transcript {
         assert_eq!(health.kind, agent.driver_kind());
         let expected = match agent {
             AcpAgent::Agy => (
-                Some("1.5.23"),
+                Some(if self.path.ends_with("acp_agy_1_5_31_subagent.ndjson") {
+                    "1.5.31"
+                } else {
+                    "1.5.23"
+                }),
                 8,
                 vec!["default", "accept-edits", "auto", "plan"],
                 Some("auto"),
@@ -480,4 +484,43 @@ async fn cursor_missing_identity_usage_and_newline_tool_ids() {
         | DriverEvent::ToolCallOutputDelta { tool_call_id, .. } => tool_call_id.contains('\n'),
         _ => !matches!(event, DriverEvent::UsageReported { .. }),
     }));
+}
+
+#[tokio::test]
+async fn agy_subagent_replay_closes_each_model_step_before_usage() {
+    let events = fixture(
+        "acp_agy_1_5_31_subagent.ndjson",
+        AcpAgent::Agy,
+        "default",
+        25,
+    )
+    .await;
+    assert!(events.iter().any(|event|matches!(event,DriverEvent::ToolCallStarted {kind:ToolCallKind::SubAgent,input:harn_agent::ToolCallInput::Generic {title,..},..} if title=="File Reader")));
+    assert_eq!(
+        completions(&events),
+        [(ToolCallKind::SubAgent, ToolCallStatus::Completed, None)]
+    );
+    let mut messages = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        if let DriverEvent::AssistantMessageCompleted { item_id, text, .. } = event {
+            assert!(matches!(events[i + 1], DriverEvent::UsageReported { .. }));
+            messages.push((item_id, text, i));
+        }
+    }
+    assert_eq!(messages.len(), 2);
+    assert_ne!(messages[0].0, messages[1].0);
+    assert!(messages[0].1.contains("waiting for its response"));
+    assert!(messages[1].1.contains("读取结果"));
+    let reasoning = events
+        .iter()
+        .rposition(|e| matches!(e, DriverEvent::ReasoningCompleted { .. }))
+        .unwrap();
+    assert!(messages[0].2 < reasoning && reasoning < messages[1].2);
+    assert!(
+        matches!(&events[reasoning],DriverEvent::ReasoningCompleted{item_id,..} if item_id!=messages[1].0)
+    );
+    assert!(matches!(
+        events.last(),
+        Some(DriverEvent::TurnCompleted { .. })
+    ));
 }

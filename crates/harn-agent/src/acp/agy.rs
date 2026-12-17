@@ -16,6 +16,45 @@ use tokio::time::timeout;
 use super::transport::runtime;
 use crate::DriverError;
 
+/// Matches the native Agy tool name used when no role metadata is available.
+const INVOKE_SUBAGENT: &str = "invoke_subagent";
+/// Limits child prefixes to the canonical hyphenated UUID representation.
+const UUID_LEN: usize = 36;
+
+/// Identifies Agy's native delegation tool and resolves its display name.
+pub(super) fn subagent_title(call: &acp::ToolCall) -> Option<&str> {
+    if call.kind != acp::ToolKind::Other
+        || !matches!(call.title.as_str(), "Run invoke_subagent" | INVOKE_SUBAGENT)
+    {
+        return None;
+    }
+    Some(
+        ["Role", "TypeName"]
+            .into_iter()
+            .find_map(|key| {
+                call.raw_input
+                    .as_ref()?
+                    .get(key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(INVOKE_SUBAGENT),
+    )
+}
+
+/// Recognizes Agy's child UUID prefix without interpreting opaque tool IDs.
+pub(super) fn forwarded_child(id: &acp::ToolCallId) -> bool {
+    let Some((prefix, _)) = id.0.split_once(':') else {
+        return false;
+    };
+    prefix.len() == UUID_LEN
+        && prefix.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 /// Keeps only explicit decisions and the trigger type, never raw policy details.
 pub(super) fn auto_review(meta: Option<&acp::Meta>) -> Option<ToolAutoReview> {
     let review = meta?.get("antigravity")?.get("autoReview")?;

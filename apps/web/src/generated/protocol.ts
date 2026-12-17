@@ -1865,6 +1865,10 @@ options?: Array<QuestionOption>,
  */
 allow_other: boolean,
 /**
+ * Permits selecting several options in a single answer.
+ */
+allow_multiple: boolean,
+/**
  * Whether the user's answer should be masked as secret input.
  */
 is_secret: boolean, };

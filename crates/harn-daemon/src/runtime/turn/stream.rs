@@ -83,6 +83,8 @@ pub(in crate::runtime) struct TurnStream {
     pub(super) instance_id: ProviderInstanceId,
     /// Classifies driver failures and quota reports.
     pub(super) driver_kind: DriverKind,
+    /// Releases interrupted runtimes before the next turn can resume.
+    pub(super) restart_session_after_interrupt: bool,
     /// Attributes usage to the configured model.
     pub(super) model_id: Option<String>,
     /// Scopes cumulative usage baselines to this session.
@@ -104,6 +106,7 @@ impl DaemonRuntime {
     pub(in crate::runtime) async fn consume_turn_stream(self: Arc<Self>, turn: TurnStream) {
         let TurnStream {
             mut result,
+            restart_session_after_interrupt,
             thread_id,
             workspace_id,
             instance_id,
@@ -153,6 +156,36 @@ impl DaemonRuntime {
                 }
             };
             let guard = self.threads.lock_thread(&thread_id).await;
+            if restart_session_after_interrupt
+                && let DriverEvent::TurnInterrupted { duration_ms, .. }
+                | DriverEvent::TurnCompleted { duration_ms, .. }
+                | DriverEvent::TurnFailed { duration_ms, .. } = &event
+                && (matches!(event, DriverEvent::TurnInterrupted { .. })
+                    || self
+                        .threads
+                        .cancel_requested(&thread_id, Some(&turn_id))
+                        .await)
+                && self.threads.is_streaming(&thread_id, &turn_id).await
+            {
+                // Keep the turn active until the provider and its worker bridge have exited.
+                let session = take_slot_if_generation(&slot, session_generation).await;
+                drop(guard);
+                drop(stream);
+                if let Some(session) = session {
+                    close_session_bounded(&thread_id, session).await;
+                }
+                let _guard = self.threads.lock_thread(&thread_id).await;
+                if self.threads.is_streaming(&thread_id, &turn_id).await {
+                    self.finish_turn_locked(
+                        &thread_id,
+                        &workspace_id,
+                        &turn_id,
+                        TurnEnd::Cancelled(*duration_ms, None),
+                    )
+                    .await;
+                }
+                return;
+            }
             match self
                 .handle_driver_event_locked(&ctx, event, &mut result)
                 .await

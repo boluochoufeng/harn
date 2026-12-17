@@ -66,6 +66,10 @@ export const LiveStatusBar = memo(function LiveStatusBar({
       : `Last update ${formatElapsed(quietSec)} ago`;
   }
 
+  const quiet = quietSec >= QUIET_NOTICE_THRESHOLD_SEC &&
+    (liveState.kind === "writing" || liveState.kind === "updating" || liveState.kind === "thinking");
+  const kind = quiet ? "waiting" : liveState.kind;
+  const label = quiet ? "Waiting for agent" : liveState.label;
   const showElapsed = !isDecision && !isReconnecting && (!isLocalAck || elapsedSec >= 2);
 
   return (
@@ -101,14 +105,14 @@ export const LiveStatusBar = memo(function LiveStatusBar({
             style={{ color: "var(--harn-running)" }}
             aria-hidden="true"
           />
-        ) : liveState.kind === "thinking" ? (
+        ) : kind === "thinking" ? (
           <Brain
             size={13}
             className="shrink-0"
             style={{ color: "var(--harn-running)" }}
             aria-hidden="true"
           />
-        ) : liveState.kind === "writing" || liveState.kind === "updating" ? (
+        ) : kind === "writing" || kind === "updating" ? (
           <PenLine
             size={12.5}
             className="shrink-0"
@@ -125,13 +129,13 @@ export const LiveStatusBar = memo(function LiveStatusBar({
         )}
 
         <span
-          key={`${liveState.kind}:${liveState.label}`}
+          key={`${kind}:${label}`}
           className="harn-status-swap truncate font-medium"
           style={{
             color: isDecision || isReconnecting ? "var(--harn-decision-fg)" : "var(--harn-fg-2)",
           }}
         >
-          {liveState.label}
+          {label}
         </span>
 
         {liveState.detail && (

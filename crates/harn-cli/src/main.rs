@@ -604,6 +604,7 @@ mod tests {
                 question: "Proceed?".to_owned(),
                 options: vec![],
                 allow_other: false,
+                allow_multiple: false,
                 is_secret: false,
             }],
         }));
@@ -780,6 +781,7 @@ mod tests {
                     },
                 ],
                 allow_other: false,
+                allow_multiple: false,
                 is_secret: false,
             }],
         }));

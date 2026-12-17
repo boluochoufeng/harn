@@ -1,5 +1,6 @@
 //! Live ACP session handle backed by a single-task async I/O actor.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -9,14 +10,14 @@ use futures_core::Stream;
 use harn_protocol::{ApprovalDecision, ApprovalId, TurnId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::{
     AgentSession, BoxFuture, DriverError, DriverEvent, EventStream, ModelInfo, ToolCallStatus,
     TurnRequest,
 };
 
-use super::config::AcpDriverConfig;
+use super::config::{AcpDialect, AcpDriverConfig};
 use super::state::SessionState;
 use super::transport::{Connection, Frame, response_id, runtime};
 use super::turn::Turn;
@@ -38,6 +39,11 @@ enum Command {
     Resolve {
         id: ApprovalId,
         decision: ApprovalDecision,
+        reply: Reply,
+    },
+    Answer {
+        id: ApprovalId,
+        answers: BTreeMap<String, Vec<String>>,
         reply: Reply,
     },
     Cancel {
@@ -65,11 +71,13 @@ pub(super) struct AcpSession {
 }
 
 impl AcpSession {
-    pub fn spawn(
+    /// Starts the I/O actor for an initialized ACP session.
+    pub(super) fn spawn(
         connection: Connection,
         id: acp::SessionId,
         state: SessionState,
         capabilities: acp::SessionCapabilities,
+        dialect: AcpDialect,
         config: &AcpDriverConfig,
     ) -> Self {
         let (commands, receiver) = mpsc::channel(32);
@@ -83,6 +91,8 @@ impl AcpSession {
             config_timeout: config.handshake_timeout,
             shutdown_timeout: config.shutdown_timeout,
             turn: None,
+            dialect,
+            cancel_deadline: None,
         };
         let task = tokio::spawn(actor.run(receiver));
         Self {
@@ -141,6 +151,15 @@ impl AgentSession for AcpSession {
         }))
     }
 
+    fn answer_question(
+        &self,
+        approval_id: &ApprovalId,
+        answers: BTreeMap<String, Vec<String>>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        let id = approval_id.clone();
+        Box::pin(self.request(move |reply| Command::Answer { id, answers, reply }))
+    }
+
     fn cancel_turn(&self, turn_id: &TurnId) -> BoxFuture<'_, Result<(), DriverError>> {
         let id = turn_id.clone();
         Box::pin(self.request(move |reply| Command::Cancel { id, reply }))
@@ -165,11 +184,14 @@ struct SessionActor {
     config_timeout: Duration,
     shutdown_timeout: Duration,
     turn: Option<Turn>,
+    dialect: AcpDialect,
+    cancel_deadline: Option<Instant>,
 }
 
 impl SessionActor {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) -> Result<(), DriverError> {
         let mut failed_reply = None;
+        let mut reaped = false;
         let result = loop {
             let can_read_stdout = self
                 .turn
@@ -183,6 +205,15 @@ impl SessionActor {
             let can_pump_event = pump_tx.is_some();
             let result = tokio::select! {
                 biased;
+                () = async {
+                    sleep_until(self.cancel_deadline.expect("only cancelled turns arm a deadline")).await;
+                }, if self.cancel_deadline.is_some() => {
+                    self.turn.as_mut().expect("an armed deadline belongs to an active turn").finish_cancelled();
+                    self.cancel_deadline = None;
+                    // Reap immediately, then keep pumping even if the event channel was full.
+                    reaped = true;
+                    self.connection.force_shutdown().await
+                }
                 command = commands.recv() => match command {
                     Some(Command::Close) => break self.close().await,
                     Some(command) => self.command(command).await.map_err(|(reply, err)| {
@@ -200,13 +231,16 @@ impl SessionActor {
                     }
                     Ok(())
                 }
-                frame = self.connection.read(), if can_read_stdout => match frame {
+                frame = self.connection.read(), if can_read_stdout && !reaped => match frame {
                     Ok(frame) => self.frame(frame).await,
                     Err(err) => Err(err),
                 }
             };
             if self.turn.as_ref().is_some_and(Turn::is_finished) {
-                self.turn = None;
+                let finished = self.turn.take().expect("the finished turn is active");
+                if self.dialect.restart_runtime_after_interrupt && finished.cancelled {
+                    break result;
+                }
             }
             if result.is_err() {
                 break result;
@@ -214,7 +248,11 @@ impl SessionActor {
         };
         // Reject new commands immediately, even if process teardown needs to wait.
         drop(commands);
-        let result = self.connection.shutdown(result).await;
+        let result = if reaped {
+            result
+        } else {
+            self.connection.shutdown(result).await
+        };
         if let Some(reply) = failed_reply {
             send_failure(
                 reply,
@@ -300,7 +338,7 @@ impl SessionActor {
                     Ok(id) => id,
                     Err(err) => return Err((reply, err)),
                 };
-                self.turn = Some(Turn::new(turn_id, request_id, events));
+                self.turn = Some(Turn::new(turn_id, request_id, self.dialect, events));
                 let _ = reply.send(Ok(()));
             }
             Command::Resolve {
@@ -333,6 +371,35 @@ impl SessionActor {
                 turn.resolve_permission(&id, status);
                 let _ = reply.send(Ok(()));
             }
+            Command::Answer { id, answers, reply } => {
+                let Some(turn) = &mut self.turn else {
+                    let _ = reply.send(Err(unknown_approval(&id)));
+                    return Ok(());
+                };
+                let Some(form) = turn.elicitations.get(&id) else {
+                    let _ = reply.send(Err(unknown_approval(&id)));
+                    return Ok(());
+                };
+                let action = match form.answer(&answers, &mut self.connection.redactor) {
+                    Ok(action) => action,
+                    Err(reason) => {
+                        let _ = reply.send(Err(DriverError::InvalidApproval {
+                            approval_id: id.to_string(),
+                            reason: reason.to_owned(),
+                        }));
+                        return Ok(());
+                    }
+                };
+                if let Err(err) = self
+                    .connection
+                    .elicitation_response(&form.request_id, action)
+                    .await
+                {
+                    return Err((reply, err));
+                }
+                turn.resolve_question(id);
+                let _ = reply.send(Ok(()));
+            }
             Command::Cancel { id, reply } => {
                 if self.turn.as_ref().is_none_or(|turn| turn.id != id) {
                     let _ = reply.send(Err(DriverError::UnknownTurn { turn_id: id }));
@@ -361,7 +428,18 @@ impl SessionActor {
                 if let Some(turn) = &mut self.turn
                     && !turn.terminal_queued
                 {
-                    turn.update(notification.update);
+                    turn.update(&mut self.connection.drift, notification.update);
+                }
+            }
+            Frame::Elicitation(id, request) => {
+                let response = match &mut self.turn {
+                    Some(turn) if !turn.terminal_queued && !turn.cancelled => {
+                        request.present(id.clone(), &self.id, turn, &mut self.connection.drift)
+                    }
+                    _ => Some(acp::ElicitationAction::Cancel),
+                };
+                if let Some(action) = response {
+                    self.connection.elicitation_response(&id, action).await?;
                 }
             }
             Frame::Permission(id, request) => {
@@ -386,6 +464,8 @@ impl SessionActor {
                     .turn
                     .as_mut()
                     .expect("ACP prompt response matched active turn");
+                self.cancel_deadline = None;
+                cancel_forms(turn, &mut self.connection).await?;
                 let result = self.connection.prompt_response(response);
                 turn.finish(result.as_ref());
             }
@@ -406,6 +486,10 @@ impl SessionActor {
             .notify(acp::CancelNotification::new(self.id.clone()))
             .await?;
         turn.cancelled = true;
+        if self.dialect.restart_runtime_after_interrupt {
+            self.cancel_deadline = Some(Instant::now() + self.shutdown_timeout);
+        }
+        cancel_forms(turn, &mut self.connection).await?;
         for id in turn.permissions.keys().cloned().collect::<Vec<_>>() {
             let permission = &turn.permissions[&id];
             self.connection
@@ -429,7 +513,10 @@ impl SessionActor {
                 let frame = self.connection.read().await?;
                 self.frame(frame).await?;
             }
-            if self.capabilities.close.is_some() {
+            if self.capabilities.close.is_some()
+                && !(self.dialect.restart_runtime_after_interrupt
+                    && self.turn.as_ref().is_some_and(|t| t.cancelled))
+            {
                 self.connection
                     .call(
                         acp::CloseSessionRequest::new(self.id.clone()),
@@ -443,6 +530,16 @@ impl SessionActor {
         .map_err(|_| runtime("ACP session close timed out"))
         .and_then(|result| result)
     }
+}
+
+async fn cancel_forms(turn: &mut Turn, connection: &mut Connection) -> Result<(), DriverError> {
+    while let Some((id, form)) = turn.elicitations.first_key_value() {
+        connection
+            .elicitation_response(&form.request_id, acp::ElicitationAction::Cancel)
+            .await?;
+        turn.resolve_question(id.clone());
+    }
+    Ok(())
 }
 
 async fn reserve_active_event_slot(
@@ -465,6 +562,6 @@ fn send_failure(reply: Reply, error: &DriverError) {
 fn unknown_approval(id: &ApprovalId) -> DriverError {
     DriverError::InvalidApproval {
         approval_id: id.to_string(),
-        reason: "no pending ACP permission request".to_owned(),
+        reason: "no pending ACP decision with this ID".to_owned(),
     }
 }

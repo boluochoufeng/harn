@@ -660,6 +660,9 @@ fn format_single_question(item: &QuestionItem) -> String {
             .join(" | ");
         let _ = write!(out, " choices=[{choices}]");
     }
+    if item.allow_multiple {
+        out.push_str(" [multiple]");
+    }
     if item.is_secret {
         out.push_str(" [secret]");
     }
@@ -1043,6 +1046,7 @@ mod tests {
                     },
                 ],
                 allow_other: false,
+                allow_multiple: true,
                 is_secret: false,
             },
             QuestionItem {
@@ -1051,13 +1055,14 @@ mod tests {
                 question: "Enter token".to_owned(),
                 options: Vec::new(),
                 allow_other: true,
+                allow_multiple: false,
                 is_secret: true,
             },
         ];
 
         assert_eq!(
             format_questions_summary(&questions),
-            "env: Target environment? choices=[staging | prod]; api_key: Enter token [secret] [free-text]"
+            "env: Target environment? choices=[staging | prod] [multiple]; api_key: Enter token [secret] [free-text]"
         );
     }
 

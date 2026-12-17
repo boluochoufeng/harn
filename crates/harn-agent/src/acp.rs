@@ -2,7 +2,9 @@
 
 mod agy;
 mod config;
+mod drift;
 mod driver;
+mod elicitation;
 mod session;
 mod state;
 mod transport;

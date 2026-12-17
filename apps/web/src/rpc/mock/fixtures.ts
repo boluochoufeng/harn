@@ -669,6 +669,7 @@ export function createInitialMockState(): InitialMockState {
           },
         ],
         allow_other: true,
+        allow_multiple: false,
         is_secret: false,
       },
     ],

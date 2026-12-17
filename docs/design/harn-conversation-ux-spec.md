@@ -78,7 +78,7 @@ Review these changes       Run project tests       Trace a symbol…
   - 后端进入 `running` 但尚无内容 → `Starting <driver>…` → `Waiting for agent · 6s`（静默超 10s 追加 `Last update 10s ago`）
   - 收到 `reasoning` delta → `Thinking · 12s`
   - 工具调用 / 多工具并行 → `Running <cmd> · 18s` / `N calls open · 1 awaiting approval`（已知命令无输出超 10s 追加 `No output for 10s`）
-  - 收到 `commentary` → `Updating you`；收到 `final_answer` → `Writing response`
+  - 收到 `commentary` → `Updating you`；收到 `final_answer` → `Writing response`；`Thinking` / `Updating you` / `Writing response` 连续静默 ≥ 10s 时，主文案回落为 `Waiting for agent` 并切回旋转图标（保留 `· Last update ... ago`，`running_tool` 保持工具名与 `No output for 10s` 不变）；`MarkdownReply` 通过单次 10s `setTimeout` 隐藏 `.harn-stream-caret` 且不移除 `remend` 尾块补全、不重解析 Markdown
   - 待审批/追问 → `Approval needed · Review`；断连 → `Reconnecting · last update 18s ago`；终态 → `120ms` 平滑收起。
 
 ### 4.3 思考与工具多轮交替（`WorkRail`）规则
@@ -119,7 +119,7 @@ Review these changes       Run project tests       Trace a symbol…
 
 ### 5.1 内联审批与追问（[InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx)）
 - 通过 `approval_id` / `tool_call_id` 就地锚定在关联动作旁（即便 WorkRail 折叠也露出），标明分支/host/provider 与精确命令或提案补丁（不拿实时 Diff 冒充提案补丁）；含 `auto_review` 元数据时一并展示转人工审查来源与触发原因。
-- 保留驱动原生选项语义（`Allow once` 为主按钮，`Deny` + 可选理由并列，不混淆 `Deny always`/`Cancel turn`）；仅在焦点位于具体按钮时由 `Space`/`Enter` 激活，**绝不做全局盲按 Enter 批准**；完成后原地收缩为审计行，`is_secret` 标记的回答仅向驱动传递原值，写入历史和推送给订阅者前替换为 `[REDACTED]`，同组普通回答保留。
+- 保留驱动原生选项语义（`Allow once` 为主按钮，`Deny` + 可选理由并列，不混淆 `Deny always`/`Cancel turn`）；仅在焦点位于具体按钮时由 `Space`/`Enter` 激活，**绝不做全局盲按 Enter 批准**；结构化问答通过 `QuestionItem.allow_multiple` 支持多选（对接 ACP `elicitation.form` 数组字段）；完成后原地收缩为审计行，`is_secret` 标记的回答仅向驱动传递原值，写入历史和推送给订阅者前替换为 `[REDACTED]`，同组普通回答保留。
 
 ### 5.2 多任务注意力与长会话定位
 - **注意力跳转往返闭环**：按 `Needs decision > Error > Ready` 优先级跳转（`Mod+J` 聚焦中性标题，`Mod+K` 置顶检索待处理线程，不设顶部 Focus Bar 导航栏）；`Mod+[` 原路恢复来源标签页、草稿、滚动锚点与 Inspector 行号；`Ready` 标记延迟到新结果实际进入聚焦视口后再触发 `mark_read`。

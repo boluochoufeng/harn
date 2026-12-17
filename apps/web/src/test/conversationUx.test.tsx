@@ -875,6 +875,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
                 id: "q1",
                 question: "Should we also update the CLI flags?",
                 allow_other: false,
+                allow_multiple: false,
                 is_secret: false,
               },
             ],

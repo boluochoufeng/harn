@@ -17,7 +17,10 @@ use crate::{
     TurnFailure, TurnFailureKind,
 };
 
-use super::agy::auto_review;
+use super::agy::{self, auto_review};
+use super::config::AcpDialect;
+use super::drift::{DriftKind, DriftRecorder};
+use super::elicitation::PendingElicitation;
 use super::transport::{ACP_ERR_AUTH_REQUIRED, PromptOutcome};
 
 pub(super) struct PendingPermission {
@@ -81,10 +84,12 @@ enum TextKind {
 struct TextItem {
     id: String,
     kind: TextKind,
+    message_id: Option<acp::MessageId>,
     text: String,
 }
 
 struct Tool {
+    started_subagent: Option<String>,
     call: acp::ToolCall,
     output: String,
     permission_status: Option<ToolCallStatus>,
@@ -101,6 +106,9 @@ impl Tool {
 }
 
 pub(super) struct Turn {
+    dialect: AcpDialect,
+    /// Tracks interactive forms until their replies have reached the provider.
+    pub(super) elicitations: BTreeMap<ApprovalId, PendingElicitation>,
     pub id: TurnId,
     pub request_id: acp::RequestId,
     /// Keeps control commands responsive while the receiver is stalled.
@@ -122,12 +130,16 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    pub fn new(
+    /// Starts a turn for a submitted prompt.
+    pub(super) fn new(
         id: TurnId,
         request_id: acp::RequestId,
+        dialect: AcpDialect,
         events: mpsc::Sender<Result<DriverEvent, DriverError>>,
     ) -> Self {
         let mut turn = Self {
+            dialect,
+            elicitations: BTreeMap::new(),
             id,
             request_id,
             event_tx: Some(events),
@@ -167,15 +179,19 @@ impl Turn {
         self.terminal_queued && self.outbound.is_empty()
     }
 
-    pub fn update(&mut self, update: acp::SessionUpdate) {
+    /// Translates one session notification in wire order.
+    pub(super) fn update(&mut self, drift: &mut DriftRecorder, update: acp::SessionUpdate) {
         match update {
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
-                self.text_chunk(TextKind::Message, chunk.content);
+                self.text_chunk(TextKind::Message, chunk.content, chunk.message_id);
             }
             acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.text_chunk(TextKind::Reasoning, chunk.content);
+                self.text_chunk(TextKind::Reasoning, chunk.content, chunk.message_id);
             }
             acp::SessionUpdate::ToolCall(call) => {
+                if self.should_ignore_tool(&call.tool_call_id) {
+                    return;
+                }
                 self.flush_text();
                 let id = call.tool_call_id.to_string();
                 if self.completed.contains(&id) {
@@ -183,6 +199,7 @@ impl Turn {
                 }
                 let is_new = !self.tools.contains_key(&id);
                 let tool = self.tools.entry(id.clone()).or_insert_with(|| Tool {
+                    started_subagent: None,
                     call: call.clone(),
                     output: String::new(),
                     permission_status: None,
@@ -196,6 +213,9 @@ impl Turn {
                 self.update_tool(&id, true);
             }
             acp::SessionUpdate::ToolCallUpdate(update) => {
+                if self.should_ignore_tool(&update.tool_call_id) {
+                    return;
+                }
                 self.flush_text();
                 self.merge_tool(update);
             }
@@ -212,20 +232,43 @@ impl Turn {
                         explanation: Some(markdown.content),
                     });
                 }
-                _ => {}
+                _ => drift.record(DriftKind::Plan, "unknown"),
             },
             acp::SessionUpdate::PlanRemoved(removed)
                 if self.visible_plan.as_ref() == Some(&removed.plan_id) =>
             {
                 self.plan(None, Vec::new());
             }
-            acp::SessionUpdate::UsageUpdate(usage) => self.usage(UsageReport {
-                scope: UsageScope::Cumulative,
-                context_used_tokens: Some(usage.used),
-                context_window_tokens: Some(usage.size),
-                ..Default::default()
-            }),
-            _ => {}
+            acp::SessionUpdate::UsageUpdate(usage) => {
+                if self.dialect.usage_ends_model_step && usage.used > 0 {
+                    self.flush_text();
+                }
+                self.usage(UsageReport {
+                    scope: UsageScope::Cumulative,
+                    context_used_tokens: Some(usage.used),
+                    context_window_tokens: Some(usage.size),
+                    ..Default::default()
+                });
+            }
+            acp::SessionUpdate::PlanRemoved(_)
+            | acp::SessionUpdate::ConfigOptionUpdate(_)
+            | acp::SessionUpdate::CurrentModeUpdate(_) => {}
+            other => {
+                use acp::SessionUpdate::*;
+                let tag = match other {
+                    UserMessageChunk(_) => "user_message_chunk",
+                    AvailableCommandsUpdate(_) => "available_commands_update",
+                    SessionInfoUpdate(_) => "session_info_update",
+                    Notice(_) => "notice",
+                    CompactionUpdate(_) => "compaction_update",
+                    CompactionSummaryChunk(_) => "compaction_summary_chunk",
+                    SubagentUpdate(_) => "subagent_update",
+                    SessionMessage(_) => "session_message",
+                    SessionMessageChunk(_) => "session_message_chunk",
+                    _ => "unknown",
+                };
+                drift.record(DriftKind::SessionUpdate, tag);
+            }
         }
     }
 
@@ -260,16 +303,25 @@ impl Turn {
         });
     }
 
-    fn text_chunk(&mut self, kind: TextKind, block: acp::ContentBlock) {
+    fn text_chunk(
+        &mut self,
+        kind: TextKind,
+        block: acp::ContentBlock,
+        message_id: Option<acp::MessageId>,
+    ) {
         let acp::ContentBlock::Text(chunk) = block else {
             return;
         };
-        if self.text.as_ref().is_none_or(|item| item.kind != kind) {
+        if self.text.as_ref().is_none_or(|item| {
+            item.kind != kind
+                || matches!((&item.message_id, &message_id), (Some(a), Some(b)) if a != b)
+        }) {
             self.flush_text();
             self.item_sequence += 1;
             self.text = Some(TextItem {
                 id: format!("{}:{}", self.id, self.item_sequence),
                 kind,
+                message_id: None,
                 text: String::new(),
             });
         }
@@ -277,6 +329,9 @@ impl Turn {
             .text
             .as_mut()
             .expect("text item established for ACP chunk");
+        if item.message_id.is_none() {
+            item.message_id = message_id;
+        }
         item.text.push_str(&chunk.text);
         let event = match item.kind {
             TextKind::Message => DriverEvent::AssistantMessageDelta {
@@ -313,6 +368,13 @@ impl Turn {
         }
     }
 
+    fn should_ignore_tool(&self, id: &acp::ToolCallId) -> bool {
+        // A permission request promotes a forwarded child into the visible tools until completion.
+        self.dialect.filter_forwarded_child_tools
+            && agy::forwarded_child(id)
+            && !self.tools.contains_key(id.0.as_ref())
+    }
+
     fn merge_tool(&mut self, update: acp::ToolCallUpdate) {
         let id = update.tool_call_id.to_string();
         if self.completed.contains(&id) {
@@ -322,6 +384,7 @@ impl Turn {
         let fields = update.fields;
         let output_changed = fields.content.is_some() || fields.raw_output.is_some();
         let tool = self.tools.entry(id.clone()).or_insert_with(|| Tool {
+            started_subagent: None,
             call: acp::ToolCall::new(
                 update.tool_call_id,
                 fields.title.clone().unwrap_or_default(),
@@ -359,13 +422,36 @@ impl Turn {
         self.update_tool(&id, output_changed);
     }
 
+    fn tool_kind<'a>(&self, call: &'a acp::ToolCall) -> (ToolCallKind, Option<&'a str>) {
+        if self.dialect.classify_invoke_subagent
+            && let Some(title) = agy::subagent_title(call)
+        {
+            return (ToolCallKind::SubAgent, Some(title));
+        }
+        (tool_kind(call.kind), None)
+    }
+
     fn start_tool(&mut self, id: &str) {
         let call = &self.tools[id].call;
+        let (kind, title) = self.tool_kind(call);
+        let input = if let Some(title) = title {
+            let input = ToolCallInput::Generic {
+                title: title.to_owned(),
+                arguments: call.raw_input.clone(),
+            };
+            self.tools
+                .get_mut(id)
+                .expect("a started tool is active")
+                .started_subagent = Some(title.to_owned());
+            input
+        } else {
+            tool_input(call)
+        };
         self.emit(DriverEvent::ToolCallStarted {
             turn_id: self.id.clone(),
             tool_call_id: id.to_owned(),
-            kind: tool_kind(call.kind),
-            input: tool_input(call),
+            kind,
+            input,
         });
     }
 
@@ -423,14 +509,21 @@ impl Turn {
             .and_then(|raw| raw.get("exitCode").or_else(|| raw.get("exit_code")))
             .and_then(Value::as_i64)
             .and_then(|code| i32::try_from(code).ok());
+        let (kind, title) = self.tool_kind(&tool.call);
+        let final_input = title
+            .filter(|title| Some(*title) != tool.started_subagent.as_deref())
+            .map(|title| ToolCallInput::Generic {
+                title: title.to_owned(),
+                arguments: tool.call.raw_input.clone(),
+            });
         self.completed.insert(id.to_owned());
         self.emit(DriverEvent::ToolCallCompleted {
             turn_id: self.id.clone(),
             tool_call_id: id.to_owned(),
-            kind: tool_kind(tool.call.kind),
+            kind,
             result: ToolCallResult {
                 auto_review: tool.auto_review,
-                final_input: None,
+                final_input,
                 status,
                 output: (!tool.output.is_empty()).then_some(tool.output),
                 exit_code,
@@ -486,6 +579,40 @@ impl Turn {
         }
     }
 
+    fn next_approval(&mut self) -> ApprovalId {
+        self.approval_sequence += 1;
+        ApprovalId::try_new(format!("{}:acp:{}", self.id, self.approval_sequence))
+            .expect("ACP approval ID combines validated turn ID and sequence")
+    }
+
+    /// Presents a supported form after closing the current output item.
+    pub(super) fn ask(
+        &mut self,
+        pending: PendingElicitation,
+        tool_call_id: Option<String>,
+        questions: Vec<harn_protocol::QuestionItem>,
+    ) {
+        self.flush_text();
+        let approval_id = self.next_approval();
+        self.elicitations.insert(approval_id.clone(), pending);
+        self.emit(DriverEvent::QuestionAsked {
+            turn_id: self.id.clone(),
+            approval_id,
+            tool_call_id,
+            is_blocking: true,
+            questions,
+        });
+    }
+
+    /// Clears the pending decision after answering or cancellation.
+    pub(super) fn resolve_question(&mut self, approval_id: ApprovalId) {
+        self.elicitations.remove(&approval_id);
+        self.emit(DriverEvent::ApprovalResolved {
+            turn_id: Some(self.id.clone()),
+            approval_id,
+        });
+    }
+
     pub fn request_permission(
         &mut self,
         request_id: acp::RequestId,
@@ -535,10 +662,7 @@ impl Turn {
                 })
             })
             .collect();
-        self.approval_sequence += 1;
-        let approval_id =
-            ApprovalId::try_new(format!("{}:acp:{}", self.id, self.approval_sequence))
-                .expect("ACP approval ID combines validated turn ID and sequence");
+        let approval_id = self.next_approval();
         self.permissions.insert(
             approval_id.clone(),
             PendingPermission {
@@ -570,8 +694,21 @@ impl Turn {
         }
     }
 
+    /// Converges a cancelled prompt whose agent missed the acknowledgement deadline.
+    pub(super) fn finish_cancelled(&mut self) {
+        self.finish(Ok(&PromptOutcome {
+            stop_reason: acp::StopReason::Cancelled,
+            usage: None,
+        }));
+    }
+
     pub fn finish(&mut self, response: Result<&PromptOutcome, &DriverError>) {
         self.flush_text();
+        self.cancelled |=
+            response.is_ok_and(|outcome| outcome.stop_reason == acp::StopReason::Cancelled);
+        while let Some(id) = self.elicitations.keys().next().cloned() {
+            self.resolve_question(id);
+        }
         for approval_id in self.permissions.keys().cloned().collect::<Vec<_>>() {
             self.resolve_permission(&approval_id, Some(ToolCallStatus::Cancelled));
         }
@@ -790,16 +927,154 @@ fn file_changes(call: &acp::ToolCall) -> Vec<FileChangeEntry> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{AcpAgent, config::AcpVendorPreset};
     use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn cursor_todos_merge_by_id_only_after_success() {
+    fn test_turn(agent: AcpAgent) -> (Turn, DriftRecorder) {
         let (tx, _rx) = mpsc::channel(1);
         let mut turn = Turn::new(
             TurnId::try_new("turn").unwrap(),
             acp::RequestId::Number(1),
+            AcpVendorPreset::for_agent(agent).dialect,
             tx,
         );
+        turn.outbound.clear();
+        (turn, DriftRecorder::new(agent.driver_kind()))
+    }
+
+    #[test]
+    fn splits_only_on_changed_known_message_ids() {
+        let (mut turn, mut drift) = test_turn(AcpAgent::Qwen);
+        for id in [None, Some("a"), None, Some("a"), Some("b")] {
+            let chunk = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"},"messageId":id});
+            turn.update(&mut drift, serde_json::from_value(chunk).unwrap());
+        }
+        turn.flush_text();
+        let messages = turn
+            .outbound
+            .into_iter()
+            .filter_map(|event| match event.unwrap() {
+                DriverEvent::AssistantMessageCompleted { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["xxxx", "x"]);
+    }
+
+    #[test]
+    fn only_agy_flushes_on_nonempty_usage_and_hides_forwarded_tools() {
+        let child = "00000000-0000-4000-8000-000000000002:call_1";
+        for agent in [AcpAgent::Agy, AcpAgent::Cursor, AcpAgent::Qwen] {
+            let (mut turn, mut drift) = test_turn(agent);
+            let chunk =
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}});
+            turn.update(&mut drift, serde_json::from_value(chunk.clone()).unwrap());
+            for used in [0, 10] {
+                turn.update(
+                    &mut drift,
+                    serde_json::from_value(
+                        json!({"sessionUpdate":"usage_update","used":used,"size":100}),
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(turn.text.is_none(), agent == AcpAgent::Agy && used > 0);
+            }
+            turn.update(&mut drift, serde_json::from_value(chunk.clone()).unwrap());
+            turn.outbound.clear();
+            for frame in [
+                json!({"sessionUpdate":"tool_call","toolCallId":child,"title":"Read"}),
+                json!({"sessionUpdate":"tool_call_update","toolCallId":child,"status":"completed"}),
+            ] {
+                turn.update(&mut drift, serde_json::from_value(frame).unwrap());
+            }
+            if agent == AcpAgent::Agy {
+                assert!(turn.outbound.is_empty() && turn.text.is_some());
+                let request = json!({"sessionId":"s","toolCall":{"toolCallId":child,"title":"Read"},"options":[{"optionId":"ok","name":"Allow","kind":"allow_once"}]});
+                turn.request_permission(
+                    acp::RequestId::Number(2),
+                    serde_json::from_value(request).unwrap(),
+                )
+                .unwrap();
+                let (id, pending) = turn.permissions.first_key_value().unwrap();
+                let (_, status) = pending.decision(id, ApprovalDecision::AllowOnce).unwrap();
+                let id = id.clone();
+                assert!(matches!(
+                    turn.outbound.back(),
+                    Some(Ok(DriverEvent::ApprovalRequested { .. }))
+                ));
+                turn.resolve_permission(&id, status);
+                let completed = json!({"sessionUpdate":"tool_call_update","toolCallId":child,"status":"completed"});
+                turn.update(
+                    &mut drift,
+                    serde_json::from_value(completed.clone()).unwrap(),
+                );
+                assert!(matches!(
+                    turn.outbound.back(),
+                    Some(Ok(DriverEvent::ToolCallCompleted { tool_call_id, result, .. }))
+                        if tool_call_id == child && result.status == ToolCallStatus::Completed
+                ));
+                assert!(!turn.tools.contains_key(child));
+
+                turn.update(&mut drift, serde_json::from_value(chunk).unwrap());
+                turn.outbound.clear();
+                let other = "00000000-0000-4000-8000-000000000002:call_2";
+                for frame in [
+                    completed,
+                    json!({"sessionUpdate":"tool_call","toolCallId":other,"title":"Read"}),
+                ] {
+                    turn.update(&mut drift, serde_json::from_value(frame).unwrap());
+                }
+                assert!(turn.outbound.is_empty() && turn.text.is_some());
+            } else {
+                assert!(turn.text.is_none());
+                assert!(matches!(
+                    &turn.outbound[1],
+                    Ok(DriverEvent::ToolCallStarted {
+                        kind: ToolCallKind::Generic,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    &turn.outbound[2],
+                    Ok(DriverEvent::ToolCallCompleted { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn resolves_late_subagent_titles_only_for_agy() {
+        for agent in [AcpAgent::Agy, AcpAgent::Cursor, AcpAgent::Qwen] {
+            let (mut turn, mut drift) = test_turn(agent);
+            for frame in [
+                json!({"sessionUpdate":"tool_call","toolCallId":"id","title":"invoke_subagent"}),
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"id","status":"completed","rawInput":{"Role":" ","TypeName":" research "}}),
+            ] {
+                turn.update(&mut drift, serde_json::from_value(frame).unwrap());
+            }
+            let expected = if agent == AcpAgent::Agy {
+                ToolCallKind::SubAgent
+            } else {
+                ToolCallKind::Generic
+            };
+            assert!(
+                matches!(&turn.outbound[0], Ok(DriverEvent::ToolCallStarted { kind, .. }) if *kind == expected)
+            );
+            let Ok(DriverEvent::ToolCallCompleted { kind, result, .. }) = &turn.outbound[1] else {
+                panic!("tool should complete")
+            };
+            assert_eq!(*kind, expected);
+            assert_eq!(
+                matches!(&result.final_input, Some(ToolCallInput::Generic { title, .. }) if title == "research"),
+                agent == AcpAgent::Agy
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_todos_merge_by_id_only_after_success() {
+        let (mut turn, mut drift) = test_turn(AcpAgent::Cursor);
         let read =
             serde_json::json!({"id":"b","content":"Read","status":"TODO_STATUS_IN_PROGRESS"});
         let count = serde_json::json!({"id":"a","content":"Count","status":"TODO_STATUS_PENDING"});
@@ -820,7 +1095,7 @@ mod tests {
                 serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":id,"rawInput":{"_toolName":"updateTodos","todos":todos}}),
                 serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status}),
             ] {
-                turn.update(serde_json::from_value(update).unwrap());
+                turn.update(&mut drift, serde_json::from_value(update).unwrap());
             }
         }
         let mut plans = Vec::new();
@@ -838,38 +1113,39 @@ mod tests {
 
     #[test]
     fn replaces_legacy_and_named_plans_and_honors_removal_id() {
-        let (tx, _rx) = mpsc::channel(1);
-        let mut turn = Turn::new(
-            TurnId::try_new("turn").unwrap(),
-            acp::RequestId::Number(1),
-            tx,
-        );
-        let _started = turn.outbound.pop_front().unwrap().unwrap();
+        let (mut turn, mut drift) = test_turn(AcpAgent::Cursor);
         let entry = acp::PlanEntry::new(
             "Review",
             acp::PlanEntryPriority::High,
             acp::PlanEntryStatus::InProgress,
         );
-        turn.update(acp::SessionUpdate::Plan(acp::Plan::new(vec![
-            entry.clone(),
-        ])));
+        turn.update(
+            &mut drift,
+            acp::SessionUpdate::Plan(acp::Plan::new(vec![entry.clone()])),
+        );
         assert!(
             matches!(turn.outbound.pop_front().unwrap().unwrap(), DriverEvent::PlanUpdated {steps, ..}
             if steps.len() == 1 && steps[0].status == PlanStepStatus::InProgress)
         );
-        turn.update(acp::SessionUpdate::PlanUpdate(acp::PlanUpdate::new(
-            acp::PlanUpdateContent::items("current", vec![entry]),
-        )));
+        turn.update(
+            &mut drift,
+            acp::SessionUpdate::PlanUpdate(acp::PlanUpdate::new(acp::PlanUpdateContent::items(
+                "current",
+                vec![entry],
+            ))),
+        );
         assert!(
             matches!(turn.outbound.pop_front().unwrap().unwrap(), DriverEvent::PlanUpdated {steps, ..} if steps[0].step == "Review")
         );
-        turn.update(acp::SessionUpdate::PlanRemoved(acp::PlanRemoved::new(
-            "other",
-        )));
+        turn.update(
+            &mut drift,
+            acp::SessionUpdate::PlanRemoved(acp::PlanRemoved::new("other")),
+        );
         assert!(turn.outbound.is_empty());
-        turn.update(acp::SessionUpdate::PlanRemoved(acp::PlanRemoved::new(
-            "current",
-        )));
+        turn.update(
+            &mut drift,
+            acp::SessionUpdate::PlanRemoved(acp::PlanRemoved::new("current")),
+        );
         assert!(
             matches!(turn.outbound.pop_front().unwrap().unwrap(), DriverEvent::PlanUpdated { steps, explanation: None, .. } if steps.is_empty())
         );

@@ -318,6 +318,7 @@ fn thread_dtos_round_trip() {
                         description: Some("Continue".to_owned()),
                     }],
                     allow_other: false,
+                    allow_multiple: false,
                     is_secret: false,
                 }],
             }),

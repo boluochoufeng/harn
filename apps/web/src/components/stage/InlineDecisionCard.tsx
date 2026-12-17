@@ -16,7 +16,7 @@ export function InlineDecisionCard({
   const wb = useWorkbench();
   const [denyReasonOpen, setDenyReasonOpen] = useState(false);
   const [denyReason, setDenyReason] = useState("");
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState<Record<string, string[]>>({});
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -196,8 +196,8 @@ export function InlineDecisionCard({
   const handleSubmitAnswers = async () => {
     const payload: Record<string, string[]> = {};
     for (const q of decision.questions) {
-      const val = answers[q.id]?.trim();
-      if (val) payload[q.id] = [val];
+      const values = answers[q.id]?.filter((value) => value.trim());
+      if (values?.length) payload[q.id] = q.allow_other ? values.map((v) => v.trim()) : values;
     }
     if (Object.keys(payload).length === 0) return;
     setSubmitting(true);
@@ -238,12 +238,19 @@ export function InlineDecisionCard({
           {q.options && q.options.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {q.options.map((opt) => {
-                const selected = answers[q.id] === opt.label;
+                const selected = answers[q.id]?.includes(opt.label) ?? false;
                 return (
                   <button
                     key={opt.label}
                     type="button"
-                    onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: opt.label }))}
+                    aria-pressed={selected}
+                    onClick={() => setAnswers((prev) => {
+                      const current = prev[q.id] ?? [];
+                      const next = !q.allow_multiple ? [opt.label]
+                        : current.includes(opt.label) ? current.filter((v) => v !== opt.label)
+                        : [...current, opt.label];
+                      return { ...prev, [q.id]: next };
+                    })}
                     className="cursor-pointer rounded-[7px] px-3 py-1.5 text-left text-[12.5px]"
                     style={{
                       background: selected ? "var(--harn-ink-bg)" : "var(--harn-canvas)",
@@ -265,8 +272,8 @@ export function InlineDecisionCard({
           {(q.allow_other || !q.options || q.options.length === 0) && (
             <input
               type={q.is_secret ? "password" : "text"}
-              value={answers[q.id] ?? ""}
-              onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
+              value={answers[q.id]?.[0] ?? ""}
+              onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: [e.target.value] }))}
               placeholder={q.is_secret ? "Enter secret value..." : "Or enter custom answer..."}
               className="h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
               style={{
@@ -282,7 +289,7 @@ export function InlineDecisionCard({
       <div className="flex justify-end">
         <button
           type="button"
-          disabled={submitting || Object.values(answers).every((v) => !v.trim())}
+          disabled={submitting || Object.values(answers).every((values) => !values.some((v) => v.trim()))}
           onClick={() => void handleSubmitAnswers()}
           className="h-[30px] cursor-pointer rounded-[7px] px-3 text-[13px] font-medium disabled:opacity-45"
           style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}

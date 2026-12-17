@@ -35,6 +35,20 @@ function fakeFrames() {
 }
 
 describe("streaming Markdown reveal", () => {
+  it("hides the quiet caret without reparsing or disabling tail repair", () => {
+    const { tick } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="**partial" />);
+    const strong = container.querySelector("strong");
+    expect(strong?.textContent).toBe("partial");
+    tick(9999);
+    expect(container.querySelector(".harn-stream-caret")).toBeTruthy();
+    tick(10_000);
+    expect(container.querySelector(".harn-stream-caret")).toBeNull();
+    expect(container.querySelector("strong")).toBe(strong);
+    rerender(<MarkdownContent streaming content="**partial response" />);
+    expect(container.querySelector(".harn-stream-caret")).toBeTruthy();
+  });
+
   it("spreads overlapping bursts across independent 350 ms windows at 60 ms steps", () => {
     const { tick, pending } = fakeFrames();
     const { container, rerender } = render(<MarkdownContent streaming content="Intro" />);
@@ -53,6 +67,8 @@ describe("streaming Markdown reveal", () => {
     expect(container.textContent).toHaveLength(530);
     expect(pending.size).toBe(0);
     tick(750);
+    expect(vi.getTimerCount()).toBe(1); // Only the caret timeout remains.
+    tick(10_450);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -99,7 +115,7 @@ describe("streaming Markdown reveal", () => {
     fireEvent(document, new Event("visibilitychange"));
     expect(container.textContent).toHaveLength(350);
     expect(container.querySelector("[data-word]")).toBeNull();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1); // Only the caret timeout remains.
     unmount();
     const next = render(<MarkdownContent streaming revealFromStart content="another answer" />);
     next.unmount();

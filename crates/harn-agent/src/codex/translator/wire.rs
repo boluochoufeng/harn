@@ -611,6 +611,7 @@ impl RawQuestionItem {
                 })
                 .collect(),
             allow_other: self.is_other,
+            allow_multiple: false,
             is_secret: self.is_secret,
         }
     }

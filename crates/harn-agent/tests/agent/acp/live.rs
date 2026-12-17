@@ -1367,3 +1367,279 @@ async fn isolated_local_acp_smoke() {
         assert!(health.agent_name.is_some());
     }
 }
+
+#[tokio::test]
+async fn form_validates_and_redacts_before_sending_typed_content() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), AcpAgent::Agy, "forms");
+    let mut session = driver
+        .start_session(session_spec(root.path(), "interactive"))
+        .await
+        .unwrap();
+    let choices =
+        json!([{"title":"Same","const":"a","description":"first"},{"title":"Same","const":"b"}]);
+    let schema = json!({"type":"object","required":["password","count"],"properties":{
+        "choice":{"type":"string","oneOf":choices,"title":"Choice","description":"Pick"},
+        "count":{"type":"integer","minimum":1,"maximum":3},
+        "enum":{"type":"string","enum":["red","blue"]},
+        "flag":{"type":"boolean"},
+        "hidden":{"type":"string","writeOnly":true},
+        "meta":{"type":"string","_meta":{"secret":true}},
+        "number":{"type":"number","minimum":0.5,"maximum":1.5},
+        "password":{"type":"string","format":"password","minLength":2,"maxLength":4},
+        "tags":{"type":"array","items":{"type":"string","enum":["red","blue","green"]},"minItems":2,"maxItems":2},
+        "titled":{"type":"array","items":{"anyOf":choices}}
+    }});
+    let mut stream = session
+        .send_turn(TurnRequest::new(turn_id(1), schema.to_string()))
+        .await
+        .unwrap();
+    let (id, items) = loop {
+        if let DriverEvent::QuestionAsked {
+            approval_id,
+            questions,
+            tool_call_id,
+            is_blocking,
+            ..
+        } = next(&mut stream).await.unwrap()
+        {
+            assert!(is_blocking);
+            assert_eq!(tool_call_id.as_deref(), Some("tool"));
+            break (approval_id, questions);
+        }
+    };
+    assert_eq!(items[0].header.as_deref(), Some("Choice"));
+    assert_eq!(items[0].question, "Configure — Pick");
+    assert_eq!(items[0].options[0].label, "Same (a)");
+    assert_eq!(items[0].options[0].description.as_deref(), Some("first"));
+    assert_eq!(items[3].options[1].label, "No");
+    assert_eq!(
+        items
+            .iter()
+            .filter(|q| q.is_secret)
+            .map(|q| q.id.as_str())
+            .collect::<Vec<_>>(),
+        ["hidden", "meta", "password"]
+    );
+    assert!(items[7].allow_other && items[7].options.is_empty());
+    assert!(
+        items[8..]
+            .iter()
+            .all(|q| q.allow_multiple && !q.allow_other)
+    );
+    let answers:std::collections::BTreeMap<String,Vec<String>>=serde_json::from_value(json!({
+        "choice":["Same (a)"],"count":["3"],"enum":["red"],"flag":["yEs"],"number":["0.5"],"password":["隐私🔐"],
+        "tags":["red","blue","red"],"titled":["Same (b)","a"]
+    })).unwrap();
+    for (field, values) in [
+        ("password", vec![]),
+        ("password", vec![" "]),
+        ("password", vec!["x"]),
+        ("password", vec!["private-value"]),
+        ("count", vec!["4"]),
+        ("number", vec!["NaN"]),
+        ("number", vec!["0.4"]),
+        ("flag", vec!["maybe"]),
+        ("tags", vec!["red"]),
+        ("tags", vec!["red", "blue", "green"]),
+        ("enum", vec!["orange"]),
+        ("choice", vec!["Same"]),
+        ("titled", vec!["other"]),
+    ] {
+        let mut invalid = answers.clone();
+        invalid.insert(
+            field.into(),
+            values.into_iter().map(str::to_owned).collect(),
+        );
+        let error = session.answer_question(&id, invalid).await.unwrap_err();
+        assert!(matches!(error, DriverError::InvalidApproval { .. }));
+        assert!(
+            !error.to_string().contains("private-value") && !error.to_string().contains("隐私")
+        );
+    }
+    session.answer_question(&id, answers).await.unwrap();
+    let events = collect(&mut stream).await;
+    assert!(
+        matches!(events.first(),Some(DriverEvent::ApprovalResolved{approval_id,..}) if approval_id==&id)
+    );
+    assert!(
+        matches!(events.last(), Some(DriverEvent::TurnFailed { failure, .. })
+                if failure.message.contains("[REDACTED]") && !failure.message.contains("隐私"))
+    );
+    assert!(matches!(
+        session.answer_question(&id, Default::default()).await,
+        Err(DriverError::InvalidApproval { .. })
+    ));
+    session.close().await.unwrap();
+    let rec = recorded(&record);
+    assert_eq!(
+        rec["inbound"][0]["params"]["clientCapabilities"]["elicitation"],
+        json!({"form":{}})
+    );
+    let response = rec["inbound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["result"]["action"] == "accept")
+        .unwrap();
+    assert_eq!(
+        response,
+        &json!({"jsonrpc":"2.0","id":"form","result":{"action":"accept","content":{
+            "choice":"a","count":3,"enum":"red","flag":true,"number":0.5,"password":"隐私🔐",
+            "tags":["red","blue"],"titled":["b","a"]
+        }}})
+    );
+}
+
+#[tokio::test]
+async fn form_scopes_unsupported_schemas_confirmations_and_cancellation() {
+    let root = TempDir::new().unwrap();
+    let (driver, record) = mock(root.path(), AcpAgent::Qwen, "forms");
+    let mut session = driver
+        .start_session(session_spec(root.path(), "interactive"))
+        .await
+        .unwrap();
+    for (i, prompt) in ["unsupported", "Accept", "Decline", "finish", "cancel"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = turn_id(i as u64);
+        let mut stream = session
+            .send_turn(TurnRequest::new(id.clone(), prompt))
+            .await
+            .unwrap();
+        let mut resolved = false;
+        while let Some(event) = next(&mut stream).await {
+            match event {
+                DriverEvent::QuestionAsked {
+                    approval_id,
+                    questions,
+                    ..
+                } => {
+                    assert_ne!(prompt, "unsupported");
+                    assert_eq!(questions[0].header.as_deref(), Some("Check"));
+                    assert_eq!(questions[0].id, "__elicitation_confirm__");
+                    assert_eq!(questions[0].options[0].label, "Accept");
+                    match prompt {
+                        "cancel" => session.cancel_turn(&id).await.unwrap(),
+                        "finish" => {}
+                        _ => session
+                            .answer_question(
+                                &approval_id,
+                                [(questions[0].id.clone(), vec![prompt.into()])].into(),
+                            )
+                            .await
+                            .unwrap(),
+                    }
+                }
+                DriverEvent::ApprovalResolved { .. } => resolved = true,
+                DriverEvent::TurnFailed { .. } => {
+                    panic!("valid form requests must not fail the turn")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(resolved, prompt != "unsupported");
+    }
+    session.close().await.unwrap();
+    let rec = recorded(&record);
+    let results = rec["inbound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == "form")
+        .map(|f| f["result"].clone())
+        .collect::<Vec<_>>();
+    let cancel = json!({"action":"cancel"});
+    let decline = json!({"action":"decline"});
+    assert_eq!(
+        results,
+        [
+            cancel.clone(),
+            cancel.clone(),
+            cancel.clone(),
+            decline.clone(),
+            decline.clone(),
+            decline.clone(),
+            decline.clone(),
+            json!({"action":"accept","content":{}}),
+            decline,
+            cancel.clone(),
+            cancel
+        ]
+    );
+}
+
+#[tokio::test]
+async fn interrupted_agy_reaps_cooperative_and_wedged_agents_while_qwen_continues() {
+    for (agent, prompt) in [
+        (AcpAgent::Agy, "test"),
+        (AcpAgent::Agy, "wedged"),
+        (AcpAgent::Qwen, "test"),
+        (AcpAgent::Cursor, "test"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let (driver, record) = mock(root.path(), agent, "basic");
+        let mut session = driver
+            .start_session(session_spec(root.path(), "interactive"))
+            .await
+            .unwrap();
+        let id = turn_id(1);
+        let mut stream = session
+            .send_turn(TurnRequest::new(id.clone(), prompt))
+            .await
+            .unwrap();
+        loop {
+            match next(&mut stream).await.unwrap() {
+                DriverEvent::ApprovalRequested { .. } if prompt != "wedged" => break,
+                DriverEvent::QuestionAsked { .. } => break,
+                _ => {}
+            }
+        }
+        session.cancel_turn(&id).await.unwrap();
+        if prompt == "wedged" {
+            // Stall the receiver beyond the mock's 500 ms shutdown timeout.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        let events = collect(&mut stream).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, DriverEvent::ApprovalResolved { .. }))
+                .count(),
+            if prompt == "wedged" { 2 } else { 1 }
+        );
+        assert!(events.iter().any(|event| matches!(
+            event, DriverEvent::ToolCallCompleted { result, .. }
+                if result.status == harn_agent::ToolCallStatus::Cancelled
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(DriverEvent::TurnInterrupted { .. })
+        ));
+        let next = session
+            .send_turn(TurnRequest::new(turn_id(2), "unknown-update"))
+            .await;
+        if agent == AcpAgent::Agy {
+            assert!(matches!(next, Err(DriverError::SessionClosed)));
+        } else {
+            assert!(matches!(
+                collect(&mut next.unwrap()).await.last(),
+                Some(DriverEvent::TurnCompleted { .. })
+            ));
+        }
+        session.close().await.unwrap();
+        let rec = recorded(&record);
+        if agent == AcpAgent::Agy {
+            assert!(
+                rec["inbound"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|f| f["method"] != "session/close")
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new(&format!("/proc/{}", rec["pid"])).exists());
+    }
+}

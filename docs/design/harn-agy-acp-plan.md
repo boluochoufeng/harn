@@ -1,6 +1,6 @@
 # Harn · Agy ACP 适配迭代计划
 
-> 2026-12-12 · A1 至 A4 已验收 · 调研基线 `75d97bd` · 本机 `agy 1.5.29` · ACP v1
+> 2026-12-16 · A1 至 A4 已真机验收，A5 已实现（自动化与离线回放通过，实机账号验收待补） · 调研基线 `75d97bd` · 实采覆盖 `agy 1.5.29` / `1.5.31` · ACP v1
 >
 > [通用 ACP 调研](../spikes/spike2-acp-agents.md) · [聊天与队列约定](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -14,6 +14,7 @@
 | A2 已完成 | P0 | 实例页显示套餐、各额度池剩余量和重置时间 | 确认实例账户环境与额度池映射 |
 | A3 已完成 | P0 | 自定义系统指令随会话创建、恢复和加载生效 | Agy 实例设置与会话握手 |
 | A4 已完成 | P1 | 工具记录区分自动放行与转人工审查 | Agy 返回的 `autoReview` 元数据 |
+| A5 已实现 | P1 | `AcpDialect` 底座、drift 诊断、`elicitation.form` 问答与 Stop 后重启运行时 | `agy 1.5.31` 实采样本与标准 ACP v1 `elicitation/create` |
 
 A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用 ACP 驱动和现有 RPC，标准配置按能力处理，私有字段集中在 ACP 边界解析。保持用户当前权限模式，不改写 Agy 全局配置。
 
@@ -112,12 +113,27 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 - [x] 四次命令转人工，均保留单次允许和拒绝选项。允许一次得到 `42`，拒绝两次得到 `declined`，一次在等待审批时通过 `harn thread cancel` 取消得到 `cancelled`。四个请求各结算一次。刷新页面没有重新发起审批，重启 daemon 后前五轮 60 条事件完全一致。第六轮的自动放行和人工拒绝分别显示在对应工具上。
 - [x] 直接用 ACP 在 `auto` 模式采集到 `escalated` 以及无元数据的执行样本。[进程测试](../../crates/harn-agent/tests/agent/acp/live.rs)覆盖按工具关联和重复元数据，[回放](../../crates/harn-agent/tests/agent/acp/replay.rs)覆盖无扩展的历史记录，[Web 测试](../../apps/web/src/test/transportAndProjection.test.ts)核对实时更新和历史回放的一致性。
 
+## A5 · 方言底座、`elicitation.form` 问答与中断后重启
+
+**实现路径**
+
+- **方言底座与步末收敛**：在 [config.rs](../../crates/harn-agent/src/acp/config.rs) 新增 `AcpDialect`（仅 `AcpAgent::Agy` 开启，Qwen 与 Cursor 保持标准行为），在 [agy.rs](../../crates/harn-agent/src/acp/agy.rs) 与 [turn.rs](../../crates/harn-agent/src/acp/turn.rs) 中启用：非零 `usage_update` 先 `flush_text()` 再发出 `UsageReported`（避免模型等待内部 subagent 时界面长期停留 `Writing response`）；`invoke_subagent` 归类为 `ToolCallKind::SubAgent`（优先取 `Role`，回退 `TypeName` / `"invoke_subagent"`）；过滤未追踪的 `<childUuid>:` 转发子工具通知（不打断文本流；经 `session/request_permission` 提升的子工具保留跟踪直至完成）。所有 ACP 驱动统一按标准 ACP v1 `ContentChunk.message_id` 变更切分文本项。明确**不做**本地 `brain/` 目录轮询或 `conversations/<id>.db` 的 SQLite/protobuf 解析。
+- **有界 Drift 诊断**：在 [drift.rs](../../crates/harn-agent/src/acp/drift.rs) 与 [transport.rs](../../crates/harn-agent/src/acp/transport.rs) 对未知 JSON-RPC request/notification、未知 `session/update` tag、未处理的已知 `SessionUpdate` 变体（跳过 `SessionState` 已处理的 `CurrentModeUpdate` / `ConfigOptionUpdate`）以及不支持的 elicitation mode/schema 做按会话去重（上限 `1024`）的 ASCII 白名单（`[A-Za-z0-9_./-]`）`tracing::debug!` 记录，不输出正文与密钥。
+- **`elicitation.form` 问答**：[driver.rs](../../crates/harn-agent/src/acp/driver.rs) 握手声明 `clientCapabilities.elicitation.form`（不声明 `url`）。[elicitation.rs](../../crates/harn-agent/src/acp/elicitation.rs) 校验会话/请求作用域，拒绝 `url` / 未知 mode 与未知属性类型（回 `decline`），对失效/非活跃/取消状态回 `cancel`；支持空表单确认（`Accept`/`Decline`）、字符串（含 `enum`/`oneOf` 同名消歧）、布尔、整数、浮点与多选数组，识别 `writeOnly`、`format: "password"` 与 `_meta` 敏感标记（校验失败返回静态原因且不移除挂起表单；提交的敏感值同步加入 [redaction.rs](../../crates/harn-agent/src/redaction.rs) 的 `SecretRedactor`，`harnd` 持久化与广播仍替换为 `[REDACTED]`）。[agent.rs](../../crates/harn-protocol/src/agent.rs) 为 `QuestionItem` 增加 `allow_multiple` 并同步生成 [protocol.ts](../../apps/web/src/generated/protocol.ts)，同步更新 [InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx) 与 [format.rs](../../crates/harn-cli/src/format.rs)。
+- **Stop 后重启 Agy 运行时**：`DriverInstanceProfile::restart_session_after_interrupt` 仅对 `Agy` 为 `true`。[session.rs](../../crates/harn-agent/src/acp/session.rs) 在被取消/中断的 turn 排空后退出 actor 并回收子进程（跳过 `session/close`）；若上游在 `shutdown_timeout` 内未响应 `PromptResponse`，立即强杀进程组并补发 `TurnInterrupted`。[stream.rs](../../crates/harn-daemon/src/runtime/turn/stream.rs) 与 [decisions.rs](../../crates/harn-daemon/src/runtime/turn/decisions.rs) 在暴露 `Idle` 前驱逐并关闭旧会话槽位（覆盖 `TurnInterrupted` 以及已请求取消后的 `TurnCompleted` / `TurnFailed`），确保后续 turn 或 `WorkerWake` 以 `existing_session_id` 拉起新进程。
+
+**验证记录 · 2026-12-16**
+
+- [x] 由 `agy 1.5.31` 25 帧实采报文脱敏生成 [acp_agy_1_5_31_subagent.ndjson](../../crates/harn-agent/tests/fixtures/acp_agy_1_5_31_subagent.ndjson)，在 [replay.rs](../../crates/harn-agent/tests/agent/acp/replay.rs) 验证 `invoke_subagent` 归类、两次模型步末在 `UsageReported` 前关闭与推理/正文分离。
+- [x] [live.rs](../../crates/harn-agent/tests/agent/acp/live.rs)、[turn.rs](../../crates/harn-agent/src/acp/turn.rs)、[drift.rs](../../crates/harn-agent/src/acp/drift.rs)、[workers.rs](../../crates/harn-daemon/tests/integration/runtime/workers.rs) 与 [liveInteraction.test.tsx](../../apps/web/src/test/liveInteraction.test.tsx) / [streamingMarkdown.test.tsx](../../apps/web/src/test/streamingMarkdown.test.tsx) 覆盖表单校验与脱敏、多选提交、drift 限流、`Agy` 协作/卡死取消回收、取消后 `TurnFailed` 驱逐、提升子工具完成态与 10 s 静默回落。
+- [ ] 待补：使用真实 `agy` 账号端到端验证 `elicitation/create` 表单问答与 Stop 后 `session/resume` 续发。
+
 ## 后续候选
 
 | 优先级 | 能力 | 下一步需要解决的问题 |
 | --- | --- | --- |
 | P1 | 运行中引导 Steering | 实测追加 prompt 会改变当前回答，两个请求均可能返回 `end_turn`。先定义单轮归属、取消与用量结算。保留独立的 Queue next，引导失败保留草稿 |
-| P1 | Slash Commands、问答表单、原生附件 | 命令使用会话下发列表。表单验证敏感字段脱敏。图片、音频、视频和 PDF 分别验证输入格式与队列持久化 |
+| P1 | Slash Commands 与原生附件 | 命令使用会话下发列表。图片、音频、视频和 PDF 分别验证输入格式与队列持久化；`elicitation.form` 已在 A5 落地，`url` 形态暂未启用 |
 | P2 | 分叉与原生会话列表 | 实测 `session/fork` 可通过 `_meta.jetbrains.air.fork.messageId` 指定消息。先验证多轮截断位置、历史映射及 SDK 的 `unstable_session_fork` 特性 |
 | P2 | 多根工作区与 MCP 预加载 | 已验证 HTTP MCP 工具发现。后续验证额外目录访问范围和按需加载行为，再决定是否开放预加载配置 |
 

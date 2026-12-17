@@ -4,6 +4,8 @@ import {
   memo,
   useContext,
   useMemo,
+  useEffect,
+  useState,
   type ReactNode,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
@@ -16,6 +18,8 @@ import { fenceAfterLine, unclosedFence } from "./markdownReveal";
 import { rehypeWordFade, WordGroup, type FadeHold } from "./markdownWordFade";
 import { useMarkdownReveal } from "./useMarkdownReveal";
 
+/** Matches the quiet notice in LiveStatusBar without ticking the Markdown tree. */
+const QUIET_CARET_HIDE_MS = 10_000;
 const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly];
 const StreamingFenceContext = createContext(false);
 
@@ -356,11 +360,18 @@ function MarkdownReply({
   const chunks = useMemo(() => split(visible, keepBlocks), [split, visible, keepBlocks]);
   const rootClass = variant === "commentary" ? "harn-md harn-md-commentary" : "harn-md";
   const tailChunk = chunks.at(-1);
-  const showProseCaret = live && !tailChunk?.isUnclosedFence;
+  const repairTail = live && !tailChunk?.isUnclosedFence;
+  const [caretQuiet, setCaretQuiet] = useState(false);
+  useEffect(() => {
+    setCaretQuiet(false);
+    if (!repairTail || revealing) return;
+    const timer = window.setTimeout(() => setCaretQuiet(true), QUIET_CARET_HIDE_MS);
+    return () => window.clearTimeout(timer);
+  }, [repairTail, revealing, content]);
   const tailText = useMemo(() => {
-    if (!tailChunk || !showProseCaret) return tailChunk?.text;
+    if (!tailChunk || !repairTail) return tailChunk?.text;
     return remend(tailChunk.text, { linkMode: "text-only" });
-  }, [tailChunk, showProseCaret]);
+  }, [tailChunk, repairTail]);
 
   return (
     <div
@@ -386,7 +397,7 @@ function MarkdownReply({
           />
         );
       })}
-      {showProseCaret && <span className="harn-stream-caret" aria-hidden="true" />}
+      {repairTail && !caretQuiet && <span className="harn-stream-caret" aria-hidden="true" />}
     </div>
   );
 }

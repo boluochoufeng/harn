@@ -1068,3 +1068,139 @@ async fn dispatch_normalizes_replay_and_launch_fields_but_preserves_brief() {
     );
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn failure_after_cancel_retires_the_session_before_idle() {
+    let temp = ShortTempDir::new("cancel-failure");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let telemetry = driver.telemetry();
+    telemetry
+        .restart_after_interrupt
+        .store(true, Ordering::Release);
+    let (entered, release) = driver.pause_next_close();
+    let sent = send_message(&mut client, &parent.id, "rate_limit_after_cancel").await;
+    let _: ThreadCancelTurnResult = client
+        .call(
+            METHOD_THREAD_CANCEL_TURN,
+            Some(ThreadCancelTurnParams {
+                thread_id: parent.id.clone(),
+            }),
+        )
+        .await;
+    time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the cancelled failure must initiate session close");
+    wait_status(
+        &mut client,
+        &parent,
+        &parent.id,
+        ThreadStatus::Running {
+            turn_id: sent.turn_id,
+        },
+    )
+    .await;
+    release.notify_one();
+    let idle = wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+    assert!(idle.provider_session_id.is_some());
+
+    // The same failure without cancellation must still reach the normal error path.
+    send_message(&mut client, &parent.id, "rate_limit").await;
+    wait_status(
+        &mut client,
+        &parent,
+        &parent.id,
+        ThreadStatus::Error {
+            code: "rate_limited".into(),
+            message: "usage limit exceeded".into(),
+        },
+    )
+    .await;
+    {
+        let specs = telemetry.start_specs.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[1].existing_session_id, idle.provider_session_id);
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_parent_closes_before_idle_and_wake_resumes_fresh_session() {
+    let temp = ShortTempDir::new("wake-resume");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let telemetry = driver.telemetry();
+    telemetry
+        .restart_after_interrupt
+        .store(true, Ordering::Release);
+    let (entered, release) = driver.pause_next_close();
+    let sent = send_message(&mut client, &parent.id, "wait_cancel").await;
+    let cancel = ThreadCancelTurnParams {
+        thread_id: parent.id.clone(),
+    };
+    let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(&cancel)).await;
+    time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(&cancel)).await;
+    wait_status(
+        &mut client,
+        &parent,
+        &parent.id,
+        ThreadStatus::Running {
+            turn_id: sent.turn_id,
+        },
+    )
+    .await;
+    release.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
+    assert_eq!(
+        history(&server, &parent.id)
+            .await
+            .iter()
+            .filter(|e| matches!(e, EventPayload::TurnCancelled(_)))
+            .count(),
+        1
+    );
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Manual, &["result"]),
+    )
+    .await;
+    wait_status(&mut client, &parent, child(&batch, 0), ThreadStatus::Ready).await;
+    let mut params = wake(&parent);
+    params.batch_id = Some(batch.batch_id);
+    let _: WorkerWakeNowResult = client.call(METHOD_WORKER_WAKE_NOW, Some(params)).await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert_eq!(wakes(&server, &parent).await.len(), 1);
+    {
+        let specs = telemetry.start_specs.lock().unwrap();
+        let mut sessions = specs.iter().filter(|spec| spec.thread_id == parent.id);
+        assert_eq!(sessions.next().unwrap().existing_session_id, None);
+        assert_eq!(
+            sessions.next().unwrap().existing_session_id.as_deref(),
+            Some("fake_codex_session_1")
+        );
+        assert!(sessions.next().is_none());
+    }
+
+    // A provider completion buffered after cancellation must retire this generation too.
+    send_message(&mut client, &parent.id, "wait_complete").await;
+    let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(cancel)).await;
+    telemetry.finish.notify_one();
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Idle).await;
+    send_message(&mut client, &parent.id, "resume").await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    assert_eq!(
+        telemetry
+            .start_specs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|spec| spec.thread_id == parent.id
+                && spec.existing_session_id.as_deref() == Some("fake_codex_session_1"))
+            .count(),
+        2
+    );
+    server.shutdown().await.unwrap();
+}

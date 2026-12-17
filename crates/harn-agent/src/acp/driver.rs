@@ -188,6 +188,7 @@ impl AcpDriver {
                 id,
                 state,
                 capabilities,
+                preset.dialect,
                 &self.config,
             )),
             Err(err) => connection.shutdown(Err(err)).await,
@@ -201,9 +202,10 @@ impl AgentDriver for AcpDriver {
     }
 
     fn instance_profile(&self) -> DriverInstanceProfile {
+        let preset = AcpVendorPreset::for_agent(self.agent);
         DriverInstanceProfile {
-            accepts_system_prompt_append: AcpVendorPreset::for_agent(self.agent)
-                .accepts_system_prompt_append,
+            accepts_system_prompt_append: preset.accepts_system_prompt_append,
+            restart_session_after_interrupt: preset.dialect.restart_runtime_after_interrupt,
             supports_model_scoped_probe: true,
             static_default_permission_mode: None,
         }
@@ -250,7 +252,12 @@ async fn initialize(
         .call(
             acp::InitializeRequest::new(ProtocolVersion::V1)
                 .client_capabilities(
-                    acp::ClientCapabilities::new().plan(acp::PlanCapabilities::new()),
+                    acp::ClientCapabilities::new()
+                        .plan(acp::PlanCapabilities::new())
+                        .elicitation(
+                            acp::ElicitationCapabilities::new()
+                                .form(acp::ElicitationFormCapabilities::new()),
+                        ),
                 )
                 .client_info(
                     acp::Implementation::new("harn", env!("CARGO_PKG_VERSION"))

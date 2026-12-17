@@ -21,6 +21,8 @@ use crate::io::{BoundedLineReader, ProcessGroupChild, StderrDrainer, attach_stde
 use crate::redaction::SecretRedactor;
 
 use super::config::{AcpDriverConfig, AcpLaunch, unavailable};
+use super::drift::{DriftKind, DriftRecorder};
+use super::elicitation::{self, DecodedElicitation};
 use super::state::SessionState;
 
 /// ACP v1 JSON-RPC `auth_required` error code.
@@ -29,6 +31,7 @@ pub(super) const ACP_ERR_AUTH_REQUIRED: i32 = -32000;
 pub(super) enum Frame {
     Update(acp::SessionNotification),
     Permission(acp::RequestId, acp::RequestPermissionRequest),
+    Elicitation(acp::RequestId, DecodedElicitation),
     UnsupportedRequest(acp::RequestId),
     Response(Response<Value>),
     Notification,
@@ -50,6 +53,8 @@ pub(super) enum PromptAccounting {
 pub(super) struct Connection {
     /// Interprets prompt usage independently of context occupancy updates.
     pub(super) accounting: PromptAccounting,
+    /// Shares the diagnostic budget across handshake, turns and close.
+    pub(super) drift: DriftRecorder,
     child: ProcessGroupChild,
     stdin: Option<ChildStdin>,
     stdout: BoundedLineReader<BufReader<ChildStdout>>,
@@ -105,6 +110,7 @@ impl Connection {
             .expect("ACP process spawned with piped stderr");
         Ok(Self {
             accounting: PromptAccounting::Session,
+            drift: DriftRecorder::new(driver),
             child,
             stdin: Some(stdin),
             stdout: BoundedLineReader::new(BufReader::new(stdout), MAX_FRAME_BYTES),
@@ -145,6 +151,23 @@ impl Connection {
         let result = self.encode(
             acp::RequestPermissionResponse::new(outcome),
             "could not encode ACP permission response",
+        )?;
+        self.write(json!({"jsonrpc":"2.0","id":id,"result":result}))
+            .await
+    }
+
+    /// Writes a typed response to an agent's interactive request.
+    ///
+    /// # Errors
+    /// Reports encoding and subprocess write failures.
+    pub(super) async fn elicitation_response(
+        &mut self,
+        id: &acp::RequestId,
+        action: acp::ElicitationAction,
+    ) -> Result<(), DriverError> {
+        let result = self.encode(
+            acp::CreateElicitationResponse::new(action),
+            "could not encode ACP elicitation response",
         )?;
         self.write(json!({"jsonrpc":"2.0","id":id,"result":result}))
             .await
@@ -191,19 +214,25 @@ impl Connection {
                 let id = self.decode(id.clone())?;
                 return if acp::RequestPermissionRequest::matches_method(method) {
                     Ok(Frame::Permission(id, self.decode(params.clone())?))
+                } else if acp::CreateElicitationRequest::matches_method(method) {
+                    let request = elicitation::decode_request(params.clone())
+                        .map_err(|e| self.json_error("invalid ACP elicitation request", e))?;
+                    Ok(Frame::Elicitation(id, request))
                 } else {
+                    self.drift.record(DriftKind::Request, method);
                     Ok(Frame::UnsupportedRequest(id))
                 };
             }
             if acp::SessionNotification::matches_method(method) {
                 return self.session_update(params);
             }
+            self.drift.record(DriftKind::Notification, method);
             return Ok(Frame::Notification);
         }
         Ok(Frame::Response(self.decode(frame)?))
     }
 
-    fn session_update(&self, params: &Value) -> Result<Frame, DriverError> {
+    fn session_update(&mut self, params: &Value) -> Result<Frame, DriverError> {
         let source = match serde_json::from_value::<acp::SessionNotification>(params.clone()) {
             Ok(notification) => return Ok(Frame::Update(notification)),
             Err(source) => source,
@@ -237,7 +266,7 @@ impl Connection {
         {
             let session: acp::SessionId = self.decode(params["sessionId"].clone())?;
             if !session.0.is_empty() {
-                tracing::debug!(update = tag, "ignoring unknown ACP session update");
+                self.drift.record(DriftKind::SessionUpdate, tag);
                 return Ok(Frame::Notification);
             }
         }
@@ -305,6 +334,10 @@ impl Connection {
                     return self.response(response, &method);
                 }
                 Frame::Update(update) => state.update(&update.update),
+                Frame::Elicitation(id, _) => {
+                    self.elicitation_response(&id, acp::ElicitationAction::Cancel)
+                        .await?
+                }
                 Frame::Permission(id, _) => {
                     self.permission_response(&id, acp::RequestPermissionOutcome::Cancelled)
                         .await?;
@@ -313,6 +346,16 @@ impl Connection {
                 _ => {}
             }
         }
+    }
+
+    /// Reaps an agent that failed to acknowledge cancellation.
+    ///
+    /// # Errors
+    /// Reports subprocess termination failures.
+    pub(super) async fn force_shutdown(&mut self) -> Result<(), DriverError> {
+        self.child.force_kill_and_reap().await?;
+        self.stderr.collect_tail().await;
+        Ok(())
     }
 
     /// Finish process cleanup and enrich failures with redacted subprocess diagnostics.

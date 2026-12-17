@@ -42,6 +42,8 @@ pub(super) type RecordedQuestionAnswer = (ApprovalId, BTreeMap<String, Vec<Strin
 
 #[derive(Debug, Default)]
 pub(super) struct FakeDriverTelemetry {
+    /// Exercises runtimes that cannot reuse an interrupted process.
+    pub(super) restart_after_interrupt: std::sync::atomic::AtomicBool,
     /// Fails a launch after recording its spec and releasing the startup gate.
     pub(super) fail_next_start: std::sync::atomic::AtomicBool,
     /// Makes one submission fail after the driver receives the prompt.
@@ -144,7 +146,12 @@ impl AgentDriver for ScriptedFakeDriver {
     }
 
     fn instance_profile(&self) -> DriverInstanceProfile {
-        harn_agent::codex::CodexDriver::new().instance_profile()
+        let mut profile = harn_agent::codex::CodexDriver::new().instance_profile();
+        profile.restart_session_after_interrupt = self
+            .telemetry
+            .restart_after_interrupt
+            .load(Ordering::Acquire);
+        profile
     }
 
     fn probe_health(
@@ -521,6 +528,7 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                     question: "private question".into(),
                     options: Vec::new(),
                     allow_other: true,
+                    allow_multiple: false,
                     is_secret: false,
                 }],
             }));
@@ -573,7 +581,12 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                 duration_ms: Some(15),
             }));
         }
-        "rate_limit" => script_rate_limit(&tx, turn_id),
+        "rate_limit" | "rate_limit_after_cancel" => {
+            if directive == "rate_limit_after_cancel" {
+                signals.cancel.notified().await;
+            }
+            script_rate_limit(&tx, turn_id);
+        }
         "stream_rate_limit_err" => {
             let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
                 turn_id,
@@ -690,6 +703,7 @@ async fn script_approval_and_question(
                     description: None,
                 }],
                 allow_other: true,
+                allow_multiple: false,
                 is_secret: false,
             },
             QuestionItem {
@@ -698,6 +712,7 @@ async fn script_approval_and_question(
                 question: "Access token?".into(),
                 options: vec![],
                 allow_other: true,
+                allow_multiple: false,
                 is_secret: true,
             },
         ],
