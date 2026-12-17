@@ -804,13 +804,20 @@ async fn removing_parent_workspace_reclaims_batch_and_stops_workers() {
         &request(&parent, WorkerWakeMode::Auto, &["wait_cancel"]),
     )
     .await;
-    let _: WorkspaceRemoveResult = client
+    let project_id = server
+        .store()
+        .get_workspace(&parent.workspace_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    let _: ProjectRemoveResult = client
         .call(
-            METHOD_WORKSPACE_REMOVE,
-            Some(WorkspaceRemoveParams {
-                workspace_id: parent.workspace_id,
+            METHOD_PROJECT_REMOVE,
+            Some(ProjectRemoveParams {
+                project_id,
+                expected_workspace_ids: vec![parent.workspace_id],
                 remove_mode: RemoveMode::Force,
-                child_policy: WorkspaceChildPolicy::KeepChildren,
             }),
         )
         .await;

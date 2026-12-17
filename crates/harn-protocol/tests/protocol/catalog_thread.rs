@@ -21,9 +21,9 @@ use harn_protocol::{
     ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
     ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
     ThreadStatusChangedNotification, TurnId, VcsKind, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
+    WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use serde_json::json;
 
@@ -44,6 +44,7 @@ fn project_workspace_and_subscribe_dtos_round_trip() {
     });
 
     let project = Project {
+        root_workspace_id: workspace_id.clone(),
         id: project_id.clone(),
         environment_id: EnvironmentId::local(),
         name: "harn".to_owned(),
@@ -63,14 +64,13 @@ fn project_workspace_and_subscribe_dtos_round_trip() {
         name: Some("harn".to_owned()),
         default_base_ref: Some("master".to_owned()),
     });
-    assert_json_round_trip(&ProjectAddResult { project });
 
     let workspace = Workspace {
         id: workspace_id,
         project_id: project_id.clone(),
         parent_workspace_id: None,
         name: "main".to_owned(),
-        vcs_kind: VcsKind::GitBranch,
+        vcs_kind: VcsKind::ProjectFolder,
         path: "/repos/harn".to_owned(),
         branch_or_change: "local".to_owned(),
         base_ref: "master".to_owned(),
@@ -86,14 +86,33 @@ fn project_workspace_and_subscribe_dtos_round_trip() {
     assert_json_round_trip(&WorkspaceListResult {
         workspaces: vec![workspace.clone()],
     });
-    assert_json_round_trip(&WorkspaceRegisterLocalParams {
+    assert_json_round_trip(&ProjectAddResult { project, workspace });
+    assert_json_round_trip(&WorkspaceCreatePreflightParams {
         project_id,
-        path: "/repos/harn".to_owned(),
-        name: Some("main".to_owned()),
-        branch_or_change: Some("master".to_owned()),
-        base_ref: Some("master".to_owned()),
+        base_ref: None,
+        parent_workspace_id: None,
     });
-    assert_json_round_trip(&WorkspaceRegisterLocalResult { workspace });
+    use WorkspaceCreatePreflightResult::*;
+    for result in [
+        Ready {
+            resolved_base_ref: "main".into(),
+        },
+        NotGitRepository,
+        UnbornRepository,
+        BaseRefNotFound {
+            base_ref: "oops".into(),
+        },
+        InvalidBaseRef {
+            base_ref: "-bad".into(),
+            reason: "invalid".into(),
+        },
+        ParentHeadUnresolvable {
+            reference: "HEAD".into(),
+        },
+        ParentNotInRepository,
+    ] {
+        assert_json_round_trip(&result);
+    }
 }
 
 #[test]
@@ -470,16 +489,20 @@ fn project_and_workspace_lifecycle_dtos_round_trip() {
     let child_id = WorkspaceId::try_new("ws_child").unwrap();
 
     // `project.remove` defaults to RemoveMode::Safe when omitted on the wire.
-    let decoded_proj_rm: ProjectRemoveParams =
-        serde_json::from_value(json!({"project_id": "prj_1"})).unwrap();
+    let decoded_proj_rm: ProjectRemoveParams = serde_json::from_value(
+        json!({"project_id": "prj_1", "expected_workspace_ids": ["ws_parent"]}),
+    )
+    .unwrap();
     assert_eq!(
         decoded_proj_rm,
         ProjectRemoveParams {
+            expected_workspace_ids: vec![parent_id.clone()],
             project_id: project_id.clone(),
             remove_mode: RemoveMode::Safe,
         }
     );
     assert_json_round_trip(&ProjectRemoveParams {
+        expected_workspace_ids: vec![parent_id.clone()],
         project_id: project_id.clone(),
         remove_mode: RemoveMode::Force,
     });
@@ -493,7 +516,7 @@ fn project_and_workspace_lifecycle_dtos_round_trip() {
         project_id: project_id.clone(),
         name: Some("Auth worktree".to_owned()),
         mode: WorkspaceCreateMode::NewWorktree {
-            branch_name: "feat/auth".to_owned(),
+            branch_name: Some("feat/auth".to_owned()),
             base_ref: Some("main".to_owned()),
             parent_workspace_id: Some(parent_id.clone()),
         },
@@ -520,7 +543,7 @@ fn project_and_workspace_lifecycle_dtos_round_trip() {
     let existing_branch_params = WorkspaceCreateParams {
         project_id: project_id.clone(),
         name: None,
-        mode: WorkspaceCreateMode::ExistingBranch {
+        mode: WorkspaceCreateMode::ExistingBranchWorktree {
             branch_name: "main".to_owned(),
             base_ref: None,
         },
@@ -531,7 +554,7 @@ fn project_and_workspace_lifecycle_dtos_round_trip() {
         json!({
             "project_id": "prj_1",
             "mode": {
-                "kind": "existing_branch",
+                "kind": "existing_branch_worktree",
                 "branch_name": "main"
             }
         })
@@ -566,11 +589,14 @@ fn project_and_workspace_lifecycle_dtos_round_trip() {
     );
     assert_eq!(
         serde_json::to_value(WorkspaceChildPolicy::KeepChildren).unwrap(),
-        json!("keep_children")
+        json!({"kind": "keep_children"})
     );
     assert_eq!(
-        serde_json::to_value(WorkspaceChildPolicy::RemoveChildren).unwrap(),
-        json!("remove_children")
+        serde_json::to_value(WorkspaceChildPolicy::RemoveChildren {
+            expected_descendant_ids: vec![child_id.clone()]
+        })
+        .unwrap(),
+        json!({"kind": "remove_children", "expected_descendant_ids": ["ws_child"]})
     );
     let decoded_ws_rm: WorkspaceRemoveParams =
         serde_json::from_value(json!({"workspace_id": "ws_parent"})).unwrap();
@@ -585,10 +611,45 @@ fn project_and_workspace_lifecycle_dtos_round_trip() {
     assert_json_round_trip(&WorkspaceRemoveParams {
         workspace_id: parent_id.clone(),
         remove_mode: RemoveMode::Force,
-        child_policy: WorkspaceChildPolicy::RemoveChildren,
+        child_policy: WorkspaceChildPolicy::RemoveChildren {
+            expected_descendant_ids: vec![child_id.clone()],
+        },
     });
     assert_json_round_trip(&WorkspaceRemoveResult {
         removed_workspace_ids: vec![parent_id],
         detached_child_ids: vec![child_id],
+    });
+}
+
+#[test]
+fn strict_creation_and_removal_wire_contracts() {
+    use serde_json::json;
+    for wire in [
+        json!({"kind": "new_worktree"}),
+        json!({"kind": "new_worktree", "branch_name": null}),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<WorkspaceCreateMode>(wire).unwrap(),
+            WorkspaceCreateMode::NewWorktree {
+                branch_name: None,
+                base_ref: None,
+                parent_workspace_id: None
+            }
+        );
+    }
+    let with_parent = json!({
+        "kind": "existing_branch_worktree",
+        "branch_name": "topic",
+        "parent_workspace_id": "ws_a"
+    });
+    assert!(serde_json::from_value::<WorkspaceCreateMode>(with_parent).is_err());
+    assert!(
+        serde_json::from_value::<WorkspaceChildPolicy>(json!({"kind": "remove_children"})).is_err()
+    );
+    assert!(serde_json::from_value::<ProjectRemoveParams>(json!({"project_id": "prj_a"})).is_err());
+    assert!(serde_json::from_value::<VcsKind>(json!("git_branch")).is_err());
+    assert!(VcsKind::ProjectFolder.is_project_folder());
+    assert_json_round_trip(&harn_protocol::RpcErrorKind::WorkspacesChanged {
+        actual_workspace_ids: vec![WorkspaceId::try_new("ws_a").unwrap()],
     });
 }

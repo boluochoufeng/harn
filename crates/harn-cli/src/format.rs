@@ -12,8 +12,7 @@ use harn_protocol::{
     QuestionItem, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
     ThreadCreateResult, ThreadEventsResult, ThreadListResult, ThreadSendMessageResult,
     ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus, ToolResultEvent, Workspace,
-    WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRegisterLocalResult,
-    WorkspaceRemoveResult,
+    WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -63,7 +62,11 @@ pub(crate) fn render_project_list(format: OutputFormat, res: &ProjectListResult)
 pub(crate) fn render_project_added(format: OutputFormat, res: &ProjectAddResult) -> Result<String> {
     match format {
         OutputFormat::Json => render_json(res),
-        OutputFormat::Human => Ok(format_project_line(&res.project)),
+        OutputFormat::Human => Ok(format!(
+            "{} root_workspace={}",
+            format_project_line(&res.project),
+            res.workspace.id
+        )),
     }
 }
 
@@ -169,16 +172,6 @@ pub(crate) fn render_workspace_removed(
             }
             Ok(out)
         }
-    }
-}
-
-pub(crate) fn render_workspace_registered(
-    format: OutputFormat,
-    res: &WorkspaceRegisterLocalResult,
-) -> Result<String> {
-    match format {
-        OutputFormat::Json => render_json(res),
-        OutputFormat::Human => Ok(format_workspace_line(&res.workspace)),
     }
 }
 
@@ -920,8 +913,12 @@ mod tests {
         assert!(created_human.contains("parent=ws_parent"));
         assert!(created_human.contains("path=/tmp/wt/ws_child"));
 
-        let root_ws =
-            sample_workspace("ws_parent", None, harn_protocol::VcsKind::GitBranch, "main");
+        let root_ws = sample_workspace(
+            "ws_parent",
+            None,
+            harn_protocol::VcsKind::ProjectFolder,
+            "main",
+        );
         let list = WorkspaceListResult {
             workspaces: vec![root_ws, child_ws],
         };
@@ -929,7 +926,7 @@ mod tests {
         assert!(list_human.contains("VCS"));
         assert!(list_human.contains("BRANCH"));
         assert!(list_human.contains("PARENT"));
-        assert!(list_human.contains("git_branch"));
+        assert!(list_human.contains("project_folder"));
         assert!(list_human.contains("git_worktree"));
         assert!(list_human.contains("ws_parent"));
 

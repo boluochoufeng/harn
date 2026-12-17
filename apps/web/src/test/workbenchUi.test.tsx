@@ -109,7 +109,14 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
         .filter((txt) => txt && txt !== "ssh:dev-box");
 
     const beforeOrder = readBranchOrder();
-    expect(beforeOrder).toEqual(["main", "feat/auth", "fix/token", "chore/docs", "feat/billing"]);
+    expect(beforeOrder).toEqual([
+      "main",
+      "feat/auth",
+      "fix/token",
+      "chore/docs",
+      "main",
+      "feat/billing",
+    ]);
 
     fireEvent.click(screen.getByText(/CLI Spec sync/i));
 
@@ -122,6 +129,21 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     transport.close();
   });
 
+  it("uses the picked folder name and blocks worktree creation in a plain mock directory", async () => {
+    const transport = new MockTransport({ streamDelayMs: 0 });
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add project to Local" }));
+    expect(screen.queryByLabelText("Display name (optional)")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Project folder path"), { target: { value: "/tmp" } });
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Add project" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "New isolated workspace in tmp" }));
+    expect(await screen.findByText(/not a Git repository/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create workspace" })).toBeDisabled();
+    transport.close();
+  });
+
   it("creates linked worktrees and resolves branch_in_use via standard workspace.create in Mock mode while keeping Mock remove menu", async () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
     render(<App transport={transport} />);
@@ -130,22 +152,26 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
       expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
     });
 
-    // Mock mode exposes Remove workspace for git_worktree, Unregister workspace for git_branch, and project removal
+    expect(document.querySelector('[data-workspace-kind="project_folder"]')).toHaveTextContent(
+      "Project folder",
+    );
     expect(screen.getByRole("button", { name: "Remove project harn" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for main" }));
-    expect(screen.getByRole("button", { name: "Unregister workspace" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
+    expect(screen.getByText("Removed with project")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("button", { name: "Remove workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/auth" }));
     expect(screen.getByRole("button", { name: "Create child worktree" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Remove workspace" })).toBeInTheDocument();
 
-    // Open New workspace modal from project "+ ws"
-    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
-    expect(screen.getByRole("tab", { name: "New git worktree" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Use existing branch" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Register local directory" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    expect(within(screen.getByRole("dialog")).queryByRole("tab")).toBeNull();
 
     // Conflict with existing branch -> Jump to workspace
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "chore/docs" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -158,8 +184,12 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     });
 
     // Creating a fresh worktree switches to it with NewThreadCanvas Workspace Brief
-    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "feat/mock-b2a" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));

@@ -179,7 +179,7 @@ mod tests {
              VALUES ('prj_1', 'local', 'test', '/repo', 'main', 0, 0);
              INSERT INTO workspaces (id, project_id, name, vcs_kind, path, branch_or_change,
                                      base_ref, sort_order, created_at_ms, updated_at_ms)
-             VALUES ('ws_1', 'prj_1', 'main', 'git_branch', '/repo', 'main', 'main', 0, 0, 0);
+             VALUES ('ws_1', 'prj_1', 'main', 'project_folder', '/repo', 'main', 'main', 0, 0, 0);
              INSERT INTO provider_instances (id, driver_kind, label, created_at_ms, updated_at_ms)
              VALUES ('prv_1', 'codex', 'test', 0, 0);
              INSERT INTO threads (id, workspace_id, provider_instance_id, title, status,

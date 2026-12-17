@@ -76,10 +76,11 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
                 .query_cached(
-                    "SELECT id, environment_id, name, root_path, default_base_ref, \
-                            shared_config_json, created_at_ms, updated_at_ms \
-                     FROM projects \
-                     WHERE id = ?1",
+                    "SELECT p.id, p.environment_id, p.name, p.root_path, p.default_base_ref, \
+                            p.shared_config_json, p.created_at_ms, p.updated_at_ms, w.id \
+                     FROM projects p LEFT JOIN workspaces w \
+                         ON w.project_id = p.id AND w.vcs_kind = 'project_folder' \
+                     WHERE p.id = ?1",
                     [Value::Text(project_id)],
                 )
                 .await
@@ -106,21 +107,23 @@ impl TursoStore {
             let mut rows = match env_filter {
                 Some(env_id) => guard
                     .query_cached(
-                        "SELECT id, environment_id, name, root_path, default_base_ref, \
-                                shared_config_json, created_at_ms, updated_at_ms \
-                         FROM projects \
-                         WHERE environment_id = ?1 \
-                         ORDER BY created_at_ms ASC, id ASC",
+                        "SELECT p.id, p.environment_id, p.name, p.root_path, p.default_base_ref, \
+                                p.shared_config_json, p.created_at_ms, p.updated_at_ms, w.id \
+                         FROM projects p LEFT JOIN workspaces w \
+                         ON w.project_id = p.id AND w.vcs_kind = 'project_folder' \
+                         WHERE p.environment_id = ?1 \
+                         ORDER BY p.created_at_ms ASC, p.id ASC",
                         [Value::Text(env_id)],
                     )
                     .await
                     .map_err(map_turso_error)?,
                 None => guard
                     .query_cached(
-                        "SELECT id, environment_id, name, root_path, default_base_ref, \
-                                shared_config_json, created_at_ms, updated_at_ms \
-                         FROM projects \
-                         ORDER BY created_at_ms ASC, id ASC",
+                        "SELECT p.id, p.environment_id, p.name, p.root_path, p.default_base_ref, \
+                                p.shared_config_json, p.created_at_ms, p.updated_at_ms, w.id \
+                         FROM projects p LEFT JOIN workspaces w \
+                         ON w.project_id = p.id AND w.vcs_kind = 'project_folder' \
+                         ORDER BY p.created_at_ms ASC, p.id ASC",
                         (),
                     )
                     .await

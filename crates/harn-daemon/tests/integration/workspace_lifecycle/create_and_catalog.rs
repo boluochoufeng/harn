@@ -11,7 +11,7 @@ use harn_protocol::{
     ProviderAddInstanceResult, RPC_CODE_BRANCH_IN_USE, RPC_CODE_INVALID_PARAMS, RemoveMode,
     RequestId, RpcErrorKind, RpcFrame, RpcResponse, SystemSubscribeEventsResult, VcsKind,
     WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
-    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    WorkspaceRemoveParams,
 };
 use serde_json::{Value, json};
 
@@ -46,7 +46,7 @@ async fn project_add_detects_default_branch_handles_unborn_plain_dirs_and_canoni
     assert_eq!(added_trunk.project.name, "repo-trunk");
 
     // 2. Unborn Git repo initialized on `develop` (zero commits) -> detects `develop` cleanly,
-    //    and creating a worktree against the unborn branch fails with InvalidParams (RefNotFound).
+    //    and creating a worktree against the unborn branch fails with InvalidParams (UnbornRepository).
     let unborn_repo = init_unborn_git_repo(&temp.path("repo-unborn"), "develop");
     let added_unborn: ProjectAddResult = client
         .call(
@@ -67,7 +67,7 @@ async fn project_add_detects_default_branch_handles_unborn_plain_dirs_and_canoni
                 project_id: added_unborn.project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/init".to_owned(),
+                    branch_name: Some("feat/init".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -115,7 +115,7 @@ async fn project_add_detects_default_branch_handles_unborn_plain_dirs_and_canoni
 }
 
 #[tokio::test]
-async fn register_local_uses_the_directory_branch_independently_of_the_project_base() {
+async fn project_root_uses_the_directory_branch_independently_of_the_project_base() {
     let temp = ShortTempDir::new("register");
     let repo = init_git_repo(&temp.path("repo"), "main");
     git_in(&repo, &["checkout", "-b", "feature/review"]);
@@ -137,28 +137,25 @@ async fn register_local_uses_the_directory_branch_independently_of_the_project_b
         .await;
     assert_eq!(added.project.default_base_ref, "main");
 
-    for (path, label, expected) in [
-        (repo, None, "feature/review"),
-        (unborn, None, "develop"),
-        (detached, None, "detached HEAD"),
-        (plain, None, "local"),
-        (bare, None, "local"),
-        (custom, Some("custom label"), "custom label"),
+    assert_eq!(added.workspace.branch_or_change, "feature/review");
+    assert_eq!(added.workspace.id, added.project.root_workspace_id);
+    assert_eq!(added.workspace.vcs_kind, VcsKind::ProjectFolder);
+    for (path, expected) in [
+        (unborn, "develop"),
+        (detached, "detached HEAD"),
+        (plain, "local"),
+        (bare, "local"),
+        (custom, "topic"),
     ] {
-        let registered: WorkspaceRegisterLocalResult = client
+        let added: ProjectAddResult = client
             .call(
-                harn_protocol::METHOD_WORKSPACE_REGISTER_LOCAL,
-                Some(json!({
-                    "project_id": added.project.id,
-                    "path": path,
-                    "branch_or_change": label,
-                })),
+                METHOD_PROJECT_ADD,
+                Some(json!({"root_path": path, "default_base_ref": "main"})),
             )
             .await;
-        assert_eq!(registered.workspace.branch_or_change, expected, "{path:?}");
-        assert_eq!(registered.workspace.base_ref, "main");
+        assert_eq!(added.workspace.branch_or_change, expected);
+        assert_eq!(added.workspace.base_ref, "main");
     }
-
     drop(client);
     server.shutdown().await.unwrap();
 }
@@ -183,15 +180,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         )
         .await;
     let project_id = &project["project"]["id"];
-    let local = caller
-        .catalog_mutation(
-            &mut sibling,
-            harn_protocol::METHOD_WORKSPACE_REGISTER_LOCAL,
-            json!({"project_id": project_id, "path": repo}),
-            "workspace_upserted",
-        )
-        .await;
-    let local_id = &local["workspace"]["id"];
+    let local_id = &project["workspace"]["id"];
     let mut filtered = RpcClient::connect(server.socket_path()).await;
     let _: SystemSubscribeEventsResult = filtered
         .call(
@@ -267,7 +256,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         .catalog_mutation(
             &mut sibling,
             METHOD_PROJECT_REMOVE,
-            json!({"project_id": project_id}),
+            json!({"project_id": project_id, "expected_workspace_ids": [local_id]}),
             "project_removed",
         )
         .await;
@@ -333,10 +322,10 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
 }
 
 #[tokio::test]
-async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_place_preflight() {
+async fn workspace_create_new_child_existing_branch_in_use_and_root_protection() {
     let temp = ShortTempDir::new("wscreate");
     let repo = init_git_repo(&temp.path("repo"), "main");
-    // Create an extra local branch `alt` (not checked out) for in-place switch testing.
+    // Create an extra local branch `alt` (not checked out) for linked checkout testing.
     git_in(&repo, &["branch", "alt"]);
 
     let config = DaemonConfig::from_data_dir(temp.data_dir());
@@ -366,7 +355,7 @@ async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_plac
                 project_id: project.id.clone(),
                 name: Some("Auth".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/auth".to_owned(),
+                    branch_name: Some("feat/auth".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -399,7 +388,7 @@ async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_plac
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "fix/token".to_owned(),
+                    branch_name: Some("fix/token".to_owned()),
                     base_ref: None,
                     parent_workspace_id: Some(parent_ws.id.clone()),
                 },
@@ -431,7 +420,7 @@ async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_plac
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/auth".to_owned(),
+                    branch_name: Some("feat/auth".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -447,95 +436,61 @@ async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_plac
     );
 
     // Attempting `ExistingBranch` on a branch already checked out in a linked worktree -> BranchInUse.
-    let in_place_conflict = client
+    let existing_conflict = client
         .call_err(
             METHOD_WORKSPACE_CREATE,
             Some(WorkspaceCreateParams {
                 project_id: project.id.clone(),
                 name: None,
-                mode: WorkspaceCreateMode::ExistingBranch {
+                mode: WorkspaceCreateMode::ExistingBranchWorktree {
                     branch_name: "feat/auth".to_owned(),
                     base_ref: None,
                 },
             }),
         )
         .await;
-    assert_eq!(in_place_conflict.code, RPC_CODE_BRANCH_IN_USE);
+    assert_eq!(existing_conflict.code, RPC_CODE_BRANCH_IN_USE);
     assert_eq!(
-        in_place_conflict.kind(),
+        existing_conflict.kind(),
         Some(&RpcErrorKind::BranchInUse {
             conflict_path: parent_ws.path.clone(),
         })
     );
 
-    // 4. Bind `main` in place (`ExistingBranch` -> `VcsKind::GitBranch` on repo root).
-    let main_ws = client
-        .call::<_, WorkspaceCreateResult>(
-            METHOD_WORKSPACE_CREATE,
-            Some(WorkspaceCreateParams {
-                project_id: project.id.clone(),
-                name: None,
-                mode: WorkspaceCreateMode::ExistingBranch {
-                    branch_name: "main".to_owned(),
-                    base_ref: None,
-                },
-            }),
-        )
-        .await
-        .workspace;
-    assert_eq!(main_ws.vcs_kind, VcsKind::GitBranch);
-    assert_eq!(main_ws.path, repo.to_str().unwrap());
-    assert_eq!(main_ws.branch_or_change, "main");
-    assert_eq!(git_in(&repo, &["branch", "--show-current"]), "main");
-
-    // 5. Duplicate in-place preflight: calling `ExistingBranch { branch_name: "alt" }` while repo
-    //    root is already registered must reject BEFORE running `git switch`, leaving repo on `main`.
-    let dup_err = client
+    for remove_mode in [RemoveMode::Safe, RemoveMode::Force] {
+        let err = client
+            .call_err(
+                METHOD_WORKSPACE_REMOVE,
+                Some(WorkspaceRemoveParams {
+                    workspace_id: project.root_workspace_id.clone(),
+                    remove_mode,
+                    child_policy: WorkspaceChildPolicy::KeepChildren,
+                }),
+            )
+            .await;
+        assert_eq!(err.code, RPC_CODE_INVALID_PARAMS);
+    }
+    let invalid = client
         .call_err(
             METHOD_WORKSPACE_CREATE,
-            Some(WorkspaceCreateParams {
-                project_id: project.id.clone(),
-                name: None,
-                mode: WorkspaceCreateMode::ExistingBranch {
-                    branch_name: "alt".to_owned(),
-                    base_ref: None,
-                },
-            }),
+            Some(json!({
+                "project_id": project.id,
+                "mode": {
+                    "kind": "existing_branch_worktree",
+                    "branch_name": "alt",
+                    "parent_workspace_id": parent_ws.id
+                }
+            })),
         )
         .await;
-    assert_eq!(dup_err.code, RPC_CODE_INVALID_PARAMS);
-    assert_eq!(
-        git_in(&repo, &["branch", "--show-current"]),
-        "main",
-        "failed duplicate ExistingBranch must never switch the already-registered repo branch"
-    );
-
-    // 6. Removing `GitBranch` unregisters DB row WITHOUT deleting the primary checkout on disk.
-    let rm_main: WorkspaceRemoveResult = client
-        .call(
-            METHOD_WORKSPACE_REMOVE,
-            Some(WorkspaceRemoveParams {
-                workspace_id: main_ws.id.clone(),
-                remove_mode: RemoveMode::Safe,
-                child_policy: WorkspaceChildPolicy::KeepChildren,
-            }),
-        )
-        .await;
-    assert_eq!(rm_main.removed_workspace_ids, vec![main_ws.id]);
-    assert!(rm_main.detached_child_ids.is_empty());
-    assert!(
-        repo.join("README.md").exists(),
-        "primary repository working tree must never be deleted on GitBranch removal"
-    );
-
-    // Now that the primary checkout is unregistered, binding `alt` in place succeeds cleanly.
+    assert_eq!(invalid.code, RPC_CODE_INVALID_PARAMS);
     let alt_ws = client
         .call::<_, WorkspaceCreateResult>(
             METHOD_WORKSPACE_CREATE,
             Some(WorkspaceCreateParams {
                 project_id: project.id.clone(),
                 name: None,
-                mode: WorkspaceCreateMode::ExistingBranch {
+                mode: WorkspaceCreateMode::ExistingBranchWorktree {
                     branch_name: "alt".to_owned(),
                     base_ref: None,
                 },
@@ -543,10 +498,195 @@ async fn workspace_create_new_child_existing_branch_in_use_and_duplicate_in_plac
         )
         .await
         .workspace;
-    assert_eq!(alt_ws.vcs_kind, VcsKind::GitBranch);
+    assert_eq!(alt_ws.vcs_kind, VcsKind::GitWorktree);
     assert_eq!(alt_ws.branch_or_change, "alt");
-    assert_eq!(git_in(&repo, &["branch", "--show-current"]), "alt");
+    assert_eq!(git_in(&repo, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        git_in(
+            std::path::Path::new(&alt_ws.path),
+            &["branch", "--show-current"]
+        ),
+        "alt"
+    );
+    assert_eq!(alt_ws.base_ref, project.default_base_ref);
 
     drop(client);
     server.shutdown().await.expect("daemon should shut down");
+}
+
+#[tokio::test]
+async fn project_folder_excludes_managed_paths_but_accepts_external_worktrees() {
+    let temp = ShortTempDir::new("boundary");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let root = config.worktrees_dir();
+    assert!(!root.exists());
+    let added: ProjectAddResult = client
+        .call(METHOD_PROJECT_ADD, Some(json!({"root_path": repo})))
+        .await;
+    let id = added.project.id;
+    let check: Value = client
+        .call(
+            harn_protocol::METHOD_WORKSPACE_PREFLIGHT_CREATE,
+            Some(json!({"project_id": id})),
+        )
+        .await;
+    assert_eq!(check, json!({"kind": "ready", "resolved_base_ref": "main"}));
+    assert!(!root.exists());
+    let err = client
+        .call_err(
+            METHOD_WORKSPACE_CREATE,
+            Some(json!({
+                "project_id": id,
+                "mode": {"kind": "existing_branch_worktree", "branch_name": "missing"}
+            })),
+        )
+        .await;
+    assert_eq!(err.code, RPC_CODE_INVALID_PARAMS);
+    assert!(!root.join(id.as_str()).exists());
+    git_in(&repo, &["branch", "alt"]);
+    git_in(&repo, &["tag", "baseline"]);
+    let linked: WorkspaceCreateResult = client
+        .call(
+            METHOD_WORKSPACE_CREATE,
+            Some(json!({
+                "project_id": id,
+                "mode": {
+                    "kind": "existing_branch_worktree",
+                    "branch_name": "alt",
+                    "base_ref": "baseline"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(linked.workspace.base_ref, "baseline");
+    let path = PathBuf::from(&linked.workspace.path);
+    let sub = path.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let link = temp.path("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    for candidate in [&root, &path, &sub, &link, &repo] {
+        let err = client
+            .call_err(METHOD_PROJECT_ADD, Some(json!({"root_path": candidate})))
+            .await;
+        assert_eq!(err.code, RPC_CODE_INVALID_PARAMS);
+    }
+    let external = root.with_file_name("worktrees-other");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "outside",
+            external.to_str().unwrap(),
+        ],
+    );
+    let other: ProjectAddResult = client
+        .call(METHOD_PROJECT_ADD, Some(json!({"root_path": external})))
+        .await;
+    assert_eq!(other.workspace.branch_or_change, "outside");
+    assert_eq!(server.store().list_workspaces(None).await.unwrap().len(), 3);
+    let removed: Value = client
+        .call(
+            METHOD_PROJECT_REMOVE,
+            Some(json!({
+                "project_id": id,
+                "expected_workspace_ids": [linked.workspace.id, added.workspace.id]
+            })),
+        )
+        .await;
+    assert_eq!(
+        removed["removed_workspace_ids"],
+        json!([added.workspace.id, linked.workspace.id])
+    );
+    assert!(!path.exists());
+    assert!(repo.join("README.md").exists() && external.join("README.md").exists());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_branch_retries_only_collisions_and_refreshes_target() {
+    use super::harness::{InstrumentedGitVcs, TeardownTelemetry};
+    use std::sync::{Arc, atomic::Ordering};
+    let temp = ShortTempDir::new("auto");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let vcs = Arc::new(InstrumentedGitVcs::new(
+        Arc::new(TeardownTelemetry::default()),
+        std::time::Duration::ZERO,
+    ));
+    let server =
+        DaemonServer::start_with_drivers_and_vcs(&config, DriverRegistry::empty(), vcs.clone())
+            .await
+            .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let added: ProjectAddResult = client
+        .call(METHOD_PROJECT_ADD, Some(json!({"root_path": repo})))
+        .await;
+    let auto = json!({"project_id": added.project.id, "mode": {"kind": "new_worktree"}});
+    for field in ["base_ref", "branch_name"] {
+        for value in ["", "   "] {
+            let mut params = auto.clone();
+            params["mode"][field] = json!(value);
+            assert_eq!(
+                client
+                    .call_err(METHOD_WORKSPACE_CREATE, Some(params))
+                    .await
+                    .code,
+                RPC_CODE_INVALID_PARAMS
+            );
+        }
+    }
+    let attempts = || std::mem::take(&mut *vcs.create_attempts.lock().unwrap());
+    assert_eq!(attempts().len(), 4);
+    vcs.collide_first.store(10, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKSPACE_CREATE, Some(auto.clone()))
+            .await
+            .code,
+        RPC_CODE_INVALID_PARAMS
+    );
+    assert_eq!(attempts().len(), 9);
+    assert!(
+        !config
+            .worktrees_dir()
+            .join(added.project.id.as_str())
+            .exists()
+    );
+    let mut explicit = auto.clone();
+    explicit["mode"]["branch_name"] = json!("feature");
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKSPACE_CREATE, Some(explicit))
+            .await
+            .code,
+        RPC_CODE_INVALID_PARAMS
+    );
+    assert_eq!(attempts().len(), 1);
+    vcs.collide_first.store(2, Ordering::SeqCst);
+    let created: WorkspaceCreateResult = client.call(METHOD_WORKSPACE_CREATE, Some(auto)).await;
+    let id = created.workspace.id.as_str();
+    assert_eq!(
+        created.workspace.branch_or_change,
+        format!("harn-{}", &id[id.len() - 10..])
+    );
+    let calls = attempts();
+    assert_eq!(calls.len(), 3);
+    let mut ids = std::collections::HashSet::new();
+    for spec in calls {
+        let harn_vcs::WorktreeBranch::NewBranch { branch_name, .. } = spec.branch else {
+            panic!("expected new branch")
+        };
+        let name = spec.target_dir.file_name().unwrap().to_str().unwrap();
+        let (_, id) = name.rsplit_once('-').unwrap();
+        assert!(ids.insert(id.to_owned()));
+        assert_eq!(branch_name, format!("harn-{}", &id[id.len() - 10..]));
+    }
+    server.shutdown().await.unwrap();
 }

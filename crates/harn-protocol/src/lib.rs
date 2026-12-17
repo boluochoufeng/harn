@@ -52,7 +52,7 @@ pub use error::{
     RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
     RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
     RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
-    RpcErrorKind,
+    RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
 };
 pub use event::{
     AgentActivityEvent, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent,
@@ -130,8 +130,9 @@ pub use worker::{
 };
 pub use workspace::{
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
-    WorkspaceDiffResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
+    WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    WorkspaceRemoveResult,
 };

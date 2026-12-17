@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use harn_protocol::{DiffDetail, DiffFileStatus, RemoveMode, VcsSnapshotFacts};
+use harn_protocol::{
+    DiffDetail, DiffFileStatus, RemoveMode, VcsSnapshotFacts, WorkspaceCreatePreflightResult,
+};
 use tokio::fs;
 use tokio::process::Command;
 use tokio::time;
@@ -19,8 +21,8 @@ use tokio::time;
 use crate::bytes_to_pathbuf;
 use crate::error::VcsError;
 use crate::vcs::{
-    BoxFuture, ChildWorktreeSpec, CreatedWorkspace, VcsDiffScope, WorkspaceCreateSpec,
-    WorkspaceDiff, WorkspaceDirtyStatus, WorkspaceVcs, WorktreeInfo,
+    BoxFuture, ChildWorktreeSpec, CreatedWorkspace, NewWorktreeSpec, VcsDiffScope, WorkspaceDiff,
+    WorkspaceDirtyStatus, WorkspaceVcs, WorktreeInfo, WorktreePreflightTarget,
 };
 
 /// Default execution timeout applied to each `git` subprocess invocation.
@@ -250,10 +252,18 @@ impl WorkspaceVcs for GitVcs {
         Box::pin(self.detect_default_base_ref_impl(repo_root))
     }
 
+    fn preflight_worktree_create<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        target: WorktreePreflightTarget,
+    ) -> BoxFuture<'a, Result<WorkspaceCreatePreflightResult, VcsError>> {
+        Box::pin(self.preflight_worktree_create_impl(repo_root, target))
+    }
+
     fn create_workspace<'a>(
         &'a self,
         repo_root: &'a Path,
-        spec: WorkspaceCreateSpec,
+        spec: NewWorktreeSpec,
     ) -> BoxFuture<'a, Result<CreatedWorkspace, VcsError>> {
         Box::pin(self.create_workspace_impl(repo_root, spec))
     }

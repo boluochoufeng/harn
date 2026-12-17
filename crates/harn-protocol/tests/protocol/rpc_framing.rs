@@ -53,7 +53,7 @@ fn rpc_error_kind_exhaustive_section_4_4_codes_and_wire_shapes() {
     assert_rpc_error_case(
         &RpcErrorKind::DirtyWorkspace {
             dirty_files: 3,
-            child_workspaces: Vec::new(),
+            dirty_workspace_ids: Vec::new(),
         },
         RPC_CODE_DIRTY_WORKSPACE,
         -32010,
@@ -62,15 +62,23 @@ fn rpc_error_kind_exhaustive_section_4_4_codes_and_wire_shapes() {
     assert_rpc_error_case(
         &RpcErrorKind::DirtyWorkspace {
             dirty_files: 1,
-            child_workspaces: vec![WorkspaceId::try_new("ws_child_1").unwrap()],
+            dirty_workspace_ids: vec![WorkspaceId::try_new("ws_child_1").unwrap()],
         },
         RPC_CODE_DIRTY_WORKSPACE,
         -32010,
         &json!({
             "kind": "dirty_workspace",
             "dirty_files": 1,
-            "child_workspaces": ["ws_child_1"]
+            "dirty_workspace_ids": ["ws_child_1"]
         }),
+    );
+    assert_rpc_error_case(
+        &RpcErrorKind::WorkspacesChanged {
+            actual_workspace_ids: vec![WorkspaceId::try_new("ws_current").unwrap()],
+        },
+        harn_protocol::RPC_CODE_WORKSPACES_CHANGED,
+        -32013,
+        &json!({"kind": "workspaces_changed", "actual_workspace_ids": ["ws_current"]}),
     );
     assert_rpc_error_case(
         &RpcErrorKind::BranchInUse {
@@ -247,7 +255,7 @@ fn ndjson_frames_match_section_4_1_examples() {
         RpcErrorObject::from_kind(
             RpcErrorKind::DirtyWorkspace {
                 dirty_files: 3,
-                child_workspaces: Vec::new(),
+                dirty_workspace_ids: Vec::new(),
             },
             "workspace has uncommitted changes",
         ),

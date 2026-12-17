@@ -428,13 +428,20 @@ async fn stale_replacement_and_removal_revoke_live_connections() {
     let _: WorkerListTargetsResult = replacement
         .call(METHOD_WORKER_LIST_TARGETS, None::<()>)
         .await;
-    let _: WorkspaceRemoveResult = client
+    let project_id = server
+        .store()
+        .get_workspace(&parent.workspace_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    let _: ProjectRemoveResult = client
         .call(
-            METHOD_WORKSPACE_REMOVE,
-            Some(WorkspaceRemoveParams {
-                workspace_id: parent.workspace_id,
+            METHOD_PROJECT_REMOVE,
+            Some(ProjectRemoveParams {
+                project_id,
+                expected_workspace_ids: vec![parent.workspace_id],
                 remove_mode: RemoveMode::Force,
-                child_policy: WorkspaceChildPolicy::KeepChildren,
             }),
         )
         .await;

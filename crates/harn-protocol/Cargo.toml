@@ -12,7 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true, features = ["io-util"] }
-ts-rs = { workspace = true, features = ["serde-json-impl"] }
+# ts-rs ignores serde-only validation such as deny_unknown_fields during export.
+ts-rs = { workspace = true, features = ["serde-json-impl", "no-serde-warnings"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

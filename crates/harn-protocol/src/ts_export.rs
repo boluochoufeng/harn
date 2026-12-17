@@ -35,7 +35,7 @@ use crate::error::{
     RPC_CODE_DIRTY_WORKSPACE, RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR,
     RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION,
     RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED,
-    RPC_CODE_SSH_BOOTSTRAP_FAILED, RpcErrorKind,
+    RPC_CODE_SSH_BOOTSTRAP_FAILED, RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
 };
 use crate::event::{
     AgentActivityEvent, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent,
@@ -108,10 +108,11 @@ use crate::worker::{
 };
 use crate::workspace::{
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
-    WorkspaceDiffResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
+    WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    WorkspaceRemoveResult,
 };
 
 struct DeclCollector<'a> {
@@ -177,8 +178,8 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
     ("METHOD_WORKSPACE_CREATE", METHOD_WORKSPACE_CREATE),
     ("METHOD_WORKSPACE_REMOVE", METHOD_WORKSPACE_REMOVE),
     (
-        "METHOD_WORKSPACE_REGISTER_LOCAL",
-        METHOD_WORKSPACE_REGISTER_LOCAL,
+        "METHOD_WORKSPACE_PREFLIGHT_CREATE",
+        METHOD_WORKSPACE_PREFLIGHT_CREATE,
     ),
     ("METHOD_WORKSPACE_DIFF", METHOD_WORKSPACE_DIFF),
     ("METHOD_ANNOTATION_LIST", METHOD_ANNOTATION_LIST),
@@ -253,6 +254,7 @@ const RPC_CODE_CONSTANTS: &[(&str, i32)] = &[
         "RPC_CODE_INVALID_STATE_TRANSITION",
         RPC_CODE_INVALID_STATE_TRANSITION,
     ),
+    ("RPC_CODE_WORKSPACES_CHANGED", RPC_CODE_WORKSPACES_CHANGED),
     ("RPC_CODE_DIRTY_WORKSPACE", RPC_CODE_DIRTY_WORKSPACE),
     ("RPC_CODE_BRANCH_IN_USE", RPC_CODE_BRANCH_IN_USE),
     ("RPC_CODE_ANNOTATION_DETACHED", RPC_CODE_ANNOTATION_DETACHED),
@@ -420,8 +422,8 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<WorkspaceChildPolicy>();
     collector.collect::<WorkspaceRemoveParams>();
     collector.collect::<WorkspaceRemoveResult>();
-    collector.collect::<WorkspaceRegisterLocalParams>();
-    collector.collect::<WorkspaceRegisterLocalResult>();
+    collector.collect::<WorkspaceCreatePreflightParams>();
+    collector.collect::<WorkspaceCreatePreflightResult>();
     collector.collect::<WorkspaceDiffParams>();
     collector.collect::<WorkspaceDiffResult>();
 

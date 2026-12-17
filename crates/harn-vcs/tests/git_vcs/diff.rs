@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harn_vcs::{
-    DiffDetail, DiffFileStatus, DiffLineKind, GitVcs, MAX_FILE_DIFF_BYTES, VcsDiffScope, VcsError,
-    VcsHeadRef, WorkspaceCreateSpec, WorkspaceVcs, WorktreeBranch, compute_hunk_fingerprint,
+    DiffDetail, DiffFileStatus, DiffLineKind, GitVcs, MAX_FILE_DIFF_BYTES, NewWorktreeSpec,
+    VcsDiffScope, VcsError, VcsHeadRef, WorkspaceVcs, WorktreeBranch, compute_hunk_fingerprint,
 };
 
 /// Runs an isolated `git` command in `dir`, immune to host global/system Git configuration.
@@ -44,7 +44,7 @@ async fn diff_working_tree_and_against_base_use_merge_base_and_stay_read_only() 
     let wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: wt_dir,
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/review".to_owned(),

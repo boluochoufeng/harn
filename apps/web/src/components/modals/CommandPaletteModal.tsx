@@ -52,7 +52,7 @@ export function CommandPaletteModal({ onClose }: { onClose: () => void }) {
       },
       {
         id: "act_add_proj",
-        label: "Add local Git project...",
+        label: "Add project...",
         hint: "+",
         run: () => wb.setActiveModal({ kind: "add_project", environmentId: "local" }),
       },

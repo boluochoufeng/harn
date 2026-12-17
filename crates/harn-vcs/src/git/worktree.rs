@@ -1,33 +1,26 @@
-//! Git worktree creation, in-place branch attachment, and safe/force removal operations.
+//! Git worktree creation and safe/force removal operations.
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use harn_protocol::{RemoveMode, VcsKind};
+use harn_protocol::{RemoveMode, VcsKind, WorkspaceCreatePreflightResult as Check};
 use tokio::fs;
 
 use crate::error::VcsError;
 use crate::vcs::{
-    ChildWorktreeSpec, CreatedWorkspace, WorkspaceCreateSpec, WorktreeBranch, WorktreeInfo,
+    ChildWorktreeSpec, CreatedWorkspace, NewWorktreeSpec, WorktreeBranch, WorktreeInfo,
+    WorktreePreflightTarget,
 };
 
-use super::{
-    GitVcs, LOCAL_BRANCH_REF_PREFIX, ResolvedBaseRef, normalize_path, resolve_against_abs_repo,
-};
+use super::{GitVcs, ResolvedBaseRef, normalize_path, resolve_against_abs_repo};
 
 impl GitVcs {
     fn ensure_branch_not_in_use(
         worktrees: &[WorktreeInfo],
         branch_name: &str,
-        allowed_path: Option<&Path>,
     ) -> Result<(), VcsError> {
         for wt in worktrees {
-            if let Some(allowed) = allowed_path
-                && wt.path == allowed
-            {
-                continue;
-            }
             if wt.branch() == Some(branch_name) {
                 return Err(VcsError::BranchInUse {
                     branch: branch_name.to_owned(),
@@ -103,7 +96,7 @@ impl GitVcs {
     ) -> Result<CreatedWorkspace, VcsError> {
         self.validate_branch_name(abs_repo_root, &branch_name)
             .await?;
-        Self::ensure_branch_not_in_use(worktrees, &branch_name, None)?;
+        Self::ensure_branch_not_in_use(worktrees, &branch_name)?;
         if self
             .local_branch_exists(abs_repo_root, &branch_name)
             .await?
@@ -160,28 +153,15 @@ impl GitVcs {
         worktrees: &[WorktreeInfo],
         target_dir: PathBuf,
         branch_name: String,
-        base_ref: Option<String>,
+        base_ref: String,
     ) -> Result<CreatedWorkspace, VcsError> {
         self.validate_branch_name(abs_repo_root, &branch_name)
             .await?;
 
-        let resolved_base_ref = match base_ref {
-            Some(explicit) => {
-                self.resolve_base_ref(abs_repo_root, "base_ref", &explicit)
-                    .await?
-                    .recorded
-            }
-            None => match self
-                .detect_default_base_ref_for_abs_repo(abs_repo_root)
-                .await
-            {
-                Ok(default_ref) => default_ref,
-                Err(VcsError::RefNotFound { .. }) => branch_name.clone(),
-                Err(err) => return Err(err),
-            },
-        };
-
-        Self::ensure_branch_not_in_use(worktrees, &branch_name, None)?;
+        let resolved_base_ref = self
+            .resolve_base_ref_or_unborn(abs_repo_root, "base_ref", &base_ref)
+            .await?
+            .recorded;
         if !self
             .local_branch_exists(abs_repo_root, &branch_name)
             .await?
@@ -191,6 +171,7 @@ impl GitVcs {
             });
         }
 
+        Self::ensure_branch_not_in_use(worktrees, &branch_name)?;
         let target_dir = resolve_against_abs_repo(abs_repo_root, target_dir);
         Self::validate_target_dir(worktrees, &target_dir).await?;
 
@@ -230,117 +211,93 @@ impl GitVcs {
         })
     }
 
-    async fn attach_existing_branch_in_place(
+    pub(super) async fn preflight_worktree_create_impl(
         &self,
-        abs_repo_root: &Path,
-        worktrees: &[WorktreeInfo],
-        branch_name: String,
-        base_ref: Option<String>,
-    ) -> Result<CreatedWorkspace, VcsError> {
-        self.validate_branch_name(abs_repo_root, &branch_name)
-            .await?;
-
-        let main_root = self.resolve_toplevel(abs_repo_root).await?;
-
-        // Resolve the baseline BEFORE switching branches so a custom default branch (e.g., `trunk`)
-        // is not overwritten by the newly checked-out branch name.
-        let resolved_base_ref = match base_ref {
-            Some(explicit) => {
-                self.resolve_base_ref(&main_root, "base_ref", &explicit)
-                    .await?
-                    .recorded
-            }
-            None => match self.detect_default_base_ref_for_abs_repo(&main_root).await {
-                Ok(default_ref) => default_ref,
-                Err(VcsError::RefNotFound { .. }) => branch_name.clone(),
-                Err(err) => return Err(err),
-            },
+        repo_root: &Path,
+        target: WorktreePreflightTarget,
+    ) -> Result<Check, VcsError> {
+        let (repo, common) = match self.resolve_repo_and_common_dir(repo_root).await {
+            Ok(paths) => paths,
+            Err(VcsError::NotARepository { .. }) => return Ok(Check::NotGitRepository),
+            Err(err) => return Err(err),
         };
-
-        Self::ensure_branch_not_in_use(worktrees, &branch_name, Some(&main_root))?;
-
-        let already_checked_out_here =
-            self.current_branch_name(&main_root).await?.as_deref() == Some(branch_name.as_str());
-
-        if !already_checked_out_here {
-            if !self.local_branch_exists(&main_root, &branch_name).await? {
-                return Err(VcsError::BranchNotFound {
-                    branch: branch_name,
-                });
+        let (base, result) = match target {
+            WorktreePreflightTarget::TopLevel { base_ref } => {
+                let result = self
+                    .resolve_base_ref_or_unborn(&repo, "base_ref", &base_ref)
+                    .await;
+                (Some(base_ref), result)
             }
-            self.run_git_checked(&main_root, ["switch", branch_name.as_str()])
-                .await?;
-        }
-
-        let head_commit = self
-            .resolve_commit_oid(&main_root, "HEAD")
-            .await?
-            .ok_or_else(|| VcsError::RefNotFound {
-                reference: branch_name.clone(),
-            })?;
-
-        tracing::debug!(
-            branch = %branch_name,
-            base_ref = %resolved_base_ref,
-            path = %main_root.display(),
-            "attached existing local branch in place"
-        );
-
-        Ok(CreatedWorkspace {
-            vcs_kind: VcsKind::GitBranch,
-            path: main_root,
-            branch_or_change: branch_name,
-            base_ref: resolved_base_ref,
-            head_commit,
+            WorktreePreflightTarget::Child {
+                parent_workspace_path,
+                base_ref_override,
+            } => {
+                let parent = match self
+                    .resolve_repo_and_common_dir(&parent_workspace_path)
+                    .await
+                {
+                    Ok((dir, parent_common)) if parent_common == common => dir,
+                    Ok(_) | Err(VcsError::NotARepository { .. }) => {
+                        return Ok(Check::ParentNotInRepository);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let result = self
+                    .resolve_child_base_ref(&parent, base_ref_override.as_deref())
+                    .await;
+                (base_ref_override, result)
+            }
+        };
+        Ok(match result {
+            Ok(resolved) => Check::Ready {
+                resolved_base_ref: resolved.recorded,
+            },
+            Err(VcsError::UnbornRepository { .. }) => Check::UnbornRepository,
+            Err(VcsError::InvalidInput { reason, .. }) => Check::InvalidBaseRef {
+                base_ref: base.unwrap_or_else(|| "HEAD".into()),
+                reason,
+            },
+            Err(VcsError::RefNotFound { reference }) => match base {
+                Some(base_ref) => Check::BaseRefNotFound { base_ref },
+                None => Check::ParentHeadUnresolvable { reference },
+            },
+            Err(err) => return Err(err),
         })
     }
 
     pub(super) async fn create_workspace_impl(
         &self,
         repo_root: &Path,
-        spec: WorkspaceCreateSpec,
+        spec: NewWorktreeSpec,
     ) -> Result<CreatedWorkspace, VcsError> {
         let (abs_repo_root, _) = self.resolve_repo_and_common_dir(repo_root).await?;
         let worktrees = self.list_worktrees_for_abs_repo(&abs_repo_root).await?;
-        match spec {
-            WorkspaceCreateSpec::NewWorktree { target_dir, branch } => match branch {
-                WorktreeBranch::NewBranch {
-                    branch_name,
-                    base_ref,
-                } => {
-                    let resolved_base = self
-                        .resolve_base_ref(&abs_repo_root, "base_ref", &base_ref)
-                        .await?;
-                    self.create_new_worktree_new_branch(
-                        &abs_repo_root,
-                        &worktrees,
-                        target_dir,
-                        branch_name,
-                        resolved_base,
-                    )
-                    .await
-                }
-                WorktreeBranch::ExistingBranch {
-                    branch_name,
-                    base_ref,
-                } => {
-                    self.create_new_worktree_existing_branch(
-                        &abs_repo_root,
-                        &worktrees,
-                        target_dir,
-                        branch_name,
-                        base_ref,
-                    )
-                    .await
-                }
-            },
-            WorkspaceCreateSpec::ExistingBranch {
+        let NewWorktreeSpec { target_dir, branch } = spec;
+        match branch {
+            WorktreeBranch::NewBranch {
                 branch_name,
                 base_ref,
             } => {
-                self.attach_existing_branch_in_place(
+                let resolved_base = self
+                    .resolve_base_ref_or_unborn(&abs_repo_root, "base_ref", &base_ref)
+                    .await?;
+                self.create_new_worktree_new_branch(
                     &abs_repo_root,
                     &worktrees,
+                    target_dir,
+                    branch_name,
+                    resolved_base,
+                )
+                .await
+            }
+            WorktreeBranch::ExistingBranch {
+                branch_name,
+                base_ref,
+            } => {
+                self.create_new_worktree_existing_branch(
+                    &abs_repo_root,
+                    &worktrees,
+                    target_dir,
                     branch_name,
                     base_ref,
                 )
@@ -369,42 +326,9 @@ impl GitVcs {
             });
         }
 
-        let resolved_base = match spec.base_ref_override {
-            Some(explicit) => {
-                self.resolve_base_ref(&abs_parent_path, "base_ref_override", &explicit)
-                    .await?
-            }
-            None => {
-                if let Some(parent_branch) = self.current_branch_name(&abs_parent_path).await? {
-                    let qualified = format!("{LOCAL_BRANCH_REF_PREFIX}{parent_branch}");
-                    if self
-                        .resolve_commit_oid(&abs_parent_path, &qualified)
-                        .await?
-                        .is_none()
-                    {
-                        return Err(VcsError::RefNotFound {
-                            reference: parent_branch,
-                        });
-                    }
-                    ResolvedBaseRef {
-                        start_point: qualified,
-                        recorded: parent_branch,
-                    }
-                } else {
-                    let head_oid = self
-                        .resolve_commit_oid(&abs_parent_path, "HEAD")
-                        .await?
-                        .ok_or_else(|| VcsError::RefNotFound {
-                            reference: "HEAD".to_owned(),
-                        })?;
-                    ResolvedBaseRef {
-                        start_point: head_oid.clone(),
-                        recorded: head_oid,
-                    }
-                }
-            }
-        };
-
+        let resolved_base = self
+            .resolve_child_base_ref(&abs_parent_path, spec.base_ref_override.as_deref())
+            .await?;
         let worktrees = self.list_worktrees_for_abs_repo(&abs_repo_root).await?;
         self.create_new_worktree_new_branch(
             &abs_repo_root,

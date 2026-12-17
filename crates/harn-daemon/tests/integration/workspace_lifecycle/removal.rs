@@ -66,7 +66,7 @@ async fn project_remove_deletes_worktrees_leaf_first_and_reports_catalog_order()
                     project_id: project_id.clone(),
                     name: None,
                     mode: WorkspaceCreateMode::NewWorktree {
-                        branch_name: branch.to_owned(),
+                        branch_name: Some(branch.to_owned()),
                         base_ref: None,
                         parent_workspace_id: ids.last().cloned(),
                     },
@@ -76,10 +76,12 @@ async fn project_remove_deletes_worktrees_leaf_first_and_reports_catalog_order()
         ids.push(created.workspace.id);
         expected.push(format!("vcs_remove:{}", created.workspace.path));
     }
+    ids.insert(0, added.workspace.id);
     let removed: ProjectRemoveResult = client
         .call(
             METHOD_PROJECT_REMOVE,
             Some(ProjectRemoveParams {
+                expected_workspace_ids: ids.iter().rev().cloned().collect(),
                 project_id,
                 remove_mode: RemoveMode::Force,
             }),
@@ -93,7 +95,7 @@ async fn project_remove_deletes_worktrees_leaf_first_and_reports_catalog_order()
 }
 
 #[tokio::test]
-async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight() {
+async fn workspace_remove_safe_keep_and_remove_children_atomic_preflight() {
     let temp = ShortTempDir::new("wsremove");
     let repo = init_git_repo(&temp.path("repo"), "main");
 
@@ -123,7 +125,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/parent".to_owned(),
+                    branch_name: Some("feat/parent".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -138,7 +140,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/child".to_owned(),
+                    branch_name: Some("feat/child".to_owned()),
                     base_ref: None,
                     parent_workspace_id: Some(parent.id.clone()),
                 },
@@ -153,7 +155,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/grandchild".to_owned(),
+                    branch_name: Some("feat/grandchild".to_owned()),
                     base_ref: None,
                     parent_workspace_id: Some(child.id.clone()),
                 },
@@ -168,7 +170,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/leaf".to_owned(),
+                    branch_name: Some("feat/leaf".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -197,7 +199,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
     fs::write(Path::new(&grandchild.path).join("wip1.txt"), "a").unwrap();
     fs::write(Path::new(&grandchild.path).join("wip2.txt"), "b").unwrap();
 
-    // Safe + RemoveChildren preflight must detect BOTH dirty_files=2 AND child_workspaces=[child, grandchild],
+    // Safe + RemoveChildren preflight must detect BOTH dirty_files=2 AND dirty_workspace_ids=[grandchild],
     // without deleting any directory!
     let safe_rm_children_err = client
         .call_err(
@@ -205,7 +207,9 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
             Some(WorkspaceRemoveParams {
                 workspace_id: parent.id.clone(),
                 remove_mode: RemoveMode::Safe,
-                child_policy: WorkspaceChildPolicy::RemoveChildren,
+                child_policy: WorkspaceChildPolicy::RemoveChildren {
+                    expected_descendant_ids: vec![grandchild.id.clone(), child.id.clone()],
+                },
             }),
         )
         .await;
@@ -214,16 +218,16 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
         safe_rm_children_err.kind(),
         Some(&RpcErrorKind::DirtyWorkspace {
             dirty_files: 2,
-            child_workspaces: vec![child.id.clone(), grandchild.id.clone()],
+            dirty_workspace_ids: vec![grandchild.id.clone()],
         })
     );
     assert!(Path::new(&parent.path).exists());
     assert!(Path::new(&child.path).exists());
     assert!(Path::new(&grandchild.path).exists());
 
-    // 3. Safe + KeepChildren on clean parent with descendants still rejects with child_workspaces.
-    let safe_keep_err = client
-        .call_err(
+    // A clean parent detaches children even when a retained descendant is dirty.
+    let safe_keep: WorkspaceRemoveResult = client
+        .call(
             METHOD_WORKSPACE_REMOVE,
             Some(WorkspaceRemoveParams {
                 workspace_id: parent.id.clone(),
@@ -232,29 +236,8 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
             }),
         )
         .await;
-    assert_eq!(safe_keep_err.code, RPC_CODE_DIRTY_WORKSPACE);
-    assert_eq!(
-        safe_keep_err.kind(),
-        Some(&RpcErrorKind::DirtyWorkspace {
-            dirty_files: 0,
-            child_workspaces: vec![child.id.clone(), grandchild.id.clone()],
-        })
-    );
-
-    // 4. Force + KeepChildren deletes ONLY parent; child and grandchild survive intact on disk
-    //    (sibling layout!) and direct child is detached (`parent_workspace_id = None`).
-    let force_keep: WorkspaceRemoveResult = client
-        .call(
-            METHOD_WORKSPACE_REMOVE,
-            Some(WorkspaceRemoveParams {
-                workspace_id: parent.id.clone(),
-                remove_mode: RemoveMode::Force,
-                child_policy: WorkspaceChildPolicy::KeepChildren,
-            }),
-        )
-        .await;
-    assert_eq!(force_keep.removed_workspace_ids, vec![parent.id.clone()]);
-    assert_eq!(force_keep.detached_child_ids, vec![child.id.clone()]);
+    assert_eq!(safe_keep.removed_workspace_ids, vec![parent.id.clone()]);
+    assert_eq!(safe_keep.detached_child_ids, vec![child.id.clone()]);
     assert!(!Path::new(&parent.path).exists());
     assert!(Path::new(&child.path).exists());
     assert!(Path::new(&grandchild.path).join("wip1.txt").exists());
@@ -268,7 +251,7 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
         )
         .await
         .workspaces;
-    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining.len(), 3);
     let updated_child = remaining.iter().find(|w| w.id == child.id).unwrap();
     assert!(updated_child.parent_workspace_id.is_none());
     let updated_grandchild = remaining.iter().find(|w| w.id == grandchild.id).unwrap();
@@ -284,7 +267,9 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
             Some(WorkspaceRemoveParams {
                 workspace_id: child.id.clone(),
                 remove_mode: RemoveMode::Force,
-                child_policy: WorkspaceChildPolicy::RemoveChildren,
+                child_policy: WorkspaceChildPolicy::RemoveChildren {
+                    expected_descendant_ids: vec![grandchild.id.clone()],
+                },
             }),
         )
         .await;
@@ -306,7 +291,8 @@ async fn workspace_remove_safe_force_keep_and_remove_children_atomic_preflight()
         )
         .await
         .workspaces;
-    assert!(after_all.is_empty());
+    assert_eq!(after_all.len(), 1);
+    assert!(after_all[0].vcs_kind.is_project_folder());
 
     drop(client);
     server.shutdown().await.expect("daemon should shut down");
@@ -374,7 +360,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/active-session".to_owned(),
+                    branch_name: Some("feat/active-session".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -415,6 +401,159 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .await;
     assert_eq!(status_before.active_turns, 1);
 
+    let child: WorkspaceCreateResult = client
+        .call(
+            METHOD_WORKSPACE_CREATE,
+            Some(serde_json::json!({
+                "project_id": project.id,
+                "mode": {"kind": "new_worktree", "parent_workspace_id": ws_active.id}
+            })),
+        )
+        .await;
+    let child = child.workspace;
+    crate::common::git_in(
+        &repo,
+        &["worktree", "lock", "--reason", "reviewing", &ws_active.path],
+    );
+    let actual = vec![
+        project.root_workspace_id.clone(),
+        ws_active.id.clone(),
+        child.id.clone(),
+    ];
+    for remove_mode in [RemoveMode::Safe, RemoveMode::Force] {
+        let err = client
+            .call_err(
+                METHOD_PROJECT_REMOVE,
+                Some(ProjectRemoveParams {
+                    project_id: project.id.clone(),
+                    remove_mode,
+                    expected_workspace_ids: actual[..2].to_vec(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            err.kind(),
+            Some(&RpcErrorKind::WorkspacesChanged {
+                actual_workspace_ids: actual.clone()
+            })
+        );
+        let err = client
+            .call_err(
+                METHOD_WORKSPACE_REMOVE,
+                Some(WorkspaceRemoveParams {
+                    workspace_id: ws_active.id.clone(),
+                    remove_mode,
+                    child_policy: WorkspaceChildPolicy::RemoveChildren {
+                        expected_descendant_ids: vec![],
+                    },
+                }),
+            )
+            .await;
+        assert_eq!(
+            err.kind(),
+            Some(&RpcErrorKind::WorkspacesChanged {
+                actual_workspace_ids: vec![child.id.clone()]
+            })
+        );
+    }
+    assert_eq!(telemetry.worktree_lists.load(Ordering::SeqCst), 0);
+    for child_policy in [
+        WorkspaceChildPolicy::KeepChildren,
+        WorkspaceChildPolicy::RemoveChildren {
+            expected_descendant_ids: vec![child.id.clone()],
+        },
+    ] {
+        let err = client
+            .call_err(
+                METHOD_WORKSPACE_REMOVE,
+                Some(WorkspaceRemoveParams {
+                    workspace_id: ws_active.id.clone(),
+                    remove_mode: RemoveMode::Safe,
+                    child_policy,
+                }),
+            )
+            .await;
+        assert_eq!(err.code, RPC_CODE_INVALID_PARAMS);
+        for hint in [
+            "reviewing",
+            "git worktree unlock",
+            "--force",
+            &ws_active.path,
+        ] {
+            assert!(err.message.contains(hint));
+        }
+    }
+    let err = client
+        .call_err(
+            METHOD_PROJECT_REMOVE,
+            Some(ProjectRemoveParams {
+                project_id: project.id.clone(),
+                remove_mode: RemoveMode::Safe,
+                expected_workspace_ids: actual.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(err.code, RPC_CODE_INVALID_PARAMS);
+    assert_eq!(telemetry.closed_sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(telemetry.worktree_lists.load(Ordering::SeqCst), 3);
+    assert_eq!(telemetry.dirty_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(telemetry.cancelled_turns.load(Ordering::SeqCst), 0);
+    assert!(Path::new(&child.path).exists() && Path::new(&ws_active.path).exists());
+    assert!(
+        !telemetry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("vcs_remove:"))
+    );
+    crate::common::git_in(&repo, &["worktree", "unlock", &ws_active.path]);
+    let _: WorkspaceRemoveResult = client
+        .call(
+            METHOD_WORKSPACE_REMOVE,
+            Some(WorkspaceRemoveParams {
+                workspace_id: child.id.clone(),
+                child_policy: WorkspaceChildPolicy::KeepChildren,
+                remove_mode: RemoveMode::Safe,
+            }),
+        )
+        .await;
+    for remove_mode in [RemoveMode::Safe, RemoveMode::Force] {
+        let err = client
+            .call_err(
+                METHOD_PROJECT_REMOVE,
+                Some(ProjectRemoveParams {
+                    project_id: project.id.clone(),
+                    remove_mode,
+                    expected_workspace_ids: actual.clone(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            err.kind(),
+            Some(&RpcErrorKind::WorkspacesChanged {
+                actual_workspace_ids: actual[..2].to_vec()
+            })
+        );
+        let err = client
+            .call_err(
+                METHOD_WORKSPACE_REMOVE,
+                Some(WorkspaceRemoveParams {
+                    workspace_id: ws_active.id.clone(),
+                    remove_mode,
+                    child_policy: WorkspaceChildPolicy::RemoveChildren {
+                        expected_descendant_ids: vec![child.id.clone()],
+                    },
+                }),
+            )
+            .await;
+        assert_eq!(
+            err.kind(),
+            Some(&RpcErrorKind::WorkspacesChanged {
+                actual_workspace_ids: vec![]
+            })
+        );
+    }
     // Dirty the worktree first and confirm Safe removal rejects WITHOUT closing the live session!
     fs::write(Path::new(&ws_active.path).join("dirty.txt"), "unsaved").unwrap();
     let dirty_err = client
@@ -469,21 +608,6 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .await;
     assert_eq!(status_after.active_turns, 0);
 
-    // Now test `project.remove` with a `GitBranch` workspace + a dirty linked worktree + a `Ready` thread!
-    let ws_branch = client
-        .call::<_, WorkspaceCreateResult>(
-            METHOD_WORKSPACE_CREATE,
-            Some(WorkspaceCreateParams {
-                project_id: project.id.clone(),
-                name: None,
-                mode: WorkspaceCreateMode::ExistingBranch {
-                    branch_name: "main".to_owned(),
-                    base_ref: None,
-                },
-            }),
-        )
-        .await
-        .workspace;
     let ws_wt = client
         .call::<_, WorkspaceCreateResult>(
             METHOD_WORKSPACE_CREATE,
@@ -491,7 +615,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/project-rm".to_owned(),
+                    branch_name: Some("feat/project-rm".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -542,6 +666,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .call_err(
             METHOD_PROJECT_REMOVE,
             Some(ProjectRemoveParams {
+                expected_workspace_ids: vec![ws_wt.id.clone(), project.root_workspace_id.clone()],
                 project_id: project.id.clone(),
                 remove_mode: RemoveMode::Safe,
             }),
@@ -552,18 +677,19 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         proj_dirty_err.kind(),
         Some(&RpcErrorKind::DirtyWorkspace {
             dirty_files: 1,
-            child_workspaces: vec![ws_wt.id.clone()],
+            dirty_workspace_ids: vec![ws_wt.id.clone()],
         })
     );
     assert!(Path::new(&ws_wt.path).exists());
     assert_eq!(telemetry.closed_sessions.load(Ordering::SeqCst), 1);
 
     // Force-remove project: closes live idle session on `thr_ready`, removes linked worktree dir,
-    // preserves primary repo root (`ws_branch`), deletes project + cascades rows, and pushes FocusCounts=0.
+    // preserves primary repo root , deletes project + cascades rows, and pushes FocusCounts=0.
     let proj_rm: ProjectRemoveResult = client
         .call(
             METHOD_PROJECT_REMOVE,
             Some(ProjectRemoveParams {
+                expected_workspace_ids: vec![ws_wt.id.clone(), project.root_workspace_id.clone()],
                 project_id: project.id.clone(),
                 remove_mode: RemoveMode::Force,
             }),
@@ -571,7 +697,11 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .await;
     assert_eq!(proj_rm.project_id, project.id);
     assert_eq!(proj_rm.removed_workspace_ids.len(), 2);
-    assert!(proj_rm.removed_workspace_ids.contains(&ws_branch.id));
+    assert!(
+        proj_rm
+            .removed_workspace_ids
+            .contains(&project.root_workspace_id)
+    );
     assert!(proj_rm.removed_workspace_ids.contains(&ws_wt.id));
 
     assert_eq!(
@@ -608,6 +738,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .call_err(
             METHOD_PROJECT_REMOVE,
             Some(ProjectRemoveParams {
+                expected_workspace_ids: vec![],
                 project_id: project.id,
                 remove_mode: RemoveMode::Safe,
             }),
@@ -664,7 +795,7 @@ async fn concurrent_workspace_mutations_on_same_project_are_serialized() {
                 project_id: pid1,
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/conc-1".to_owned(),
+                    branch_name: Some("feat/conc-1".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -676,7 +807,7 @@ async fn concurrent_workspace_mutations_on_same_project_are_serialized() {
                 project_id: pid2,
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/conc-2".to_owned(),
+                    branch_name: Some("feat/conc-2".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -751,7 +882,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
                 project_id: project.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/launch-race".to_owned(),
+                    branch_name: Some("feat/launch-race".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -889,7 +1020,7 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
                 project_id: proj_a.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/a".to_owned(),
+                    branch_name: Some("feat/a".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -906,7 +1037,7 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
                 project_id: proj_b.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/cross".to_owned(),
+                    branch_name: Some("feat/cross".to_owned()),
                     base_ref: None,
                     parent_workspace_id: Some(ws_a.id.clone()),
                 },
@@ -924,7 +1055,7 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
                 project_id: proj_b.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/missing-parent".to_owned(),
+                    branch_name: Some("feat/missing-parent".to_owned()),
                     base_ref: None,
                     parent_workspace_id: Some(
                         harn_protocol::WorkspaceId::try_new("ws_nonexistent").unwrap(),
@@ -942,7 +1073,7 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
                 project_id: proj_b.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/unavailable-base".to_owned(),
+                    branch_name: Some("feat/unavailable-base".to_owned()),
                     base_ref: Some("nonexistent-base".to_owned()),
                     parent_workspace_id: None,
                 },
@@ -960,7 +1091,7 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
                 project_id: proj_a.id.clone(),
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/ext-del".to_owned(),
+                    branch_name: Some("feat/ext-del".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -987,13 +1118,17 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
         .call(
             METHOD_PROJECT_REMOVE,
             Some(ProjectRemoveParams {
+                expected_workspace_ids: vec![proj_a.root_workspace_id.clone(), ws_a.id.clone()],
                 project_id: proj_a.id.clone(),
                 remove_mode: RemoveMode::Safe,
             }),
         )
         .await;
     assert_eq!(rm_proj_a.project_id, proj_a.id);
-    assert_eq!(rm_proj_a.removed_workspace_ids, vec![ws_a.id]);
+    assert_eq!(
+        rm_proj_a.removed_workspace_ids,
+        vec![proj_a.root_workspace_id, ws_a.id]
+    );
     assert!(!Path::new(&ws_a.path).exists());
     assert!(repo_a.join("README.md").exists());
 
@@ -1044,7 +1179,7 @@ async fn workspace_create_survives_client_disconnect_and_shutdown_drain_beyond_5
                 project_id: project.id.clone(),
                 name: Some("Survives Disconnect".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/survives-disconnect".to_owned(),
+                    branch_name: Some("feat/survives-disconnect".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -1089,7 +1224,7 @@ async fn workspace_create_survives_client_disconnect_and_shutdown_drain_beyond_5
                 project_id: project.id.clone(),
                 name: Some("Survives Shutdown".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/survives-shutdown".to_owned(),
+                    branch_name: Some("feat/survives-shutdown".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },

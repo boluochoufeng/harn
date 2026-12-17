@@ -15,14 +15,12 @@ use harn_ledger::QuotaAvailability;
 use harn_protocol::{
     ApprovalDecision, ApprovalId, DriverKind, HomeIsolation, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_THREAD_CREATE, METHOD_THREAD_LIST, METHOD_THREAD_SEND_MESSAGE,
-    METHOD_WORKSPACE_REGISTER_LOCAL, ProbeFreshness, ProjectAddParams, ProjectAddResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot, QuotaWindow, ThreadCreateParams,
-    ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, ThreadStatus, TurnId, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult,
+    METHOD_THREAD_CREATE, METHOD_THREAD_LIST, METHOD_THREAD_SEND_MESSAGE, ProbeFreshness,
+    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
+    ProviderHealthStatus, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
+    QuotaWindow, ThreadCreateParams, ThreadCreateResult, ThreadListParams, ThreadListResult,
+    ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time;
@@ -322,18 +320,6 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 }),
             )
             .await;
-        let ws: WorkspaceRegisterLocalResult = client
-            .call(
-                METHOD_WORKSPACE_REGISTER_LOCAL,
-                Some(WorkspaceRegisterLocalParams {
-                    project_id: project.project.id,
-                    path: repo.display().to_string(),
-                    name: None,
-                    branch_or_change: None,
-                    base_ref: None,
-                }),
-            )
-            .await;
         let provider: ProviderAddInstanceResult = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
@@ -348,7 +334,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .call(
                 METHOD_THREAD_CREATE,
                 Some(ThreadCreateParams {
-                    workspace_id: ws.workspace.id,
+                    workspace_id: project.workspace.id,
                     provider_instance_id: provider.instance.id,
                     model_id: None,
                     permission_mode: Some("auto".to_owned()),
@@ -433,18 +419,6 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 }),
             )
             .await;
-        let ws: WorkspaceRegisterLocalResult = client
-            .call(
-                METHOD_WORKSPACE_REGISTER_LOCAL,
-                Some(WorkspaceRegisterLocalParams {
-                    project_id: project.project.id,
-                    path: repo.display().to_string(),
-                    name: None,
-                    branch_or_change: None,
-                    base_ref: None,
-                }),
-            )
-            .await;
         let provider: ProviderAddInstanceResult = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
@@ -459,7 +433,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .call(
                 METHOD_THREAD_CREATE,
                 Some(ThreadCreateParams {
-                    workspace_id: ws.workspace.id,
+                    workspace_id: project.workspace.id,
                     provider_instance_id: provider.instance.id,
                     model_id: None,
                     permission_mode: Some("auto".to_owned()),
@@ -547,18 +521,6 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
             }),
         )
         .await;
-    let ws: WorkspaceRegisterLocalResult = client
-        .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: project.project.id,
-                path: repo.display().to_string(),
-                name: None,
-                branch_or_change: None,
-                base_ref: None,
-            }),
-        )
-        .await;
     let provider = client
         .call::<_, ProviderAddInstanceResult>(
             METHOD_PROVIDER_ADD_INSTANCE,
@@ -574,7 +536,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id.clone(),
+                workspace_id: project.workspace.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: None,
                 permission_mode: Some("auto".to_owned()),
@@ -690,7 +652,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id,
+                workspace_id: project.workspace.id,
                 provider_instance_id: provider.id.clone(),
                 model_id: None,
                 permission_mode: Some("auto".to_owned()),

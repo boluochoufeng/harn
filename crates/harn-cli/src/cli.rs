@@ -10,8 +10,7 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use harn_protocol::{
     ApprovalDecision, ApprovalId, DriverKind, EventSeq, HomeIsolation, ProjectId,
-    ProviderInstanceId, RemoveMode, ThreadId, WorkspaceChildPolicy, WorkspaceCreateMode,
-    WorkspaceId,
+    ProviderInstanceId, RemoveMode, ThreadId, WorkspaceCreateMode, WorkspaceId,
 };
 
 const ENV_HARN_HOME: &str = "HARN_HOME";
@@ -89,14 +88,7 @@ pub(crate) enum WorkspaceCommand {
     Remove {
         workspace_id: WorkspaceId,
         remove_mode: RemoveMode,
-        child_policy: WorkspaceChildPolicy,
-    },
-    Register {
-        project_id: ProjectId,
-        path: String,
-        name: Option<String>,
-        branch_or_change: Option<String>,
-        base_ref: Option<String>,
+        child_policy: CliChildPolicy,
     },
 }
 
@@ -229,7 +221,7 @@ struct ProjectArgs {
 enum ProjectSubcommand {
     #[command(visible_alias = "list", about = "List registered projects")]
     Ls(OutputArgs),
-    #[command(about = "Register a local repository as a project")]
+    #[command(about = "Add an existing Git or plain folder and its root workspace")]
     Add(ProjectAddArgs),
     #[command(visible_alias = "remove", about = "Remove a registered project")]
     Rm(ProjectRemoveArgs),
@@ -240,7 +232,7 @@ struct ProjectAddArgs {
     #[arg(
         value_name = "PATH",
         value_parser = parse_non_blank,
-        help = "Path to the local repository root"
+        help = "Path to an existing Git or plain folder"
     )]
     path: String,
 
@@ -269,7 +261,10 @@ struct ProjectRemoveArgs {
     #[arg(value_name = "PROJECT_ID", help = "Project identifier to remove")]
     project_id: ProjectId,
 
-    #[arg(long, help = "Remove even when workspaces have uncommitted changes")]
+    #[arg(
+        long,
+        help = "Override dirty files, locked worktrees and initialized submodules"
+    )]
     force: bool,
 
     #[command(flatten)]
@@ -286,15 +281,10 @@ struct WorkspaceArgs {
 enum WorkspaceSubcommand {
     #[command(visible_alias = "list", about = "List registered workspaces")]
     Ls(WorkspaceListArgs),
-    #[command(
-        visible_alias = "new",
-        about = "Create a Git worktree or register an existing-branch workspace"
-    )]
+    #[command(visible_alias = "new", about = "Create an isolated Git worktree")]
     Create(WorkspaceCreateArgs),
     #[command(visible_alias = "remove", about = "Remove a workspace")]
     Rm(WorkspaceRemoveArgs),
-    #[command(about = "Register an existing local directory as a workspace")]
-    Register(WorkspaceRegisterArgs),
 }
 
 #[derive(Debug, Args)]
@@ -319,22 +309,23 @@ struct WorkspaceCreateArgs {
         long,
         value_name = "BRANCH",
         value_parser = NonEmptyStringValueParser::new(),
-        help = "Branch name for the workspace"
+        conflicts_with = "existing_branch",
+        help = "New branch name (generated when omitted)"
     )]
-    branch: String,
+    branch: Option<String>,
 
     #[arg(
         long,
         value_name = "REF",
         value_parser = NonEmptyStringValueParser::new(),
-        help = "Base branch or commit ref (defaults to parent HEAD or project base ref)"
+        help = "Base ref (defaults to parent HEAD or project base, diff only for --existing-branch)"
     )]
     base_ref: Option<String>,
 
     #[arg(
         long,
         value_name = "WORKSPACE_ID",
-        conflicts_with = "no_worktree",
+        conflicts_with = "existing_branch",
         help = "Parent workspace identifier for nested worktree lineage"
     )]
     parent: Option<WorkspaceId>,
@@ -349,10 +340,12 @@ struct WorkspaceCreateArgs {
 
     #[arg(
         long,
-        conflicts_with = "parent",
-        help = "Use an existing branch in place without creating a linked worktree"
+        value_name = "BRANCH",
+        value_parser = NonEmptyStringValueParser::new(),
+        conflicts_with_all = ["branch", "parent"],
+        help = "Check out an existing local branch in a new worktree"
     )]
-    no_worktree: bool,
+    existing_branch: Option<String>,
 
     #[command(flatten)]
     output: OutputArgs,
@@ -374,11 +367,19 @@ struct WorkspaceChildPolicyArgs {
     remove_children: bool,
 }
 
+/// Selects whether removal needs a descendant snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CliChildPolicy {
+    /// Detaches direct children.
+    KeepChildren,
+    /// Includes every descendant in the request.
+    RemoveChildren,
+}
 impl WorkspaceChildPolicyArgs {
-    fn into_policy(self) -> WorkspaceChildPolicy {
+    fn into_policy(self) -> CliChildPolicy {
         match (self.keep_children, self.remove_children) {
-            (false, true) => WorkspaceChildPolicy::RemoveChildren,
-            (true | false, false) => WorkspaceChildPolicy::KeepChildren,
+            (false, true) => CliChildPolicy::RemoveChildren,
+            (true | false, false) => CliChildPolicy::KeepChildren,
             (true, true) => unreachable!(
                 "clap ArgGroup prevents combining --keep-children and --remove-children"
             ),
@@ -391,51 +392,14 @@ struct WorkspaceRemoveArgs {
     #[arg(value_name = "WORKSPACE_ID", help = "Workspace identifier to remove")]
     workspace_id: WorkspaceId,
 
-    #[arg(long, help = "Remove even when uncommitted changes are present")]
+    #[arg(
+        long,
+        help = "Override dirty files, locked worktrees and initialized submodules"
+    )]
     force: bool,
 
     #[command(flatten)]
     child_policy: WorkspaceChildPolicyArgs,
-
-    #[command(flatten)]
-    output: OutputArgs,
-}
-
-#[derive(Debug, Args)]
-struct WorkspaceRegisterArgs {
-    #[arg(value_name = "PROJECT_ID", help = "Owning project identifier")]
-    project_id: ProjectId,
-
-    #[arg(
-        value_name = "PATH",
-        value_parser = parse_non_blank,
-        help = "Path to the local workspace directory"
-    )]
-    path: String,
-
-    #[arg(
-        long,
-        value_name = "NAME",
-        value_parser = NonEmptyStringValueParser::new(),
-        help = "Optional display name for the workspace"
-    )]
-    name: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "REF",
-        value_parser = NonEmptyStringValueParser::new(),
-        help = "Optional branch or change identifier"
-    )]
-    branch: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "REF",
-        value_parser = NonEmptyStringValueParser::new(),
-        help = "Optional base ref"
-    )]
-    base_ref: Option<String>,
 
     #[command(flatten)]
     output: OutputArgs,
@@ -819,21 +783,16 @@ fn into_workspace_command(command: WorkspaceSubcommand) -> (OutputFormat, Worksp
             },
         ),
         WorkspaceSubcommand::Create(args) => {
-            let mode = match (args.no_worktree, args.parent) {
-                (false, parent_workspace_id) => WorkspaceCreateMode::NewWorktree {
-                    branch_name: args.branch,
-                    base_ref: args.base_ref,
-                    parent_workspace_id,
-                },
-                (true, None) => WorkspaceCreateMode::ExistingBranch {
-                    branch_name: args.branch,
+            let mode = match args.existing_branch {
+                Some(branch_name) => WorkspaceCreateMode::ExistingBranchWorktree {
+                    branch_name,
                     base_ref: args.base_ref,
                 },
-                (true, Some(_)) => {
-                    unreachable!(
-                        "clap conflicts_with prevents combining --no-worktree and --parent"
-                    )
-                }
+                None => WorkspaceCreateMode::NewWorktree {
+                    branch_name: args.branch,
+                    base_ref: args.base_ref,
+                    parent_workspace_id: args.parent,
+                },
             };
             (
                 args.output.format(),
@@ -854,16 +813,6 @@ fn into_workspace_command(command: WorkspaceSubcommand) -> (OutputFormat, Worksp
                     RemoveMode::Safe
                 },
                 child_policy: args.child_policy.into_policy(),
-            },
-        ),
-        WorkspaceSubcommand::Register(args) => (
-            args.output.format(),
-            WorkspaceCommand::Register {
-                project_id: args.project_id,
-                path: args.path,
-                name: args.name,
-                branch_or_change: args.branch,
-                base_ref: args.base_ref,
             },
         ),
     }
@@ -1187,21 +1136,7 @@ mod tests {
             })
         );
 
-        assert_eq!(
-            parse_args(os_args(&["ws", "register", "prj_1", "/tmp/repo", "--json"])).unwrap(),
-            Command::Run(RunCommand {
-                format: OutputFormat::Json,
-                socket: None,
-                action: Action::Workspace(WorkspaceCommand::Register {
-                    project_id: ProjectId::try_new("prj_1").unwrap(),
-                    path: "/tmp/repo".to_owned(),
-                    name: None,
-                    branch_or_change: None,
-                    base_ref: None,
-                }),
-            })
-        );
-
+        assert!(parse_args(os_args(&["ws", "register", "prj_1", "/tmp/repo"])).is_err());
         assert_eq!(
             parse_args(os_args(&[
                 "provider",
@@ -1708,7 +1643,7 @@ mod tests {
                     project_id: ProjectId::try_new("prj_1").unwrap(),
                     name: Some("Auth".to_owned()),
                     mode: WorkspaceCreateMode::NewWorktree {
-                        branch_name: "feat/auth".to_owned(),
+                        branch_name: Some("feat/auth".to_owned()),
                         base_ref: Some("main".to_owned()),
                         parent_workspace_id: Some(WorkspaceId::try_new("ws_parent").unwrap()),
                     },
@@ -1720,10 +1655,9 @@ mod tests {
             parse_args(os_args(&[
                 "workspace",
                 "new",
-                "--branch=fix/token",
+                "--existing-branch=fix/token",
                 "--base-ref=develop",
                 "--name=Token",
-                "--no-worktree",
                 "--socket=/tmp/w.sock",
                 "--",
                 "prj_1",
@@ -1735,7 +1669,7 @@ mod tests {
                 action: Action::Workspace(WorkspaceCommand::Create {
                     project_id: ProjectId::try_new("prj_1").unwrap(),
                     name: Some("Token".to_owned()),
-                    mode: WorkspaceCreateMode::ExistingBranch {
+                    mode: WorkspaceCreateMode::ExistingBranchWorktree {
                         branch_name: "fix/token".to_owned(),
                         base_ref: Some("develop".to_owned()),
                     },
@@ -1751,7 +1685,7 @@ mod tests {
                 action: Action::Workspace(WorkspaceCommand::Remove {
                     workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
                     remove_mode: RemoveMode::Safe,
-                    child_policy: WorkspaceChildPolicy::KeepChildren,
+                    child_policy: CliChildPolicy::KeepChildren,
                 }),
             })
         );
@@ -1771,7 +1705,7 @@ mod tests {
                 action: Action::Workspace(WorkspaceCommand::Remove {
                     workspace_id: WorkspaceId::try_new("ws_1").unwrap(),
                     remove_mode: RemoveMode::Force,
-                    child_policy: WorkspaceChildPolicy::RemoveChildren,
+                    child_policy: CliChildPolicy::RemoveChildren,
                 }),
             })
         );
@@ -1783,7 +1717,7 @@ mod tests {
                 action: Action::Workspace(WorkspaceCommand::Remove {
                     workspace_id: WorkspaceId::try_new("ws_2").unwrap(),
                     remove_mode: RemoveMode::Safe,
-                    child_policy: WorkspaceChildPolicy::KeepChildren,
+                    child_policy: CliChildPolicy::KeepChildren,
                 }),
             })
         );
@@ -1811,30 +1745,13 @@ mod tests {
 
     #[test]
     fn rejects_invalid_project_and_ws_flag_combinations_and_missing_args() {
-        let no_wt_parent = parse_args(os_args(&[
-            "ws",
-            "create",
-            "prj_1",
-            "--branch",
-            "feat/a",
-            "--no-worktree",
-            "--parent",
-            "ws_0",
-        ]))
-        .unwrap_err();
-        assert!(no_wt_parent.to_string().contains("--no-worktree"));
-
-        let parent_no_wt = parse_args(os_args(&[
-            "ws",
-            "create",
-            "prj_1",
-            "--parent=ws_0",
-            "--no-worktree",
-            "--branch=feat/a",
-        ]))
-        .unwrap_err();
-        assert!(parent_no_wt.to_string().contains("--parent"));
-
+        for flags in [
+            ["--existing-branch=alt", "--parent=ws_0"],
+            ["--existing-branch=alt", "--branch=new"],
+            ["--no-worktree", "--branch=alt"],
+        ] {
+            assert!(parse_args(os_args(&["ws", "create", "prj_1", flags[0], flags[1]])).is_err());
+        }
         let conflicting_children = parse_args(os_args(&[
             "ws",
             "rm",
@@ -1885,7 +1802,6 @@ mod tests {
                 "--branch",
                 "feat/typo",
                 "--name",
-                "--no-worktree",
             ]))
             .unwrap_err()
             .to_string()
@@ -1930,7 +1846,7 @@ mod tests {
                     project_id: ProjectId::try_new("prj_1").unwrap(),
                     name: Some("--json".to_owned()),
                     mode: WorkspaceCreateMode::NewWorktree {
-                        branch_name: "feat/dash".to_owned(),
+                        branch_name: Some("feat/dash".to_owned()),
                         base_ref: None,
                         parent_workspace_id: None,
                     },
@@ -1943,7 +1859,6 @@ mod tests {
             &["project", "rm", "prj_1", "extra"][..],
             &["project", "rm", "prj_1", "--remove-children"][..],
             &["ws", "create"][..],
-            &["ws", "create", "prj_1"][..],
             &["ws", "create", "--branch", "feat/a"][..],
             &["ws", "create", "prj_1", "--branch="][..],
             &["ws", "create", "prj_1", "--branch", "feat/a", "extra"][..],

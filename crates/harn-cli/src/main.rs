@@ -15,13 +15,14 @@ use harn_protocol::{
     ProviderRefreshQuotaParams, StreamDelta, StreamSnapshotItem, ThreadAnswerQuestionParams,
     ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadId, ThreadListParams,
     ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
-    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, WorkspaceCreateParams,
-    WorkspaceListParams, WorkspaceRegisterLocalParams, WorkspaceRemoveParams,
+    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, Workspace,
+    WorkspaceChildPolicy, WorkspaceCreateParams, WorkspaceId, WorkspaceListParams,
+    WorkspaceRemoveParams,
 };
 
 use crate::cli::{
-    Action, Command, FollowMode, OutputFormat, ProjectCommand, ProviderCommand, RunCommand,
-    ThreadCommand, WorkspaceCommand, parse_args, resolve_socket_path,
+    Action, CliChildPolicy, Command, FollowMode, OutputFormat, ProjectCommand, ProviderCommand,
+    RunCommand, ThreadCommand, WorkspaceCommand, parse_args, resolve_socket_path,
 };
 use crate::client::DaemonClient;
 use crate::format::{
@@ -30,7 +31,7 @@ use crate::format::{
     render_project_removed, render_provider_added, render_provider_list, render_provider_probe,
     render_provider_quota, render_send_result, render_status, render_thread_created,
     render_thread_events, render_thread_list, render_workspace_created, render_workspace_list,
-    render_workspace_registered, render_workspace_removed,
+    render_workspace_removed,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -119,8 +120,14 @@ async fn run_project(
             remove_mode,
         } => {
             let mut client = connect_for_socket(socket).await?;
+            let listed = client
+                .workspace_list(&WorkspaceListParams {
+                    project_id: Some(project_id.clone()),
+                })
+                .await?;
             let res = client
                 .project_remove(&ProjectRemoveParams {
+                    expected_workspace_ids: listed.workspaces.into_iter().map(|ws| ws.id).collect(),
                     project_id,
                     remove_mode,
                 })
@@ -129,6 +136,31 @@ async fn run_project(
         }
     }
     Ok(())
+}
+
+fn collect_descendant_ids(root: &WorkspaceId, workspaces: &[Workspace]) -> Vec<WorkspaceId> {
+    use std::collections::{HashMap, VecDeque};
+    let mut children = HashMap::<_, Vec<_>>::new();
+    if !workspaces.iter().any(|ws| &ws.id == root) {
+        return Vec::new();
+    }
+    for ws in workspaces {
+        if let Some(parent) = &ws.parent_workspace_id {
+            children.entry(parent).or_default().push(&ws.id);
+        }
+    }
+    let mut visited = HashSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    let mut result = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        for child in children.remove(parent).unwrap_or_default() {
+            if visited.insert(child) {
+                queue.push_back(child);
+                result.push(child.clone());
+            }
+        }
+    }
+    result
 }
 
 async fn run_workspace(
@@ -165,6 +197,20 @@ async fn run_workspace(
             child_policy,
         } => {
             let mut client = connect_for_socket(socket).await?;
+            let child_policy = match child_policy {
+                CliChildPolicy::KeepChildren => WorkspaceChildPolicy::KeepChildren,
+                CliChildPolicy::RemoveChildren => {
+                    let listed = client
+                        .workspace_list(&WorkspaceListParams::default())
+                        .await?;
+                    WorkspaceChildPolicy::RemoveChildren {
+                        expected_descendant_ids: collect_descendant_ids(
+                            &workspace_id,
+                            &listed.workspaces,
+                        ),
+                    }
+                }
+            };
             let res = client
                 .workspace_remove(&WorkspaceRemoveParams {
                     workspace_id,
@@ -173,26 +219,6 @@ async fn run_workspace(
                 })
                 .await?;
             println!("{}", render_workspace_removed(format, &res)?);
-        }
-        WorkspaceCommand::Register {
-            project_id,
-            path,
-            name,
-            branch_or_change,
-            base_ref,
-        } => {
-            let path = resolve_local_path(&path)?;
-            let mut client = connect_for_socket(socket).await?;
-            let res = client
-                .workspace_register_local(&WorkspaceRegisterLocalParams {
-                    project_id,
-                    path,
-                    name,
-                    branch_or_change,
-                    base_ref,
-                })
-                .await?;
-            println!("{}", render_workspace_registered(format, &res)?);
         }
     }
     Ok(())

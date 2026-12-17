@@ -8,17 +8,18 @@ use turso::{Connection, Value};
 use super::super::codec::{map_turso_error, opt_i64_value, opt_str_value, opt_string_value};
 use crate::error::StoreError;
 use crate::models::{
-    NewProject, NewProviderInstance, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    WorkspaceRecord, validate_event_payload_json,
+    NewProject, NewProviderInstance, NewRootWorkspace, NewWorkspace, ProjectRecord,
+    ProviderInstanceRecord, WorkspaceRecord, validate_event_payload_json,
 };
 
 use super::now_unix_ms;
 
 /// Serializes project, workspace and provider mutations.
 pub(in crate::turso_store) enum CatalogWrite {
-    CreateProject {
+    CreateProjectWithRootWorkspace {
         project: NewProject,
-        reply: oneshot::Sender<Result<ProjectRecord, StoreError>>,
+        root: NewRootWorkspace,
+        reply: oneshot::Sender<Result<(ProjectRecord, WorkspaceRecord), StoreError>>,
     },
     DeleteProject {
         project_id: ProjectId,
@@ -60,8 +61,12 @@ pub(in crate::turso_store) enum CatalogWrite {
 
 pub(super) async fn dispatch_catalog(conn: &mut Connection, command: CatalogWrite) {
     match command {
-        CatalogWrite::CreateProject { project, reply } => {
-            let _ = reply.send(exec_create_project(conn, project).await);
+        CatalogWrite::CreateProjectWithRootWorkspace {
+            project,
+            root,
+            reply,
+        } => {
+            let _ = reply.send(exec_create_project_with_root_workspace(conn, project, root).await);
         }
         CatalogWrite::DeleteProject { project_id, reply } => {
             let _ = reply.send(exec_delete_project(conn, &project_id).await);
@@ -110,39 +115,79 @@ pub(super) async fn dispatch_catalog(conn: &mut Connection, command: CatalogWrit
     }
 }
 
-async fn exec_create_project(
-    conn: &Connection,
+async fn exec_create_project_with_root_workspace(
+    conn: &mut Connection,
     project: NewProject,
-) -> Result<ProjectRecord, StoreError> {
+    root: NewRootWorkspace,
+) -> Result<(ProjectRecord, WorkspaceRecord), StoreError> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
+        .await
+        .map_err(map_turso_error)?;
     let updated_at_ms = project.created_at_ms;
-    conn.execute(
-        "INSERT INTO projects \
-         (id, environment_id, name, root_path, default_base_ref, shared_config_json, created_at_ms, updated_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        vec![
-            Value::Text(project.id.as_str().to_owned()),
-            Value::Text(project.environment_id.as_str().to_owned()),
-            Value::Text(project.name.clone()),
-            Value::Text(project.root_path.clone()),
-            Value::Text(project.default_base_ref.clone()),
-            Value::Text(project.shared_config_json.clone()),
-            Value::Integer(project.created_at_ms),
-            Value::Integer(updated_at_ms),
-        ],
-    )
-    .await
-    .map_err(map_turso_error)?;
+    let result = async {
+        tx.execute(
+            "INSERT INTO projects \
+             (id, environment_id, name, root_path, default_base_ref, \
+              shared_config_json, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            vec![
+                Value::Text(project.id.as_str().to_owned()),
+                Value::Text(project.environment_id.as_str().to_owned()),
+                Value::Text(project.name.clone()),
+                Value::Text(project.root_path.clone()),
+                Value::Text(project.default_base_ref.clone()),
+                Value::Text(project.shared_config_json.clone()),
+                Value::Integer(project.created_at_ms),
+                Value::Integer(updated_at_ms),
+            ],
+        )
+        .await
+        .map_err(map_turso_error)?;
 
-    Ok(ProjectRecord {
-        id: project.id,
-        environment_id: project.environment_id,
-        name: project.name,
-        root_path: project.root_path,
-        default_base_ref: project.default_base_ref,
-        shared_config_json: project.shared_config_json,
-        created_at_ms: project.created_at_ms,
-        updated_at_ms,
-    })
+        let workspace = exec_create_workspace(
+            &tx,
+            NewWorkspace {
+                id: root.id,
+                project_id: project.id.clone(),
+                parent_workspace_id: None,
+                name: project.name.clone(),
+                vcs_kind: harn_protocol::VcsKind::ProjectFolder,
+                path: project.root_path.clone(),
+                branch_or_change: root.branch_or_change,
+                base_ref: project.default_base_ref.clone(),
+                preview_port: None,
+                memory_limit_mb: None,
+                sort_order: 0,
+                created_at_ms: project.created_at_ms,
+            },
+        )
+        .await?;
+        Ok((
+            ProjectRecord {
+                root_workspace_id: workspace.id.clone(),
+                id: project.id,
+                environment_id: project.environment_id,
+                name: project.name,
+                root_path: project.root_path,
+                default_base_ref: project.default_base_ref,
+                shared_config_json: project.shared_config_json,
+                created_at_ms: project.created_at_ms,
+                updated_at_ms,
+            },
+            workspace,
+        ))
+    }
+    .await;
+    match result {
+        Ok(records) => {
+            tx.commit().await.map_err(map_turso_error)?;
+            Ok(records)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 async fn exec_delete_project(conn: &Connection, project_id: &ProjectId) -> Result<(), StoreError> {
@@ -220,13 +265,25 @@ async fn exec_delete_workspace(
 ) -> Result<(), StoreError> {
     let affected = conn
         .execute(
-            "DELETE FROM workspaces WHERE id = ?1",
+            "DELETE FROM workspaces WHERE id = ?1 AND vcs_kind <> 'project_folder'",
             [Value::Text(workspace_id.as_str().to_owned())],
         )
         .await
         .map_err(map_turso_error)?;
 
     if affected == 0 {
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM workspaces WHERE id = ?1",
+                [Value::Text(workspace_id.to_string())],
+            )
+            .await
+            .map_err(map_turso_error)?;
+        if rows.next().await.map_err(map_turso_error)?.is_some() {
+            return Err(StoreError::ConstraintViolation {
+                message: format!("cannot delete project folder {workspace_id} separately"),
+            });
+        }
         return Err(StoreError::NotFound {
             entity: "workspace",
             id: workspace_id.to_string(),
@@ -249,19 +306,7 @@ async fn exec_delete_workspaces(
 
     let result = async {
         for workspace_id in workspace_ids {
-            let affected = tx
-                .execute(
-                    "DELETE FROM workspaces WHERE id = ?1",
-                    [Value::Text(workspace_id.as_str().to_owned())],
-                )
-                .await
-                .map_err(map_turso_error)?;
-            if affected == 0 {
-                return Err(StoreError::NotFound {
-                    entity: "workspace",
-                    id: workspace_id.to_string(),
-                });
-            }
+            exec_delete_workspace(&tx, workspace_id).await?;
         }
         Ok(())
     }

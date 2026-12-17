@@ -13,7 +13,7 @@ use harn_store::VcsKind;
 use crate::support::*;
 
 #[tokio::test]
-async fn harn_cli_ws_create_lineage_no_worktree_and_branch_in_use() {
+async fn harn_cli_ws_create_lineage_existing_branch_and_branch_in_use() {
     let temp = ShortTempDir::new("g2a-create");
     let repo = init_git_repo(&temp.root.join("repo"), "trunk");
     git_in(&repo, &["branch", "alt"]);
@@ -80,30 +80,29 @@ async fn harn_cli_ws_create_lineage_no_worktree_and_branch_in_use() {
     assert_eq!(child_ws.base_ref, "feat/parent");
     assert!(Path::new(&child_ws.path).join("parent.txt").exists());
 
-    // 3. Bind existing local branch in place via `--no-worktree`.
+    // 3. Check out an existing local branch in isolation.
     let branch_created: WorkspaceCreateResult = run_harn_json(
         &sock,
         &[
             "ws",
             "create",
             project_id,
-            "--branch",
+            "--existing-branch",
             "alt",
-            "--no-worktree",
             "--json",
         ],
     )
     .await;
     let branch_ws = &branch_created.workspace;
-    assert_eq!(branch_ws.vcs_kind, VcsKind::GitBranch);
-    assert_eq!(PathBuf::from(&branch_ws.path), repo);
+    assert_eq!(branch_ws.vcs_kind, VcsKind::GitWorktree);
+    assert_ne!(PathBuf::from(&branch_ws.path), repo);
     assert_eq!(branch_ws.branch_or_change, "alt");
-    assert_eq!(git_in(&repo, &["branch", "--show-current"]), "alt");
+    assert_eq!(git_in(&repo, &["branch", "--show-current"]), "trunk");
 
     // 4. `harn ws ls` in both JSON and human modes surfaces VCS, branch, and parent lineage.
     let ws_list: WorkspaceListResult =
         run_harn_json(&sock, &["ws", "ls", "--project", project_id, "--json"]).await;
-    assert_eq!(ws_list.workspaces.len(), 3);
+    assert_eq!(ws_list.workspaces.len(), 4);
 
     let ws_list_human = run_harn(&sock, &["ws", "ls", "--project", project_id]).await;
     assert!(ws_list_human.status.success());
@@ -112,7 +111,7 @@ async fn harn_cli_ws_create_lineage_no_worktree_and_branch_in_use() {
     assert!(list_stdout.contains("BRANCH"));
     assert!(list_stdout.contains("PARENT"));
     assert!(list_stdout.contains("git_worktree"));
-    assert!(list_stdout.contains("git_branch"));
+    assert!(list_stdout.contains("project_folder"));
     assert!(list_stdout.contains("feat/child"));
     assert!(list_stdout.contains(parent_ws.id.as_str()));
 
@@ -164,14 +163,21 @@ async fn harn_cli_ws_create_lineage_no_worktree_and_branch_in_use() {
     assert!(human_stdout.contains("branch=feat/human"));
     assert!(human_stdout.contains(&format!("parent={}", parent_ws.id)));
 
-    // 7. Removing `GitBranch` preserves the primary repository directory on disk.
+    let auto: WorkspaceCreateResult =
+        run_harn_json(&sock, &["ws", "create", project_id, "--json"]).await;
+    let id = auto.workspace.id.as_str();
+    assert_eq!(
+        auto.workspace.branch_or_change,
+        format!("harn-{}", &id[id.len() - 10..])
+    );
+    // 7. Removing `GitWorktree` preserves the primary repository directory on disk.
     let rm_branch: WorkspaceRemoveResult =
         run_harn_json(&sock, &["ws", "rm", branch_ws.id.as_str(), "--json"]).await;
     assert_eq!(rm_branch.removed_workspace_ids, vec![branch_ws.id.clone()]);
     assert!(rm_branch.detached_child_ids.is_empty());
     assert!(
         repo.join("README.md").exists(),
-        "removing GitBranch workspace must never delete primary repo files"
+        "removing GitWorktree workspace must never delete primary repo files"
     );
 
     server.shutdown().await.unwrap();
@@ -285,34 +291,13 @@ async fn harn_cli_ws_rm_dirty_children_policies_and_project_rm() {
     );
     assert!(!Path::new(&dirty_leaf.workspace.path).exists());
 
-    // 2. Exception #8 (`dirty_workspace`): parent with children refused under Safe, reporting child IDs.
-    let safe_parent_out = run_harn(&sock, &["ws", "rm", parent.workspace.id.as_str()]).await;
-    assert!(!safe_parent_out.status.success());
-    assert!(safe_parent_out.stdout.is_empty());
-    let safe_parent_err = String::from_utf8_lossy(&safe_parent_out.stderr);
-    assert!(
-        safe_parent_err.contains("-32010"),
-        "stderr: {safe_parent_err}"
-    );
-    assert!(
-        safe_parent_err.contains(child.workspace.id.as_str()),
-        "stderr should list child workspace id: {safe_parent_err}"
-    );
-    assert!(
-        safe_parent_err.contains(grandchild.workspace.id.as_str()),
-        "stderr should list descendant workspace id: {safe_parent_err}"
-    );
-    assert!(safe_parent_err.contains("--force --keep-children"));
-    assert!(safe_parent_err.contains("--force --remove-children"));
-
-    // 3. `--force --keep-children` removes only parent and detaches direct child.
+    // Safe removal detaches direct children.
     let keep_res: WorkspaceRemoveResult = run_harn_json(
         &sock,
         &[
             "ws",
             "rm",
             parent.workspace.id.as_str(),
-            "--force",
             "--keep-children",
             "--json",
         ],
@@ -377,19 +362,6 @@ async fn harn_cli_ws_rm_dirty_children_policies_and_project_rm() {
         ],
     )
     .await;
-    let proj_branch: WorkspaceCreateResult = run_harn_json(
-        &sock,
-        &[
-            "ws",
-            "create",
-            project_id,
-            "--branch",
-            "main",
-            "--no-worktree",
-            "--json",
-        ],
-    )
-    .await;
     fs::write(
         Path::new(&proj_wt.workspace.path).join("dirty.txt"),
         "uncommitted",
@@ -423,7 +395,7 @@ async fn harn_cli_ws_rm_dirty_children_policies_and_project_rm() {
     assert!(
         forced_proj_rm
             .removed_workspace_ids
-            .contains(&proj_branch.workspace.id)
+            .contains(&added.workspace.id)
     );
     assert!(!Path::new(&proj_wt.workspace.path).exists());
     assert!(
@@ -436,17 +408,100 @@ async fn harn_cli_ws_rm_dirty_children_policies_and_project_rm() {
     assert!(projects_after.projects.is_empty());
 
     // 6. Human mode `harn project rm` on a clean project.
-    let readded: ProjectAddResult =
-        run_harn_json(&sock, &["project", "add", &repo_str, "--json"]).await;
-    let human_proj_rm = run_harn(&sock, &["project", "rm", readded.project.id.as_str()]).await;
+    let add = run_harn(&sock, &["project", "add", &repo_str]).await;
+    assert!(add.status.success());
+    let list: ProjectListResult = run_harn_json(&sock, &["project", "ls", "--json"]).await;
+    let project = &list.projects[0];
+    assert!(
+        String::from_utf8(add.stdout)
+            .unwrap()
+            .contains(&format!("root_workspace={}", project.root_workspace_id))
+    );
+    let human_proj_rm = run_harn(&sock, &["project", "rm", project.id.as_str()]).await;
     assert!(
         human_proj_rm.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&human_proj_rm.stderr)
     );
     let human_proj_stdout = String::from_utf8(human_proj_rm.stdout).unwrap();
-    assert!(human_proj_stdout.contains(&format!("project removed: {}", readded.project.id)));
+    assert!(human_proj_stdout.contains(&format!("project removed: {}", project.id)));
     assert!(repo.join("README.md").exists());
 
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_creation_between_list_and_remove_reports_updated_snapshot() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    let temp = ShortTempDir::new("rm-race");
+    let repo = init_git_repo(&temp.root.join("repo"), "main");
+    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .unwrap();
+    let sock = server.socket_path();
+    let added: ProjectAddResult =
+        run_harn_json(sock, &["project", "add", repo.to_str().unwrap(), "--json"]).await;
+    let project = added.project.id.as_str();
+    let parent: WorkspaceCreateResult =
+        run_harn_json(sock, &["ws", "create", project, "--json"]).await;
+    let parent = parent.workspace.id.as_str();
+    let proxy = temp.root.join("proxy.sock");
+    let listener = UnixListener::bind(&proxy).unwrap();
+    for (args, hint) in [
+        (
+            &["ws", "rm", parent, "--remove-children"][..],
+            "--remove-children",
+        ),
+        (
+            &["project", "rm", project, "--force"][..],
+            "harn project rm",
+        ),
+    ] {
+        // Hold the workspace.list response until a second client has created a child.
+        let relay = async {
+            let (client, _) = listener.accept().await.unwrap();
+            let daemon = UnixStream::connect(sock).await.unwrap();
+            let mut client = BufReader::new(client);
+            let mut daemon = BufReader::new(daemon);
+            let mut created = None;
+            for _ in 0..3 {
+                let mut request = String::new();
+                client.read_line(&mut request).await.unwrap();
+                daemon
+                    .get_mut()
+                    .write_all(request.as_bytes())
+                    .await
+                    .unwrap();
+                let mut reply = String::new();
+                daemon.read_line(&mut reply).await.unwrap();
+                if request.contains(harn_protocol::METHOD_WORKSPACE_LIST) {
+                    let child: WorkspaceCreateResult = run_harn_json(
+                        sock,
+                        &["ws", "create", project, "--parent", parent, "--json"],
+                    )
+                    .await;
+                    created = Some(child.workspace);
+                }
+                client.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            created.unwrap()
+        };
+        let (output, child) = tokio::join!(run_harn(&proxy, args), relay);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        for expected in [
+            "-32013",
+            "actual_workspaces:",
+            child.id.as_str(),
+            "harn ws ls",
+            hint,
+        ] {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(Path::new(&child.path).exists());
+    }
     server.shutdown().await.unwrap();
 }

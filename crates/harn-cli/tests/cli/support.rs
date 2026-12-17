@@ -20,7 +20,7 @@ use harn_protocol::{
     ProviderAddInstanceResult, ProviderInstanceId, ProviderListInstancesResult,
     ProviderProbeHealthResult, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot, QuotaWindow,
     ThreadId, ThreadListResult, ThreadStatus, TurnId, UserMessageEvent, WorkspaceId,
-    WorkspaceListResult, WorkspaceRegisterLocalResult,
+    WorkspaceListResult,
 };
 use harn_store::{
     NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, VcsKind,
@@ -60,15 +60,21 @@ pub(crate) async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, Provi
     let provider_id = ProviderInstanceId::try_new("prv_cli").expect("fixture provider id is valid");
 
     store
-        .create_project(NewProject {
-            id: project_id.clone(),
-            environment_id: EnvironmentId::local(),
-            name: "harn".to_owned(),
-            root_path: "/repos/harn".to_owned(),
-            default_base_ref: "master".to_owned(),
-            shared_config_json: "{}".to_owned(),
-            created_at_ms: 1_000,
-        })
+        .create_project_with_root_workspace(
+            NewProject {
+                id: project_id.clone(),
+                environment_id: EnvironmentId::local(),
+                name: "harn".to_owned(),
+                root_path: "/repos/harn".to_owned(),
+                default_base_ref: "master".to_owned(),
+                shared_config_json: "{}".to_owned(),
+                created_at_ms: 1_000,
+            },
+            harn_store::NewRootWorkspace {
+                id: WorkspaceId::try_new("ws_root").expect("static root workspace id is valid"),
+                branch_or_change: "main".into(),
+            },
+        )
         .await
         .expect("fixture project should insert");
 
@@ -474,17 +480,6 @@ pub(crate) async fn setup_cli_project_ws_provider(
     let project_list: ProjectListResult = run_harn_json(sock, &["project", "ls", "--json"]).await;
     assert_eq!(project_list.projects.len(), 1);
 
-    let ws_reg: WorkspaceRegisterLocalResult = run_harn_json(
-        sock,
-        &[
-            "ws",
-            "register",
-            project_added.project.id.as_str(),
-            &repo_str,
-            "--json",
-        ],
-    )
-    .await;
     let ws_list: WorkspaceListResult = run_harn_json(
         sock,
         &[
@@ -539,7 +534,7 @@ pub(crate) async fn setup_cli_project_ws_provider(
     assert_eq!(quota.quotas.len(), 1);
 
     (
-        ws_reg.workspace.id.as_str().to_owned(),
+        project_added.workspace.id.as_str().to_owned(),
         provider_added.instance.id.as_str().to_owned(),
     )
 }

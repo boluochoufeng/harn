@@ -26,7 +26,7 @@ import {
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
-  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_PREFLIGHT_CREATE,
   METHOD_WORKSPACE_REMOVE,
   NOTIF_PROJECTION_SNAPSHOT_END,
   NOTIF_CATALOG_CHANGED,
@@ -276,32 +276,52 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_BRANCH_IN_USE });
 
-    // existing_branch preflight rejects when project root is already registered
+    const plain = await transport.call(METHOD_PROJECT_ADD, { root_path: "/tmp" });
+    expect(plain.project.root_workspace_id).toBe(plain.workspace.id);
+    expect(
+      await transport.call(METHOD_WORKSPACE_PREFLIGHT_CREATE, { project_id: plain.project.id }),
+    ).toEqual({ kind: "not_git_repository" });
     await expect(
       transport.call(METHOD_WORKSPACE_CREATE, {
-        project_id: "proj_harn",
-        name: null,
-        mode: {
-          kind: "existing_branch",
-          branch_name: "release/v1",
-          base_ref: null,
-        },
+        project_id: plain.project.id,
+        mode: { kind: "new_worktree" },
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
-
-    // existing_branch succeeds when project root is not yet registered
+    const invalidMode = {
+      kind: "existing_branch_worktree",
+      branch_name: "release",
+      parent_workspace_id: "ws_main",
+    } as const;
+    await expect(
+      transport.call(METHOD_WORKSPACE_CREATE, { project_id: "proj_harn", mode: invalidMode }),
+    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+    const auto = await transport.call(METHOD_WORKSPACE_CREATE, {
+      project_id: "proj_harn",
+      mode: { kind: "new_worktree" },
+    });
+    expect(auto.workspace.branch_or_change).toMatch(/^harn-\d{10}$/);
+    for (const value of ["", "   "]) {
+      for (const fields of [{ branch_name: value }, { base_ref: value }]) {
+        await expect(
+          transport.call(METHOD_WORKSPACE_CREATE, {
+            project_id: "proj_harn",
+            mode: { kind: "new_worktree", ...fields },
+          }),
+        ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+      }
+    }
     const bound = await transport.call(METHOD_WORKSPACE_CREATE, {
       project_id: "proj_billing",
       name: "Billing Main",
       mode: {
-        kind: "existing_branch",
-        branch_name: "main",
+        kind: "existing_branch_worktree",
+        branch_name: "release",
         base_ref: null,
       },
     });
-    expect(bound.workspace.vcs_kind).toBe("git_branch");
+    expect(bound.workspace.vcs_kind).toBe("git_worktree");
     expect(bound.workspace.name).toBe("Billing Main");
-    expect(bound.workspace.path).toBe("/srv/repos/billing-api");
+    expect(bound.workspace.path).not.toBe("/srv/repos/billing-api");
 
     // new_worktree child inherits parent branch when base_ref is omitted and creates zero threads
     const childRes = await transport.call(METHOD_WORKSPACE_CREATE, {
@@ -352,14 +372,6 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       rpcData: { kind: "branch_in_use", conflict_path: sameSlugRes.workspace.path },
     });
 
-    // workspace.register_local rejects duplicate (project_id, path)
-    await expect(
-      transport.call(METHOD_WORKSPACE_REGISTER_LOCAL, {
-        project_id: "proj_harn",
-        path: "/home/demo/Code/Rust/harn/",
-      }),
-    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
-
     // fs.list_dir lists home directories, supports show_hidden, detects git repos, and rejects relative paths
     const homeDir = await transport.call(METHOD_FS_LIST_DIR, { path: null, show_hidden: false });
     expect(homeDir.current_path).toBe("/home/demo");
@@ -384,7 +396,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       await transport.call(METHOD_WORKSPACE_REMOVE, {
         workspace_id: "ws_feat_auth",
         remove_mode: "safe",
-        child_policy: "keep_children",
+        child_policy: { kind: "keep_children" },
       });
     } catch (err) {
       caughtDirty = err;
@@ -414,13 +426,28 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     });
     const grandchildId = grandchildRes.workspace.id;
 
-    // 1. Safe keep_children reports target's dirty_files (2) and ALL recursive descendants (child + grandchild).
+    for (const remove_mode of ["safe", "force"] as const) {
+      await expect(
+        transport.call(METHOD_WORKSPACE_REMOVE, {
+          workspace_id: "ws_feat_auth",
+          remove_mode,
+          child_policy: { kind: "remove_children", expected_descendant_ids: ["ws_fix_token"] },
+        }),
+      ).rejects.toMatchObject({
+        rpcData: {
+          kind: "workspaces_changed",
+          actual_workspace_ids: ["ws_fix_token", grandchildId],
+        },
+      });
+    }
+
+    // 1. Safe keep_children reports target's dirty_files (2) only.
     let keepErr: unknown = null;
     try {
       await transport.call(METHOD_WORKSPACE_REMOVE, {
         workspace_id: "ws_feat_auth",
         remove_mode: "safe",
-        child_policy: "keep_children",
+        child_policy: { kind: "keep_children" },
       });
     } catch (err) {
       keepErr = err;
@@ -430,7 +457,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     expect((keepErr as HarnRpcError).structuredKind).toEqual({
       kind: "dirty_workspace",
       dirty_files: 2,
-      child_workspaces: ["ws_fix_token", grandchildId],
+      dirty_workspace_ids: ["ws_feat_auth"],
     });
 
     // 2. Safe remove_children sums dirty files across target (2) + dirty descendant ws_fix_token (1) = 3.
@@ -439,7 +466,10 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       await transport.call(METHOD_WORKSPACE_REMOVE, {
         workspace_id: "ws_feat_auth",
         remove_mode: "safe",
-        child_policy: "remove_children",
+        child_policy: {
+          kind: "remove_children",
+          expected_descendant_ids: ["ws_fix_token", grandchildId],
+        },
       });
     } catch (err) {
       cascadeErr = err;
@@ -448,14 +478,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     expect((cascadeErr as HarnRpcError).structuredKind).toEqual({
       kind: "dirty_workspace",
       dirty_files: 3,
-      child_workspaces: ["ws_fix_token", grandchildId],
+      dirty_workspace_ids: ["ws_fix_token", "ws_feat_auth"],
     });
 
     // 3. Force keep_children deletes only ws_feat_auth, detaches direct child ws_fix_token, keeps grandchild link intact.
     const keepResult = await transport.call(METHOD_WORKSPACE_REMOVE, {
       workspace_id: "ws_feat_auth",
       remove_mode: "force",
-      child_policy: "keep_children",
+      child_policy: { kind: "keep_children" },
     });
     expect(keepResult).toEqual({
       removed_workspace_ids: ["ws_feat_auth"],
@@ -481,26 +511,41 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const cascadeResult = await transport.call(METHOD_WORKSPACE_REMOVE, {
       workspace_id: "ws_fix_token",
       remove_mode: "force",
-      child_policy: "remove_children",
+      child_policy: { kind: "remove_children", expected_descendant_ids: [grandchildId] },
     });
     expect(cascadeResult).toEqual({
       removed_workspace_ids: ["ws_fix_token", grandchildId],
       detached_child_ids: [],
     });
 
-    // 5. git_branch without descendants unregisters in safe mode cleanly; clean git_worktree also succeeds in safe mode.
-    const branchRes = await transport.call(METHOD_WORKSPACE_REMOVE, {
-      workspace_id: "ws_main",
-      remove_mode: "safe",
-      child_policy: "keep_children",
-    });
-    expect(branchRes).toEqual({ removed_workspace_ids: ["ws_main"], detached_child_ids: [] });
+    for (const remove_mode of ["safe", "force"] as const) {
+      await expect(
+        transport.call(METHOD_WORKSPACE_REMOVE, {
+          workspace_id: "ws_main",
+          remove_mode,
+          child_policy: { kind: "keep_children" },
+        }),
+      ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+      await expect(
+        transport.call(METHOD_PROJECT_REMOVE, {
+          project_id: "proj_billing",
+          remove_mode,
+          expected_workspace_ids: [],
+        }),
+      ).rejects.toMatchObject({
+        rpcData: {
+          kind: "workspaces_changed",
+          actual_workspace_ids: ["ws_billing_main", "ws_feat_billing"],
+        },
+      });
+    }
 
     // 6. project.remove safe fails on proj_billing (dirty worktree ws_feat_billing: 3 dirty files), force succeeds.
     let projDirtyErr: unknown = null;
     try {
       await transport.call(METHOD_PROJECT_REMOVE, {
         project_id: "proj_billing",
+        expected_workspace_ids: ["ws_billing_main", "ws_feat_billing"],
         remove_mode: "safe",
       });
     } catch (err) {
@@ -511,16 +556,17 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     expect((projDirtyErr as HarnRpcError).structuredKind).toEqual({
       kind: "dirty_workspace",
       dirty_files: 3,
-      child_workspaces: ["ws_feat_billing"],
+      dirty_workspace_ids: ["ws_feat_billing"],
     });
 
     const projForceRes = await transport.call(METHOD_PROJECT_REMOVE, {
       project_id: "proj_billing",
+      expected_workspace_ids: ["ws_billing_main", "ws_feat_billing"],
       remove_mode: "force",
     });
     expect(projForceRes).toEqual({
       project_id: "proj_billing",
-      removed_workspace_ids: ["ws_feat_billing"],
+      removed_workspace_ids: ["ws_billing_main", "ws_feat_billing"],
     });
 
     // 7. project.remove safe succeeds for proj_harn once only clean ws_chore_docs remains.
@@ -530,11 +576,12 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     });
     const projSafeRes = await transport.call(METHOD_PROJECT_REMOVE, {
       project_id: "proj_harn",
+      expected_workspace_ids: ["ws_main", "ws_chore_docs"],
       remove_mode: "safe",
     });
     expect(projSafeRes).toEqual({
       project_id: "proj_harn",
-      removed_workspace_ids: ["ws_chore_docs"],
+      removed_workspace_ids: ["ws_main", "ws_chore_docs"],
     });
     const remainingProjects = await transport.call(METHOD_PROJECT_LIST, {});
     expect(remainingProjects.projects).toHaveLength(0);
@@ -800,7 +847,7 @@ describe("orderProjectWorkspaces multi-level tree traversal", () => {
     project_id: "proj_1",
     parent_workspace_id: parentId,
     name: id,
-    vcs_kind: parentId ? "git_worktree" : "git_branch",
+    vcs_kind: parentId ? "git_worktree" : "project_folder",
     path: `/repo/${id}`,
     branch_or_change: id,
     base_ref: "main",

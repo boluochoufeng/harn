@@ -93,6 +93,10 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
                 .call_err(
                     METHOD_PROJECT_REMOVE,
                     Some(ProjectRemoveParams {
+                        expected_workspace_ids: vec![
+                            parent.workspace_id.clone(),
+                            checkout.id.clone(),
+                        ],
                         project_id: workspace.project_id,
                         remove_mode: RemoveMode::Force,
                     }),

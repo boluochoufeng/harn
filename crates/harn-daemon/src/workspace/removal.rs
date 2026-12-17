@@ -10,7 +10,6 @@ pub(super) struct WorkspaceRemovalPlan {
     removed_workspace_ids: Vec<WorkspaceId>,
     removal_order: Vec<WorkspaceRecord>,
     detached_child_ids: Vec<WorkspaceId>,
-    descendant_ids: Vec<WorkspaceId>,
 }
 
 impl WorkspaceRemovalPlan {
@@ -24,7 +23,6 @@ impl WorkspaceRemovalPlan {
         descendants: Vec<WorkspaceRecord>,
         child_policy: WorkspaceChildPolicy,
     ) -> Result<Self, RpcErrorObject> {
-        let descendant_ids = descendants.iter().map(|ws| ws.id.clone()).collect();
         let (removed, detached_child_ids) = match child_policy {
             WorkspaceChildPolicy::KeepChildren => {
                 let detached = descendants
@@ -34,7 +32,7 @@ impl WorkspaceRemovalPlan {
                     .collect();
                 (vec![target], detached)
             }
-            WorkspaceChildPolicy::RemoveChildren => {
+            WorkspaceChildPolicy::RemoveChildren { .. } => {
                 let removed = std::iter::once(target).chain(descendants).collect();
                 (removed, Vec::new())
             }
@@ -46,7 +44,6 @@ impl WorkspaceRemovalPlan {
         };
         Ok(Self {
             detached_child_ids,
-            descendant_ids,
             ..Self::for_project(removed)
         })
     }
@@ -93,7 +90,6 @@ impl WorkspaceRemovalPlan {
             removed_workspace_ids,
             removal_order,
             detached_child_ids: Vec::new(),
-            descendant_ids: Vec::new(),
         }
     }
 
@@ -110,11 +106,6 @@ impl WorkspaceRemovalPlan {
     /// Lists direct children retained without their removed parent.
     pub(super) fn detached_child_ids(&self) -> &[WorkspaceId] {
         &self.detached_child_ids
-    }
-
-    /// Lists all descendants that prevent safe workspace removal.
-    pub(super) fn descendant_ids(&self) -> &[WorkspaceId] {
-        &self.descendant_ids
     }
 
     /// Selects only daemon-owned checkouts in teardown order.
@@ -150,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn child_policy_preserves_breadth_first_response_and_all_safe_mode_blockers() {
+    fn child_policy_preserves_breadth_first_response_and_detaches_direct_children() {
         let target = record("parent", None, 3);
         let child = record("child", Some("parent"), 1);
         let sibling = record("sibling", Some("parent"), 2);
@@ -171,22 +162,22 @@ mod tests {
             keep.detached_child_ids(),
             &[child.id.clone(), sibling.id.clone()]
         );
-        assert_eq!(
-            keep.descendant_ids(),
-            &[child.id.clone(), sibling.id.clone(), leaf.id.clone()]
-        );
-
         let remove = WorkspaceRemovalPlan::for_workspace(
             target.clone(),
             descendants,
-            WorkspaceChildPolicy::RemoveChildren,
+            WorkspaceChildPolicy::RemoveChildren {
+                expected_descendant_ids: vec![
+                    child.id.clone(),
+                    sibling.id.clone(),
+                    leaf.id.clone(),
+                ],
+            },
         )
         .unwrap();
         assert_eq!(
             remove.removed_workspace_ids(),
             &[target.id, child.id, sibling.id, leaf.id]
         );
-        assert_eq!(remove.descendant_ids(), keep.descendant_ids());
         assert!(remove.detached_child_ids().is_empty());
         let order: Vec<_> = remove
             .removal_order()
@@ -200,7 +191,7 @@ mod tests {
     #[test]
     fn project_orders_multiple_roots_by_edges_and_filters_unmanaged_checkouts() {
         let mut local = record("local", None, 2);
-        local.vcs_kind = VcsKind::GitBranch;
+        local.vcs_kind = VcsKind::ProjectFolder;
         let plan = WorkspaceRemovalPlan::for_project(vec![
             record("middle", Some("root"), -5),
             local,

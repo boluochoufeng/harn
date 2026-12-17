@@ -201,12 +201,18 @@ pub(super) fn decode_environment_row(row: &Row) -> Result<EnvironmentRecord, Sto
 }
 
 pub(super) fn decode_project_row(row: &Row) -> Result<ProjectRecord, StoreError> {
+    let id = parse_id(
+        req_text(row, 0, "projects.id")?,
+        "projects.id",
+        ProjectId::try_new,
+    )?;
+    let root = opt_text(row, 8, "workspaces.id")?.ok_or_else(|| StoreError::CorruptedData {
+        location: "projects",
+        detail: format!("project {id} is missing its project_folder root workspace"),
+    })?;
     Ok(ProjectRecord {
-        id: parse_id(
-            req_text(row, 0, "projects.id")?,
-            "projects.id",
-            ProjectId::try_new,
-        )?,
+        id,
+        root_workspace_id: parse_id(root, "workspaces.id", WorkspaceId::try_new)?,
         environment_id: parse_id(
             req_text(row, 1, "projects.environment_id")?,
             "projects.environment_id",

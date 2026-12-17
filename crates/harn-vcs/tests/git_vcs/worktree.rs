@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harn_vcs::{
-    ChildWorktreeSpec, GitVcs, RemoveMode, VcsError, VcsKind, WorkspaceCreateSpec, WorkspaceVcs,
+    ChildWorktreeSpec, GitVcs, NewWorktreeSpec, RemoveMode, VcsError, VcsKind, WorkspaceVcs,
     WorktreeBranch,
 };
 
@@ -96,7 +96,7 @@ async fn creates_new_worktree_on_new_branch_and_lists_worktrees() {
     let created = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: target_dir.clone(),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/auth".to_owned(),
@@ -123,24 +123,20 @@ async fn creates_new_worktree_on_new_branch_and_lists_worktrees() {
 }
 
 #[tokio::test]
-async fn attaches_existing_branch_in_new_worktree_and_in_place() {
+async fn attaches_existing_branch_in_new_worktree() {
     let (temp, repo) = init_temp_repo("main");
     let vcs = GitVcs::new();
 
-    // Create two local branches that are not checked out anywhere.
     git_cmd(&repo, &["branch", "feat/existing-wt"]);
-    git_cmd(&repo, &["branch", "feat/in-place"]);
-
-    // 1. Attach existing branch into a dedicated linked worktree.
     let wt_dir = temp.path().join("wt-existing");
     let wt_created = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: wt_dir.clone(),
                 branch: WorktreeBranch::ExistingBranch {
                     branch_name: "feat/existing-wt".to_owned(),
-                    base_ref: None,
+                    base_ref: "main".into(),
                 },
             },
         )
@@ -152,39 +148,9 @@ async fn attaches_existing_branch_in_new_worktree_and_in_place() {
     assert_eq!(wt_created.base_ref, "main");
     assert_eq!(wt_created.path, fs::canonicalize(&wt_dir).unwrap());
 
-    // 2. Bind currently checked-out branch (`main`) directly in `repo_root`.
-    let main_bound = vcs
-        .create_workspace(
-            &repo,
-            WorkspaceCreateSpec::ExistingBranch {
-                branch_name: "main".to_owned(),
-                base_ref: None,
-            },
-        )
-        .await
-        .expect("bind current branch in repo root");
-    assert_eq!(main_bound.vcs_kind, VcsKind::GitBranch);
-    assert_eq!(main_bound.path, repo);
-    assert_eq!(main_bound.branch_or_change, "main");
-
-    // 3. Switch `repo_root` to another existing unattached branch in place.
-    let switched = vcs
-        .create_workspace(
-            &repo,
-            WorkspaceCreateSpec::ExistingBranch {
-                branch_name: "feat/in-place".to_owned(),
-                base_ref: Some("main".to_owned()),
-            },
-        )
-        .await
-        .expect("switch repo root to existing branch");
-    assert_eq!(switched.vcs_kind, VcsKind::GitBranch);
-    assert_eq!(switched.path, repo);
-    assert_eq!(switched.branch_or_change, "feat/in-place");
-    assert_eq!(switched.base_ref, "main");
     assert_eq!(
-        git_cmd(&repo, &["symbolic-ref", "--short", "HEAD"]),
-        "feat/in-place"
+        git_cmd(&wt_dir, &["branch", "--show-current"]),
+        "feat/existing-wt"
     );
 }
 
@@ -198,7 +164,7 @@ async fn derives_child_worktree_from_parent_workspace_branch_and_detached_head()
     let parent = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: parent_dir,
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/auth".to_owned(),
@@ -305,7 +271,7 @@ async fn preflight_detects_branch_in_use_on_new_worktree() {
     let auth_wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-auth"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/auth".to_owned(),
@@ -320,7 +286,7 @@ async fn preflight_detects_branch_in_use_on_new_worktree() {
     let err_main = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-main-dup"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "main".to_owned(),
@@ -345,11 +311,11 @@ async fn preflight_detects_branch_in_use_on_new_worktree() {
     let err_existing_wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-auth-dup"),
                 branch: WorktreeBranch::ExistingBranch {
                     branch_name: "feat/auth".to_owned(),
-                    base_ref: None,
+                    base_ref: "main".into(),
                 },
             },
         )
@@ -368,14 +334,14 @@ async fn preflight_detects_branch_in_use_on_new_worktree() {
 }
 
 #[tokio::test]
-async fn preflight_detects_branch_in_use_on_in_place_and_child_worktree() {
+async fn preflight_detects_branch_in_use_on_child_worktree() {
     let (temp, repo) = init_temp_repo("main");
     let vcs = GitVcs::new();
 
     let auth_wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-auth"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/auth".to_owned(),
@@ -386,29 +352,6 @@ async fn preflight_detects_branch_in_use_on_in_place_and_child_worktree() {
         .await
         .expect("create feat/auth worktree");
 
-    // 1. ExistingBranch (in-place in repo_root) colliding with linked worktree `feat/auth`.
-    let err_in_place = vcs
-        .create_workspace(
-            &repo,
-            WorkspaceCreateSpec::ExistingBranch {
-                branch_name: "feat/auth".to_owned(),
-                base_ref: None,
-            },
-        )
-        .await
-        .expect_err("in-place existing branch collision must fail");
-    match err_in_place {
-        VcsError::BranchInUse {
-            branch,
-            conflict_path,
-        } => {
-            assert_eq!(branch, "feat/auth");
-            assert_eq!(conflict_path, auth_wt.path);
-        }
-        other => panic!("expected BranchInUse for in-place feat/auth, got {other:?}"),
-    }
-
-    // 2. Child worktree colliding with active branch `feat/auth`.
     let err_child = vcs
         .create_child_workspace(
             &repo,
@@ -441,7 +384,7 @@ async fn dirty_workspace_blocks_safe_removal_and_allows_force_removal() {
     let wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-dirty"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/dirty".to_owned(),
@@ -493,11 +436,11 @@ async fn dirty_workspace_blocks_safe_removal_and_allows_force_removal() {
     let reattached = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-reattached"),
                 branch: WorktreeBranch::ExistingBranch {
                     branch_name: "feat/dirty".to_owned(),
-                    base_ref: None,
+                    base_ref: "main".into(),
                 },
             },
         )
@@ -526,7 +469,7 @@ async fn safe_remove_clean_worktree_and_guardrails_for_main_locked_missing_and_u
     let clean_wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-clean"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/clean".to_owned(),
@@ -567,7 +510,7 @@ async fn safe_remove_clean_worktree_and_guardrails_for_main_locked_missing_and_u
     let missing_wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-external-del"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/external-del".to_owned(),
@@ -587,7 +530,7 @@ async fn safe_remove_clean_worktree_and_guardrails_for_main_locked_missing_and_u
     let locked_wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-locked"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/locked".to_owned(),
@@ -662,7 +605,7 @@ async fn rejects_invalid_branch_names_and_missing_or_existing_refs() {
     let err = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-flag"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "--force".to_owned(),
@@ -684,7 +627,7 @@ async fn rejects_invalid_branch_names_and_missing_or_existing_refs() {
     let err = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-head"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "HEAD".to_owned(),
@@ -707,7 +650,7 @@ async fn rejects_invalid_branch_names_and_missing_or_existing_refs() {
     let err = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-taken"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/taken".to_owned(),
@@ -723,9 +666,12 @@ async fn rejects_invalid_branch_names_and_missing_or_existing_refs() {
     let err = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::ExistingBranch {
-                branch_name: "feat/missing".to_owned(),
-                base_ref: None,
+            NewWorktreeSpec {
+                target_dir: temp.path().join("missing"),
+                branch: WorktreeBranch::ExistingBranch {
+                    branch_name: "feat/missing".to_owned(),
+                    base_ref: "main".into(),
+                },
             },
         )
         .await
@@ -736,7 +682,7 @@ async fn rejects_invalid_branch_names_and_missing_or_existing_refs() {
     let err = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-bad-base"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/good".to_owned(),
@@ -750,7 +696,7 @@ async fn rejects_invalid_branch_names_and_missing_or_existing_refs() {
 }
 
 #[tokio::test]
-async fn rejects_non_repo_occupied_target_bare_repo_and_missing_git_binary() {
+async fn rejects_non_repo_occupied_target_and_missing_git_binary() {
     let (temp, repo) = init_temp_repo("main");
     let vcs = GitVcs::new();
 
@@ -768,7 +714,7 @@ async fn rejects_non_repo_occupied_target_bare_repo_and_missing_git_binary() {
     let err = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: occupied,
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/occupied".to_owned(),
@@ -779,23 +725,6 @@ async fn rejects_non_repo_occupied_target_bare_repo_and_missing_git_binary() {
         .await
         .expect_err("non-empty target_dir must fail");
     assert!(matches!(err, VcsError::TargetDirExists { .. }));
-
-    // Bare repo cannot bind ExistingBranch in place -> BareRepository.
-    let bare_dir = temp.path().join("bare.git");
-    fs::create_dir_all(&bare_dir).expect("create bare dir");
-    git_cmd(&bare_dir, &["init", "--bare"]);
-    git_cmd(&bare_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    let err = vcs
-        .create_workspace(
-            &bare_dir,
-            WorkspaceCreateSpec::ExistingBranch {
-                branch_name: "main".to_owned(),
-                base_ref: None,
-            },
-        )
-        .await
-        .expect_err("bare repo in-place branch must fail");
-    assert!(matches!(err, VcsError::BareRepository { .. }));
 
     // Unexecutable git binary path -> ProcessIo.
     let broken_vcs = GitVcs::with_git_binary(temp.path().join("no-such-git-binary"));
@@ -842,7 +771,7 @@ async fn round_trips_worktree_paths_with_spaces_and_symlink_ancestor() {
     let created = vcs
         .create_workspace(
             &link_root,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: spaced_dir.clone(),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/spaced-path".to_owned(),
@@ -857,11 +786,11 @@ async fn round_trips_worktree_paths_with_spaces_and_symlink_ancestor() {
     let err = vcs
         .create_workspace(
             &link_root,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-dup"),
                 branch: WorktreeBranch::ExistingBranch {
                     branch_name: "feat/spaced-path".to_owned(),
-                    base_ref: None,
+                    base_ref: "main".into(),
                 },
             },
         )
@@ -896,7 +825,7 @@ async fn resolves_relative_repo_root_and_relative_target_without_double_prefix()
     let created = vcs
         .create_workspace(
             &rel_repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: PathBuf::from("../rel-wt"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/relative".to_owned(),
@@ -925,7 +854,7 @@ async fn missing_locked_worktree_fails_safe_and_frees_branch_on_force() {
     let wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-missing-locked"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/lock-gone".to_owned(),
@@ -963,11 +892,11 @@ async fn missing_locked_worktree_fails_safe_and_frees_branch_on_force() {
     let reattached = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-reattach-lock-gone"),
                 branch: WorktreeBranch::ExistingBranch {
                     branch_name: "feat/lock-gone".to_owned(),
-                    base_ref: None,
+                    base_ref: "main".into(),
                 },
             },
         )
@@ -977,7 +906,7 @@ async fn missing_locked_worktree_fails_safe_and_frees_branch_on_force() {
 }
 
 #[tokio::test]
-async fn preserves_custom_default_base_before_switch_and_resolves_contextual_head() {
+async fn preserves_custom_default_base_and_resolves_contextual_head() {
     let (temp, repo) = init_temp_repo("trunk");
     let vcs = GitVcs::new();
 
@@ -988,8 +917,6 @@ async fn preserves_custom_default_base_before_switch_and_resolves_contextual_hea
     git_cmd(&repo, &["commit", "-m", "feat: advance trunk branch"]);
     let trunk_branch_oid = git_cmd(&repo, &["rev-parse", "refs/heads/trunk"]);
 
-    git_cmd(&repo, &["branch", "feat/in-place", "refs/heads/trunk"]);
-
     // 1. Default detection reads full symbolic ref so it returns `"trunk"`, not `"heads/trunk"`.
     assert_eq!(vcs.detect_default_base_ref(&repo).await.unwrap(), "trunk");
 
@@ -998,7 +925,7 @@ async fn preserves_custom_default_base_before_switch_and_resolves_contextual_hea
     let from_trunk = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-from-trunk"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/from-trunk".to_owned(),
@@ -1015,7 +942,7 @@ async fn preserves_custom_default_base_before_switch_and_resolves_contextual_hea
     let from_head = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-from-head"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/from-head".to_owned(),
@@ -1027,20 +954,6 @@ async fn preserves_custom_default_base_before_switch_and_resolves_contextual_hea
         .expect("create worktree from contextual HEAD");
     assert_eq!(from_head.base_ref, trunk_branch_oid);
     assert_eq!(from_head.head_commit, trunk_branch_oid);
-
-    // 4. In-place switch on custom-default `trunk` samples `"trunk"` BEFORE switching.
-    let switched = vcs
-        .create_workspace(
-            &repo,
-            WorkspaceCreateSpec::ExistingBranch {
-                branch_name: "feat/in-place".to_owned(),
-                base_ref: None,
-            },
-        )
-        .await
-        .expect("switch in-place on custom trunk repo");
-    assert_eq!(switched.branch_or_change, "feat/in-place");
-    assert_eq!(switched.base_ref, "trunk");
 }
 
 #[tokio::test]
@@ -1066,7 +979,7 @@ async fn submodule_dirty_detection_overrides_ignore_all_and_clean_submodule_requ
     let wt = vcs
         .create_workspace(
             &repo,
-            WorkspaceCreateSpec::NewWorktree {
+            NewWorktreeSpec {
                 target_dir: temp.path().join("wt-sub"),
                 branch: WorktreeBranch::NewBranch {
                     branch_name: "feat/sub".to_owned(),
@@ -1178,5 +1091,163 @@ async fn enforces_timeout_and_handles_unborn_and_remote_only_default_ref() {
     assert_eq!(
         vcs.detect_default_base_ref(&clone_dir).await.unwrap(),
         "origin/develop"
+    );
+}
+
+#[tokio::test]
+async fn preflight_distinguishes_unborn_refs_detached_head_and_parent_context() {
+    use harn_protocol::WorkspaceCreatePreflightResult as Check;
+    use harn_vcs::WorktreePreflightTarget;
+    let (temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+    let top = |base: &str| WorktreePreflightTarget::TopLevel {
+        base_ref: base.to_owned(),
+    };
+    let child = |dir: &Path, base: Option<&str>| WorktreePreflightTarget::Child {
+        parent_workspace_path: dir.to_owned(),
+        base_ref_override: base.map(str::to_owned),
+    };
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    assert_eq!(
+        vcs.preflight_worktree_create(&plain, top("main"))
+            .await
+            .unwrap(),
+        Check::NotGitRepository
+    );
+    let empty = temp.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    git_cmd(&empty, &["init", "-b", "main"]);
+    for dir in [&plain, &empty] {
+        assert_eq!(
+            vcs.preflight_worktree_create(&repo, child(dir, None))
+                .await
+                .unwrap(),
+            Check::ParentNotInRepository
+        );
+    }
+    assert_eq!(
+        vcs.preflight_worktree_create(&empty, top("main"))
+            .await
+            .unwrap(),
+        Check::UnbornRepository
+    );
+    let target_dir = temp.path().join("new");
+    for branch in [
+        WorktreeBranch::NewBranch {
+            branch_name: "new".into(),
+            base_ref: "main".into(),
+        },
+        WorktreeBranch::ExistingBranch {
+            branch_name: "main".into(),
+            base_ref: "main".into(),
+        },
+    ] {
+        assert!(matches!(
+            vcs.create_workspace(
+                &empty,
+                NewWorktreeSpec {
+                    target_dir: target_dir.clone(),
+                    branch
+                }
+            )
+            .await,
+            Err(VcsError::UnbornRepository { .. })
+        ));
+    }
+    assert!(matches!(
+        vcs.create_child_workspace(
+            &empty,
+            ChildWorktreeSpec {
+                parent_workspace_path: empty.clone(),
+                branch_name: "new".into(),
+                target_dir: target_dir.clone(),
+                base_ref_override: None
+            }
+        )
+        .await,
+        Err(VcsError::UnbornRepository { .. })
+    ));
+    fs::write(empty.join("blob"), "blob").unwrap();
+    let blob = git_cmd(&empty, &["hash-object", "-w", "blob"]);
+    git_cmd(&empty, &["tag", "blob-only", &blob]);
+    assert_eq!(
+        vcs.preflight_worktree_create(&empty, top("main"))
+            .await
+            .unwrap(),
+        Check::UnbornRepository
+    );
+    assert!(matches!(
+        vcs.preflight_worktree_create(&repo, top("-bad"))
+            .await
+            .unwrap(),
+        Check::InvalidBaseRef { .. }
+    ));
+    let oid = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["checkout", "--orphan", "wip"]);
+    for target in [top("main"), child(&repo, Some("main"))] {
+        assert_eq!(
+            vcs.preflight_worktree_create(&repo, target).await.unwrap(),
+            Check::Ready {
+                resolved_base_ref: "main".into()
+            }
+        );
+    }
+    assert_eq!(
+        vcs.preflight_worktree_create(&repo, top("wip"))
+            .await
+            .unwrap(),
+        Check::BaseRefNotFound {
+            base_ref: "wip".into()
+        }
+    );
+    assert_eq!(
+        vcs.preflight_worktree_create(&repo, child(&repo, None))
+            .await
+            .unwrap(),
+        Check::ParentHeadUnresolvable {
+            reference: "wip".into()
+        }
+    );
+    assert!(matches!(
+        vcs.create_workspace(
+            &repo,
+            NewWorktreeSpec {
+                target_dir,
+                branch: WorktreeBranch::ExistingBranch {
+                    branch_name: "wip".into(),
+                    base_ref: "main".into()
+                }
+            }
+        )
+        .await,
+        Err(VcsError::BranchNotFound { .. })
+    ));
+    git_cmd(&repo, &["branch", "-m", "main", "trunk"]);
+    let missing = Check::BaseRefNotFound {
+        base_ref: "main".into(),
+    };
+    assert_eq!(
+        vcs.preflight_worktree_create(&repo, top("main"))
+            .await
+            .unwrap(),
+        missing
+    );
+    git_cmd(&repo, &["update-ref", "refs/changes/01", &oid]);
+    git_cmd(&repo, &["branch", "-D", "trunk"]);
+    assert_eq!(
+        vcs.preflight_worktree_create(&repo, top("main"))
+            .await
+            .unwrap(),
+        missing
+    );
+    git_cmd(&repo, &["checkout", "--detach", &oid]);
+    git_cmd(&repo, &["update-ref", "-d", "refs/changes/01"]);
+    assert!(git_cmd(&repo, &["for-each-ref"]).is_empty());
+    assert_eq!(
+        vcs.preflight_worktree_create(&repo, top("main"))
+            .await
+            .unwrap(),
+        missing
     );
 }

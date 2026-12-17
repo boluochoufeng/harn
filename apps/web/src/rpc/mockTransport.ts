@@ -34,7 +34,7 @@ import {
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
-  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_PREFLIGHT_CREATE,
   METHOD_WORKSPACE_REMOVE,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
@@ -50,6 +50,7 @@ import {
   RPC_CODE_ANNOTATION_DETACHED,
   RPC_CODE_BRANCH_IN_USE,
   RPC_CODE_DIRTY_WORKSPACE,
+  RPC_CODE_WORKSPACES_CHANGED,
   RPC_CODE_INVALID_PARAMS,
   RPC_CODE_INVALID_STATE_TRANSITION,
   RPC_CODE_NOT_FOUND,
@@ -84,12 +85,14 @@ import {
   type WorkerWakeItem,
   type Workspace,
   type WorkspaceId,
+  type WorkspaceCreatePreflightParams,
+  type WorkspaceCreatePreflightResult,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
 import { driverDisplayName, driverWorkerProtectionNote } from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
 import { summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
-import { collectDescendantWorkspaces } from "@/lib/workspaceTree";
+import { collectDescendantWorkspaces, sameWorkspaceIds } from "@/lib/workspaceTree";
 import {
   HarnRpcError,
   type EnvironmentInfo,
@@ -139,6 +142,8 @@ const MOCK_VIRTUAL_DIRS: readonly { path: string; isGitRepo: boolean }[] = [
   { path: "/srv/repos", isGitRepo: false },
   { path: "/srv/repos/billing-api", isGitRepo: true },
   { path: "/srv/repos/payments-worker", isGitRepo: true },
+  { path: "/srv/repos/train-pipeline", isGitRepo: true },
+  { path: "/srv/repos/remote-service", isGitRepo: true },
   { path: "/tmp", isGitRepo: false },
 ];
 
@@ -484,29 +489,13 @@ export class MockTransport implements RpcTransport {
         }
 
         const projectWorkspaces = this.workspaces.filter((ws) => ws.project_id === project.id);
+        checkSnapshot(
+          p.expected_workspace_ids,
+          projectWorkspaces.map((ws) => ws.id),
+        );
 
         if (p.remove_mode === "safe") {
-          let totalDirty = 0;
-          const dirtyWorkspaceIds: WorkspaceId[] = [];
-          for (const ws of projectWorkspaces) {
-            if (ws.vcs_kind !== "git_worktree") continue;
-            const dirtyFiles = this.dirtyFilesByWs.get(ws.id) ?? 0;
-            if (dirtyFiles > 0) {
-              totalDirty += dirtyFiles;
-              dirtyWorkspaceIds.push(ws.id);
-            }
-          }
-          if (totalDirty > 0) {
-            throw new HarnRpcError({
-              code: RPC_CODE_DIRTY_WORKSPACE,
-              message: `project \`${project.name}\` has ${totalDirty} uncommitted or untracked file(s) across managed worktrees`,
-              data: {
-                kind: "dirty_workspace",
-                dirty_files: totalDirty,
-                child_workspaces: dirtyWorkspaceIds,
-              },
-            });
-          }
+          this.checkCleanWorktrees(projectWorkspaces);
         }
 
         const removedWorkspaceIds = projectWorkspaces.map((ws) => ws.id);
@@ -542,57 +531,46 @@ export class MockTransport implements RpcTransport {
         return { workspaces: list } as RpcMethodMap[M]["result"];
       }
 
+      case METHOD_WORKSPACE_PREFLIGHT_CREATE:
+        return this.checkWorktree(params as WorkspaceCreatePreflightParams)
+          .outcome as RpcMethodMap[M]["result"];
+
       case METHOD_WORKSPACE_CREATE: {
         const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_CREATE]["params"];
-        const project = this.projects.find((pr) => pr.id === p.project_id);
-        if (!project) {
-          throw new HarnRpcError({
-            code: RPC_CODE_NOT_FOUND,
-            message: `project not found: ${p.project_id}`,
-            data: { kind: "not_found" },
-          });
-        }
-        const branch = p.mode.branch_name.trim();
-        if (!branch) {
+        if (p.mode.kind === "existing_branch_worktree" && "parent_workspace_id" in p.mode) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
-            message: "branch_name must not be empty",
+            message: "Existing branches require a top-level worktree",
           });
         }
-
+        const parentId = p.mode.kind === "new_worktree" ? p.mode.parent_workspace_id : null;
+        const { project, outcome } = this.checkWorktree({
+          project_id: p.project_id,
+          parent_workspace_id: parentId,
+          base_ref: p.mode.base_ref,
+        });
+        if (outcome.kind !== "ready") {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: outcome.kind });
+        }
         const projectWorkspaces = this.workspaces.filter((w) => w.project_id === project.id);
-        let parent: Workspace | null = null;
-        if (p.mode.kind === "new_worktree") {
-          const parentId = p.mode.parent_workspace_id;
-          if (parentId) {
-            const foundParent = this.workspaces.find((w) => w.id === parentId);
-            if (!foundParent) {
-              throw new HarnRpcError({
-                code: RPC_CODE_NOT_FOUND,
-                message: `parent workspace not found: ${parentId}`,
-                data: { kind: "not_found" },
-              });
-            }
-            if (foundParent.project_id !== project.id) {
-              throw new HarnRpcError({
-                code: RPC_CODE_INVALID_PARAMS,
-                message: `parent workspace \`${foundParent.id}\` belongs to project \`${foundParent.project_id}\`, expected \`${project.id}\``,
-              });
-            }
-            parent = foundParent;
-          }
-        } else {
-          const existingRoot = projectWorkspaces.find((w) => w.path === project.root_path);
-          if (existingRoot) {
+        const auto = p.mode.kind === "new_worktree" && p.mode.branch_name == null;
+        let wsId: WorkspaceId;
+        let branch: string;
+        let conflict: Workspace | undefined;
+        for (let attempt = 0; ; attempt++) {
+          wsId = this.genId("ws");
+          branch = auto
+            ? `harn-${wsId.replace(/^ws_/, "").padStart(10, "0")}`
+            : (p.mode.branch_name ?? "");
+          if (!branch || branch.trim() !== branch) {
             throw new HarnRpcError({
               code: RPC_CODE_INVALID_PARAMS,
-              message: `project \`${project.id}\` already has workspace \`${existingRoot.id}\` registered at \`${existingRoot.path}\`; remove it or create a linked worktree instead`,
+              message: "Invalid branch name",
             });
           }
+          conflict = projectWorkspaces.find((w) => w.branch_or_change === branch);
+          if (!auto || !conflict || attempt >= MAX_AUTO_BRANCH_RETRIES) break;
         }
-
-        // Exception #9: branch_in_use check
-        const conflict = projectWorkspaces.find((w) => w.branch_or_change === branch);
         if (conflict) {
           throw new HarnRpcError({
             code: RPC_CODE_BRANCH_IN_USE,
@@ -602,88 +580,21 @@ export class MockTransport implements RpcTransport {
         }
 
         const now = Date.now();
-        const wsId = this.genId("ws");
         const slug = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
         const nextSortOrder =
           projectWorkspaces.reduce((max, w) => Math.max(max, w.sort_order), -1) + 1;
-        const effectiveBaseRef =
-          p.mode.base_ref?.trim() ||
-          (p.mode.kind === "new_worktree" ? parent?.branch_or_change : undefined) ||
-          project.default_base_ref;
-
         const ws: Workspace = {
           id: wsId,
           project_id: project.id,
-          parent_workspace_id: parent?.id ?? null,
+          parent_workspace_id: parentId ?? null,
           name: p.name?.trim() || branch,
-          vcs_kind: p.mode.kind === "new_worktree" ? "git_worktree" : "git_branch",
-          path:
-            p.mode.kind === "new_worktree"
-              ? `${project.root_path}/.worktrees/${slug}-${wsId}`
-              : project.root_path,
+          vcs_kind: "git_worktree",
+          path: `${project.root_path}/.worktrees/${slug}-${wsId}`,
           branch_or_change: branch,
-          base_ref: effectiveBaseRef,
+          base_ref: outcome.resolved_base_ref,
           preview_port: null,
           memory_limit_mb: 4096,
           sort_order: nextSortOrder,
-          created_at_ms: now,
-          updated_at_ms: now,
-        };
-        this.workspaces.push(ws);
-        this.dirtyFilesByWs.set(ws.id, 0);
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: { kind: "workspace_upserted", workspace: { ...ws } },
-        });
-        return { workspace: ws } as RpcMethodMap[M]["result"];
-      }
-
-      case METHOD_WORKSPACE_REGISTER_LOCAL: {
-        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REGISTER_LOCAL]["params"];
-        if (!isAbsolutePath(p.path)) {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: "workspace path must be a non-empty absolute path",
-          });
-        }
-        const project = this.projects.find((pr) => pr.id === p.project_id);
-        if (!project) {
-          throw new HarnRpcError({
-            code: RPC_CODE_NOT_FOUND,
-            message: `project not found: ${p.project_id}`,
-            data: { kind: "not_found" },
-          });
-        }
-        const trimmedPath = p.path.trim();
-        const normalizedTarget =
-          trimmedPath === "/" ? "/" : trimmedPath.replace(/\/+/g, "/").replace(/\/+$/, "");
-        const duplicatePath = this.workspaces.find((w) => {
-          if (w.project_id !== project.id) return false;
-          const existing = w.path === "/" ? "/" : w.path.replace(/\/+/g, "/").replace(/\/+$/, "");
-          return existing === normalizedTarget;
-        });
-        if (duplicatePath) {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: `cannot create workspace: path \`${normalizedTarget}\` is already registered in project \`${project.id}\``,
-          });
-        }
-        const now = Date.now();
-        const ws: Workspace = {
-          id: this.genId("ws"),
-          project_id: project.id,
-          parent_workspace_id: null,
-          name: p.name?.trim() || basenameOf(normalizedTarget),
-          vcs_kind: "git_branch",
-          path: normalizedTarget,
-          branch_or_change: p.branch_or_change?.trim() || "local",
-          base_ref: p.base_ref?.trim() || project.default_base_ref,
-          preview_port: null,
-          memory_limit_mb: 4096,
-          sort_order:
-            this.workspaces
-              .filter((w) => w.project_id === project.id)
-              .reduce((max, w) => Math.max(max, w.sort_order), -1) + 1,
           created_at_ms: now,
           updated_at_ms: now,
         };
@@ -707,6 +618,12 @@ export class MockTransport implements RpcTransport {
           });
         }
 
+        if (target.vcs_kind === "project_folder") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: "Remove the project to remove its project folder",
+          });
+        }
         const descendants = collectDescendantWorkspaces(target.id, this.workspaces);
         const descendantIds = descendants.map((ws) => ws.id);
         const directChildIds = descendants
@@ -717,11 +634,12 @@ export class MockTransport implements RpcTransport {
         let removedWorkspaceIds: WorkspaceId[];
         let detachedChildIds: WorkspaceId[];
 
-        if (p.child_policy === "keep_children") {
+        if (p.child_policy.kind === "keep_children") {
           toRemoveLeavesFirst = [target];
           removedWorkspaceIds = [target.id];
           detachedChildIds = directChildIds;
-        } else if (p.child_policy === "remove_children") {
+        } else if (p.child_policy.kind === "remove_children") {
+          checkSnapshot(p.child_policy.expected_descendant_ids, descendantIds);
           toRemoveLeavesFirst = [...descendants.slice().reverse(), target];
           removedWorkspaceIds = [target.id, ...descendantIds];
           detachedChildIds = [];
@@ -732,35 +650,11 @@ export class MockTransport implements RpcTransport {
           });
         }
 
-        // Atomic preflight mirroring `workspace_lifecycle.rs`: safe mode refuses dirty worktrees
-        // or any recursive descendants (even when `keep_children` is selected).
         if (p.remove_mode === "safe") {
-          let totalDirty = 0;
-          for (const ws of toRemoveLeavesFirst) {
-            if (ws.vcs_kind !== "git_worktree") continue;
-            totalDirty += this.dirtyFilesByWs.get(ws.id) ?? 0;
-          }
-          if (totalDirty > 0 || descendantIds.length > 0) {
-            const childCount = descendantIds.length;
-            const message =
-              totalDirty > 0 && childCount > 0
-                ? `workspace \`${target.name}\` has ${totalDirty} uncommitted or untracked file(s) and ${childCount} child workspace(s)`
-                : totalDirty > 0
-                  ? `workspace \`${target.name}\` has ${totalDirty} uncommitted or untracked file(s)`
-                  : `workspace \`${target.name}\` has ${childCount} child workspace(s)`;
-            throw new HarnRpcError({
-              code: RPC_CODE_DIRTY_WORKSPACE,
-              message,
-              data: {
-                kind: "dirty_workspace",
-                dirty_files: totalDirty,
-                child_workspaces: descendantIds,
-              },
-            });
-          }
+          this.checkCleanWorktrees(toRemoveLeavesFirst);
         }
 
-        if (p.child_policy === "keep_children") {
+        if (p.child_policy.kind === "keep_children") {
           for (const ws of this.workspaces) {
             if (ws.parent_workspace_id === target.id) {
               ws.parent_workspace_id = null;
@@ -1641,6 +1535,57 @@ export class MockTransport implements RpcTransport {
     }
   }
 
+  private checkCleanWorktrees(workspaces: Workspace[]) {
+    const dirty = workspaces.filter(
+      (ws) => ws.vcs_kind === "git_worktree" && this.dirtyFilesByWs.get(ws.id),
+    );
+    if (!dirty.length) return;
+    const total = dirty.reduce((sum, ws) => sum + (this.dirtyFilesByWs.get(ws.id) ?? 0), 0);
+    throw new HarnRpcError({
+      code: RPC_CODE_DIRTY_WORKSPACE,
+      message: `${total} uncommitted or untracked file(s) across managed worktrees`,
+      data: {
+        kind: "dirty_workspace",
+        dirty_files: total,
+        dirty_workspace_ids: dirty.map((ws) => ws.id),
+      },
+    });
+  }
+
+  private checkWorktree(p: WorkspaceCreatePreflightParams): {
+    project: Project;
+    outcome: WorkspaceCreatePreflightResult;
+  } {
+    const project = this.projects.find((pr) => pr.id === p.project_id);
+    const parent = this.workspaces.find((ws) => ws.id === p.parent_workspace_id);
+    if (!project || (p.parent_workspace_id != null && !parent)) {
+      throw new HarnRpcError({
+        code: RPC_CODE_NOT_FOUND,
+        message: "Project or parent workspace not found",
+        data: { kind: "not_found" },
+      });
+    }
+    if (parent && parent.project_id !== project.id) {
+      throw new HarnRpcError({
+        code: RPC_CODE_INVALID_PARAMS,
+        message: "Parent workspace belongs to another project",
+      });
+    }
+    if (!mockGitRepo(project.root_path))
+      return { project, outcome: { kind: "not_git_repository" } };
+    if (parent && parent.vcs_kind !== "git_worktree" && !mockGitRepo(parent.path)) {
+      return { project, outcome: { kind: "parent_not_in_repository" } };
+    }
+    const base = p.base_ref ?? parent?.branch_or_change ?? project.default_base_ref;
+    if (!base || base !== base.trim() || base.startsWith("-")) {
+      return {
+        project,
+        outcome: { kind: "invalid_base_ref", base_ref: base, reason: "Invalid reference syntax" },
+      };
+    }
+    return { project, outcome: { kind: "ready", resolved_base_ref: base } };
+  }
+
   private listMockDir(rawPath: string | null, showHidden: boolean): FsListDirResult {
     const known = new Map<string, boolean>();
     const addDirWithAncestors = (dirPath: string, isGitRepo: boolean) => {
@@ -1658,10 +1603,10 @@ export class MockTransport implements RpcTransport {
       addDirWithAncestors(item.path, item.isGitRepo);
     }
     for (const proj of this.projects) {
-      addDirWithAncestors(proj.root_path, true);
+      addDirWithAncestors(proj.root_path, mockGitRepo(proj.root_path));
     }
     for (const ws of this.workspaces) {
-      addDirWithAncestors(ws.path, true);
+      addDirWithAncestors(ws.path, ws.vcs_kind === "git_worktree" || mockGitRepo(ws.path));
     }
 
     const trimmed = rawPath?.trim() ?? "";
@@ -1719,6 +1664,7 @@ export class MockTransport implements RpcTransport {
     const now = Date.now();
     const project: Project = {
       id: this.genId("proj"),
+      root_workspace_id: this.genId("ws"),
       environment_id: envId,
       name: p.name?.trim() || basenameOf(p.root_path),
       root_path: p.root_path.trim(),
@@ -1729,13 +1675,13 @@ export class MockTransport implements RpcTransport {
     this.projects.push(project);
 
     const ws: Workspace = {
-      id: this.genId("ws"),
+      id: project.root_workspace_id,
       project_id: project.id,
       parent_workspace_id: null,
-      name: project.default_base_ref,
-      vcs_kind: "git_branch",
+      name: project.name,
+      vcs_kind: "project_folder",
       path: project.root_path,
-      branch_or_change: project.default_base_ref,
+      branch_or_change: mockGitRepo(project.root_path) ? "main" : "local",
       base_ref: project.default_base_ref,
       preview_port: null,
       memory_limit_mb: 4096,
@@ -1782,7 +1728,7 @@ export class MockTransport implements RpcTransport {
         params: { kind: "thread_upserted", thread: { ...defaultThread } },
       });
     }
-    return { project };
+    return { project, workspace: ws };
   }
 
   private advanceAfterDecision(
@@ -2335,6 +2281,7 @@ export class MockTransport implements RpcTransport {
         const now = Date.now();
         const proj: Project = {
           id: this.genId("proj"),
+          root_workspace_id: this.genId("ws"),
           environment_id: env.id,
           name: cleanAlias === "gpu-train-01" ? "train-pipeline" : "remote-service",
           root_path: `/srv/repos/${cleanAlias === "gpu-train-01" ? "train-pipeline" : "remote-service"}`,
@@ -2345,11 +2292,11 @@ export class MockTransport implements RpcTransport {
         this.projects.push(proj);
 
         const ws: Workspace = {
-          id: this.genId("ws"),
+          id: proj.root_workspace_id,
           project_id: proj.id,
           parent_workspace_id: null,
-          name: "main",
-          vcs_kind: "git_branch",
+          name: proj.name,
+          vcs_kind: "project_folder",
           path: proj.root_path,
           branch_or_change: "main",
           base_ref: "main",
@@ -2539,4 +2486,27 @@ export class MockTransport implements RpcTransport {
     });
   }
 
+}
+
+const MAX_AUTO_BRANCH_RETRIES = 8;
+
+function mockGitRepo(path: string): boolean {
+  const normalized = normalizeMockPosixPath(path);
+  return MOCK_VIRTUAL_DIRS.some((dir) => dir.path === normalized && dir.isGitRepo);
+}
+
+function checkSnapshot(expected: WorkspaceId[], actual: WorkspaceId[]) {
+  if (!Array.isArray(expected)) {
+    throw new HarnRpcError({
+      code: RPC_CODE_INVALID_PARAMS,
+      message: "Workspace snapshot required",
+    });
+  }
+  if (!sameWorkspaceIds(expected, actual)) {
+    throw new HarnRpcError({
+      code: RPC_CODE_WORKSPACES_CHANGED,
+      message: "Workspaces changed. Review the updated list and try again.",
+      data: { kind: "workspaces_changed", actual_workspace_ids: actual },
+    });
+  }
 }

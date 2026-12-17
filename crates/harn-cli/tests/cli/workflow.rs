@@ -9,7 +9,7 @@ use harn_protocol::{
     AssistantMessageEvent, DriverKind, EventAppendedNotification, EventKind, EventPayload,
     ProjectAddResult, ProviderAddInstanceResult, ThreadCancelTurnResult, ThreadCreateResult,
     ThreadEventsResult, ThreadListResult, ThreadMarkReadResult, ThreadResolveApprovalResult,
-    ThreadSendMessageResult, ThreadStatus, WorkspaceRegisterLocalResult,
+    ThreadSendMessageResult, ThreadStatus,
 };
 
 use crate::support::*;
@@ -169,7 +169,7 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
     .unwrap();
     let sock = server.socket_path().to_path_buf();
 
-    // `harn project add .` and `harn ws register <id> .` run with cwd = repo_dir.
+    // `harn project add .` runs with cwd = repo_dir.
     let add_out = run_harn_in_dir(&sock, &repo_dir, &["project", "add", ".", "--json"]).await;
     assert!(
         add_out.status.success(),
@@ -179,15 +179,8 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
     let added: ProjectAddResult = serde_json::from_slice(&add_out.stdout).unwrap();
     assert_eq!(PathBuf::from(&added.project.root_path), canonical_repo);
 
-    let ws_out = run_harn_in_dir(
-        &sock,
-        &repo_dir,
-        &["ws", "register", added.project.id.as_str(), ".", "--json"],
-    )
-    .await;
-    assert!(ws_out.status.success());
-    let ws: WorkspaceRegisterLocalResult = serde_json::from_slice(&ws_out.stdout).unwrap();
-    assert_eq!(PathBuf::from(&ws.workspace.path), canonical_repo);
+    assert_eq!(added.workspace.id, added.project.root_workspace_id);
+    assert_eq!(PathBuf::from(&added.workspace.path), canonical_repo);
 
     let prov: ProviderAddInstanceResult = run_harn_json(
         &sock,
@@ -200,7 +193,7 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
             "thread",
             "new",
             "--workspace",
-            ws.workspace.id.as_str(),
+            added.workspace.id.as_str(),
             "--provider",
             prov.instance.id.as_str(),
             "--json",
@@ -277,7 +270,10 @@ async fn harn_cli_rejects_empty_path_and_resolves_relative_provider_home() {
     let empty_out = run_harn_in_dir(&sock, &work_dir, &["project", "add", ""]).await;
     assert!(!empty_out.status.success(), "empty project path must fail");
     let ws_empty = run_harn_in_dir(&sock, &work_dir, &["ws", "register", "prj_1", "   "]).await;
-    assert!(!ws_empty.status.success(), "blank workspace path must fail");
+    assert!(
+        !ws_empty.status.success(),
+        "removed register command must fail"
+    );
 
     // Relative `--home` resolves against caller cwd rather than daemon cwd.
     let prov_out = run_harn_in_dir(

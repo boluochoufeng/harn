@@ -63,7 +63,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 project_id: added.project.id.clone(),
                 name: Some("wt-batch".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/batch".to_owned(),
+                    branch_name: Some("feat/batch".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -80,7 +80,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 project_id: added.project.id,
                 name: Some("wt-other".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/other".to_owned(),
+                    branch_name: Some("feat/other".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -434,7 +434,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
                 project_id: added.project.id,
                 name: Some("wt-conc".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/conc".to_owned(),
+                    branch_name: Some("feat/conc".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -622,7 +622,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
                 project_id: added.project.id,
                 name: Some("wt-unv".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/unv".to_owned(),
+                    branch_name: Some("feat/unv".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -802,7 +802,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 project_id: added.project.id,
                 name: Some("wt-p3a".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/p3a".to_owned(),
+                    branch_name: Some("feat/p3a".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -1141,7 +1141,7 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
                 project_id: added.project.id,
                 name: Some("wt-ambig".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/ambig".to_owned(),
+                    branch_name: Some("feat/ambig".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -1262,7 +1262,7 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
                 project_id: added.project.id,
                 name: Some("wt-stale".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/stale".to_owned(),
+                    branch_name: Some("feat/stale".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },

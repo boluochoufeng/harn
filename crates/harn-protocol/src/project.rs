@@ -5,17 +5,19 @@ use ts_rs::TS;
 
 use crate::domain::RemoveMode;
 use crate::ids::{EnvironmentId, ProjectId, WorkspaceId};
+use crate::workspace::Workspace;
 
 /// JSON-RPC method name for listing registered projects.
 pub const METHOD_PROJECT_LIST: &str = "project.list";
 
-/// JSON-RPC method name for registering a local repository or project directory.
+/// JSON-RPC method name for atomically adding an existing folder and its root workspace.
+/// Directories inside the daemon worktree area are excluded.
 pub const METHOD_PROJECT_ADD: &str = "project.add";
 
 /// JSON-RPC method name for removing a registered project and its managed linked worktrees.
 pub const METHOD_PROJECT_REMOVE: &str = "project.remove";
 
-/// Registered repository project metadata returned over RPC.
+/// Registered repository or folder project metadata returned over RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Project {
     /// Unique project identifier.
@@ -26,6 +28,8 @@ pub struct Project {
     pub name: String,
     /// Canonical UTF-8 root directory path.
     pub root_path: String,
+    /// Identifies the unique project folder workspace.
+    pub root_workspace_id: WorkspaceId,
     /// Default base branch or revision reference (for example, `"main"`).
     pub default_base_ref: String,
     /// Creation timestamp in Unix epoch milliseconds.
@@ -67,6 +71,8 @@ pub struct ProjectAddParams {
 pub struct ProjectAddResult {
     /// Newly registered project record.
     pub project: Project,
+    /// Root workspace created atomically with the project.
+    pub workspace: Workspace,
 }
 
 /// Parameters for `project.remove`.
@@ -74,9 +80,11 @@ pub struct ProjectAddResult {
 pub struct ProjectRemoveParams {
     /// Identifier of the project to remove.
     pub project_id: ProjectId,
-    /// Safety policy governing dirty linked worktrees owned by the project (defaults to [`RemoveMode::Safe`]).
+    /// Safety policy governing dirty, locked or submodule-bearing linked worktrees owned by the project (defaults to [`RemoveMode::Safe`]).
     #[serde(default)]
     pub remove_mode: RemoveMode,
+    /// Snapshot of all project workspaces including the root, checked even in force mode.
+    pub expected_workspace_ids: Vec<WorkspaceId>,
 }
 
 /// Result returned by `project.remove`.

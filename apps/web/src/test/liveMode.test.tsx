@@ -35,7 +35,7 @@ import {
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
-  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_PREFLIGHT_CREATE,
   METHOD_WORKSPACE_REMOVE,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
@@ -52,6 +52,8 @@ import {
   RPC_CODE_ANNOTATION_DETACHED,
   RPC_CODE_BRANCH_IN_USE,
   RPC_CODE_DIRTY_WORKSPACE,
+  RPC_CODE_WORKSPACES_CHANGED,
+  type WorkspaceCreatePreflightResult,
   RPC_CODE_INTERNAL_ERROR,
   RPC_CODE_INVALID_PARAMS,
   RPC_CODE_INVALID_STATE_TRANSITION,
@@ -118,6 +120,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   quotaError: string | null = null;
   readonly projectAddParams: ProjectAddParams[] = [];
   readonly projectRemoveParams: ProjectRemoveParams[] = [];
+  readonly preflights: Promise<WorkspaceCreatePreflightResult>[] = [];
   readonly workspaceCreateParams: WorkspaceCreateParams[] = [];
   readonly workspaceRemoveParams: WorkspaceRemoveParams[] = [];
   readonly workspaceDiffParams: WorkspaceDiffParams[] = [];
@@ -140,7 +143,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   private nextAnnotationUpdateError: HarnRpcError | null = null;
   private deferredSendGate: Promise<void> | null = null;
   private deferredCreateWorkspaceGate: Promise<void> | null = null;
-  private deferredRegisterLocalGate: Promise<void> | null = null;
+  private deferredProjectAddGate: Promise<void> | null = null;
   private deferredRemoveWorkspaceGate: Promise<void> | null = null;
   private deferredRemoveProjectGate: Promise<void> | null = null;
   private deferredProbeGate: Promise<void> | null = null;
@@ -245,8 +248,8 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.deferredCreateWorkspaceGate = gate;
   }
 
-  deferNextRegisterLocal(gate: Promise<void>): void {
-    this.deferredRegisterLocalGate = gate;
+  deferNextProjectAdd(gate: Promise<void>): void {
+    this.deferredProjectAddGate = gate;
   }
 
   deferNextWorkspaceRemove(gate: Promise<void>): void {
@@ -583,6 +586,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         const p = params as RpcMethodMap[typeof METHOD_PROJECT_ADD]["params"];
         this.projectAddParams.push(p);
         const project: Project = {
+          root_workspace_id: `ws_${this.workspaces.length + 1}`,
           id: `prj_${this.projects.length + 1}`,
           environment_id: "local",
           name: p.name ?? p.root_path.split("/").filter(Boolean).pop() ?? "project",
@@ -596,7 +600,27 @@ class FakeGate1LiveTransport implements RpcTransport {
           method: NOTIF_CATALOG_CHANGED,
           params: { kind: "project_upserted", project: { ...project } },
         });
-        return { project } as RpcMethodMap[M]["result"];
+        const directory = this.virtualDirs.find((d) => d.path === p.root_path);
+        const workspace: Workspace = {
+          id: project.root_workspace_id,
+          project_id: project.id,
+          parent_workspace_id: null,
+          name: project.name,
+          vcs_kind: "project_folder",
+          path: p.root_path,
+          branch_or_change: directory?.branch ?? "local",
+          base_ref: project.default_base_ref,
+          preview_port: null,
+          memory_limit_mb: null,
+          sort_order: 0,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        this.pushCatalogChanged({ kind: "workspace_upserted", workspace });
+        const gate = this.deferredProjectAddGate;
+        this.deferredProjectAddGate = null;
+        if (gate) await gate;
+        return { project, workspace } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROJECT_REMOVE: {
         if (this.deferredRemoveProjectGate) {
@@ -638,7 +662,7 @@ class FakeGate1LiveTransport implements RpcTransport {
               data: {
                 kind: "dirty_workspace",
                 dirty_files: totalDirty,
-                child_workspaces: dirtyIds,
+                dirty_workspace_ids: dirtyIds,
               },
             });
           }
@@ -687,7 +711,7 @@ class FakeGate1LiveTransport implements RpcTransport {
             data: { kind: "not_found" },
           });
         }
-        const branch = p.mode.branch_name.trim();
+        const branch = p.mode.branch_name?.trim() ?? "harn-0000000001";
         if (!branch) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
@@ -707,14 +731,6 @@ class FakeGate1LiveTransport implements RpcTransport {
                 data: { kind: "not_found" },
               });
             }
-          }
-        } else {
-          const existingRoot = projectWorkspaces.find((w) => w.path === project.root_path);
-          if (existingRoot) {
-            throw new HarnRpcError({
-              code: RPC_CODE_INVALID_PARAMS,
-              message: `project \`${project.id}\` already has workspace \`${existingRoot.id}\` registered at \`${existingRoot.path}\`; remove it or create a linked worktree instead`,
-            });
           }
         }
 
@@ -746,11 +762,8 @@ class FakeGate1LiveTransport implements RpcTransport {
           project_id: project.id,
           parent_workspace_id: parent?.id ?? null,
           name: p.name?.trim() || branch,
-          vcs_kind: p.mode.kind === "new_worktree" ? "git_worktree" : "git_branch",
-          path:
-            p.mode.kind === "new_worktree"
-              ? `/tmp/harn-home/worktrees/${project.id}/${slug}-${wsId}`
-              : project.root_path,
+          vcs_kind: "git_worktree",
+          path: `/tmp/harn-home/worktrees/${project.id}/${slug}-${wsId}`,
           branch_or_change: branch,
           base_ref:
             p.mode.base_ref?.trim() ||
@@ -769,36 +782,16 @@ class FakeGate1LiveTransport implements RpcTransport {
         });
         return { workspace } as RpcMethodMap[M]["result"];
       }
-      case METHOD_WORKSPACE_REGISTER_LOCAL: {
-        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_REGISTER_LOCAL]["params"];
+      case METHOD_WORKSPACE_PREFLIGHT_CREATE: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_PREFLIGHT_CREATE]["params"];
+        const parent = this.workspaces.find((w) => w.id === p.parent_workspace_id);
         const project = this.projects.find((pr) => pr.id === p.project_id);
-        const directory = this.virtualDirs.find((d) => d.path === p.path);
-        const workspace: Workspace = {
-          id: `ws_${this.workspaces.length + 1}`,
-          project_id: p.project_id,
-          parent_workspace_id: null,
-          name: p.name ?? p.path.split("/").filter(Boolean).pop() ?? "workspace",
-          vcs_kind: "git_branch",
-          path: p.path,
-          branch_or_change: p.branch_or_change ?? directory?.branch ?? "local",
-          base_ref: p.base_ref ?? project?.default_base_ref ?? "main",
-          preview_port: null,
-          memory_limit_mb: null,
-          sort_order: this.workspaces.length,
-          created_at_ms: now,
-          updated_at_ms: now,
-        };
-        this.workspaces.push(workspace);
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: { kind: "workspace_upserted", workspace: { ...workspace } },
-        });
-        if (this.deferredRegisterLocalGate) {
-          const gate = this.deferredRegisterLocalGate;
-          this.deferredRegisterLocalGate = null;
-          await gate;
-        }
-        return { workspace } as RpcMethodMap[M]["result"];
+        const next = this.preflights.shift();
+        if (next) return (await next) as RpcMethodMap[M]["result"];
+        return {
+          kind: "ready",
+          resolved_base_ref: p.base_ref ?? parent?.branch_or_change ?? project?.default_base_ref,
+        } as RpcMethodMap[M]["result"];
       }
       case METHOD_WORKSPACE_REMOVE: {
         if (this.deferredRemoveWorkspaceGate) {
@@ -827,7 +820,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           .filter((w) => w.parent_workspace_id === target.id)
           .map((w) => w.id);
         const toRemove =
-          p.child_policy === "remove_children"
+          p.child_policy.kind === "remove_children"
             ? [...descendants.slice().reverse(), target]
             : [target];
         if (p.remove_mode === "safe") {
@@ -836,22 +829,24 @@ class FakeGate1LiveTransport implements RpcTransport {
             if (ws.vcs_kind !== "git_worktree") continue;
             totalDirty += this.dirtyFilesByWs[ws.id] ?? 0;
           }
-          if (totalDirty > 0 || descendantIds.length > 0) {
+          if (totalDirty > 0) {
             throw new HarnRpcError({
               code: RPC_CODE_DIRTY_WORKSPACE,
               message: `workspace \`${target.name}\` cannot be safely removed`,
               data: {
                 kind: "dirty_workspace",
                 dirty_files: totalDirty,
-                child_workspaces: descendantIds,
+                dirty_workspace_ids: toRemove
+                  .filter((w) => this.dirtyFilesByWs[w.id])
+                  .map((w) => w.id),
               },
             });
           }
         }
         const removedIds =
-          p.child_policy === "remove_children" ? [target.id, ...descendantIds] : [target.id];
-        const detachedIds = p.child_policy === "keep_children" ? directChildIds : [];
-        if (p.child_policy === "keep_children") {
+          p.child_policy.kind === "remove_children" ? [target.id, ...descendantIds] : [target.id];
+        const detachedIds = p.child_policy.kind === "keep_children" ? directChildIds : [];
+        if (p.child_policy.kind === "keep_children") {
           for (const ws of this.workspaces) {
             if (ws.parent_workspace_id === target.id) {
               ws.parent_workspace_id = null;
@@ -1429,6 +1424,7 @@ class FakeGate1LiveTransport implements RpcTransport {
 function makeBaseSeed() {
   const now = 1_700_000_000_000;
   const project: Project = {
+    root_workspace_id: "ws_1",
     id: "prj_1",
     environment_id: "local",
     name: "harn",
@@ -1442,7 +1438,7 @@ function makeBaseSeed() {
     project_id: "prj_1",
     parent_workspace_id: null,
     name: "harn",
-    vcs_kind: "git_branch",
+    vcs_kind: "project_folder",
     path: "/home/demo/Code/Rust/harn",
     branch_or_change: "main",
     base_ref: "main",
@@ -2035,17 +2031,18 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(screen.getByLabelText("Environment Local")).toBeInTheDocument();
 
-    // Add local project -> calls project.add AND workspace.register_local
-    fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
-    const pathInput = screen.getByPlaceholderText("/absolute/path/to/repository");
-    fireEvent.change(pathInput, { target: { value: "/home/demo/Code/Rust/harn" } });
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    const pathInput = screen.getByPlaceholderText("/absolute/path/to/project");
+    fireEvent.change(pathInput, { target: { value: "/home/demo/Code/Rust/harn" } });
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Add project" }),
+    );
 
     await waitFor(() => {
       expectWorkspaceBrief("main");
     });
     expect(transport.calls).toContain(METHOD_PROJECT_ADD);
-    expect(transport.calls).toContain(METHOD_WORKSPACE_REGISTER_LOCAL);
+    expect(transport.calls.filter((m) => m === METHOD_PROJECT_ADD)).toHaveLength(1);
 
     // Add provider account from empty-provider banner -> opens Settings > Providers > Add provider
     fireEvent.click(screen.getByRole("button", { name: "Add provider account" }));
@@ -2345,15 +2342,314 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await act(() => result.current.addProject("local", "/repo"));
     expect(result.current.activeWorkspace?.base_ref).toBe("main");
     const sidebar = screen.getByLabelText("Spatial Sidebar");
-    expect(within(sidebar).getByText("feature/review")).toBeInTheDocument();
+    expect(within(sidebar).getByText("feature/review · Project folder")).toBeInTheDocument();
 
     act(() => result.current.toggleSidebar());
     const showSidebar = screen.getByRole("button", { name: "Show sidebar" });
     expect(showSidebar.closest("header")).toHaveTextContent("feature/review");
   });
 
-  it("auto-detects project default_base_ref, creates multi-level worktrees via workspace.create, handles existing_branch, register_local, and branch_in_use conflicts in live mode", async () => {
-    const { now, instance } = makeBaseSeed();
+  it("keeps sidebar titles stable across status changes and worker arrivals", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const linked: Workspace = {
+      ...workspace,
+      id: "ws_linked",
+      vcs_kind: "git_worktree",
+      name: "My custom label",
+      branch_or_change: "feature",
+      path: "/tmp/feature",
+    };
+    const first: Thread = {
+      id: "first",
+      workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "read-only",
+      title: "First conversation",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const second: Thread = {
+      ...first,
+      id: "second",
+      title: "Later conversation",
+      created_at_ms: now + 1,
+    };
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace, linked],
+      instances: [instance],
+      threads: [second, first, { ...first, id: "third", workspace_id: linked.id }],
+    });
+    render(<App transport={transport} />);
+    const sidebar = within(await screen.findByLabelText("Spatial Sidebar"));
+    await sidebar.findByText("First conversation");
+    act(() =>
+      transport.pushCatalogChanged({
+        kind: "thread_upserted",
+        thread: {
+          ...first,
+          id: "worker",
+          created_at_ms: now - 1,
+          role: { kind: "worker", dispatch_depth: 1 },
+          parent_thread_id: first.id,
+          title: "Worker conversation",
+        },
+      }),
+    );
+    for (const status of [
+      { state: "running", turn_id: "turn" },
+      { state: "error", code: "rate_limited", message: "quota" },
+      { state: "idle" },
+    ] as const) {
+      act(() => transport.pushThreadStatus(second.id, status));
+      expect(sidebar.getByText(first.title)).toBeInTheDocument();
+      expect(sidebar.getByText(linked.name)).toBeInTheDocument();
+      expect(sidebar.queryByText("Worker conversation")).toBeNull();
+    }
+  });
+
+  it("isolates composer Enter during preflight and focuses zero-input creation when ready", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+    });
+    let finish!: (result: WorkspaceCreatePreflightResult) => void;
+    transport.preflights.push(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<App transport={transport} />);
+    const composer = await screen.findByPlaceholderText(/Ask Codex/i);
+    composer.focus();
+    fireEvent.change(composer, { target: { value: "Unsent draft" } });
+    fireEvent.keyDown(composer, { key: "N", ctrlKey: true, shiftKey: true });
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByText("Checking Git repository...")).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+    fireEvent.submit(dialog.querySelector("form")!);
+    expect(transport.workspaceCreateParams).toEqual([]);
+    expect(composer).toHaveValue("Unsent draft");
+    await act(async () => finish({ kind: "ready", resolved_base_ref: "main" }));
+    const button = screen.getByRole("button", { name: "Create workspace" });
+    expect(button).toHaveFocus();
+    // jsdom does not synthesize a button click from Enter.
+    if (fireEvent.keyDown(document.activeElement!, { key: "Enter" })) fireEvent.click(button);
+    await waitFor(() => expect(transport.workspaceCreateParams).toHaveLength(1));
+    expect(transport.workspaceCreateParams[0]).toEqual({
+      project_id: project.id,
+      mode: { kind: "new_worktree" },
+    });
+    expect(transport.calls).not.toContain(METHOD_THREAD_SEND_MESSAGE);
+  });
+
+  it("ignores stale preflight before debounce and preserves focus in Advanced", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+    });
+    let finish!: (result: WorkspaceCreatePreflightResult) => void;
+    transport.preflights.push(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New isolated workspace in harn" }));
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    const input = screen.getByLabelText("Base ref (optional)");
+    input.focus();
+    fireEvent.change(input, { target: { value: "trunk" } });
+    await act(async () => finish({ kind: "ready", resolved_base_ref: "stale" }));
+    const submit = screen.getByRole("button", { name: "Create workspace" });
+    expect(submit).toBeDisabled();
+    expect(screen.getByText("Checking Git repository...")).toBeInTheDocument();
+    expect(transport.calls.filter((m) => m === METHOD_WORKSPACE_PREFLIGHT_CREATE)).toHaveLength(1);
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(input).toHaveFocus();
+    expect(screen.getByText(/new branch from trunk/)).toBeInTheDocument();
+  });
+
+  it("blocks unavailable repositories and expands Advanced for a missing base on retry", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      instances: [instance],
+    });
+    transport.preflights.push(
+      Promise.resolve({ kind: "not_git_repository" }),
+      Promise.resolve({ kind: "unborn_repository" }),
+      Promise.resolve({ kind: "base_ref_not_found", base_ref: "main" }),
+    );
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New isolated workspace in harn" }));
+    const submit = screen.getByRole("button", { name: "Create workspace" });
+    for (const message of [/not a Git repository/i, /has no commits yet/i]) {
+      await screen.findByText(message);
+      expect(submit).toBeDisabled();
+      expect(screen.queryByLabelText("Base ref (optional)")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Retry check" }));
+    }
+    await screen.findByText(/could not be resolved/i);
+    expect(submit).toBeDisabled();
+    expect(screen.getByLabelText("Base ref (optional)")).toBeInTheDocument();
+  });
+
+  it.each(["workspace", "project"] as const)(
+    "invalidates %s force confirmation on in-flight and later catalog changes",
+    async (scope) => {
+      const { project, workspace, instance } = makeBaseSeed();
+      const parent: Workspace = {
+        ...workspace,
+        id: "ws_parent",
+        vcs_kind: "git_worktree",
+        name: "topic",
+        branch_or_change: "topic",
+        path: "/tmp/topic",
+      };
+      const child = (id: string): Workspace => ({
+        ...parent,
+        id,
+        name: id,
+        path: "/tmp/" + id,
+        parent_workspace_id: parent.id,
+        branch_or_change: id,
+      });
+      const transport = new FakeGate1LiveTransport({
+        projects: [project],
+        workspaces: [workspace, parent, child("a")],
+        instances: [instance],
+        dirtyFilesByWs: { ws_parent: 2 },
+      });
+      render(<App transport={transport} />);
+      const isProject = scope === "project";
+      if (isProject)
+        fireEvent.click(await screen.findByRole("button", { name: "Remove project harn" }));
+      else {
+        fireEvent.click(await screen.findByRole("button", { name: "Workspace actions for topic" }));
+        fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+        fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/ }));
+      }
+      const dialog = screen.getByRole("dialog");
+      for (const summary of [
+        "Will be permanently deleted",
+        "Will be kept",
+        "artifact index records",
+        "external files on disk",
+        "Local Git branches",
+      ])
+        expect(dialog).toHaveTextContent(summary);
+      expect(dialog).not.toHaveTextContent(/Unregister|Local branch bindings/);
+      const safe = () => fireEvent.click(screen.getByRole("button", { name: "Remove " + scope }));
+      const push = (id: string) =>
+        act(() =>
+          transport.pushCatalogChanged({ kind: "workspace_upserted", workspace: child(id) }),
+        );
+      const deferRemove = () => {
+        let finish!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        if (isProject) transport.deferNextProjectRemove(gate);
+        else transport.deferNextWorkspaceRemove(gate);
+        return finish;
+      };
+      const finish = deferRemove();
+      safe();
+      push("b");
+      await act(async () => finish());
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      safe();
+      fireEvent.click(await screen.findByRole("checkbox"));
+      expect(screen.getByRole("alert")).toHaveTextContent("file(s) in topic");
+      expect(dialog).toHaveTextContent("locked worktrees and initialized submodules");
+      push("c");
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      safe();
+      const confirm = await screen.findByRole("checkbox");
+      expect(confirm).not.toBeChecked();
+      fireEvent.click(confirm);
+      const expected = isProject ? [workspace.id, parent.id, "a", "b", "c"] : ["a", "b", "c"];
+      const failChanged = (ids: string[]) => {
+        const changed = new HarnRpcError({
+          code: RPC_CODE_WORKSPACES_CHANGED,
+          message: "changed",
+          data: { kind: "workspaces_changed", actual_workspace_ids: ids },
+        });
+        if (isProject) transport.failNextProjectRemove(changed);
+        else transport.failNextWorkspaceRemove(changed);
+      };
+      failChanged([...expected, "remote"]);
+      fireEvent.click(screen.getByRole("button", { name: /^Force remove/ }));
+      await screen.findByText(/changed while this dialog was open/);
+      expect(dialog).toHaveTextContent("remote");
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      const requests = isProject ? transport.projectRemoveParams : transport.workspaceRemoveParams;
+      expect(requests.map((r) => r.remove_mode)).toEqual(["safe", "safe", "safe", "force"]);
+      const snapshot = isProject
+        ? { expected_workspace_ids: expected }
+        : { child_policy: { kind: "remove_children", expected_descendant_ids: expected } };
+      expect(requests.at(-2)).toMatchObject(snapshot);
+      expect(requests.at(-1)).toMatchObject(snapshot);
+      push("remote");
+      expect(screen.getByText(/changed while this dialog was open/)).toBeInTheDocument();
+
+      // The next catalog update arrives before the RPC reports its snapshot mismatch.
+      const finishRetry = deferRemove();
+      failChanged([...expected, "remote", "early"]);
+      safe();
+      expect(screen.queryByText(/changed while this dialog was open/)).toBeNull();
+      push("early");
+      await act(async () => finishRetry());
+      expect(screen.getByText(/changed while this dialog was open/)).toBeInTheDocument();
+      expect(dialog).toHaveTextContent("early");
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      expect(requests.at(-1)?.remove_mode).toBe("safe");
+      safe();
+      expect(screen.queryByText(/changed while this dialog was open/)).toBeNull();
+      expect(await screen.findByRole("checkbox")).not.toBeChecked();
+      expect(requests.at(-1)?.remove_mode).toBe("safe");
+      failChanged(isProject ? [...expected, "remote", "early", "ws_unseen"] : []);
+      fireEvent.click(screen.getByRole("checkbox"));
+      fireEvent.click(screen.getByRole("button", { name: /^Force remove/ }));
+      if (isProject) {
+        await screen.findByText(/changed while this dialog was open/);
+        transport.failNextProjectRemove(
+          new HarnRpcError({
+            code: RPC_CODE_DIRTY_WORKSPACE,
+            message: "dirty",
+            data: {
+              kind: "dirty_workspace",
+              dirty_files: 3,
+              dirty_workspace_ids: [parent.id, "ws_unseen"],
+            },
+          }),
+        );
+        safe();
+        expect(await screen.findByRole("alert")).toHaveTextContent("file(s) in topic, ws_unseen");
+      } else {
+        await screen.findByText(/No child workspaces remain/);
+        expect(dialog).not.toHaveTextContent("Review the updated list below");
+        expect(screen.queryByRole("radiogroup")).toBeNull();
+        expect(screen.queryByRole("checkbox")).toBeNull();
+      }
+    },
+  );
+
+  it("auto-detects project default_base_ref, creates multi-level worktrees via workspace.create, handles existing branches and branch_in_use conflicts in live mode", async () => {
+    const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
       detectedDefaultBaseRef: "master",
       conflictTrailingSlash: true,
@@ -2365,16 +2661,18 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     render(<App transport={transport} />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Add project" })).toBeInTheDocument();
     });
 
     // 1. Leave the base ref empty to detect "master" while checked out on "main".
-    fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
-    fireEvent.change(screen.getByLabelText("Repository root path"), {
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    fireEvent.change(screen.getByLabelText("Project folder path"), {
       target: { value: "/home/demo/Code/Rust/harn" },
     });
-    expect((screen.getByLabelText("Base ref (optional)") as HTMLInputElement).value).toBe("");
-    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    expect(screen.queryByLabelText("Base ref (optional)")).toBeNull();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Add project" }),
+    );
 
     await waitFor(() => {
       expectWorkspaceBrief("main");
@@ -2387,22 +2685,19 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       },
     ]);
 
-    // 2. Open "+ ws" modal -> validate empty branch -> create root linked worktree (guarded against double submit)
-    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
-    expect(screen.getByRole("tab", { name: "New git worktree" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: "Use existing branch" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Register local directory" })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("Enter a branch name.");
-
+    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    expect(screen.queryByLabelText("New branch name (optional)")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     let releaseCreate!: () => void;
     transport.deferNextWorkspaceCreate(
       new Promise<void>((resolve) => {
         releaseCreate = resolve;
       }),
     );
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "feat/parent" },
     });
     fireEvent.change(screen.getByLabelText("Workspace name (optional)"), {
@@ -2412,8 +2707,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // Second click while submitting must be ignored, and tabs/inputs stay locked while in flight
     const creatingBtn = screen.getByRole("button", { name: "Creating..." });
     expect(creatingBtn).toBeDisabled();
-    expect(screen.getByLabelText("Branch name")).toBeDisabled();
-    expect(screen.getByRole("tab", { name: "Register local directory" })).toBeDisabled();
+    expect(screen.getByLabelText("New branch name (optional)")).toBeDisabled();
+    expect(screen.getByRole("radio", { name: "Existing local branch" })).toBeDisabled();
     fireEvent.click(creatingBtn);
     releaseCreate();
 
@@ -2427,8 +2722,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       mode: {
         kind: "new_worktree",
         branch_name: "feat/parent",
-        base_ref: null,
-        parent_workspace_id: null,
+        base_ref: undefined,
+        parent_workspace_id: undefined,
       },
     });
 
@@ -2442,7 +2737,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       screen.getByRole("dialog", { name: "Create child worktree from feat/parent" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(screen.queryByRole("radio", { name: "Existing local branch" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "feat/child" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -2452,11 +2752,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(transport.workspaceCreateParams[1]).toEqual({
       project_id: "prj_1",
-      name: null,
+      name: undefined,
       mode: {
         kind: "new_worktree",
         branch_name: "feat/child",
-        base_ref: null,
+        base_ref: undefined,
         parent_workspace_id: "ws_2",
       },
     });
@@ -2464,7 +2764,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // 4. Create 3rd-level grandchild worktree from feat/child -> all 3 levels render in sidebar
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
     fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "feat/grandchild" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -2479,7 +2783,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       ),
     ).map((el) => ({
       depth: Number(el.dataset.treeDepth),
-      branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
+      branch: el.querySelector("span.harn-mono.truncate")?.textContent?.split(" · ")[0] ?? "",
     }));
     expect(sidebarRows).toEqual([
       { depth: 0, branch: "main" },
@@ -2489,8 +2793,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     ]);
 
     // 5. Exception #9 (branch_in_use): external conflict shows path without Jump button; internal conflict (with trailing slash) jumps cleanly
-    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "ext/outside" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -2500,7 +2808,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(screen.queryByRole("button", { name: /Jump to/i })).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "feat/parent" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -2513,71 +2821,25 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expectWorkspaceBrief("feat/parent");
     });
 
-    // 6. existing_branch preflight error surfaces verbatim when project root is already registered
-    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
-    fireEvent.click(screen.getByRole("tab", { name: "Use existing branch" }));
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Existing local branch" }));
+    expect(screen.getByRole("button", { name: "Create workspace" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Existing local branch"), {
       target: { value: "release/v1" },
     });
+    expect(screen.getByText(/checking out existing branch release\/v1/)).toHaveTextContent(
+      "Diffs compare against master",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent(/already has workspace/i);
+    await waitFor(() => expectWorkspaceBrief("release/v1"));
+    expect(transport.workspaceCreateParams.at(-1)?.mode).toEqual({
+      kind: "existing_branch_worktree",
+      branch_name: "release/v1",
     });
-
-    // 7. Register local directory tab still works via workspace.register_local
-    fireEvent.click(screen.getByRole("tab", { name: "Register local directory" }));
-    fireEvent.change(screen.getByLabelText("Local directory path"), {
-      target: { value: "/tmp/extra-dir" },
-    });
-    fireEvent.change(screen.getByLabelText("Branch or label (optional)"), {
-      target: { value: "custom label" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Register workspace" }));
-    await waitFor(() => {
-      expectWorkspaceBrief("custom label");
-    });
-
-    // 8. existing_branch succeeds on a project without a registered root workspace
-    const emptyProj: Project = {
-      id: "prj_2",
-      environment_id: "local",
-      name: "bare-bind",
-      root_path: "/tmp/bare-bind",
-      default_base_ref: "main",
-      created_at_ms: now,
-      updated_at_ms: now,
-    };
-    const transport2 = new FakeGate1LiveTransport({
-      projects: [emptyProj],
-      workspaces: [],
-      instances: [instance],
-    });
-    const { unmount } = render(<App transport={transport2} />);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "New workspace" })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "New workspace" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Use existing branch" }));
-    fireEvent.change(screen.getByLabelText("Branch name"), {
-      target: { value: "develop" },
-    });
-    fireEvent.change(screen.getByLabelText("Base ref (optional)"), {
-      target: { value: "main" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
-    await waitFor(() => {
-      expectWorkspaceBrief("develop");
-    });
-    expect(transport2.workspaceCreateParams[0]).toEqual({
-      project_id: "prj_2",
-      name: null,
-      mode: {
-        kind: "existing_branch",
-        branch_name: "develop",
-        base_ref: "main",
-      },
-    });
-    unmount();
   });
 
   it("does not close a newly opened modal on stale completion, resets retargeted workspace modal on Mod+Shift+N, and preserves trailing spaces in POSIX conflict paths", async () => {
@@ -2598,8 +2860,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
 
     // 1. POSIX trailing space in conflict_path is preserved (no false Jump to main)
-    fireEvent.click(screen.getByTitle(/New worktree or branch in harn/i));
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "ext/trailing-space" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -2615,7 +2881,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         releaseDeferred = resolve;
       }),
     );
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "feat/in-flight" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -2643,19 +2909,31 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(
       screen.getByRole("dialog", { name: "Create child worktree from main" }),
     ).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Branch name"), {
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.change(screen.getByLabelText("New branch name (optional)"), {
       target: { value: "stale-child-draft" },
     });
 
     fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
     await waitFor(() => {
-      expect(screen.getByRole("dialog", { name: "New workspace in harn" })).toBeInTheDocument();
+      expect(
+        screen.getByRole("dialog", { name: "New isolated workspace in harn" }),
+      ).toBeInTheDocument();
     });
-    expect((screen.getByLabelText("Branch name") as HTMLInputElement).value).toBe("");
-    expect(screen.getByRole("tab", { name: "New git worktree" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    expect((screen.getByLabelText("New branch name (optional)") as HTMLInputElement).value).toBe(
+      "",
+    );
+    expect(screen.getByRole("radio", { name: "New branch" })).toBeChecked();
   });
 
-  it("browses host directories via fs.list_dir in AddProjectModal and Register local directory with fallback, hidden toggle, and filter", async () => {
+  it("browses host directories via fs.list_dir in AddProjectModal with fallback, hidden toggle, and filter", async () => {
     const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
       detectedDefaultBaseRef: "master",
@@ -2664,12 +2942,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     render(<App transport={transport} />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Add project" })).toBeInTheDocument();
     });
 
     // 1. Open AddProjectModal, enter a non-existent path, click Browse -> falls back cleanly to $HOME
-    fireEvent.click(screen.getByRole("button", { name: "Add local project" }));
-    fireEvent.change(screen.getByLabelText("Repository root path"), {
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    fireEvent.change(screen.getByLabelText("Project folder path"), {
       target: { value: "/does/not/exist" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Browse" }));
@@ -2702,19 +2980,19 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Select picked-repo" }));
 
     expect(screen.queryByRole("region", { name: "Directory browser" })).not.toBeInTheDocument();
-    expect((screen.getByLabelText("Repository root path") as HTMLInputElement).value).toBe(
+    expect((screen.getByLabelText("Project folder path") as HTMLInputElement).value).toBe(
       "/home/demo/Code/Rust/picked-repo",
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Add project" }),
+    );
     await waitFor(() => {
       expectWorkspaceBrief("master");
     });
     expect(transport.projectAddParams[0]?.root_path).toBe("/home/demo/Code/Rust/picked-repo");
 
-    // 2. Open NewWorkspaceModal -> Register local directory -> Browse -> navigate to /tmp/picked-local-ws -> Use this folder
-    fireEvent.click(screen.getByTitle(/New worktree or branch in picked-repo/i));
-    fireEvent.click(screen.getByRole("tab", { name: "Register local directory" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
     fireEvent.click(screen.getByRole("button", { name: "Browse" }));
     await waitFor(() => {
       expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
@@ -2733,11 +3011,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.getByText("/tmp/picked-local-ws")).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
-    expect((screen.getByLabelText("Local directory path") as HTMLInputElement).value).toBe(
+    expect((screen.getByLabelText("Project folder path") as HTMLInputElement).value).toBe(
       "/tmp/picked-local-ws",
     );
-    expect(screen.getByLabelText("Branch or label (optional)")).toHaveValue("");
-    fireEvent.click(screen.getByRole("button", { name: "Register workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
     await waitFor(() => {
       expectWorkspaceBrief("local");
     });
@@ -3092,9 +3369,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     }
   });
 
-  it("removes workspaces (git_branch unregister, clean/dirty worktree, multi-level keep_children vs remove_children, errors/locks) and projects via standard RPC in live mode", async () => {
+  it("removes workspaces (clean/dirty worktree, multi-level keep_children vs remove_children, errors/locks) and projects via standard RPC in live mode", async () => {
     const { now, project, workspace, instance } = makeBaseSeed();
     const projectB: Project = {
+      root_workspace_id: "ws_docs_main",
       id: "prj_2",
       environment_id: "local",
       name: "docs-site",
@@ -3169,7 +3447,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       project_id: projectB.id,
       parent_workspace_id: null,
       name: "docs-main",
-      vcs_kind: "git_branch",
+      vcs_kind: "project_folder",
       path: projectB.root_path,
       branch_or_change: "main",
       base_ref: "main",
@@ -3221,7 +3499,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         ),
       ).map((el) => ({
         depth: Number(el.dataset.treeDepth),
-        branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
+        branch: el.querySelector("span.harn-mono.truncate")?.textContent?.split(" · ")[0] ?? "",
       }));
 
     render(<App transport={transport} />);
@@ -3229,25 +3507,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expectWorkspaceBrief("main");
     });
 
-    // 1. Unregister git_branch workspace (explains disk files are preserved, succeeds in safe mode)
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
-    expect(screen.getByRole("button", { name: "Unregister workspace" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
-    expect(screen.getByRole("dialog", { name: "Unregister workspace harn" })).toBeInTheDocument();
-    expect(screen.getByText(/will not be deleted/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      // Active workspace falls back to another remaining workspace in the same project (feat/clean)
-      expectWorkspaceBrief("feat/clean");
-    });
-    expect(transport.workspaceRemoveParams[0]).toEqual({
-      workspace_id: workspace.id,
-      remove_mode: "safe",
-      child_policy: "keep_children",
-    });
-
+    expect(screen.getByText("Removed with project")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove workspace" })).toBeNull();
     // 2. Clean git_worktree: generic error surfaces visibly; retry succeeds in safe mode with submit lock
     transport.failNextWorkspaceRemove(
       new HarnRpcError({
@@ -3273,7 +3535,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     releaseCleanRemove();
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      expectWorkspaceBrief("feat/parent");
+      expectWorkspaceBrief("main");
     });
 
     // 3. Multi-level parent removal with keep_children: lists both child and grandchild, triggers -32010 dirty_workspace,
@@ -3287,9 +3549,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     await waitFor(() => {
       const alert = screen.getByRole("alert");
-      expect(alert).toHaveTextContent(/Uncommitted changes & child workspaces/i);
+      expect(alert).toHaveTextContent(/Uncommitted changes detected/i);
       expect(alert).toHaveTextContent(
-        /Detected 2 uncommitted or untracked file\(s\) and 2 descendant workspace\(s\)/i,
+        /Detected 2 uncommitted or untracked file\(s\) in feat\/parent/i,
       );
     });
     const forceRemoveBtn = screen.getByRole("button", { name: "Force remove" });
@@ -3305,7 +3567,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await waitFor(() => {
       const alert = screen.getByRole("alert");
       expect(alert).toHaveTextContent(
-        /Detected 3 uncommitted or untracked file\(s\) and 2 descendant workspace\(s\)/i,
+        /Detected 3 uncommitted or untracked file\(s\) in feat\/child, feat\/parent/i,
       );
     });
 
@@ -3316,7 +3578,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await waitFor(() => {
       const alert = screen.getByRole("alert");
       expect(alert).toHaveTextContent(
-        /Detected 2 uncommitted or untracked file\(s\) and 2 descendant workspace\(s\)/i,
+        /Detected 2 uncommitted or untracked file\(s\) in feat\/parent/i,
       );
     });
     fireEvent.click(screen.getByRole("checkbox"));
@@ -3324,14 +3586,15 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      expectWorkspaceBrief("feat/child");
+      expectWorkspaceBrief("main");
     });
     expect(transport.workspaceRemoveParams[transport.workspaceRemoveParams.length - 1]).toEqual({
       workspace_id: "ws_parent",
       remove_mode: "force",
-      child_policy: "keep_children",
+      child_policy: { kind: "keep_children" },
     });
     expect(readSidebarTree()).toEqual([
+      { depth: 0, branch: "main" },
       { depth: 0, branch: "feat/child" },
       { depth: 1, branch: "feat/grandchild" },
       { depth: 0, branch: "main" },
@@ -3355,9 +3618,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(transport.workspaceRemoveParams[transport.workspaceRemoveParams.length - 1]).toEqual({
       workspace_id: "ws_child",
       remove_mode: "force",
-      child_policy: "remove_children",
+      child_policy: { kind: "remove_children", expected_descendant_ids: ["ws_grandchild"] },
     });
     expect(readSidebarTree()).toEqual([
+      { depth: 0, branch: "main" },
       { depth: 0, branch: "main" },
       { depth: 0, branch: "feat/docs-wip" },
     ]);
@@ -3365,16 +3629,14 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // 5. Remove dirty project `docs-site` via RemoveProjectModal: safe triggers -32010 listing dirty worktree, force removes project & clears active workspace
     fireEvent.click(screen.getByRole("button", { name: "Remove project docs-site" }));
     expect(screen.getByRole("dialog", { name: "Remove project docs-site" })).toBeInTheDocument();
-    expect(
-      screen.getByText(/repository directory and local branch checkouts will not be deleted/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Local Git branches/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove project" }));
     await waitFor(() => {
       const alert = screen.getByRole("alert");
-      expect(alert).toHaveTextContent(/Uncommitted changes in managed worktrees/i);
+      expect(alert).toHaveTextContent(/Uncommitted changes detected/i);
       expect(alert).toHaveTextContent(
-        /Detected 4 uncommitted or untracked file\(s\) across 1 managed worktree\(s\) \(feat\/docs-wip\)/i,
+        /Detected 4 uncommitted or untracked file\(s\) in feat\/docs-wip/i,
       );
     });
     const forceRemoveProjBtn = screen.getByRole("button", { name: "Force remove project" });
@@ -3400,6 +3662,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         releaseProjectRemove = resolve;
       }),
     );
+    fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(forceRemoveProjBtn);
     expect(screen.getByRole("button", { name: "Removing..." })).toBeDisabled();
     releaseProjectRemove();
@@ -3408,9 +3671,21 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.queryByRole("button", { name: "Remove project docs-site" })).not.toBeInTheDocument();
     });
     expect(transport.projectRemoveParams).toEqual([
-      { project_id: "prj_2", remove_mode: "safe" },
-      { project_id: "prj_2", remove_mode: "force" },
-      { project_id: "prj_2", remove_mode: "force" },
+      {
+        project_id: "prj_2",
+        expected_workspace_ids: ["ws_docs_main", "ws_docs_dirty"],
+        remove_mode: "safe",
+      },
+      {
+        project_id: "prj_2",
+        expected_workspace_ids: ["ws_docs_main", "ws_docs_dirty"],
+        remove_mode: "force",
+      },
+      {
+        project_id: "prj_2",
+        expected_workspace_ids: ["ws_docs_main", "ws_docs_dirty"],
+        remove_mode: "force",
+      },
     ]);
 
     // 6. Remove empty project `harn` cleanly in safe mode via pushed `catalog.changed` (zero list polling)
@@ -3431,7 +3706,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       ),
     ).toEqual([]);
     // Empty workspace fallback renders onboarding state instead of crashing
-    expect(screen.getByRole("button", { name: "Add local project" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add project" })).toBeInTheDocument();
   });
 
   it("clears invalidated modals without breaking shortcuts, blocks overlapping in-flight removals, and reconciles non-empty thread/jump state via catalog.changed", async () => {
@@ -3554,7 +3829,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         ),
       ).map((el) => ({
         depth: Number(el.dataset.treeDepth),
-        branch: el.querySelector("span.harn-mono.truncate")?.textContent ?? "",
+        branch: el.querySelector("span.harn-mono.truncate")?.textContent?.split(" · ")[0] ?? "",
       }));
 
     render(<App transport={transport} />);
@@ -3577,11 +3852,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Force remove" })).toBeDisabled();
-    });
-    fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
+    await waitFor(() => expect(transport.workspaceRemoveParams.at(-1)?.remove_mode).toBe("safe"));
 
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -3606,12 +3877,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
-    fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Force remove" })).toBeDisabled();
-    });
 
+    fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
     let releaseCascade!: () => void;
     transport.deferNextWorkspaceRemove(
       new Promise<void>((resolve) => {
@@ -3619,8 +3886,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       }),
     );
     const removeCallsBeforeCascade = transport.workspaceRemoveParams.length;
-    fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: "Force remove" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     expect(screen.getByRole("button", { name: "Removing..." })).toBeDisabled();
 
     // Dismiss modal while cascade is in flight, then open modal for descendant ws_grandchild
@@ -3657,22 +3923,23 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expectWorkspaceBrief("main");
 
     // 3. Unrelated modal (AddProject) remains open when a deferred removal completes
-    let releaseUnregister!: () => void;
+    let releaseRemoval!: () => void;
     transport.deferNextWorkspaceRemove(
       new Promise<void>((resolve) => {
-        releaseUnregister = resolve;
+        releaseRemoval = resolve;
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
-    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
-    fireEvent.click(screen.getByRole("button", { name: "Unregister workspace" }));
+    act(() => transport.pushCatalogChanged({ kind: "workspace_upserted", workspace: wsParent }));
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
     expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
 
-    releaseUnregister();
+    releaseRemoval();
     await waitFor(() => {
-      expect(readSidebarTree()).toEqual([]);
+      expect(readSidebarTree()).toEqual([{ depth: 0, branch: "main" }]);
     });
     expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
   });
@@ -3699,7 +3966,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       project_id: project.id,
       parent_workspace_id: null,
       name: "scratch-local",
-      vcs_kind: "git_branch",
+      vcs_kind: "project_folder",
       path: "/tmp/plain-folder",
       branch_or_change: "local",
       base_ref: "main",
@@ -6583,10 +6850,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
-    fireEvent.change(screen.getByPlaceholderText("/absolute/path/to/repository"), {
+    fireEvent.change(screen.getByPlaceholderText("/absolute/path/to/project"), {
       target: { value: "/home/demo/Code/Rust/picked-repo" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Add project" }),
+    );
     await act(async () => {
       transport.pushThreadStatus(thr.id, {
         state: "needs_decision",
@@ -6625,6 +6894,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       ],
     });
     const project: Project = {
+      root_workspace_id: "ws_sync",
       id: "prj_sync",
       environment_id: "local",
       name: "sync-repo",
@@ -6638,7 +6908,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       project_id: project.id,
       parent_workspace_id: null,
       name: "main",
-      vcs_kind: "git_branch",
+      vcs_kind: "project_folder",
       path: project.root_path,
       branch_or_change: "main",
       base_ref: "main",
@@ -6711,6 +6981,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     //    - Remote thread add + `needs_decision`
     //    - Remote workspace removal cleans up open RemoveWorkspaceModal & falls back active selection
     const cliProject: Project = {
+      root_workspace_id: "ws_cli_root",
       id: "prj_cli",
       environment_id: "local",
       name: "cli-added",
@@ -6808,10 +7079,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(result.current.activeModal).toBeNull();
 
     // 4. Deleted workspace is NEVER selected when a concurrent `addProject` resolves after removal.
-    let releaseRegisterLocal!: () => void;
-    transport.deferNextRegisterLocal(
+    let releaseProjectAdd!: () => void;
+    transport.deferNextProjectAdd(
       new Promise<void>((resolve) => {
-        releaseRegisterLocal = resolve;
+        releaseProjectAdd = resolve;
       }),
     );
     let addProjPromise!: Promise<void>;
@@ -6827,16 +7098,16 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     );
     const ephemeralWs = result.current.workspaces.find((w) => w.name === "Ephemeral")!;
 
-    // Remote client removes the ephemeral workspace BEFORE `addProject`'s `register_local` resolves.
+    // Remote client removes the ephemeral workspace before `addProject` resolves.
     act(() => {
       transport.pushCatalogChanged({
-        kind: "workspaces_removed",
+        kind: "project_removed",
+        project_id: ephemeralWs.project_id,
         removed_workspace_ids: [ephemeralWs.id],
-        detached_child_ids: [],
       });
     });
     await act(async () => {
-      releaseRegisterLocal();
+      releaseProjectAdd();
       await addProjPromise;
     });
     expect(result.current.activeWorkspaceId).not.toBe(ephemeralWs.id);

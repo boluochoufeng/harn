@@ -21,17 +21,15 @@ use harn_protocol::{
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_SYSTEM_STATUS,
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CREATE, METHOD_THREAD_LIST,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_REGISTER_LOCAL, PermissionModeOption, ProbeFreshness, ProjectAddParams,
-    ProjectAddResult, ProjectListParams, ProjectListResult, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot, QuotaWindow,
-    RPC_CODE_INVALID_STATE_TRANSITION, RpcErrorKind, SystemStatusResult,
+    PermissionModeOption, ProbeFreshness, ProjectAddParams, ProjectAddResult, ProjectListParams,
+    ProjectListResult, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
+    QuotaWindow, RPC_CODE_INVALID_STATE_TRANSITION, RpcErrorKind, SystemStatusResult,
     ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCreateParams, ThreadCreateResult,
     ThreadListParams, ThreadListResult, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
     ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId, UsageReport,
-    UsageScope, WorkspaceListParams, WorkspaceListResult, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult,
+    UsageScope, WorkspaceListParams, WorkspaceListResult,
 };
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time;
@@ -946,18 +944,6 @@ pub(super) async fn seed_project_ws_provider(
             }),
         )
         .await;
-    let ws: WorkspaceRegisterLocalResult = client
-        .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: project.project.id.clone(),
-                path: repo_dir.display().to_string(),
-                name: Some("main".to_owned()),
-                branch_or_change: None,
-                base_ref: None,
-            }),
-        )
-        .await;
     let prov: ProviderAddInstanceResult = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
@@ -968,7 +954,7 @@ pub(super) async fn seed_project_ws_provider(
             }),
         )
         .await;
-    (project.project.id, ws.workspace.id, prov.instance)
+    (project.project.id, project.workspace.id, prov.instance)
 }
 
 pub(super) async fn create_thread(

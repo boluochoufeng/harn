@@ -127,7 +127,7 @@ impl Store for FaultInjectingStore {
         has_active_auto_workers(parent_thread_id: &ThreadId) -> bool;
 
         list_environments() -> Vec<EnvironmentRecord>;
-        create_project(project: NewProject) -> ProjectRecord;
+        create_project_with_root_workspace(project: NewProject, root: harn_store::NewRootWorkspace) -> (ProjectRecord, WorkspaceRecord);
         get_project(project_id: &ProjectId) -> Option<ProjectRecord>;
         list_projects(environment_id: Option<&EnvironmentId>) -> Vec<ProjectRecord>;
         delete_project(project_id: &ProjectId) -> ();

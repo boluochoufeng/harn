@@ -64,19 +64,25 @@ impl FromStr for DriverKind {
 pub enum VcsKind {
     /// Dedicated Git worktree checkout.
     GitWorktree,
-    /// Existing Git branch or local directory workspace.
-    GitBranch,
+    /// Original project directory, preserved on removal.
+    ProjectFolder,
     /// Jujutsu (`jj`) workspace.
     JjWorkspace,
 }
 
 impl VcsKind {
+    /// Returns whether the workspace is the protected project root.
+    #[must_use]
+    pub const fn is_project_folder(self) -> bool {
+        matches!(self, Self::ProjectFolder)
+    }
+
     /// Returns `true` when Harn owns and manages this workspace's checkout directory on disk.
     #[must_use]
     pub const fn is_managed_worktree(self) -> bool {
         match self {
             Self::GitWorktree => true,
-            Self::GitBranch | Self::JjWorkspace => false,
+            Self::ProjectFolder | Self::JjWorkspace => false,
         }
     }
 
@@ -85,7 +91,7 @@ impl VcsKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GitWorktree => "git_worktree",
-            Self::GitBranch => "git_branch",
+            Self::ProjectFolder => "project_folder",
             Self::JjWorkspace => "jj_workspace",
         }
     }
@@ -103,7 +109,7 @@ impl FromStr for VcsKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "git_worktree" => Ok(Self::GitWorktree),
-            "git_branch" => Ok(Self::GitBranch),
+            "project_folder" => Ok(Self::ProjectFolder),
             "jj_workspace" => Ok(Self::JjWorkspace),
             other => Err(ParseKindError::new("VcsKind", other)),
         }
@@ -374,7 +380,7 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoveMode {
-    /// Reject removal when uncommitted changes or child workspaces exist.
+    /// Reject removal of dirty, locked or submodule-bearing worktrees.
     #[default]
     Safe,
     /// Discard uncommitted changes and force removal.

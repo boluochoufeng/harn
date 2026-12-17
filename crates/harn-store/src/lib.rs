@@ -11,10 +11,10 @@ pub use harn_protocol::{
 };
 pub use models::{
     AnnotationPatch, AnnotationRecord, EnvironmentKind, EnvironmentRecord, NewAnnotation, NewEvent,
-    NewProject, NewProviderInstance, NewThread, NewWorkerBatch, NewWorkerRun, NewWorkspace,
-    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, ReconciledThread, StoredEvent,
-    StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit, WakeClaimMode, WorkerCommitEffect,
-    WorkerDispatch, WorkerThreadTarget, WorkspaceRecord,
+    NewProject, NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkerRun,
+    NewWorkspace, ProjectRecord, ProviderInstanceRecord, ReconciledBoot, ReconciledThread,
+    StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit, WakeClaimMode,
+    WorkerCommitEffect, WorkerDispatch, WorkerThreadTarget, WorkspaceRecord,
 };
 pub use store::{BoxFuture, Store};
 pub use turso_store::TursoStore;

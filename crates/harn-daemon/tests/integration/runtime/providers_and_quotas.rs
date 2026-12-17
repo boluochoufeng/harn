@@ -13,14 +13,13 @@ use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
     DriverKind, EventSeq, HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_WORKSPACE_REGISTER_LOCAL,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, PermissionModeOption, ProbeFreshness,
-    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    ProviderHealthStatus, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket,
-    QuotaSnapshot, QuotaUpdatedNotification, QuotaWindow, SystemSubscribeEventsParams,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, NOTIF_FOCUS_COUNTS_CHANGED,
+    NOTIF_QUOTA_UPDATED, PermissionModeOption, ProbeFreshness, ProjectAddParams, ProjectAddResult,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
+    QuotaUpdatedNotification, QuotaWindow, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, ThreadCreateParams, ThreadCreateResult,
-    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
 };
 use tokio::sync::Notify;
 use tokio::time;
@@ -753,18 +752,6 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
             }),
         )
         .await;
-    let ws: WorkspaceRegisterLocalResult = client
-        .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: project.project.id,
-                path: repo.display().to_string(),
-                name: None,
-                branch_or_change: None,
-                base_ref: None,
-            }),
-        )
-        .await;
     let provider = client
         .call::<_, ProviderAddInstanceResult>(
             METHOD_PROVIDER_ADD_INSTANCE,
@@ -803,7 +790,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
 
     let early_create = tokio::spawn({
         let sock = server.socket_path().to_path_buf();
-        let wid = ws.workspace.id.clone();
+        let wid = project.workspace.id.clone();
         let pid = provider.id.clone();
         async move {
             let mut c = RpcClient::connect(&sock).await;
@@ -869,7 +856,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call_err(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id.clone(),
+                workspace_id: project.workspace.id.clone(),
                 provider_instance_id: unsafe_provider.id.clone(),
                 model_id: None,
                 permission_mode: None,
@@ -885,7 +872,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id.clone(),
+                workspace_id: project.workspace.id.clone(),
                 provider_instance_id: unsafe_provider.id.clone(),
                 model_id: None,
                 permission_mode: Some("yolo".to_owned()),
@@ -919,7 +906,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id.clone(),
+                workspace_id: project.workspace.id.clone(),
                 provider_instance_id: unsafe_provider.id,
                 model_id: Some("  ".to_owned()),
                 permission_mode: None,
@@ -954,7 +941,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call_err(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id,
+                workspace_id: project.workspace.id,
                 provider_instance_id: unauth_provider.id,
                 model_id: None,
                 permission_mode: None,

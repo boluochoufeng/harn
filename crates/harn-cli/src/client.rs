@@ -14,9 +14,9 @@ use harn_protocol::{
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
     METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE,
-    PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectListParams, ProjectListResult,
-    ProjectRemoveParams, ProjectRemoveResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
+    ProjectAddResult, ProjectListParams, ProjectListResult, ProjectRemoveParams,
+    ProjectRemoveResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
     ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
     ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, RequestId, RpcErrorKind,
     RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse, SystemHelloParams,
@@ -27,8 +27,8 @@ use harn_protocol::{
     ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
     ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult,
     WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
-    WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame, encode_ndjson_line,
+    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame,
+    encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -150,7 +150,7 @@ impl DaemonClient {
         &mut self,
         params: &ProjectAddParams,
     ) -> Result<ProjectAddResult> {
-        self.call(METHOD_PROJECT_ADD, Some(params), RPC_TIMEOUT)
+        self.call(METHOD_PROJECT_ADD, Some(params), VCS_RPC_TIMEOUT)
             .await
     }
 
@@ -183,14 +183,6 @@ impl DaemonClient {
         params: &WorkspaceRemoveParams,
     ) -> Result<WorkspaceRemoveResult> {
         self.call(METHOD_WORKSPACE_REMOVE, Some(params), VCS_RPC_TIMEOUT)
-            .await
-    }
-
-    pub(crate) async fn workspace_register_local(
-        &mut self,
-        params: &WorkspaceRegisterLocalParams,
-    ) -> Result<WorkspaceRegisterLocalResult> {
-        self.call(METHOD_WORKSPACE_REGISTER_LOCAL, Some(params), RPC_TIMEOUT)
             .await
     }
 
@@ -411,28 +403,38 @@ fn format_rpc_error(method: &str, error: &RpcErrorObject) -> String {
     match error.kind() {
         Some(RpcErrorKind::DirtyWorkspace {
             dirty_files,
-            child_workspaces,
+            dirty_workspace_ids,
         }) => {
             if *dirty_files > 0 {
                 let _ = write!(out, "\n  dirty_files: {dirty_files}");
             }
-            if !child_workspaces.is_empty() {
-                let ids: Vec<&str> = child_workspaces.iter().map(WorkspaceId::as_str).collect();
-                let label = if method == METHOD_PROJECT_REMOVE {
-                    "dirty_workspaces"
-                } else {
-                    "child_workspaces"
-                };
-                let _ = write!(out, "\n  {label}: {}", ids.join(", "));
+            if !dirty_workspace_ids.is_empty() {
+                let ids: Vec<&str> = dirty_workspace_ids
+                    .iter()
+                    .map(WorkspaceId::as_str)
+                    .collect();
+                let _ = write!(out, "\n  dirty_workspaces: {}", ids.join(", "));
             }
-            let hint = if method == METHOD_PROJECT_REMOVE {
-                "retry with `--force` to discard uncommitted changes across managed worktrees"
-            } else if !child_workspaces.is_empty() {
-                "retry with `--force --keep-children` (detach children) or `--force --remove-children` (delete subtree)"
+            out.push_str("\n  hint: retry with `--force` to discard changes and override locked worktrees and initialized submodules");
+        }
+        Some(RpcErrorKind::WorkspacesChanged {
+            actual_workspace_ids,
+        }) => {
+            let ids = actual_workspace_ids
+                .iter()
+                .map(WorkspaceId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let retry = if method == METHOD_PROJECT_REMOVE {
+                "harn project rm"
             } else {
-                "retry with `--force` to discard uncommitted changes"
+                "harn ws rm --remove-children"
             };
-            let _ = write!(out, "\n  hint: {hint}");
+            let _ = write!(
+                out,
+                "\n  actual_workspaces: {}\n  hint: review `harn ws ls` and retry `{retry}`",
+                if ids.is_empty() { "(none)" } else { &ids }
+            );
         }
         Some(RpcErrorKind::BranchInUse { conflict_path }) => {
             let _ = write!(out, "\n  conflict_path: {conflict_path}");
@@ -450,6 +452,27 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
+
+    #[test]
+    fn changed_workspaces_show_snapshot_and_retry_command() {
+        for (method, hint) in [
+            (METHOD_PROJECT_REMOVE, "harn project rm"),
+            (METHOD_WORKSPACE_REMOVE, "--remove-children"),
+        ] {
+            for ids in [vec![], vec![WorkspaceId::try_new("ws_new").unwrap()]] {
+                let expected = if ids.is_empty() { "(none)" } else { "ws_new" };
+                let err = RpcErrorObject::from_kind(
+                    RpcErrorKind::WorkspacesChanged {
+                        actual_workspace_ids: ids,
+                    },
+                    "changed",
+                );
+                let msg = format_rpc_error(method, &err);
+                assert!(msg.contains(&format!("actual_workspaces: {expected}")));
+                assert!(msg.contains(hint) && msg.contains("harn ws ls"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn bounded_reader_rejects_oversized_response_line() {
@@ -515,37 +538,37 @@ mod tests {
         let dirty_ws = RpcErrorObject::from_kind(
             RpcErrorKind::DirtyWorkspace {
                 dirty_files: 3,
-                child_workspaces: vec![
+                dirty_workspace_ids: vec![
                     WorkspaceId::try_new("ws_child_1").unwrap(),
                     WorkspaceId::try_new("ws_child_2").unwrap(),
                 ],
             },
-            "workspace `parent` has 3 uncommitted or untracked file(s) and 2 child workspace(s)",
+            "workspace `parent` has 3 uncommitted or untracked file(s) across 2 managed worktrees",
         );
         let ws_msg = format_rpc_error(METHOD_WORKSPACE_REMOVE, &dirty_ws);
         assert!(ws_msg.contains("harnd returned error (-32010):"));
         assert!(ws_msg.contains("dirty_files: 3"));
-        assert!(ws_msg.contains("child_workspaces: ws_child_1, ws_child_2"));
-        assert!(ws_msg.contains("--force --keep-children"));
-        assert!(ws_msg.contains("--force --remove-children"));
+        assert!(ws_msg.contains("dirty_workspaces: ws_child_1, ws_child_2"));
+        assert!(ws_msg.contains("--force"));
+        assert!(ws_msg.contains("locked worktrees"));
 
         let dirty_only_ws = RpcErrorObject::from_kind(
             RpcErrorKind::DirtyWorkspace {
                 dirty_files: 2,
-                child_workspaces: Vec::new(),
+                dirty_workspace_ids: Vec::new(),
             },
             "workspace `leaf` has 2 uncommitted or untracked file(s)",
         );
         let leaf_msg = format_rpc_error(METHOD_WORKSPACE_REMOVE, &dirty_only_ws);
         assert!(leaf_msg.contains("dirty_files: 2"));
-        assert!(!leaf_msg.contains("child_workspaces:"));
+        assert!(!leaf_msg.contains("dirty_workspaces:"));
         assert!(leaf_msg.contains("--force"));
         assert!(!leaf_msg.contains("--remove-children"));
 
         let dirty_project = RpcErrorObject::from_kind(
             RpcErrorKind::DirtyWorkspace {
                 dirty_files: 1,
-                child_workspaces: vec![WorkspaceId::try_new("ws_dirty").unwrap()],
+                dirty_workspace_ids: vec![WorkspaceId::try_new("ws_dirty").unwrap()],
             },
             "project `demo` has 1 uncommitted or untracked file(s) across managed worktrees",
         );

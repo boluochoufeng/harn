@@ -69,7 +69,7 @@ export function useWorkbenchShortcuts(): void {
         return;
       }
 
-      // Mod+Shift+N: New Worktree
+      // Mod+Shift+N: New isolated workspace
       if (mod && event.shiftKey && key === "n") {
         event.preventDefault();
         const projectId = wb.activeWorkspace?.project_id ?? wb.projects[0]?.id;

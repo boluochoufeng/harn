@@ -14,7 +14,7 @@ use harn_protocol::{
 use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
+    NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
     ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
     ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
@@ -39,16 +39,17 @@ pub trait Store: Send + Sync {
     /// Returns [`StoreError`] if querying or decoding environment rows fails.
     fn list_environments(&self) -> BoxFuture<'_, Result<Vec<EnvironmentRecord>, StoreError>>;
 
-    /// Inserts a new repository project row.
+    /// Atomically inserts a project and its protected root workspace.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::ConstraintViolation`] if the primary key, foreign key, or
     /// `(environment_id, root_path)` uniqueness constraint fails.
-    fn create_project(
+    fn create_project_with_root_workspace(
         &self,
         project: NewProject,
-    ) -> BoxFuture<'_, Result<ProjectRecord, StoreError>>;
+        root: NewRootWorkspace,
+    ) -> BoxFuture<'_, Result<(ProjectRecord, WorkspaceRecord), StoreError>>;
 
     /// Fetches a single project by identifier, returning `Ok(None)` when absent.
     ///
@@ -78,7 +79,8 @@ pub trait Store: Send + Sync {
     /// Returns [`StoreError::NotFound`] if no project with `project_id` exists.
     fn delete_project(&self, project_id: &ProjectId) -> BoxFuture<'_, Result<(), StoreError>>;
 
-    /// Inserts a new workspace row.
+    /// Inserts a new workspace row. Project folders are reserved for
+    /// [`Self::create_project_with_root_workspace`].
     ///
     /// # Errors
     ///
@@ -124,7 +126,8 @@ pub trait Store: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] if no workspace with `workspace_id` exists.
+    /// Returns [`StoreError::NotFound`] if no workspace with `workspace_id` exists or
+    /// [`StoreError::ConstraintViolation`] for the protected project folder.
     fn delete_workspace(&self, workspace_id: &WorkspaceId)
     -> BoxFuture<'_, Result<(), StoreError>>;
 
@@ -138,7 +141,8 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] (and rolls back the entire transaction) if any identifier
-    /// in `workspace_ids` does not exist.
+    /// in `workspace_ids` does not exist. A protected project folder returns
+    /// [`StoreError::ConstraintViolation`] and also rolls back the transaction.
     fn delete_workspaces(
         &self,
         workspace_ids: &[WorkspaceId],

@@ -15,13 +15,12 @@ use harn_protocol::{
     METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
     METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_THREAD_CREATE, METHOD_WORKSPACE_CREATE,
-    METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE,
-    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION,
-    RPC_CODE_NOT_FOUND, RemoveMode, RpcErrorKind, ThreadCreateParams, ThreadCreateResult,
-    WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
-    WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_REMOVE, ProjectAddParams, ProjectAddResult,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, RPC_CODE_INTERNAL_ERROR,
+    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_NOT_FOUND, RemoveMode,
+    RpcErrorKind, ThreadCreateParams, ThreadCreateResult, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use harn_vcs::{GitVcs, WorkspaceVcs};
 use tokio::sync::Notify;
@@ -58,7 +57,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
                 project_id: diff_project_id.clone(),
                 name: Some("feat-diff".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/diff".to_owned(),
+                    branch_name: Some("feat/diff".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -137,18 +136,16 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
         .await;
     assert_eq!(missing_err.code, RPC_CODE_NOT_FOUND);
 
-    // Non-Git `register_local` directory returns InvalidParams (-32602).
+    // Non-Git project directory returns InvalidParams (-32602).
     let plain_dir = dir.path("plain");
     fs::create_dir_all(&plain_dir).unwrap();
-    let local_ws: WorkspaceRegisterLocalResult = client
+    let local_ws: ProjectAddResult = client
         .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: diff_project_id,
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
                 name: Some("plain".to_owned()),
-                path: plain_dir.to_string_lossy().into_owned(),
-                branch_or_change: None,
-                base_ref: None,
+                root_path: plain_dir.to_string_lossy().into_owned(),
+                default_base_ref: None,
             }),
         )
         .await;
@@ -164,7 +161,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
         .await;
     assert_eq!(non_git_err.code, RPC_CODE_INVALID_PARAMS);
 
-    // Nested subdirectory of a Git repo registered via `register_local`: diff and `Old`-side
+    // Nested subdirectory of a Git repo registered via project: diff and `Old`-side
     // reject (not a Git root), while `New`-side annotation against files inside the subdirectory
     // succeeds cleanly.
     let nested_dir = repo.join("packages/sub");
@@ -174,15 +171,13 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
         "pub fn sub_fn() -> u32 { 7 }\n",
     )
     .unwrap();
-    let nested_ws: WorkspaceRegisterLocalResult = client
+    let nested_ws: ProjectAddResult = client
         .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: added.project.id,
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
                 name: Some("nested-sub".to_owned()),
-                path: nested_dir.to_string_lossy().into_owned(),
-                branch_or_change: None,
-                base_ref: None,
+                root_path: nested_dir.to_string_lossy().into_owned(),
+                default_base_ref: None,
             }),
         )
         .await;
@@ -261,7 +256,7 @@ async fn removal_blocks_annotation_updates_deletes_and_live_reconciliation() {
                 project_id: added.project.id,
                 name: None,
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "remove-me".to_owned(),
+                    branch_name: Some("remove-me".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -289,7 +284,9 @@ async fn removal_blocks_annotation_updates_deletes_and_live_reconciliation() {
     let params = WorkspaceRemoveParams {
         workspace_id: workspace_id.clone(),
         remove_mode: RemoveMode::Force,
-        child_policy: WorkspaceChildPolicy::RemoveChildren,
+        child_policy: WorkspaceChildPolicy::RemoveChildren {
+            expected_descendant_ids: vec![],
+        },
     };
     let removal = tokio::spawn(async move {
         remover
@@ -366,7 +363,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                 project_id: added.project.id,
                 name: Some("wt-crud".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/crud".to_owned(),
+                    branch_name: Some("feat/crud".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -618,7 +615,7 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 project_id: added.project.id,
                 name: Some("wt-reanchor".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/reanchor".to_owned(),
+                    branch_name: Some("feat/reanchor".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -836,7 +833,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
                 project_id: added.project.id,
                 name: Some("wt-rename".to_owned()),
                 mode: WorkspaceCreateMode::NewWorktree {
-                    branch_name: "feat/rename".to_owned(),
+                    branch_name: Some("feat/rename".to_owned()),
                     base_ref: None,
                     parent_workspace_id: None,
                 },
@@ -1048,19 +1045,7 @@ async fn workspace_diff_summary_and_annotation_list_skip_reconcile_avoid_unneces
             }),
         )
         .await;
-    let ws: WorkspaceRegisterLocalResult = client
-        .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: proj.project.id,
-                path: repo.to_string_lossy().into_owned(),
-                name: Some("Main".to_owned()),
-                branch_or_change: None,
-                base_ref: None,
-            }),
-        )
-        .await;
-    let ws_id = ws.workspace.id;
+    let ws_id = proj.workspace.id;
 
     fs::write(repo.join("src.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
     git_in(&repo, &["add", "src.rs"]);

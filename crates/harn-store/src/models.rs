@@ -95,9 +95,25 @@ pub struct NewProject {
     pub created_at_ms: i64,
 }
 
+/// Input specification for the unique [`VcsKind::ProjectFolder`] root workspace created
+/// atomically with a [`NewProject`].
+///
+/// Fields matching the owning project (`project_id`, `name`, `path`, `base_ref`,
+/// `created_at_ms`) and fixed invariants (`parent_workspace_id = None`,
+/// `vcs_kind = VcsKind::ProjectFolder`, `sort_order = 0`) are populated by the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRootWorkspace {
+    /// Unique workspace identifier for the project root workspace.
+    pub id: WorkspaceId,
+    /// Initial detected branch name, `"detached HEAD"`, or `"local"` outside a Git repository.
+    pub branch_or_change: String,
+}
+
 /// Persisted repository project row (`projects`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRecord {
+    /// Identifies the project folder workspace joined from the catalog.
+    pub root_workspace_id: WorkspaceId,
     /// Unique project identifier.
     pub id: ProjectId,
     /// Owning execution environment identifier.
@@ -757,7 +773,7 @@ mod tests {
 
         for kind in [
             VcsKind::GitWorktree,
-            VcsKind::GitBranch,
+            VcsKind::ProjectFolder,
             VcsKind::JjWorkspace,
         ] {
             let parsed: VcsKind = kind.as_str().parse().unwrap();

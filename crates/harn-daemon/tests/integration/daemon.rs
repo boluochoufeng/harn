@@ -154,15 +154,21 @@ async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, ProviderInstance
     let provider_id = ProviderInstanceId::try_new("prv_1").expect("fixture provider id is valid");
 
     store
-        .create_project(NewProject {
-            id: project_id.clone(),
-            environment_id: EnvironmentId::local(),
-            name: "harn".to_owned(),
-            root_path: "/repos/harn".to_owned(),
-            default_base_ref: "master".to_owned(),
-            shared_config_json: "{}".to_owned(),
-            created_at_ms: 1_000,
-        })
+        .create_project_with_root_workspace(
+            NewProject {
+                id: project_id.clone(),
+                environment_id: EnvironmentId::local(),
+                name: "harn".to_owned(),
+                root_path: "/repos/harn".to_owned(),
+                default_base_ref: "master".to_owned(),
+                shared_config_json: "{}".to_owned(),
+                created_at_ms: 1_000,
+            },
+            harn_store::NewRootWorkspace {
+                id: WorkspaceId::try_new("ws_root").expect("static root workspace id is valid"),
+                branch_or_change: "main".into(),
+            },
+        )
         .await
         .expect("fixture project should insert");
 

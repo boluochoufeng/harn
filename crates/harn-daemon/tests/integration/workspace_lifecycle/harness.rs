@@ -17,8 +17,8 @@ use harn_protocol::{
 };
 use harn_vcs::{
     BoxFuture as VcsBoxFuture, ChildWorktreeSpec, CreatedWorkspace, DiffDetail, GitVcs,
-    VcsDiffScope, VcsError, VcsSnapshotFacts, WorkspaceCreateSpec, WorkspaceDiff,
-    WorkspaceDirtyStatus, WorkspaceVcs, WorktreeInfo,
+    NewWorktreeSpec, VcsDiffScope, VcsError, VcsSnapshotFacts, WorkspaceDiff, WorkspaceDirtyStatus,
+    WorkspaceVcs, WorktreeInfo,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time;
@@ -27,6 +27,8 @@ use crate::common::{MpscEventStream, RpcClient};
 
 #[derive(Debug, Default)]
 pub(super) struct TeardownTelemetry {
+    pub(super) worktree_lists: AtomicUsize,
+    pub(super) dirty_checks: AtomicUsize,
     pub(super) started_sessions: AtomicUsize,
     pub(super) cancelled_turns: AtomicUsize,
     pub(super) closed_sessions: AtomicUsize,
@@ -231,6 +233,8 @@ pub(super) struct InstrumentedGitVcs {
     inner: GitVcs,
     telemetry: Arc<TeardownTelemetry>,
     create_delay: Duration,
+    pub(super) create_attempts: Mutex<Vec<NewWorktreeSpec>>,
+    pub(super) collide_first: AtomicUsize,
     in_flight_creates: AtomicUsize,
     pub(super) max_concurrent_creates: AtomicUsize,
     pub(super) create_entered: Arc<Notify>,
@@ -242,6 +246,8 @@ impl InstrumentedGitVcs {
             inner: GitVcs::new(),
             telemetry,
             create_delay,
+            create_attempts: Mutex::default(),
+            collide_first: AtomicUsize::new(0),
             in_flight_creates: AtomicUsize::new(0),
             max_concurrent_creates: AtomicUsize::new(0),
             create_entered: Arc::new(Notify::new()),
@@ -261,6 +267,7 @@ impl WorkspaceVcs for InstrumentedGitVcs {
         &'a self,
         repo_root: &'a Path,
     ) -> VcsBoxFuture<'a, Result<Vec<WorktreeInfo>, VcsError>> {
+        self.telemetry.worktree_lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list_worktrees(repo_root)
     }
 
@@ -278,12 +285,42 @@ impl WorkspaceVcs for InstrumentedGitVcs {
         self.inner.detect_default_base_ref(repo_root)
     }
 
+    fn preflight_worktree_create<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        target: harn_vcs::WorktreePreflightTarget,
+    ) -> VcsBoxFuture<'a, Result<harn_protocol::WorkspaceCreatePreflightResult, VcsError>> {
+        self.inner.preflight_worktree_create(repo_root, target)
+    }
+
     fn create_workspace<'a>(
         &'a self,
         repo_root: &'a Path,
-        spec: WorkspaceCreateSpec,
+        spec: NewWorktreeSpec,
     ) -> VcsBoxFuture<'a, Result<CreatedWorkspace, VcsError>> {
         Box::pin(async move {
+            let attempt = {
+                let mut attempts = self
+                    .create_attempts
+                    .lock()
+                    .expect("create recorder is not poisoned");
+                attempts.push(spec.clone());
+                attempts.len()
+            };
+            if attempt <= self.collide_first.load(Ordering::SeqCst)
+                && let harn_vcs::WorktreeBranch::NewBranch { branch_name, .. } = &spec.branch
+            {
+                return Err(if attempt % 2 == 1 {
+                    VcsError::BranchAlreadyExists {
+                        branch: branch_name.clone(),
+                    }
+                } else {
+                    VcsError::BranchInUse {
+                        branch: branch_name.clone(),
+                        conflict_path: repo_root.to_owned(),
+                    }
+                });
+            }
             let active = self.in_flight_creates.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_concurrent_creates
                 .fetch_max(active, Ordering::SeqCst);
@@ -309,6 +346,7 @@ impl WorkspaceVcs for InstrumentedGitVcs {
         &'a self,
         workspace_path: &'a Path,
     ) -> VcsBoxFuture<'a, Result<WorkspaceDirtyStatus, VcsError>> {
+        self.telemetry.dirty_checks.fetch_add(1, Ordering::SeqCst);
         self.inner.inspect_dirty(workspace_path)
     }
 

@@ -4,12 +4,10 @@ use harn_agent::AuthStatus;
 use harn_daemon::{DaemonConfig, DaemonServer};
 use harn_protocol::{
     DriverKind, HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROVIDER_ADD_INSTANCE,
-    METHOD_PROVIDER_PROBE_HEALTH, METHOD_THREAD_CREATE, METHOD_THREAD_SEND_MESSAGE,
-    METHOD_WORKSPACE_REGISTER_LOCAL, ProbeFreshness, ProjectAddParams, ProjectAddResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadSendMessageParams, ThreadStatus, WorkspaceRegisterLocalParams,
-    WorkspaceRegisterLocalResult,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_THREAD_CREATE, METHOD_THREAD_SEND_MESSAGE, ProbeFreshness,
+    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
+    ProviderHealthStatus, ProviderProbeHealthParams, ProviderProbeHealthResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadSendMessageParams, ThreadStatus,
 };
 
 use super::scripted_driver::wait_for_thread_status;
@@ -32,18 +30,6 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
                 root_path: repo_dir.display().to_string(),
                 name: Some("codex-smoke".to_owned()),
                 default_base_ref: None,
-            }),
-        )
-        .await;
-    let ws: WorkspaceRegisterLocalResult = client
-        .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: project.project.id,
-                path: repo_dir.display().to_string(),
-                name: None,
-                branch_or_change: None,
-                base_ref: None,
             }),
         )
         .await;
@@ -95,7 +81,7 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id.clone(),
+                workspace_id: project.workspace.id.clone(),
                 provider_instance_id: prov.instance.id,
                 model_id: None,
                 permission_mode: Some("read-only".to_owned()),
@@ -116,7 +102,7 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
         .await;
     assert_eq!(err.code, harn_protocol::RPC_CODE_DRIVER_UNAVAILABLE);
 
-    let after = wait_for_thread_status(&mut client, &ws.workspace.id, &thr.thread.id, |s| {
+    let after = wait_for_thread_status(&mut client, &project.workspace.id, &thr.thread.id, |s| {
         matches!(s, ThreadStatus::Error { .. })
     })
     .await;

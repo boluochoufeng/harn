@@ -14,7 +14,7 @@ export const METHOD_PROJECT_REMOVE = "project.remove";
 export const METHOD_WORKSPACE_LIST = "workspace.list";
 export const METHOD_WORKSPACE_CREATE = "workspace.create";
 export const METHOD_WORKSPACE_REMOVE = "workspace.remove";
-export const METHOD_WORKSPACE_REGISTER_LOCAL = "workspace.register_local";
+export const METHOD_WORKSPACE_PREFLIGHT_CREATE = "workspace.preflight_create";
 export const METHOD_WORKSPACE_DIFF = "workspace.diff";
 export const METHOD_ANNOTATION_LIST = "annotation.list";
 export const METHOD_ANNOTATION_CREATE = "annotation.create";
@@ -62,6 +62,7 @@ export const RPC_CODE_INVALID_PARAMS = -32602;
 export const RPC_CODE_INTERNAL_ERROR = -32603;
 export const RPC_CODE_NOT_FOUND = -32001;
 export const RPC_CODE_INVALID_STATE_TRANSITION = -32002;
+export const RPC_CODE_WORKSPACES_CHANGED = -32013;
 export const RPC_CODE_DIRTY_WORKSPACE = -32010;
 export const RPC_CODE_BRANCH_IN_USE = -32011;
 export const RPC_CODE_ANNOTATION_DETACHED = -32012;
@@ -1328,7 +1329,7 @@ explanation?: string, };
 export type ProbeFreshness = "cached_or_probe" | "force_refresh";
 
 /**
- * Registered repository project metadata returned over RPC.
+ * Registered repository or folder project metadata returned over RPC.
  */
 export type Project = {
 /**
@@ -1347,6 +1348,10 @@ name: string,
  * Canonical UTF-8 root directory path.
  */
 root_path: string,
+/**
+ * Identifies the unique project folder workspace.
+ */
+root_workspace_id: WorkspaceId,
 /**
  * Default base branch or revision reference (for example, `"main"`).
  */
@@ -1384,7 +1389,11 @@ export type ProjectAddResult = {
 /**
  * Newly registered project record.
  */
-project: Project, };
+project: Project,
+/**
+ * Root workspace created atomically with the project.
+ */
+workspace: Workspace, };
 
 /**
  * Unique identifier for a registered repository project.
@@ -1418,9 +1427,13 @@ export type ProjectRemoveParams = {
  */
 project_id: ProjectId,
 /**
- * Safety policy governing dirty linked worktrees owned by the project (defaults to [`RemoveMode::Safe`]).
+ * Safety policy governing dirty, locked or submodule-bearing linked worktrees owned by the project (defaults to [`RemoveMode::Safe`]).
  */
-remove_mode: RemoveMode, };
+remove_mode: RemoveMode,
+/**
+ * Snapshot of all project workspaces including the root, checked even in force mode.
+ */
+expected_workspace_ids: Array<WorkspaceId>, };
 
 /**
  * Result returned by `project.remove`.
@@ -2134,9 +2147,15 @@ export type RpcErrorKind = { "kind": "not_found" } | { "kind": "invalid_state_tr
  */
 dirty_files: number,
 /**
- * Child workspace identifiers blocking removal, if any.
+ * Managed worktree identifiers containing uncommitted or untracked files, if known.
  */
-child_workspaces?: Array<WorkspaceId>, } | { "kind": "branch_in_use",
+dirty_workspace_ids?: Array<WorkspaceId>, } | { "kind": "workspaces_changed",
+/**
+ * Authoritative workspace identifiers expected in the snapshot: descendant IDs in BFS
+ * order for `workspace.remove`, or all project workspace IDs in catalog order for
+ * `project.remove`.
+ */
+actual_workspace_ids: Array<WorkspaceId>, } | { "kind": "branch_in_use",
 /**
  * Filesystem path of the conflicting worktree.
  */
@@ -3128,7 +3147,7 @@ commit: string, };
 /**
  * Version-control workspace backing mode (`workspaces.vcs_kind`).
  */
-export type VcsKind = "git_worktree" | "git_branch" | "jj_workspace";
+export type VcsKind = "git_worktree" | "project_folder" | "jj_workspace";
 
 /**
  * Objective VCS state facts captured for a workspace (used by Tab Hand Off and diagnostics).
@@ -3745,34 +3764,40 @@ created_at_ms: number,
 updated_at_ms: number, };
 
 /**
- * Policy governing descendant workspaces when removing a parent workspace via `workspace.remove`.
+ * Policy governing descendant workspaces when removing a workspace via `workspace.remove`.
  */
-export type WorkspaceChildPolicy = "keep_children" | "remove_children";
+export type WorkspaceChildPolicy = { "kind": "keep_children" } | { "kind": "remove_children",
+/**
+ * Snapshot of all descendant workspace identifiers the caller expects to delete.
+ */
+expected_descendant_ids: Array<WorkspaceId>, };
 
 /**
- * Mode selecting how `workspace.create` provisions a linked worktree or binds a local branch.
+ * Mode selecting how `workspace.create` provisions an isolated linked Git worktree.
  */
 export type WorkspaceCreateMode = { "kind": "new_worktree",
 /**
- * New local branch name to create in the linked worktree.
+ * Optional new local branch name (omit or pass `null` to let the daemon generate
+ * `harn-<WorkspaceId last 10>`; empty or whitespace-only strings are rejected).
  */
-branch_name: string,
+branch_name?: string | null,
 /**
  * Optional starting reference (defaults to the parent workspace's active branch/`HEAD`
- * when `parent_workspace_id` is set, otherwise the project's `default_base_ref`).
+ * when `parent_workspace_id` is set, otherwise the project's `default_base_ref`;
+ * omit or pass `null` for default; empty or whitespace-only strings are rejected).
  */
 base_ref?: string | null,
 /**
  * Optional parent workspace identifier for deriving a child worktree.
  */
-parent_workspace_id?: WorkspaceId | null, } | { "kind": "existing_branch",
+parent_workspace_id?: WorkspaceId | null, } | { "kind": "existing_branch_worktree",
 /**
- * Existing local branch name to check out or bind in place.
+ * Existing local branch name to check out into the new linked worktree.
  */
 branch_name: string,
 /**
- * Optional base reference recorded for future diffs (defaults to the project's
- * `default_base_ref`).
+ * Optional base reference recorded strictly for diff comparisons (defaults to the
+ * project's `default_base_ref`); does not change the checked-out commit.
  */
 base_ref?: string | null, };
 
@@ -3785,7 +3810,7 @@ export type WorkspaceCreateParams = {
  */
 project_id: ProjectId,
 /**
- * Optional sidebar display name (defaults to the created or bound branch name).
+ * Optional sidebar display name (defaults to the created branch name).
  */
 name?: string | null,
 /**
@@ -3794,11 +3819,53 @@ name?: string | null,
 mode: WorkspaceCreateMode, };
 
 /**
+ * Parameters for `workspace.preflight_create` (strictly read-only).
+ */
+export type WorkspaceCreatePreflightParams = {
+/**
+ * Owning project identifier.
+ */
+project_id: ProjectId,
+/**
+ * Optional parent workspace identifier when preflighting a child worktree derivation.
+ */
+parent_workspace_id?: WorkspaceId | null,
+/**
+ * Optional explicit base reference overriding the parent `HEAD` or project `default_base_ref`.
+ */
+base_ref?: string | null, };
+
+/**
+ * Outcome of `workspace.preflight_create`.
+ */
+export type WorkspaceCreatePreflightResult = { "kind": "ready",
+/**
+ * Resolved named ref or pinned commit OID that creation will record as `base_ref`.
+ */
+resolved_base_ref: string, } | { "kind": "not_git_repository" } | { "kind": "unborn_repository" } | { "kind": "base_ref_not_found",
+/**
+ * Reference string that failed to resolve.
+ */
+base_ref: string, } | { "kind": "invalid_base_ref",
+/**
+ * Reference string that failed validation.
+ */
+base_ref: string,
+/**
+ * Human-readable validation reason.
+ */
+reason: string, } | { "kind": "parent_head_unresolvable",
+/**
+ * Unresolvable symbolic branch name or `"HEAD"`.
+ */
+reference: string, } | { "kind": "parent_not_in_repository" };
+
+/**
  * Result returned by `workspace.create`.
  */
 export type WorkspaceCreateResult = {
 /**
- * Newly provisioned or bound workspace record.
+ * Newly provisioned workspace record.
  */
 workspace: Workspace, };
 
@@ -3880,41 +3947,6 @@ export type WorkspaceListResult = {
 workspaces: Array<Workspace>, };
 
 /**
- * Parameters for `workspace.register_local` (lightweight existing-directory registration).
- */
-export type WorkspaceRegisterLocalParams = {
-/**
- * Owning project identifier.
- */
-project_id: ProjectId,
-/**
- * Existing local directory path to register as a workspace.
- */
-path: string,
-/**
- * Optional workspace display name (defaults to the directory basename).
- */
-name?: string | null,
-/**
- * Overrides the detected branch name, `"detached HEAD"` for a detached checkout,
- * or `"local"` outside a Git working tree.
- */
-branch_or_change?: string | null,
-/**
- * Optional base ref (defaults to the owning project's `default_base_ref`).
- */
-base_ref?: string | null, };
-
-/**
- * Result returned by `workspace.register_local`.
- */
-export type WorkspaceRegisterLocalResult = {
-/**
- * Newly registered workspace record.
- */
-workspace: Workspace, };
-
-/**
  * Parameters for `workspace.remove`.
  */
 export type WorkspaceRemoveParams = {
@@ -3923,7 +3955,7 @@ export type WorkspaceRemoveParams = {
  */
 workspace_id: WorkspaceId,
 /**
- * Safety policy governing uncommitted changes and child workspaces (defaults to [`RemoveMode::Safe`]).
+ * Safety policy governing dirty, locked or submodule-bearing worktrees (defaults to [`RemoveMode::Safe`]).
  */
 remove_mode: RemoveMode,
 /**

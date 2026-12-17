@@ -13,8 +13,8 @@ use harn_agent::{
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{ApprovalDecision, ApprovalId, DiffDetail, DriverKind, RemoveMode, TurnId};
 use harn_vcs::{
-    BoxFuture as VcsBoxFuture, ChildWorktreeSpec, CreatedWorkspace, GitVcs, VcsDiffScope, VcsError,
-    VcsSnapshotFacts, WorkspaceCreateSpec, WorkspaceDiff, WorkspaceDirtyStatus, WorkspaceVcs,
+    BoxFuture as VcsBoxFuture, ChildWorktreeSpec, CreatedWorkspace, GitVcs, NewWorktreeSpec,
+    VcsDiffScope, VcsError, VcsSnapshotFacts, WorkspaceDiff, WorkspaceDirtyStatus, WorkspaceVcs,
     WorktreeInfo,
 };
 use tokio::sync::{Notify, mpsc};
@@ -266,10 +266,18 @@ impl WorkspaceVcs for FaultInjectableGitVcs {
         self.inner.detect_default_base_ref(repo_root)
     }
 
+    fn preflight_worktree_create<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        target: harn_vcs::WorktreePreflightTarget,
+    ) -> VcsBoxFuture<'a, Result<harn_protocol::WorkspaceCreatePreflightResult, VcsError>> {
+        self.inner.preflight_worktree_create(repo_root, target)
+    }
+
     fn create_workspace<'a>(
         &'a self,
         repo_root: &'a Path,
-        spec: WorkspaceCreateSpec,
+        spec: NewWorktreeSpec,
     ) -> VcsBoxFuture<'a, Result<CreatedWorkspace, VcsError>> {
         self.inner.create_workspace(repo_root, spec)
     }

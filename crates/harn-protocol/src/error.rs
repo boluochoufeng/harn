@@ -26,7 +26,7 @@ pub const RPC_CODE_NOT_FOUND: i32 = -32001;
 /// Harn §4.4 error code: state transition is not permitted in the current state.
 pub const RPC_CODE_INVALID_STATE_TRANSITION: i32 = -32002;
 
-/// Harn §4.4 error code: safe removal rejected due to uncommitted changes or child workspaces.
+/// Harn §4.4 error code: safe removal rejected due to uncommitted changes.
 pub const RPC_CODE_DIRTY_WORKSPACE: i32 = -32010;
 
 /// Harn §4.4 error code: branch is already checked out in another worktree.
@@ -34,6 +34,9 @@ pub const RPC_CODE_BRANCH_IN_USE: i32 = -32011;
 
 /// Harn §4.4 error code: one or more diff annotations are detached and cannot be sent.
 pub const RPC_CODE_ANNOTATION_DETACHED: i32 = -32012;
+
+/// Removal snapshot differs from the current set of workspaces.
+pub const RPC_CODE_WORKSPACES_CHANGED: i32 = -32013;
 
 /// Harn §4.4 error code: required agent CLI is missing or not authenticated.
 pub const RPC_CODE_DRIVER_UNAVAILABLE: i32 = -32020;
@@ -145,13 +148,21 @@ pub enum RpcErrorKind {
     NotFound,
     /// Operation is disallowed in the entity's current state (`-32002`).
     InvalidStateTransition,
-    /// Safe workspace removal was blocked by dirty files or child workspaces (`-32010`).
+    /// Safe workspace or project removal was blocked by uncommitted or untracked files (`-32010`).
     DirtyWorkspace {
         /// Number of uncommitted modified or untracked files.
         dirty_files: u32,
-        /// Child workspace identifiers blocking removal, if any.
+        /// Managed worktree identifiers containing uncommitted or untracked files, if known.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        child_workspaces: Vec<WorkspaceId>,
+        dirty_workspace_ids: Vec<WorkspaceId>,
+    },
+    /// `workspace.remove` (`remove_children`) or `project.remove` failed because the workspace
+    /// snapshot changed (`-32013`).
+    WorkspacesChanged {
+        /// Authoritative workspace identifiers expected in the snapshot: descendant IDs in BFS
+        /// order for `workspace.remove`, or all project workspace IDs in catalog order for
+        /// `project.remove`.
+        actual_workspace_ids: Vec<WorkspaceId>,
     },
     /// Target branch is already checked out in another worktree (`-32011`).
     BranchInUse {
@@ -197,6 +208,7 @@ impl RpcErrorKind {
         match self {
             Self::NotFound => RPC_CODE_NOT_FOUND,
             Self::InvalidStateTransition => RPC_CODE_INVALID_STATE_TRANSITION,
+            Self::WorkspacesChanged { .. } => RPC_CODE_WORKSPACES_CHANGED,
             Self::DirtyWorkspace { .. } => RPC_CODE_DIRTY_WORKSPACE,
             Self::BranchInUse { .. } => RPC_CODE_BRANCH_IN_USE,
             Self::AnnotationDetached { .. } => RPC_CODE_ANNOTATION_DETACHED,

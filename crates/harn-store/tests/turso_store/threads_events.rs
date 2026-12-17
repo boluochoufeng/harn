@@ -916,7 +916,7 @@ async fn thread_and_workspace_event_queries_filter_correctly() {
             project_id: seed.project.clone(),
             parent_workspace_id: None,
             name: "second".to_owned(),
-            vcs_kind: VcsKind::GitBranch,
+            vcs_kind: VcsKind::GitWorktree,
             path: "/repos/harn/second".to_owned(),
             branch_or_change: "local".to_owned(),
             base_ref: "master".to_owned(),

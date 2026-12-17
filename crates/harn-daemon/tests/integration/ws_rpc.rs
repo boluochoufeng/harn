@@ -18,20 +18,17 @@ use harn_protocol::{
     METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
     METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_THREAD_LIST,
-    METHOD_THREAD_MARK_READ, METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProbeFreshness,
-    ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderInstanceId,
-    ProviderProbeHealthParams, RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification,
-    RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadId, ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId,
-    UserMessageEvent, WorkspaceId, WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+    METHOD_THREAD_MARK_READ, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED,
+    NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProbeFreshness, ProjectAddParams,
+    ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderInstanceId, ProviderProbeHealthParams,
+    RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
+    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadCreateParams, ThreadCreateResult, ThreadId,
+    ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId, UserMessageEvent, WorkspaceId,
     decode_frame, encode_frame,
 };
-use harn_store::{
-    NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, TursoStore, VcsKind,
-};
+use harn_store::{NewEvent, NewProject, NewProviderInstance, NewThread, Store, TursoStore};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -336,32 +333,21 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
     let turn_id = TurnId::try_new("trn_seed").unwrap();
 
     store
-        .create_project(NewProject {
-            id: project_id.clone(),
-            environment_id: EnvironmentId::local(),
-            name: "seeded".to_owned(),
-            root_path: temp.repo_dir().to_string_lossy().into_owned(),
-            default_base_ref: "main".to_owned(),
-            shared_config_json: "{}".to_owned(),
-            created_at_ms: 1_000,
-        })
-        .await
-        .unwrap();
-    store
-        .create_workspace(NewWorkspace {
-            id: workspace_id.clone(),
-            project_id: project_id.clone(),
-            parent_workspace_id: None,
-            name: "main".to_owned(),
-            vcs_kind: VcsKind::GitBranch,
-            path: temp.repo_dir().to_string_lossy().into_owned(),
-            branch_or_change: "main".to_owned(),
-            base_ref: "main".to_owned(),
-            preview_port: None,
-            memory_limit_mb: None,
-            sort_order: 0,
-            created_at_ms: 1_100,
-        })
+        .create_project_with_root_workspace(
+            NewProject {
+                id: project_id.clone(),
+                environment_id: EnvironmentId::local(),
+                name: "seeded".to_owned(),
+                root_path: temp.repo_dir().to_string_lossy().into_owned(),
+                default_base_ref: "main".to_owned(),
+                shared_config_json: "{}".to_owned(),
+                created_at_ms: 1_000,
+            },
+            harn_store::NewRootWorkspace {
+                id: workspace_id.clone(),
+                branch_or_change: "main".into(),
+            },
+        )
         .await
         .unwrap();
     store
@@ -518,19 +504,6 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             }),
         )
         .await;
-    let ws: WorkspaceRegisterLocalResult = actor
-        .call_ok(
-            4,
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: proj.project.id,
-                path: proj.project.root_path,
-                name: Some("extra-main".to_owned()),
-                branch_or_change: Some("main".to_owned()),
-                base_ref: Some("main".to_owned()),
-            }),
-        )
-        .await;
     let provider: ProviderAddInstanceResult = actor
         .call_ok(
             5,
@@ -547,7 +520,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             6,
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
-                workspace_id: ws.workspace.id.clone(),
+                workspace_id: proj.workspace.id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: Some("auto".to_owned()),
@@ -571,7 +544,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
         .call_ok::<serde_json::Value, _>(
             7,
             METHOD_THREAD_LIST,
-            Some(serde_json::json!({ "workspace_id": ws.workspace.id })),
+            Some(serde_json::json!({ "workspace_id": proj.workspace.id })),
         )
         .await;
     assert_eq!(listed.threads.len(), 1);

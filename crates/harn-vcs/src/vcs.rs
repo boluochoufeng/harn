@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use harn_protocol::{DiffDetail, FileDiff, RemoveMode, VcsKind, VcsSnapshotFacts};
+use harn_protocol::{
+    DiffDetail, FileDiff, RemoveMode, VcsKind, VcsSnapshotFacts, WorkspaceCreatePreflightResult,
+};
 
 use crate::error::VcsError;
 
@@ -31,35 +33,35 @@ pub enum WorktreeBranch {
     ExistingBranch {
         /// Existing local branch name to check out.
         branch_name: String,
-        /// Optional base reference recorded for future diffs; defaults to the repo default ref.
-        base_ref: Option<String>,
+        /// Base reference recorded for future diffs.
+        base_ref: String,
     },
 }
 
-/// Specification for provisioning or attaching a VCS-backed workspace.
+/// Specification for provisioning an isolated linked Git worktree ([`VcsKind::GitWorktree`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorktreeSpec {
+    /// Target directory path for the linked worktree (relative paths resolve against `repo_root`).
+    pub target_dir: PathBuf,
+    /// Branch creation or attachment mode for the worktree.
+    pub branch: WorktreeBranch,
+}
+
+/// Target base specification for [`WorkspaceVcs::preflight_worktree_create`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum WorkspaceCreateSpec {
-    /// Provisions an isolated linked worktree directory (`VcsKind::GitWorktree`).
-    ///
-    /// Relative `target_dir` values are resolved relative to the canonicalized `repo_root`.
-    /// Callers own the created directory lifecycle via [`WorkspaceVcs::remove_workspace`].
-    NewWorktree {
-        /// Target directory path for the linked worktree.
-        target_dir: PathBuf,
-        /// Branch creation or attachment mode for the worktree.
-        branch: WorktreeBranch,
+pub enum WorktreePreflightTarget {
+    /// Top-level worktree resolved against `base_ref` in `repo_root`.
+    TopLevel {
+        /// Effective base reference (explicit override or project `default_base_ref`).
+        base_ref: String,
     },
-    /// Binds an existing local branch directly in the repository working tree (`VcsKind::GitBranch`).
-    ///
-    /// Unlike [`Self::NewWorktree`], this does not create a dedicated directory; removing such a
-    /// workspace at the daemon layer must unregister it without deleting the primary checkout.
-    ExistingBranch {
-        /// Existing local branch name to bind in the repository working tree.
-        branch_name: String,
-        /// Optional base reference recorded for future diffs; defaults to the repo default ref
-        /// sampled before any branch switch occurs.
-        base_ref: Option<String>,
+    /// Child worktree resolved in `parent_workspace_path`.
+    Child {
+        /// Directory path of the parent workspace.
+        parent_workspace_path: PathBuf,
+        /// Optional explicit override; `None` resolves the parent's active branch or `HEAD`.
+        base_ref_override: Option<String>,
     },
 }
 
@@ -287,7 +289,22 @@ pub trait WorkspaceVcs: Send + Sync {
         repo_root: &'a Path,
     ) -> BoxFuture<'a, Result<String, VcsError>>;
 
-    /// Creates a new worktree or attaches an existing local branch according to `spec`.
+    /// Checks repository and base availability without changing refs or creating a checkout.
+    ///
+    /// # Errors
+    ///
+    /// Reports unexpected Git process failures.
+    ///
+    /// # Cancel safety
+    ///
+    /// Safe to cancel. Dropping the future kills the read-only Git subprocess.
+    fn preflight_worktree_create<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        target: WorktreePreflightTarget,
+    ) -> BoxFuture<'a, Result<WorkspaceCreatePreflightResult, VcsError>>;
+
+    /// Creates a linked worktree for the branch selected by `spec`.
     ///
     /// # Cancel safety
     ///
@@ -304,7 +321,7 @@ pub trait WorkspaceVcs: Send + Sync {
     fn create_workspace<'a>(
         &'a self,
         repo_root: &'a Path,
-        spec: WorkspaceCreateSpec,
+        spec: NewWorktreeSpec,
     ) -> BoxFuture<'a, Result<CreatedWorkspace, VcsError>>;
 
     /// Derives a child worktree branched from an existing parent workspace's active branch or `HEAD`.

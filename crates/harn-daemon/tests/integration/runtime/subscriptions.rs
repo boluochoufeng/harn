@@ -8,15 +8,15 @@ use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_ledger::QuotaAvailability;
 use harn_protocol::{
     EventAppendedNotification, EventKind, EventSeq, FocusCounts, FocusCountsChangedNotification,
-    HomeIsolation, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
-    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_EVENTS,
-    METHOD_THREAD_MARK_READ, METHOD_WORKSPACE_REGISTER_LOCAL, NOTIF_EVENT_APPENDED,
+    HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROVIDER_LIST_INSTANCES,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ, NOTIF_EVENT_APPENDED,
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, ProbeFreshness,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    QuotaUpdatedNotification, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadEventsParams, ThreadEventsResult, ThreadMarkReadParams,
-    ThreadMarkReadResult, ThreadStatus, ThreadStatusChangedNotification, TurnId,
-    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+    ProjectAddParams, ProjectAddResult, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, QuotaUpdatedNotification, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadStatus,
+    ThreadStatusChangedNotification, TurnId,
 };
 use tokio::time;
 
@@ -408,17 +408,15 @@ async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_d
     .unwrap();
     let mut ctrl = RpcClient::connect(server.socket_path()).await;
 
-    let (project_id, ws1_id, prov) =
+    let (_, ws1_id, prov) =
         seed_project_ws_provider(&mut ctrl, &repo_dir, HomeIsolation::HostDefault).await;
-    let ws2: WorkspaceRegisterLocalResult = ctrl
+    let ws2: ProjectAddResult = ctrl
         .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id,
-                path: ws2_dir.display().to_string(),
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: ws2_dir.display().to_string(),
                 name: Some("ws2".to_owned()),
-                branch_or_change: None,
-                base_ref: None,
+                default_base_ref: None,
             }),
         )
         .await;

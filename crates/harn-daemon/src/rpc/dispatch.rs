@@ -14,15 +14,15 @@ use harn_protocol::{
     METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_REGISTER_LOCAL, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
+    METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
     ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
     ProviderRefreshQuotaParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
     RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
     SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
     ThreadCancelTurnParams, ThreadCreateParams, ThreadEventsParams, ThreadListParams,
     ThreadMarkReadParams, ThreadQueueParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
-    WorkspaceCreateParams, WorkspaceDiffParams, WorkspaceListParams, WorkspaceRegisterLocalParams,
-    WorkspaceRemoveParams,
+    WorkspaceCreateParams, WorkspaceCreatePreflightParams, WorkspaceDiffParams,
+    WorkspaceListParams, WorkspaceRemoveParams,
 };
 use harn_protocol::{
     METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
@@ -299,9 +299,9 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
             })
             .await
         }
-        METHOD_WORKSPACE_REGISTER_LOCAL => {
-            dispatch_required_params(req, |params: WorkspaceRegisterLocalParams| {
-                runtime.workspace_register_local(params)
+        METHOD_WORKSPACE_PREFLIGHT_CREATE => {
+            dispatch_required_params(req, |params: WorkspaceCreatePreflightParams| {
+                runtime.workspace_preflight_create(params)
             })
             .await
         }

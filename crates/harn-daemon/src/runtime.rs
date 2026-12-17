@@ -441,15 +441,21 @@ mod tests {
         let id = harn_protocol::ProjectId::try_new("prj_malformed").unwrap();
         runtime
             .store
-            .create_project(harn_store::NewProject {
-                id: id.clone(),
-                environment_id: harn_protocol::EnvironmentId::local(),
-                name: "malformed".to_owned(),
-                root_path: env.root.to_string_lossy().into_owned(),
-                default_base_ref: "main".to_owned(),
-                shared_config_json: r#"{"mcp_servers":"invalid"}"#.to_owned(),
-                created_at_ms: 1000,
-            })
+            .create_project_with_root_workspace(
+                harn_store::NewProject {
+                    id: id.clone(),
+                    environment_id: harn_protocol::EnvironmentId::local(),
+                    name: "malformed".to_owned(),
+                    root_path: env.root.to_string_lossy().into_owned(),
+                    default_base_ref: "main".to_owned(),
+                    shared_config_json: r#"{"mcp_servers":"invalid"}"#.to_owned(),
+                    created_at_ms: 1000,
+                },
+                harn_store::NewRootWorkspace {
+                    id: harn_protocol::WorkspaceId::try_new("ws_root").unwrap(),
+                    branch_or_change: "main".into(),
+                },
+            )
             .await
             .unwrap();
         assert!(runtime.load_project_mcp_servers(&id).await.is_empty());
@@ -472,22 +478,11 @@ mod tests {
     ) -> (TestEnvironment, Arc<DaemonRuntime>, harn_protocol::Thread) {
         let (env, runtime, provider) = runtime_with_provider(tag).await;
         let path = env.root.to_str().unwrap().to_owned();
-        let project = runtime
+        let workspace = runtime
             .project_add(harn_protocol::ProjectAddParams {
                 root_path: path.clone(),
                 name: None,
                 default_base_ref: Some("main".into()),
-            })
-            .await
-            .unwrap()
-            .project;
-        let workspace = runtime
-            .workspace_register_local(harn_protocol::WorkspaceRegisterLocalParams {
-                project_id: project.id,
-                path,
-                name: None,
-                branch_or_change: None,
-                base_ref: None,
             })
             .await
             .unwrap()

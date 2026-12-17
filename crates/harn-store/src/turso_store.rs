@@ -23,7 +23,7 @@ use turso::Builder;
 use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, EnvironmentRecord, NewAnnotation, NewEvent, NewProject,
-    NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
+    NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord,
     ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
     ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
 };
@@ -207,13 +207,18 @@ impl Store for TursoStore {
         self.list_environments_read()
     }
 
-    fn create_project(
+    fn create_project_with_root_workspace(
         &self,
         project: NewProject,
-    ) -> BoxFuture<'_, Result<ProjectRecord, StoreError>> {
+        root: NewRootWorkspace,
+    ) -> BoxFuture<'_, Result<(ProjectRecord, WorkspaceRecord), StoreError>> {
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Catalog(CatalogWrite::CreateProject { project, reply })
+                WriteCommand::Catalog(CatalogWrite::CreateProjectWithRootWorkspace {
+                    project,
+                    root,
+                    reply,
+                })
             })
             .await
         })

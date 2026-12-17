@@ -6,6 +6,12 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VcsError {
+    /// Repository exists but contains no commits yet (unborn `HEAD` and no resolvable refs).
+    #[error("repository `{}` has no commits yet", path.display())]
+    UnbornRepository {
+        /// Path to the unborn repository root.
+        path: PathBuf,
+    },
     /// Target branch is already checked out in another worktree (Exception #9 / `-32011`).
     #[error("branch `{branch}` is already checked out at `{}`", conflict_path.display())]
     BranchInUse {

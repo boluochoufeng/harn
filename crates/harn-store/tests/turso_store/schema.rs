@@ -158,9 +158,15 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
     // ON DELETE SET NULL: deleting parent workspace clears child's parent_workspace_id.
     store.delete_workspace(&seed.workspace).await.unwrap();
     let remaining_ws = store.list_workspaces(Some(&seed.project)).await.unwrap();
-    assert_eq!(remaining_ws.len(), 1);
-    assert_eq!(remaining_ws[0].id, child_ws_id);
-    assert_eq!(remaining_ws[0].parent_workspace_id, None);
+    assert_eq!(remaining_ws.len(), 2);
+    assert_eq!(
+        remaining_ws
+            .iter()
+            .find(|ws| ws.id == child_ws_id)
+            .unwrap()
+            .parent_workspace_id,
+        None
+    );
 
     // Deleting missing entities returns StoreError::NotFound.
     assert!(matches!(
@@ -397,14 +403,14 @@ async fn reopen_preserves_state_and_unix_file_permissions() {
             .len(),
         1
     );
-    assert_eq!(reopened.list_workspaces(None).await.unwrap().len(), 1);
+    assert_eq!(reopened.list_workspaces(None).await.unwrap().len(), 2);
     assert_eq!(
         reopened
             .list_workspaces(Some(&seed.project))
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
     assert_eq!(reopened.list_provider_instances().await.unwrap().len(), 1);
     assert_eq!(reopened.list_threads(None).await.unwrap().len(), 1);

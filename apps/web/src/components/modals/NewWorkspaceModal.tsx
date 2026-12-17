@@ -1,11 +1,37 @@
-import { useState } from "react";
-import { FolderOpen } from "lucide-react";
-import { DirectoryPicker } from "@/components/ui/DirectoryPicker";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import type { WorkspaceCreatePreflightResult } from "@/generated/protocol";
 import { HarnRpcError } from "@/rpc/types";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ModalShell } from "./ModalShell";
 
-type WorkspaceCreateTab = "new_worktree" | "existing_branch" | "register_local";
+const PREFLIGHT_DEBOUNCE_MS = 300;
+type PreflightState =
+  | { kind: "loading" }
+  | { kind: "result"; outcome: WorkspaceCreatePreflightResult }
+  | { kind: "rpc_error"; message: string };
+
+function checkMessage(check: PreflightState) {
+  if (check.kind === "loading") return "Checking Git repository...";
+  if (check.kind === "rpc_error") return `Could not verify repository state: ${check.message}`;
+  const outcome = check.outcome;
+  switch (outcome.kind) {
+    case "ready":
+      return null;
+    case "not_git_repository":
+      return "This project folder is not a Git repository. Continue working in the project folder, or initialize Git and retry.";
+    case "unborn_repository":
+      return "This Git repository has no commits yet. Make an initial commit before creating an isolated worktree, or continue in the project folder.";
+    case "base_ref_not_found":
+      return `Base ref "${outcome.base_ref}" could not be resolved to a commit. Update Base ref below or retry.`;
+    case "invalid_base_ref":
+      return `Invalid base ref "${outcome.base_ref}": ${outcome.reason}.`;
+    case "parent_head_unresolvable":
+      return `Parent workspace HEAD (${outcome.reference}) has no commits yet and cannot be branched from. Set an explicit Base ref below or commit in the parent workspace.`;
+    case "parent_not_in_repository":
+      return "The parent workspace is not a Git checkout belonging to this project repository. Create a top-level isolated workspace from the project row instead.";
+  }
+}
 
 function normalizePathForCompare(raw: string): string {
   const collapsed = raw.replace(/\/+/g, "/");
@@ -28,18 +54,82 @@ export function NewWorkspaceModal({
     ? wb.workspaces.find((w) => w.id === parentWorkspaceId)
     : undefined;
 
-  const [mode, setMode] = useState<WorkspaceCreateTab>("new_worktree");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [branchMode, setBranchMode] = useState<"new" | "existing">("new");
+  const [workspaceName, setWorkspaceName] = useState("");
   const [branchName, setBranchName] = useState("");
   const [baseRef, setBaseRef] = useState("");
-  const [workspaceName, setWorkspaceName] = useState("");
-  const [localPath, setLocalPath] = useState("");
-  const [localBranchLabel, setLocalBranchLabel] = useState("");
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [preflight, setPreflight] = useState<PreflightState>({ kind: "loading" });
+  const dialogRef = useRef<HTMLFormElement>(null);
+  const submitBtnRef = useRef<HTMLButtonElement>(null);
+  const preflightSeqRef = useRef(0);
+  const timer = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(false);
+  const { preflightCreateWorkspace } = wb;
+  const runCheck = useCallback(
+    async (seq: number, base: string) => {
+      try {
+        const outcome = await preflightCreateWorkspace({
+          project_id: projectId,
+          parent_workspace_id: parentWorkspaceId,
+          base_ref: base.trim() || undefined,
+        });
+        if (!mountedRef.current || seq !== preflightSeqRef.current) return;
+        setPreflight({ kind: "result", outcome });
+        if (
+          ["base_ref_not_found", "invalid_base_ref", "parent_head_unresolvable"].includes(
+            outcome.kind,
+          )
+        )
+          setAdvancedOpen(true);
+      } catch (err) {
+        if (!mountedRef.current || seq !== preflightSeqRef.current) return;
+        setPreflight({
+          kind: "rpc_error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [projectId, parentWorkspaceId, preflightCreateWorkspace],
+  );
+
+  useLayoutEffect(() => {
+    dialogRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    void runCheck(++preflightSeqRef.current, "");
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(timer.current);
+    };
+  }, [runCheck]);
+
+  function checkBase(value: string, delay: number) {
+    window.clearTimeout(timer.current);
+    const seq = ++preflightSeqRef.current;
+    setPreflight({ kind: "loading" });
+    if (delay) timer.current = window.setTimeout(() => void runCheck(seq, value), delay);
+    else void runCheck(seq, value);
+  }
+
+  const ready =
+    preflight.kind === "result" && preflight.outcome.kind === "ready" ? preflight.outcome : null;
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const active = document.activeElement;
+    if (ready && dialog && (active === null || !dialog.contains(active) || active === dialog))
+      submitBtnRef.current?.focus();
+  }, [ready]);
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [conflictPath, setConflictPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const effectiveMode: WorkspaceCreateTab = parentWs ? "new_worktree" : mode;
+  const existing = !parentWorkspaceId && branchMode === "existing";
+  const trimmedBranch = branchName.trim();
+  const trimmedBaseRef = baseRef.trim() || undefined;
+  const canSubmit = !isSubmitting && !!ready && (!existing || !!trimmedBranch);
   const normalizedConflict = conflictPath ? normalizePathForCompare(conflictPath) : "";
   const conflictingWs = normalizedConflict
     ? (wb.workspaces.find(
@@ -49,71 +139,28 @@ export function NewWorkspaceModal({
       null)
     : null;
 
-  const switchMode = (next: WorkspaceCreateTab) => {
-    if (isSubmitting) return;
-    setMode(next);
-    setPickerOpen(false);
-    setError(null);
-    setConflictPath(null);
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (!canSubmit) return;
     setError(null);
     setConflictPath(null);
-
-    if (effectiveMode === "register_local") {
-      if (!localPath.trim()) {
-        setError("Enter an existing local directory path to register.");
-        return;
-      }
-      setPickerOpen(false);
-      setIsSubmitting(true);
-      try {
-        await wb.registerLocalWorkspace({
-          projectId,
-          path: localPath,
-          name: workspaceName || undefined,
-          branchOrChange: localBranchLabel || undefined,
-          baseRef: baseRef || undefined,
-        });
-        onClose();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to register workspace");
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
-
-    const trimmedBranch = branchName.trim();
-    if (!trimmedBranch) {
-      setError("Enter a branch name.");
-      return;
-    }
-
-    const trimmedName = workspaceName.trim() || null;
-    const trimmedBaseRef = baseRef.trim() || null;
-
     setIsSubmitting(true);
     try {
       await wb.createWorkspace({
         project_id: projectId,
-        name: trimmedName,
-        mode:
-          effectiveMode === "new_worktree"
-            ? {
-                kind: "new_worktree",
-                branch_name: trimmedBranch,
-                base_ref: trimmedBaseRef,
-                parent_workspace_id: parentWs?.id ?? null,
-              }
-            : {
-                kind: "existing_branch",
-                branch_name: trimmedBranch,
-                base_ref: trimmedBaseRef,
-              },
+        name: workspaceName.trim() || undefined,
+        mode: existing
+          ? {
+              kind: "existing_branch_worktree",
+              branch_name: trimmedBranch,
+              base_ref: trimmedBaseRef,
+            }
+          : {
+              kind: "new_worktree",
+              branch_name: trimmedBranch || undefined,
+              base_ref: trimmedBaseRef,
+              parent_workspace_id: parentWorkspaceId,
+            },
       });
       onClose();
     } catch (err) {
@@ -133,14 +180,15 @@ export function NewWorkspaceModal({
     ? `Inherit (${parentWs.branch_or_change})`
     : `Default (${defaultBaseLabel})`;
 
-  const modeHelperText = parentWs
-    ? `Derives a child Git worktree from ${parentWs.branch_or_change}. Leave Base ref blank to inherit the parent workspace's active branch or HEAD.`
-    : effectiveMode === "new_worktree"
-      ? "Creates a managed sibling Git worktree on a new branch."
-      : effectiveMode === "existing_branch"
-        ? "Checks out and binds an existing local branch in place at the project root."
-        : "Registers an existing directory as a workspace without creating a Git worktree.";
-
+  const effectiveBase =
+    ready?.resolved_base_ref ?? trimmedBaseRef ?? parentWs?.branch_or_change ?? defaultBaseLabel;
+  const summary = existing
+    ? trimmedBranch
+      ? `Creates an isolated worktree checking out existing branch ${trimmedBranch}. Diffs compare against ${effectiveBase}.`
+      : "Creates an isolated worktree checking out an existing local branch."
+    : `Creates an isolated worktree on ${trimmedBranch ? "new branch " + trimmedBranch : "a new branch"} from ${effectiveBase}.`;
+  const message = checkMessage(preflight);
+  const inputClass = "mt-1 block h-8 w-full rounded-[7px] px-2.5 text-[13px]";
   const inputStyle = {
     background: "var(--harn-elevated)",
     border: "1px solid var(--harn-border-strong)",
@@ -152,228 +200,109 @@ export function NewWorkspaceModal({
       title={
         parentWs
           ? `Create child worktree from ${parentWs.branch_or_change}`
-          : `New workspace in ${project?.name ?? "project"}`
+          : `New isolated workspace in ${project?.name ?? "project"}`
       }
-      maxWidth={effectiveMode === "register_local" && pickerOpen ? "540px" : "480px"}
+      maxWidth="480px"
       onClose={onClose}
     >
-      <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3">
-        <fieldset
-          disabled={isSubmitting}
-          className="m-0 flex min-w-0 flex-col gap-3 border-0 p-0 disabled:opacity-70"
-        >
-          {!parentWs && (
-          <div
-            role="tablist"
-            className="inline-flex w-fit rounded-[7px] p-0.5"
-            style={{ background: "var(--harn-elevated)" }}
-          >
-            {(
-              [
-                { id: "new_worktree", label: "New git worktree" },
-                { id: "existing_branch", label: "Use existing branch" },
-                { id: "register_local", label: "Register local directory" },
-              ] as const
-            ).map((tab) => (
+      <form
+        tabIndex={-1}
+        ref={dialogRef}
+        onSubmit={handleSubmit}
+        className="flex flex-col gap-3 text-[12.5px] outline-none"
+      >
+        <p className="break-words text-[var(--harn-fg-2)]">{summary}</p>
+        {message && (
+          <div role="status" className="rounded-[7px] bg-[var(--harn-elevated)] p-2.5">
+            {message}
+            {preflight.kind !== "loading" && (
               <button
-                key={tab.id}
                 type="button"
-                role="tab"
-                aria-selected={mode === tab.id}
-                onClick={() => switchMode(tab.id)}
-                className="cursor-pointer rounded-[5px] px-2.5 py-1 text-[12px] font-medium"
-                style={{
-                  background: mode === tab.id ? "var(--harn-canvas)" : "transparent",
-                  color: mode === tab.id ? "var(--harn-fg)" : "var(--harn-fg-2)",
-                }}
+                className="ml-2 cursor-pointer underline"
+                onClick={() => checkBase(baseRef, 0)}
               >
-                {tab.label}
+                Retry check
               </button>
-            ))}
+            )}
           </div>
         )}
-
-        <div className="text-[12px]" style={{ color: "var(--harn-fg-muted)" }}>
-          {modeHelperText}
-        </div>
-
-        {effectiveMode === "register_local" ? (
-          <>
-            <div>
-              <label
-                htmlFor="new-ws-local-path"
-                className="mb-1 block text-[12px]"
-                style={{ color: "var(--harn-fg-2)" }}
-              >
-                Local directory path
-              </label>
-              <div className="flex gap-2">
+        <fieldset disabled={isSubmitting} className="flex min-w-0 flex-col gap-3">
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen(!advancedOpen)}
+            className="flex w-fit cursor-pointer items-center gap-1 text-[12.5px] font-medium text-[var(--harn-fg-2)]"
+          >
+            {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}Advanced
+          </button>
+          {advancedOpen && (
+            <>
+              <label>
+                Workspace name (optional)
                 <input
-                  id="new-ws-local-path"
-                  type="text"
-                  value={localPath}
-                  onChange={(e) => setLocalPath(e.target.value)}
-                  placeholder={project?.root_path ?? "/absolute/path/to/workspace"}
-                  className="harn-mono h-8 min-w-0 flex-1 rounded-[7px] px-2.5 text-[13px] outline-none"
+                  className={inputClass}
                   style={inputStyle}
+                  placeholder="Defaults to branch name"
+                  value={workspaceName}
+                  onChange={(e) => setWorkspaceName(e.target.value)}
                 />
-                <button
-                  type="button"
-                  onClick={() => setPickerOpen((open) => !open)}
-                  aria-expanded={pickerOpen}
-                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12.5px] font-medium hover:bg-[var(--harn-hover)]"
-                  style={{
-                    background: pickerOpen ? "var(--harn-hover)" : "var(--harn-elevated)",
-                    border: "1px solid var(--harn-border-strong)",
-                    color: "var(--harn-fg)",
-                  }}
+              </label>
+              {!parentWorkspaceId && (
+                <div
+                  role="radiogroup"
+                  aria-label="Branch mode"
+                  className="flex gap-1 rounded-[7px] bg-[var(--harn-elevated)] p-1"
                 >
-                  <FolderOpen size={13} />
-                  <span>Browse</span>
-                </button>
-              </div>
-              {pickerOpen && (
-                <div className="mt-2">
-                  <DirectoryPicker
-                    initialPath={localPath || project?.root_path}
-                    onSelect={(selected) => {
-                      setLocalPath(selected);
-                      setPickerOpen(false);
-                      setError(null);
-                    }}
-                    onClose={() => setPickerOpen(false)}
-                  />
+                  {(["new", "existing"] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="radio"
+                      aria-checked={branchMode === mode}
+                      onClick={() => {
+                        setBranchMode(mode);
+                        setError(null);
+                        setConflictPath(null);
+                      }}
+                      className="flex-1 cursor-pointer rounded-[5px] py-1 aria-checked:bg-[var(--harn-canvas)]"
+                    >
+                      {mode === "new" ? "New branch" : "Existing local branch"}
+                    </button>
+                  ))}
                 </div>
               )}
-            </div>
-
-            <div>
-              <label
-                htmlFor="new-ws-name"
-                className="mb-1 block text-[12px]"
-                style={{ color: "var(--harn-fg-2)" }}
-              >
-                Workspace name (optional)
-              </label>
-              <input
-                id="new-ws-name"
-                type="text"
-                value={workspaceName}
-                onChange={(e) => setWorkspaceName(e.target.value)}
-                placeholder="Defaults to folder name"
-                className="h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-                style={inputStyle}
-              />
-            </div>
-
-            <div className="grid grid-cols-[1fr_160px] gap-2.5">
-              <div>
-                <label
-                  htmlFor="new-ws-branch-label"
-                  className="mb-1 block text-[12px]"
-                  style={{ color: "var(--harn-fg-2)" }}
-                >
-                  Branch or label (optional)
-                </label>
+              <label>
+                {existing ? "Existing local branch" : "New branch name (optional)"}
                 <input
-                  id="new-ws-branch-label"
-                  type="text"
-                  value={localBranchLabel}
-                  onChange={(e) => setLocalBranchLabel(e.target.value)}
-                  placeholder="Auto-detect branch"
-                  className="harn-mono h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
+                  className={inputClass}
                   style={inputStyle}
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="new-ws-base-ref"
-                  className="mb-1 block text-[12px]"
-                  style={{ color: "var(--harn-fg-2)" }}
-                >
-                  Base ref (optional)
-                </label>
-                <input
-                  id="new-ws-base-ref"
-                  type="text"
-                  value={baseRef}
-                  onChange={(e) => setBaseRef(e.target.value)}
-                  placeholder={baseRefPlaceholder}
-                  className="harn-mono h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-                  style={inputStyle}
-                />
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="grid grid-cols-[1fr_160px] gap-2.5">
-              <div>
-                <label
-                  htmlFor="new-ws-branch"
-                  className="mb-1 block text-[12px]"
-                  style={{ color: "var(--harn-fg-2)" }}
-                >
-                  Branch name
-                </label>
-                <input
-                  id="new-ws-branch"
-                  type="text"
                   value={branchName}
                   onChange={(e) => setBranchName(e.target.value)}
-                  placeholder={
-                    parentWs
-                      ? `${parentWs.branch_or_change}-sub`
-                      : effectiveMode === "existing_branch"
-                        ? defaultBaseLabel
-                        : "feat/new-task"
-                  }
-                  className="harn-mono h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-                  style={inputStyle}
+                  placeholder={existing ? "feat/existing-branch" : "Auto-generated (harn-...)"}
                 />
-              </div>
-              <div>
-                <label
-                  htmlFor="new-ws-base-ref"
-                  className="mb-1 block text-[12px]"
-                  style={{ color: "var(--harn-fg-2)" }}
-                >
-                  Base ref (optional)
-                </label>
-                <input
-                  id="new-ws-base-ref"
-                  type="text"
-                  value={baseRef}
-                  onChange={(e) => setBaseRef(e.target.value)}
-                  placeholder={baseRefPlaceholder}
-                  className="harn-mono h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-                  style={inputStyle}
-                />
-              </div>
-            </div>
-
-            <div>
-              <label
-                htmlFor="new-ws-name"
-                className="mb-1 block text-[12px]"
-                style={{ color: "var(--harn-fg-2)" }}
-              >
-                Workspace name (optional)
               </label>
-              <input
-                id="new-ws-name"
-                type="text"
-                value={workspaceName}
-                onChange={(e) => setWorkspaceName(e.target.value)}
-                placeholder="Defaults to branch name"
-                className="h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none"
-                style={inputStyle}
-              />
-            </div>
-          </>
-        )}
+              {existing && (
+                <p className="text-[var(--harn-fg-muted)]">
+                  Checks out this branch into a new worktree directory. Base ref below is used only
+                  for diff comparisons and does not change the checked-out commit.
+                </p>
+              )}
+              <label>
+                {existing ? "Base ref for diffs (optional)" : "Base ref (optional)"}
+                <input
+                  className={inputClass}
+                  style={inputStyle}
+                  placeholder={baseRefPlaceholder}
+                  value={baseRef}
+                  onChange={(e) => {
+                    setBaseRef(e.target.value);
+                    checkBase(e.target.value, PREFLIGHT_DEBOUNCE_MS);
+                  }}
+                />
+              </label>
+            </>
+          )}
         </fieldset>
-
         {conflictPath !== null && (
           <div
             role="alert"
@@ -427,18 +356,13 @@ export function NewWorkspaceModal({
             Cancel
           </button>
           <button
+            ref={submitBtnRef}
             type="submit"
-            disabled={isSubmitting}
+            disabled={!canSubmit}
             className="h-[30px] cursor-pointer rounded-[7px] px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-60"
             style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
           >
-            {effectiveMode === "register_local"
-              ? isSubmitting
-                ? "Registering..."
-                : "Register workspace"
-              : isSubmitting
-                ? "Creating..."
-                : "Create workspace"}
+            {isSubmitting ? "Creating..." : "Create workspace"}
           </button>
         </div>
       </form>

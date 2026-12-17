@@ -157,6 +157,7 @@ pub(crate) fn project_to_dto(record: ProjectRecord) -> Project {
         environment_id: record.environment_id,
         name: record.name,
         root_path: record.root_path,
+        root_workspace_id: record.root_workspace_id,
         default_base_ref: record.default_base_ref,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,

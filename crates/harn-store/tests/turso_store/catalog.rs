@@ -166,32 +166,21 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
     let other_ws = WorkspaceId::try_new("ws_other").unwrap();
     let other_thr = ThreadId::try_new("thr_other").unwrap();
     store
-        .create_project(NewProject {
-            id: other_proj.clone(),
-            environment_id: EnvironmentId::local(),
-            name: "other".to_owned(),
-            root_path: "/repos/other".to_owned(),
-            default_base_ref: "main".to_owned(),
-            shared_config_json: "{}".to_owned(),
-            created_at_ms: 1_700,
-        })
-        .await
-        .unwrap();
-    store
-        .create_workspace(NewWorkspace {
-            id: other_ws.clone(),
-            project_id: other_proj.clone(),
-            parent_workspace_id: None,
-            name: "main".to_owned(),
-            vcs_kind: VcsKind::GitBranch,
-            path: "/repos/other".to_owned(),
-            branch_or_change: "main".to_owned(),
-            base_ref: "main".to_owned(),
-            preview_port: None,
-            memory_limit_mb: None,
-            sort_order: 0,
-            created_at_ms: 1_710,
-        })
+        .create_project_with_root_workspace(
+            NewProject {
+                id: other_proj.clone(),
+                environment_id: EnvironmentId::local(),
+                name: "other".to_owned(),
+                root_path: "/repos/other".to_owned(),
+                default_base_ref: "main".to_owned(),
+                shared_config_json: "{}".to_owned(),
+                created_at_ms: 1_700,
+            },
+            harn_store::NewRootWorkspace {
+                id: other_ws.clone(),
+                branch_or_change: "main".into(),
+            },
+        )
         .await
         .unwrap();
     store
@@ -377,5 +366,109 @@ async fn descendant_workspace_query_and_atomic_batch_deletion() {
     assert!(store.get_workspace(&sibling).await.unwrap().is_some());
     assert!(store.get_thread(&seed.thread).await.unwrap().is_none());
 
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_root_is_atomic_unique_protected_and_required() {
+    let temp = TempDbDir::new("store-roots");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+    let second = NewProject {
+        id: ProjectId::try_new("prj_second").unwrap(),
+        environment_id: EnvironmentId::local(),
+        name: "other".into(),
+        root_path: "/second".into(),
+        default_base_ref: "main".into(),
+        shared_config_json: "{}".into(),
+        created_at_ms: 2000,
+    };
+    let root = |id| harn_store::NewRootWorkspace {
+        id,
+        branch_or_change: "local".into(),
+    };
+    assert!(matches!(
+        store
+            .create_project_with_root_workspace(second.clone(), root(seed.workspace.clone()))
+            .await,
+        Err(StoreError::ConstraintViolation { .. })
+    ));
+    assert!(store.get_project(&second.id).await.unwrap().is_none());
+    let (project, ws) = store
+        .create_project_with_root_workspace(
+            second,
+            root(WorkspaceId::try_new("ws_second").unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws.id, project.root_workspace_id);
+    assert_eq!(ws.vcs_kind, VcsKind::ProjectFolder);
+    assert_eq!(ws.path, project.root_path);
+    assert_eq!(ws.parent_workspace_id, None);
+    assert_eq!(
+        store.get_project(&project.id).await.unwrap(),
+        Some(project.clone())
+    );
+    assert_eq!(
+        store
+            .list_projects(Some(&EnvironmentId::local()))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .list_projects(Some(&EnvironmentId::try_new("env_other").unwrap()))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store.delete_workspace(&ws.id).await,
+        Err(StoreError::ConstraintViolation { .. })
+    ));
+    assert!(matches!(
+        store
+            .delete_workspaces(&[seed.workspace.clone(), ws.id.clone()])
+            .await,
+        Err(StoreError::ConstraintViolation { .. })
+    ));
+    assert!(
+        store
+            .get_workspace(&seed.workspace)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (_db, conn) = open_raw_turso(&temp.db_path()).await;
+    assert!(
+        conn.execute(
+            "UPDATE workspaces SET parent_workspace_id='ws_1' WHERE id='ws_root'",
+            ()
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE workspaces SET vcs_kind='project_folder' WHERE id='ws_1'",
+            ()
+        )
+        .await
+        .is_err()
+    );
+    conn.execute("DELETE FROM workspaces WHERE id='ws_second'", ())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.get_project(&project.id).await,
+        Err(StoreError::CorruptedData { .. })
+    ));
+    assert!(matches!(
+        store.list_projects(None).await,
+        Err(StoreError::CorruptedData { .. })
+    ));
     store.close().await.unwrap();
 }

@@ -136,8 +136,8 @@ export function StageOnboardingHero() {
         Connected to local harnd {wb.hello?.harnd_version ?? ""}
       </h1>
       <p className="mt-1.5 text-[13.5px]" style={{ color: "var(--harn-fg-2)" }}>
-        This daemon database is empty. Add a local project workspace and a provider
-        account to start your first live agent thread.
+        This daemon database is empty. Add a project folder and a provider account to start your
+        first live agent thread.
       </p>
       <div className="mt-6 flex flex-wrap justify-center gap-2.5">
         {wb.projects.length === 0 ? (
@@ -150,7 +150,7 @@ export function StageOnboardingHero() {
             style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
           >
             <FolderPlus size={14} />
-            <span>Add local project</span>
+            <span>Add project</span>
           </button>
         ) : (
           <button
@@ -162,7 +162,7 @@ export function StageOnboardingHero() {
             style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
           >
             <FolderPlus size={14} />
-            <span>New workspace</span>
+            <span>New isolated workspace</span>
           </button>
         )}
 

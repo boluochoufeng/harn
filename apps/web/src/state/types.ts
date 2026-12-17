@@ -39,6 +39,8 @@ import type {
   Workspace,
   WorkspaceChildPolicy,
   WorkspaceCreateParams,
+  WorkspaceCreatePreflightParams,
+  WorkspaceCreatePreflightResult,
   WorkspaceDiffResult,
   WorkspaceId,
   WorkspaceRemoveResult,
@@ -56,14 +58,6 @@ export type ThemeMode = "dark" | "light";
 export type InspectorTab = "launcher" | "diff" | "preview" | "terminal";
 export type ConnectionState = "connecting" | "connected" | "error";
 export type SettingsTab = "providers" | "general" | "daemon";
-
-export interface RegisterLocalWorkspaceRequest {
-  projectId: ProjectId;
-  path: string;
-  name?: string;
-  branchOrChange?: string;
-  baseRef?: string;
-}
 
 export interface CreateDiffAnnotationInput {
   workspaceId?: WorkspaceId;
@@ -379,6 +373,7 @@ export interface WorkbenchContextValue {
   removeProject: (
     projectId: ProjectId,
     removeMode: RemoveMode,
+    expectedWorkspaceIds: WorkspaceId[],
   ) => Promise<ProjectRemoveResult>;
   addProviderAccount: (params: {
     driverKind: DriverKind;
@@ -394,7 +389,9 @@ export interface WorkbenchContextValue {
   probeProviderHealth: (instanceId?: ProviderInstanceId) => Promise<ProviderInstanceHealth[]>;
   refreshQuotas: (instanceId?: ProviderInstanceId) => Promise<string | null>;
   listDirectory: (params?: Partial<FsListDirParams>) => Promise<FsListDirResult>;
-  registerLocalWorkspace: (req: RegisterLocalWorkspaceRequest) => Promise<Workspace>;
+  preflightCreateWorkspace: (
+    params: WorkspaceCreatePreflightParams,
+  ) => Promise<WorkspaceCreatePreflightResult>;
   createWorkspace: (params: WorkspaceCreateParams) => Promise<Workspace>;
   removeWorkspace: (
     workspaceId: WorkspaceId,

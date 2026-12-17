@@ -105,6 +105,9 @@ impl RpcClient {
         } else {
             result.clone()
         };
+        if method == harn_protocol::METHOD_PROJECT_ADD {
+            expected = json!({"project": result["project"]});
+        }
         expected["kind"] = json!(kind);
         let change = RpcNotification::new(harn_protocol::NOTIF_CATALOG_CHANGED, Some(expected));
         // call_raw buffers only frames read before the matching response.
@@ -115,6 +118,14 @@ impl RpcClient {
         );
         self.buffered_notifications.remove(0);
         assert_eq!(sibling.next_notification().await, change, "{method}");
+        if method == harn_protocol::METHOD_PROJECT_ADD {
+            let root = RpcNotification::new(
+                harn_protocol::NOTIF_CATALOG_CHANGED,
+                Some(json!({"kind": "workspace_upserted", "workspace": result["workspace"]})),
+            );
+            assert_eq!(self.buffered_notifications.remove(0), root);
+            assert_eq!(sibling.next_notification().await, root);
+        }
         result
     }
 

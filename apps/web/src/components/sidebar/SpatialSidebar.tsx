@@ -11,10 +11,11 @@ import {
   SquarePen,
   Sun,
   Trash2,
-  Unlink,
+  Folder,
+  GitBranch,
 } from "lucide-react";
 import { StatusGlyph } from "@/components/ui/StatusGlyph";
-import { orderProjectWorkspaces } from "@/lib/workspaceTree";
+import { getWorkspaceDisplayTitle, orderProjectWorkspaces } from "@/lib/workspaceTree";
 import { getWorkspaceAggregateStatus, useWorkbench } from "@/state/workbenchStore";
 import { QuotaHud } from "./QuotaHud";
 
@@ -191,7 +192,7 @@ export function SpatialSidebar() {
                   style={{ color: "var(--harn-fg-muted)" }}
                 >
                   <Plus size={12} />
-                  <span>Add local project...</span>
+                  <span>Add project...</span>
                 </button>
               )}
 
@@ -227,12 +228,12 @@ export function SpatialSidebar() {
                             onClick={() =>
                               wb.setActiveModal({ kind: "new_workspace", projectId: proj.id })
                             }
-                            title={`New worktree or branch in ${proj.name} (Mod+Shift+N)`}
-                            className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-[4px] px-1.5 text-[11.5px] hover:bg-[var(--harn-hover)]"
+                            aria-label={`New isolated workspace in ${proj.name}`}
+                            title={`New isolated workspace in ${proj.name} (Mod+Shift+N)`}
+                            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)]"
                             style={{ color: "var(--harn-fg-muted)" }}
                           >
                             <Plus size={11} />
-                            <span>ws</span>
                           </button>
                           <button
                             type="button"
@@ -258,7 +259,7 @@ export function SpatialSidebar() {
                         style={{ color: "var(--harn-fg-muted)" }}
                       >
                         <Plus size={11} />
-                        <span>New workspace...</span>
+                        <span>New isolated workspace...</span>
                       </button>
                     )}
 
@@ -266,8 +267,8 @@ export function SpatialSidebar() {
                       ordered.map(({ ws, depth }) => {
                         const wsThreads = wb.threads.filter((t) => t.workspace_id === ws.id);
                         const aggStatus = getWorkspaceAggregateStatus(wsThreads);
-                        const primaryThread =
-                          wsThreads.find((t) => t.status.state === aggStatus) ?? wsThreads[0];
+                        const isRoot = ws.vcs_kind === "project_folder";
+                        const Icon = isRoot ? Folder : GitBranch;
                         const isActive = ws.id === wb.activeWorkspaceId;
                         const menuOpen = wsMenuId === ws.id;
                         const visualDepth = Math.min(depth, MAX_VISUAL_TREE_DEPTH);
@@ -285,6 +286,7 @@ export function SpatialSidebar() {
                           <div
                             key={ws.id}
                             data-tree-depth={depth}
+                            data-workspace-kind={isRoot ? "project_folder" : "isolated"}
                             className={`group relative mb-0.5 flex items-center rounded-[7px] pr-2 transition-[background-color] duration-150 ${
                               depth > 0 ? "harn-child-branch" : ""
                             }`}
@@ -303,13 +305,19 @@ export function SpatialSidebar() {
                                     color: isActive ? "var(--harn-fg)" : "var(--harn-fg-2)",
                                   }}
                                 >
-                                  {primaryThread?.title ?? ws.name}
+                                  <Icon
+                                    aria-hidden="true"
+                                    size={12}
+                                    className="mr-1 inline text-[var(--harn-fg-muted)]"
+                                  />
+                                  {getWorkspaceDisplayTitle(ws, isRoot, wsThreads)}
                                 </span>
                                 <span
                                   className="harn-mono truncate text-[11.5px]"
                                   style={{ color: "var(--harn-fg-muted)" }}
                                 >
                                   {ws.branch_or_change}
+                                  {isRoot ? " · Project folder" : ""}
                                   {wsThreads.length > 1 ? ` · ${wsThreads.length} tabs` : ""}
                                 </span>
                               </div>
@@ -373,29 +381,31 @@ export function SpatialSidebar() {
                                   <GitFork size={12} />
                                   <span>Create child worktree</span>
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setWsMenuId(null);
-                                    wb.setActiveModal({
-                                      kind: "remove_workspace",
-                                      workspaceId: ws.id,
-                                    });
-                                  }}
-                                  className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-error-bg)]"
-                                  style={{ color: "var(--harn-error-fg)" }}
-                                >
-                                  {ws.vcs_kind === "git_worktree" ? (
+                                {isRoot ? (
+                                  <div
+                                    aria-disabled="true"
+                                    className="px-2 py-1.5 text-[12.5px] text-[var(--harn-fg-muted)]"
+                                    title="Cannot remove the project folder separately. Use Remove project on the project row."
+                                  >
+                                    Removed with project
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setWsMenuId(null);
+                                      wb.setActiveModal({
+                                        kind: "remove_workspace",
+                                        workspaceId: ws.id,
+                                      });
+                                    }}
+                                    className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-error-bg)]"
+                                    style={{ color: "var(--harn-error-fg)" }}
+                                  >
                                     <Trash2 size={12} />
-                                  ) : (
-                                    <Unlink size={12} />
-                                  )}
-                                  <span>
-                                    {ws.vcs_kind === "git_worktree"
-                                      ? "Remove workspace"
-                                      : "Unregister workspace"}
-                                  </span>
-                                </button>
+                                    <span>Remove workspace</span>
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>

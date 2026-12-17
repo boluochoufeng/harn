@@ -52,7 +52,7 @@ import type {
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
   METHOD_WORKSPACE_LIST,
-  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_PREFLIGHT_CREATE,
   METHOD_WORKSPACE_REMOVE,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
@@ -139,8 +139,8 @@ import type {
   WorkspaceId,
   WorkspaceListParams,
   WorkspaceListResult,
-  WorkspaceRegisterLocalParams,
-  WorkspaceRegisterLocalResult,
+  WorkspaceCreatePreflightParams,
+  WorkspaceCreatePreflightResult,
   WorkspaceRemoveParams,
   WorkspaceRemoveResult,
 } from "@/generated/protocol";
@@ -158,9 +158,9 @@ export interface RpcMethodMap {
   [METHOD_PROJECT_REMOVE]: { params: ProjectRemoveParams; result: ProjectRemoveResult };
   [METHOD_WORKSPACE_LIST]: { params: WorkspaceListParams; result: WorkspaceListResult };
   [METHOD_WORKSPACE_CREATE]: { params: WorkspaceCreateParams; result: WorkspaceCreateResult };
-  [METHOD_WORKSPACE_REGISTER_LOCAL]: {
-    params: WorkspaceRegisterLocalParams;
-    result: WorkspaceRegisterLocalResult;
+  [METHOD_WORKSPACE_PREFLIGHT_CREATE]: {
+    params: WorkspaceCreatePreflightParams;
+    result: WorkspaceCreatePreflightResult;
   };
   [METHOD_WORKSPACE_REMOVE]: { params: WorkspaceRemoveParams; result: WorkspaceRemoveResult };
   [METHOD_WORKSPACE_DIFF]: { params: WorkspaceDiffParams; result: WorkspaceDiffResult };

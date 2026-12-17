@@ -16,18 +16,17 @@ use harn_protocol::{
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
     METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CANCEL_TURN,
     METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_REGISTER_LOCAL,
-    NOTIF_EVENT_APPENDED, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, PlanStepStatus,
-    ProbeFreshness, ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, RPC_CODE_INVALID_STATE_TRANSITION,
-    StreamDelta, StreamSnapshotItem, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadCancelTurnParams, ThreadCancelTurnResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadEventsParams, ThreadEventsResult,
-    ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
-    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, ToolResultEvent,
-    WorkspaceRegisterLocalParams, WorkspaceRegisterLocalResult,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, NOTIF_EVENT_APPENDED,
+    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, PlanStepStatus, ProbeFreshness,
+    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
+    ProviderHealthStatus, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, RPC_CODE_INVALID_STATE_TRANSITION, StreamDelta, StreamSnapshotItem,
+    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
+    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadEventsParams, ThreadEventsResult, ThreadMarkReadParams, ThreadMarkReadResult,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult, ThreadStatus, ThreadStreamDeltaNotification,
+    ThreadStreamSnapshotNotification, ToolResultEvent,
 };
 use tokio::time;
 
@@ -311,18 +310,6 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
             }),
         )
         .await;
-    let ws: WorkspaceRegisterLocalResult = client
-        .call(
-            METHOD_WORKSPACE_REGISTER_LOCAL,
-            Some(WorkspaceRegisterLocalParams {
-                project_id: project.project.id,
-                path: repo.display().to_string(),
-                name: None,
-                branch_or_change: None,
-                base_ref: None,
-            }),
-        )
-        .await;
     let provider: ProviderAddInstanceResult = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
@@ -367,7 +354,7 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
         probe_record["env"]["HOME"],
         provider.instance.isolated_home_dir.as_deref().unwrap()
     );
-    let workspace_id = ws.workspace.id;
+    let workspace_id = project.workspace.id;
     let thread: ThreadCreateResult = client
         .call(
             METHOD_THREAD_CREATE,

@@ -59,15 +59,21 @@ pub(crate) async fn seed_minimal_chain(store: &dyn Store) -> SeedFixture {
     let thread = ThreadId::try_new("thr_1").expect("static fixture thread id is valid");
 
     store
-        .create_project(NewProject {
-            id: project.clone(),
-            environment_id: EnvironmentId::local(),
-            name: "harn".to_owned(),
-            root_path: "/repos/harn".to_owned(),
-            default_base_ref: "master".to_owned(),
-            shared_config_json: "{}".to_owned(),
-            created_at_ms: 1_000,
-        })
+        .create_project_with_root_workspace(
+            NewProject {
+                id: project.clone(),
+                environment_id: EnvironmentId::local(),
+                name: "harn".to_owned(),
+                root_path: "/repos/harn".to_owned(),
+                default_base_ref: "master".to_owned(),
+                shared_config_json: "{}".to_owned(),
+                created_at_ms: 1_000,
+            },
+            harn_store::NewRootWorkspace {
+                id: WorkspaceId::try_new("ws_root").expect("static root workspace id is valid"),
+                branch_or_change: "main".into(),
+            },
+        )
         .await
         .expect("fixture project should insert");
 

@@ -169,6 +169,63 @@ impl GitVcs {
         Err(self.command_failed(&args, &output))
     }
 
+    async fn repo_has_any_commit(&self, repo: &Path) -> Result<bool, VcsError> {
+        // A detached HEAD can be the only remaining reference to a commit.
+        if self.resolve_commit_oid(repo, "HEAD").await?.is_some() {
+            return Ok(true);
+        }
+        Ok(!self
+            .run_git_checked(repo, ["rev-list", "--all", "--max-count=1"])
+            .await?
+            .stdout
+            .is_empty())
+    }
+
+    pub(super) async fn resolve_base_ref_or_unborn(
+        &self,
+        dir: &Path,
+        field: &'static str,
+        reference: &str,
+    ) -> Result<ResolvedBaseRef, VcsError> {
+        match self.resolve_base_ref(dir, field, reference).await {
+            Err(VcsError::RefNotFound { .. }) if !self.repo_has_any_commit(dir).await? => {
+                Err(VcsError::UnbornRepository {
+                    path: dir.to_owned(),
+                })
+            }
+            other => other,
+        }
+    }
+
+    pub(super) async fn resolve_child_base_ref(
+        &self,
+        dir: &Path,
+        base: Option<&str>,
+    ) -> Result<ResolvedBaseRef, VcsError> {
+        if let Some(base) = base {
+            return self
+                .resolve_base_ref_or_unborn(dir, "base_ref_override", base)
+                .await;
+        }
+        let Some(branch) = self.current_branch_name(dir).await? else {
+            return self
+                .resolve_base_ref_or_unborn(dir, "base_ref_override", "HEAD")
+                .await;
+        };
+        let qualified = format!("{LOCAL_BRANCH_REF_PREFIX}{branch}");
+        match self
+            .resolve_base_ref_or_unborn(dir, "base_ref_override", &qualified)
+            .await
+        {
+            Ok(resolved) => Ok(ResolvedBaseRef {
+                recorded: branch,
+                ..resolved
+            }),
+            Err(VcsError::RefNotFound { .. }) => Err(VcsError::RefNotFound { reference: branch }),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Resolves a user-supplied base reference in `source_dir` into a Git start point and a
     /// recorded baseline identifier for [`CreatedWorkspace::base_ref`].
     ///

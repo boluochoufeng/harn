@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS environments (
     updated_at_ms   INTEGER NOT NULL
 ) STRICT;
 
--- 2. Git 仓库项目
+-- 2. 项目（Git 仓库或普通目录）
 CREATE TABLE IF NOT EXISTS projects (
     id                  TEXT PRIMARY KEY,
     environment_id      TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     project_id          TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     parent_workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
     name                TEXT NOT NULL,
-    vcs_kind            TEXT NOT NULL CHECK (vcs_kind IN ('git_worktree', 'git_branch', 'jj_workspace')),
+    vcs_kind            TEXT NOT NULL CHECK (vcs_kind IN ('project_folder', 'git_worktree', 'jj_workspace')),
     path                TEXT NOT NULL,
     branch_or_change    TEXT NOT NULL,
     base_ref            TEXT NOT NULL,
@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     sort_order          INTEGER NOT NULL DEFAULT 0,
     created_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL,
+    CHECK (vcs_kind != 'project_folder' OR parent_workspace_id IS NULL),
     UNIQUE (project_id, path)
 ) STRICT;
 
@@ -214,6 +215,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
 ) STRICT;
 
 -- 核心查询索引
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_project_root
+    ON workspaces(project_id) WHERE vcs_kind = 'project_folder';
 CREATE INDEX IF NOT EXISTS idx_workspaces_project ON workspaces(project_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_workspaces_parent  ON workspaces(parent_workspace_id);
 CREATE INDEX IF NOT EXISTS idx_threads_workspace  ON threads(workspace_id, created_at_ms);

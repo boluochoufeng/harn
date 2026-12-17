@@ -588,6 +588,7 @@ function makeSeed() {
     environment_id: "local",
     name: "harn",
     root_path: "/home/demo/Code/Rust/harn",
+    root_workspace_id: "ws_root",
     default_base_ref: "main",
     created_at_ms: now,
     updated_at_ms: now,

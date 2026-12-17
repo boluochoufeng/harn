@@ -20,7 +20,7 @@ import {
   METHOD_WORKER_WAKE_NOW,
   METHOD_WORKER_STOP_ALL,
   METHOD_WORKSPACE_CREATE,
-  METHOD_WORKSPACE_REGISTER_LOCAL,
+  METHOD_WORKSPACE_PREFLIGHT_CREATE,
   METHOD_WORKSPACE_REMOVE,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
@@ -71,6 +71,7 @@ import {
   type Workspace,
   type WorkspaceChildPolicy,
   type WorkspaceCreateParams,
+  type WorkspaceCreatePreflightParams,
   type WorkspaceDiffResult,
   type WorkspaceId,
   type WorkspaceRemoveResult,
@@ -123,7 +124,6 @@ import type {
   PendingScrollRestore,
   PendingTurnJump,
   PendingTurnSend,
-  RegisterLocalWorkspaceRequest,
   SendAnnotationsBatchInput,
   ShellLogLine,
   ThemeMode,
@@ -837,26 +837,8 @@ export class WorkbenchController {
       show_hidden: params?.show_hidden ?? false,
     });
 
-  readonly registerLocalWorkspace = async (
-    req: RegisterLocalWorkspaceRequest,
-  ): Promise<Workspace> => {
-    const res = await this.transport.call(METHOD_WORKSPACE_REGISTER_LOCAL, {
-      project_id: req.projectId,
-      path: req.path.trim(),
-      name: req.name?.trim() || null,
-      branch_or_change: req.branchOrChange?.trim() || null,
-      base_ref: req.baseRef?.trim() || null,
-    });
-    this.batch(() => {
-      if (this.catalog.workspaces.some((w) => w.id === res.workspace.id)) {
-        this.activeWorkspaceId = res.workspace.id;
-        this.composingNewThread = false;
-        this.syncSelectionAndSideEffects();
-      }
-      this.notify(`Registered workspace ${res.workspace.name}`);
-    });
-    return res.workspace;
-  };
+  readonly preflightCreateWorkspace = (params: WorkspaceCreatePreflightParams) =>
+    this.transport.call(METHOD_WORKSPACE_PREFLIGHT_CREATE, params);
 
   readonly createWorkspace = async (params: WorkspaceCreateParams): Promise<Workspace> => {
     const res = await this.transport.call(METHOD_WORKSPACE_CREATE, params);
@@ -891,41 +873,13 @@ export class WorkbenchController {
             default_base_ref: baseRef?.trim() || null,
           });
 
-    let registeredWs: Workspace | null = null;
-    let registerError: string | null = null;
-    if (!this.transport.extensions) {
-      try {
-        const wsRes = await this.transport.call(METHOD_WORKSPACE_REGISTER_LOCAL, {
-          project_id: res.project.id,
-          path: res.project.root_path,
-          name: res.project.name,
-          branch_or_change: null,
-          base_ref: res.project.default_base_ref,
-        });
-        registeredWs = wsRes.workspace;
-      } catch (err) {
-        registerError = err instanceof Error ? err.message : "unknown error";
-      }
-    }
-
-    const firstWs =
-      this.catalog.workspaces.find((w) =>
-        registeredWs ? w.id === registeredWs.id : w.project_id === res.project.id,
-      ) ?? null;
-
     this.batch(() => {
-      if (firstWs) {
-        this.activeWorkspaceId = firstWs.id;
+      if (this.catalog.workspaces.some((w) => w.id === res.workspace.id)) {
+        this.activeWorkspaceId = res.workspace.id;
         this.composingNewThread = false;
         this.syncSelectionAndSideEffects();
       }
-      this.notify(
-        registeredWs
-          ? `Added project ${res.project.name} and registered local workspace`
-          : registerError
-            ? `Added project ${res.project.name}, but workspace registration failed: ${registerError}. Register it manually from the sidebar.`
-            : `Added project ${res.project.name}`,
-      );
+      this.notify(`Added project ${res.project.name}`);
     });
   };
 
@@ -935,12 +889,13 @@ export class WorkbenchController {
     childPolicy: WorkspaceChildPolicy,
   ): Promise<WorkspaceRemoveResult> => {
     const targetWs = this.catalog.workspaces.find((w) => w.id === workspaceId) ?? null;
-    const lockKeys = [
-      `ws:${workspaceId}`,
-      ...(childPolicy === "remove_children"
-        ? collectDescendantWorkspaces(workspaceId, this.catalog.workspaces).map((d) => `ws:${d.id}`)
-        : []),
-    ];
+    const ids = new Set([workspaceId]);
+    if (childPolicy.kind === "remove_children") {
+      for (const ws of collectDescendantWorkspaces(workspaceId, this.catalog.workspaces))
+        ids.add(ws.id);
+      for (const id of childPolicy.expected_descendant_ids) ids.add(id);
+    }
+    const lockKeys = [...ids].map((id) => `ws:${id}`);
     const projectLockKey = targetWs ? `proj:${targetWs.project_id}` : null;
     if (
       (projectLockKey && this.inFlightRemovals.has(projectLockKey)) ||
@@ -958,11 +913,7 @@ export class WorkbenchController {
       });
 
       const actionLabel =
-        targetWs !== null &&
-        targetWs.vcs_kind !== "git_worktree" &&
         res.removed_workspace_ids.length === 1
-          ? `Unregistered workspace ${targetWs.name}`
-          : res.removed_workspace_ids.length === 1
             ? `Removed workspace ${targetWs?.name ?? workspaceId}`
             : `Removed ${res.removed_workspace_ids.length} workspaces`;
 
@@ -980,13 +931,17 @@ export class WorkbenchController {
   readonly removeProject = async (
     projectId: ProjectId,
     removeMode: RemoveMode,
+    expectedWorkspaceIds: WorkspaceId[],
   ): Promise<ProjectRemoveResult> => {
     const targetProject = this.catalog.projects.find((p) => p.id === projectId) ?? null;
     const lockKeys = [
-      `proj:${projectId}`,
-      ...this.catalog.workspaces
-        .filter((w) => w.project_id === projectId)
-        .map((w) => `ws:${w.id}`),
+      ...new Set([
+        `proj:${projectId}`,
+        ...expectedWorkspaceIds.map((id) => `ws:${id}`),
+        ...this.catalog.workspaces
+          .filter((w) => w.project_id === projectId)
+          .map((w) => `ws:${w.id}`),
+      ]),
     ];
     if (lockKeys.some((k) => this.inFlightRemovals.has(k))) {
       throw new Error("Removal is already in progress for this project.");
@@ -996,6 +951,7 @@ export class WorkbenchController {
     try {
       const res = await this.transport.call(METHOD_PROJECT_REMOVE, {
         project_id: projectId,
+        expected_workspace_ids: expectedWorkspaceIds,
         remove_mode: removeMode,
       });
       this.notify(`Removed project ${targetProject?.name ?? projectId}`);

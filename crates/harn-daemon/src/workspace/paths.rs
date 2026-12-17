@@ -1,6 +1,6 @@
 //! Allocates and reclaims daemon-owned worktree directories.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use harn_protocol::{ProjectId, RpcErrorObject, WorkspaceId};
 
@@ -18,6 +18,20 @@ impl WorktreePaths {
     /// Uses the daemon's worktrees directory as the allocation root.
     pub(super) fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Checks a canonical project path even before the managed root has been created.
+    pub(super) fn contains_path(&self, canonical_path: &Path) -> bool {
+        for ancestor in self.root.ancestors() {
+            if let Ok(base) = ancestor.canonicalize() {
+                let suffix = self
+                    .root
+                    .strip_prefix(ancestor)
+                    .expect("ancestors are prefixes of the managed root");
+                return canonical_path.starts_with(base.join(suffix));
+            }
+        }
+        canonical_path.starts_with(&self.root)
     }
 
     fn project_dir(&self, project_id: &ProjectId) -> Result<PathBuf, RpcErrorObject> {
@@ -109,6 +123,24 @@ mod tests {
         assert_eq!(sanitize_branch_slug("分支"), "wt");
         let long = "a".repeat(80);
         assert_eq!(sanitize_branch_slug(&long).len(), MAX_BRANCH_SLUG_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uncreated_worktree_root_resolves_symlinked_ancestor_component_wise() {
+        let dir = std::env::temp_dir().join(format!("harn-paths-{}", next_project_id()));
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let paths = WorktreePaths::new(link.join("pending/worktrees"));
+        let canonical = dir.canonicalize().unwrap();
+        let root = canonical.join("pending/worktrees");
+        assert!(paths.contains_path(&root));
+        assert!(paths.contains_path(&root.join("project/checkout")));
+        assert!(!paths.contains_path(&canonical.join("pending/worktrees-other")));
+        assert!(!root.exists());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

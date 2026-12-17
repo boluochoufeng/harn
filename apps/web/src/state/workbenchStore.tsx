@@ -141,7 +141,7 @@ export function WorkbenchProvider({
     probeProviderHealth: controller.probeProviderHealth,
     refreshQuotas: controller.refreshQuotas,
     listDirectory: controller.listDirectory,
-    registerLocalWorkspace: controller.registerLocalWorkspace,
+    preflightCreateWorkspace: controller.preflightCreateWorkspace,
     createWorkspace: controller.createWorkspace,
     removeWorkspace: controller.removeWorkspace,
     refreshDiff: controller.refreshDiff,

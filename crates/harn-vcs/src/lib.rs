@@ -18,9 +18,9 @@ pub use harn_protocol::{
     RemoveMode, VcsHeadRef, VcsKind, VcsSnapshotFacts,
 };
 pub use vcs::{
-    BoxFuture, ChildWorktreeSpec, CreatedWorkspace, VcsDiffScope, WorkspaceCreateSpec,
-    WorkspaceDiff, WorkspaceDirtyStatus, WorkspaceVcs, WorktreeBranch, WorktreeHead, WorktreeInfo,
-    WorktreeLock,
+    BoxFuture, ChildWorktreeSpec, CreatedWorkspace, NewWorktreeSpec, VcsDiffScope, WorkspaceDiff,
+    WorkspaceDirtyStatus, WorkspaceVcs, WorktreeBranch, WorktreeHead, WorktreeInfo, WorktreeLock,
+    WorktreePreflightTarget,
 };
 
 /// Converts raw Git path bytes into a [`PathBuf`] without losing arbitrary Unix bytes.

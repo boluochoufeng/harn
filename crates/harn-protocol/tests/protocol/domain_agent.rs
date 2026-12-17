@@ -13,7 +13,7 @@ use harn_protocol::{
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
     METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_REGISTER_LOCAL, McpServerSpec, NOTIF_EVENT_APPENDED,
+    METHOD_WORKSPACE_PREFLIGHT_CREATE, McpServerSpec, NOTIF_EVENT_APPENDED,
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION,
     PermissionModeOption, ProjectId, ProtocolError, ProviderInstanceId, QuotaBucket, QuotaCredits,
     QuotaSnapshot, QuotaWindow, RemoveMode, SystemHelloParams, SystemHelloResult,
@@ -84,7 +84,7 @@ macro_rules! assert_id_behavior {
 #[test]
 fn only_git_worktrees_have_managed_checkout_directories() {
     assert!(VcsKind::GitWorktree.is_managed_worktree());
-    assert!(!VcsKind::GitBranch.is_managed_worktree());
+    assert!(!VcsKind::ProjectFolder.is_managed_worktree());
     assert!(!VcsKind::JjWorkspace.is_managed_worktree());
 }
 
@@ -610,7 +610,10 @@ fn domain_enums_and_method_constants_round_trip() {
     assert_eq!(METHOD_PROJECT_LIST, "project.list");
     assert_eq!(METHOD_PROJECT_ADD, "project.add");
     assert_eq!(METHOD_WORKSPACE_LIST, "workspace.list");
-    assert_eq!(METHOD_WORKSPACE_REGISTER_LOCAL, "workspace.register_local");
+    assert_eq!(
+        METHOD_WORKSPACE_PREFLIGHT_CREATE,
+        "workspace.preflight_create"
+    );
     assert_eq!(METHOD_PROVIDER_LIST_INSTANCES, "provider.list_instances");
     assert_eq!(METHOD_PROVIDER_ADD_INSTANCE, "provider.add_instance");
     assert_eq!(METHOD_PROVIDER_PROBE_HEALTH, "provider.probe_health");
@@ -635,7 +638,7 @@ fn domain_enums_and_method_constants_round_trip() {
 
     for vcs in [
         VcsKind::GitWorktree,
-        VcsKind::GitBranch,
+        VcsKind::ProjectFolder,
         VcsKind::JjWorkspace,
     ] {
         let parsed: VcsKind = vcs.as_str().parse().unwrap();
