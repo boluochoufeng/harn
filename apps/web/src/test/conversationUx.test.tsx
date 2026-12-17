@@ -2423,10 +2423,21 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.getByText("Earlier progress").closest("[data-trace-seq]")).toHaveAttribute("data-thread-hit");
     search("Secret detail");
     expect(screen.getByRole("button", { name: "Thinking" })).toHaveAttribute("aria-expanded", "true");
-    snapshot("Partial unseen suffix");
-    expect(screen.queryByText(/unseen suffix/)).toBeNull();
-    search("unseen suffix");
-    expect(screen.getByText("Partial unseen suffix").closest("[data-trace-seq]")).toHaveAttribute("data-thread-hit");
+    snapshot("Partial restored");
+    expect(screen.getByText("Partial restored")).toBeVisible();
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    try {
+      act(() => transport.emit({
+        method: NOTIF_THREAD_STREAM_DELTA,
+        params: { ...base, delta: { kind: "assistant_message", item_id: "d", delta: " unseen suffix" } },
+      }));
+      act(() => vi.advanceTimersToNextFrame());
+      expect(screen.queryByText(/unseen suffix/)).toBeNull();
+      search("unseen suffix");
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByText("Partial restored unseen suffix").closest("[data-trace-seq]")).toHaveAttribute("data-thread-hit");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(viewport()).toBe(scroll);
   });
@@ -2535,6 +2546,34 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.getByText("Partial reply").closest("[data-trace-seq]")).toBe(bubble);
   });
 
+  it("updates the primary tail on each store frame and drops its transition in the drawer", async () => {
+    const { transport, base } = renderLiveTrace(["t"]);
+    await screen.findByText("Question t");
+    act(() => transport.emitEvent({ ...base, kind: "tool_call",
+      payload: { tool_call_id: "c", kind: "command_execution", input: { kind: "command", command: "checks" } },
+    }));
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      const emit = (delta: string) => {
+        act(() => transport.emit({
+          method: NOTIF_THREAD_STREAM_DELTA,
+          params: { ...base, delta: { kind: "tool_output", tool_call_id: "c", delta } },
+        }));
+        act(() => vi.advanceTimersToNextFrame());
+      };
+      emit("one");
+      const tail = screen.getByText("one");
+      expect(tail.style.getPropertyValue("--tail-lines")).toBe("1");
+      emit("\ntwo\nthree");
+      expect(tail.textContent).toBe("one\ntwo\nthree");
+      expect(tail.style.getPropertyValue("--tail-lines")).toBe("3");
+      fireEvent.click(screen.getByText("checks"));
+      expect(screen.getByText(/one two three/)).not.toHaveClass("harn-live-tail");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("windows interleaved work, shows one live tail and retains an explicitly opened drawer on success", async () => {
     const { now, project, workspace, instance, thread } = traceSeed({ state: "running", turn_id: "t" });
     const base = { thread_id: thread.id, turn_id: "t", created_at_ms: now };
@@ -2555,7 +2594,7 @@ describe("Phase 2 conversation traces", () => {
         delta: { kind: "reasoning", item_id: "thought", summary_index: 0, delta: summary },
       },
     }));
-    await screen.findByText("Check the layout");
+    expect((await screen.findByText("Check the layout")).parentElement).toHaveClass("harn-reasoning-preview");
     act(() => {
       transport.emitEvent({ ...base, created_at_ms: now + 1500, kind: "reasoning",
         payload: { item_id: "thought", summary_parts: [summary], duration_ms: 1500 } });
@@ -2573,7 +2612,10 @@ describe("Phase 2 conversation traces", () => {
     });
     await screen.findByText("1.5s");
     expect(screen.queryByText("Check the layout")).toBeNull();
-    expect((await screen.findByText(/beta 100%/)).textContent).toBe("a\nb\nc\nbeta 100%");
+    const tail = await screen.findByText(/beta 100%/);
+    expect(tail.textContent).toBe("a\nb\nc\nbeta 100%");
+    expect(tail).toHaveClass("harn-live-tail");
+    expect(tail.style.getPropertyValue("--tail-lines")).toBe("4");
     expect(screen.queryByText(/alpha 100%/)).toBeNull();
     fireEvent.click(screen.getByText("alpha"));
     expect(screen.getByText(/alpha head/)).toBeInTheDocument();

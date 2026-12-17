@@ -141,6 +141,8 @@ export type TimelineItem =
       phase: AssistantMessagePhase;
       incomplete: boolean;
       streaming: boolean;
+      pace: boolean;
+      snapshotGen: number;
       createdAtMs: number;
     }
   | {
@@ -975,6 +977,8 @@ function applyTurnEvents(
           text: payload.text,
           phase: payload.phase ?? "final_answer",
           streaming: false,
+          pace: false,
+          snapshotGen: 0,
           incomplete: Boolean(payload.incomplete),
           createdAtMs: ev.created_at_ms,
         };
@@ -1115,8 +1119,9 @@ function overlayLiveItems(
   state: ActiveTurnIndexes,
   bodyItems: TimelineItem[],
   live: LiveThreadStream,
-): TimelineItem[] {
+) {
   const items = bodyItems.slice();
+  let latestAssistant: Extract<TimelineItem, { kind: "assistant" }> | undefined;
   type Rail = Extract<TimelineItem, { kind: "work_rail" }>;
   const mutableRail = (index: number): Rail => {
     const rail = items[index] as Rail;
@@ -1129,16 +1134,19 @@ function overlayLiveItems(
     const seq = -(index + 1);
     if (item.kind === "assistant_message") {
       if (state.assistantIndexByItemId.has(item.item_id)) continue;
-      items.push({
+      latestAssistant = {
         kind: "assistant",
         seq,
         itemId: item.item_id,
         phase: item.phase ?? "final_answer",
         text: item.text,
         streaming: true,
+        pace: false,
+        snapshotGen: live.snapshotGen,
         incomplete: false,
         createdAtMs: item.started_at_ms,
-      });
+      };
+      items.push(latestAssistant);
       continue;
     }
 
@@ -1188,7 +1196,7 @@ function overlayLiveItems(
       items.push({ kind: "work_rail", seq, steps: [step], isCompleted: false });
     }
   }
-  return items;
+  return { items, latestAssistant };
 }
 
 /** Resolves only the active turn, independent of the number of historical turns. */
@@ -1202,12 +1210,16 @@ export function overlayLiveTurn(
   if (!live || !indexes || indexes.terminal) return null;
   const turn = projection.turns[indexes.index]!;
   if (turn.turnId !== live.turnId) return null;
+  const { items, latestAssistant } = overlayLiveItems(indexes, turn.items, live);
   const activeTurn = {
     ...turn,
-    items: overlayLiveItems(indexes, turn.items, live),
+    items,
     lastActivityAtMs: Math.max(turn.lastActivityAtMs, live.updatedAtMs),
   };
   const activeTurnLive = deriveActiveTurnLive(status, activeTurn, projection.activeDecision, { driverLabel });
+  if (activeTurnLive?.kind === "writing" && latestAssistant && !turn.settled) {
+    latestAssistant.pace = true;
+  }
   if (activeTurnLive && activeTurn.plan) activeTurnLive.plan = activeTurn.plan;
   return { activeTurn, activeTurnLive };
 }

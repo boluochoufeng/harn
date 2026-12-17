@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useState, type CSSProperties } from "react";
 import {
   Bot,
   Brain,
@@ -244,7 +244,7 @@ const WorkStep = memo(function WorkStep({
         ) : (
           step.streaming &&
           preview && (
-            <div className="ml-4 flex max-h-10 flex-col justify-end overflow-hidden whitespace-pre-wrap">
+            <div className="harn-reasoning-preview ml-4 flex max-h-10 flex-col justify-end overflow-hidden whitespace-pre-wrap">
               <span className="shrink-0">{preview.slice(-500)}</span>
             </div>
           )
@@ -296,6 +296,8 @@ const WorkStep = memo(function WorkStep({
                 : step.output.slice(0, limit),
           )
         : "";
+    const tail = primary && !proposed && !isOpen ? renderedOutput.trimEnd() : "";
+    const tailLines = tail ? tail.split("\n").slice(-4) : [];
     const tooltip =
       summary.fullCommand ??
       (step.toolKind === "read"
@@ -356,9 +358,12 @@ const WorkStep = memo(function WorkStep({
             <ToolReviewNote review={step.autoReview} />
           </div>
         )}
-        {primary && !proposed && !isOpen && renderedOutput && (
-          <pre className="harn-mono m-0 ml-4 overflow-hidden text-[11.5px] leading-[17px] text-[var(--harn-fg-2)]">
-            {renderedOutput.trimEnd().split("\n").slice(-4).join("\n")}
+        {tailLines.length > 0 && (
+          <pre
+            className={`harn-mono m-0 ml-4 overflow-hidden text-[11.5px] leading-[17px] text-[var(--harn-fg-2)] ${streaming && !matched ? "harn-live-tail" : ""}`}
+            style={{ "--tail-lines": tailLines.length } as CSSProperties}
+          >
+            {tailLines.join("\n")}
           </pre>
         )}
         {isOpen && hasDetails && (

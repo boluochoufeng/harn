@@ -28,19 +28,20 @@ function fakeFrames() {
 }
 
 describe("streaming Markdown reveal", () => {
-  it("reveals on the first vsync after commit and caps subsequent ticks at 60 Hz", () => {
-    const { tick } = fakeFrames();
-    const { container, rerender } = render(<MarkdownContent streaming content="a" />);
-    tick(3);
-    rerender(<MarkdownContent streaming content={"a" + "x".repeat(100)} />);
-    tick(16.7);
-    const first = container.textContent!.length;
-    expect(first).toBe(1 + Math.ceil(100 * (1 - Math.exp(-13.7 / 65))));
-    tick(25);
-    expect(container.textContent).toHaveLength(first);
-    tick(33.4);
-    expect(container.textContent!.length).toBeGreaterThan(first);
-  });
+  it.each([15.4, 11.1, 8.3])(
+    "follows native rAF without dropping frames at %s ms per frame",
+    (interval) => {
+      const { tick } = fakeFrames();
+      const { container, rerender } = render(<MarkdownContent streaming content="a" />);
+      tick(3);
+      rerender(<MarkdownContent streaming content={"a" + "x".repeat(100)} />);
+      for (let index = 0; index < 5; index++) {
+        const now = (index + 1) * interval;
+        tick(now);
+        expect(container.textContent).toHaveLength(1 + Math.ceil(100 * (now - 3) / 180));
+      }
+    },
+  );
 
   it("advances even when the frame timestamp trails the commit clock", () => {
     const { tick } = fakeFrames();
@@ -51,26 +52,44 @@ describe("streaming Markdown reveal", () => {
     expect(container.textContent).toBe("ab");
   });
 
-  it("paces just the mutable tail at most once per frame and respects the oldest watermark", () => {
+  it("adds overlapping ramps without restarting and expires each batch within its window", () => {
     const { tick, pending } = fakeFrames();
     const { container, rerender } = render(<MarkdownContent streaming content={"Intro\n\na"} />);
     const first = container.querySelector("p");
     const update = (length: number) =>
       rerender(<MarkdownContent streaming content={"Intro\n\na" + "x".repeat(length)} />);
     const count = () => container.querySelector("p:last-of-type")!.textContent!.length - 1;
-    update(1000);
-    tick(20);
-    expect(count()).toBe(Math.ceil(1000 * (1 - Math.exp(-20 / 65))));
-    tick(100);
-    update(1010);
-    tick(140);
-    expect(count()).toBeLessThan(1000);
-    tick(150);
-    expect(count()).toBe(1000);
+    update(180);
+    tick(90);
+    expect(count()).toBe(90);
+    update(270);
+    expect(pending.size).toBe(1);
+    tick(120);
+    expect(count()).toBe(135);
+    tick(180);
+    expect(count()).toBe(225);
+    tick(270);
+    expect(count()).toBe(270);
     expect(container.querySelector("p")).toBe(first);
-    tick(300);
-    expect(count()).toBe(1010);
     expect(pending.size).toBe(0);
+  });
+
+  it("keeps an unfinished paragraph on its original clock across a block split", () => {
+    const { tick } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="A" />);
+    const first = "A" + "x".repeat(180);
+    rerender(<MarkdownContent streaming content={first} />);
+    tick(30);
+    const p = container.querySelector("p")!;
+    expect(p.textContent).toBe("A" + "x".repeat(30));
+    rerender(<MarkdownContent streaming content={first + "\n\n" + "y".repeat(178)} />);
+    expect(p.textContent).toHaveLength(31);
+    tick(60);
+    expect(p.textContent).toHaveLength(91);
+    expect(container.querySelectorAll("p")).toHaveLength(1);
+    tick(120);
+    expect(p.textContent).toBe(first);
+    expect(container.querySelectorAll("p")[1]?.textContent).toBe("y".repeat(28));
   });
 
   it("paces a new paragraph while rendering initial snapshots and replacements immediately", () => {
@@ -85,26 +104,161 @@ describe("streaming Markdown reveal", () => {
     expect(container.textContent).toBe("Intro");
     tick(20);
     expect(container.querySelector("p:last-of-type")!.textContent).toBe(
-      paragraph.slice(0, Math.ceil(paragraph.length * (1 - Math.exp(-20 / 65)))),
+      paragraph.slice(0, Math.ceil((paragraph.length + 2) * 20 / 180) - 2),
     );
-    tick(150);
+    tick(180);
     expect(container.textContent).toBe("Intro" + paragraph);
     update("Different intro\n\nReplacement");
     expect(container.textContent).toBe("Different introReplacement");
     expect(pending.size).toBe(0);
   });
 
-  it("advances over whole surrogate pairs and CRLF", () => {
+  it("keeps CJK, combining marks, emoji and split UTF-16/CRLF deliveries intact", () => {
+    const { tick, pending } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="A" />);
+    const update = (text: string) => rerender(<MarkdownContent streaming content={"A" + text} />);
+    const clusters = ["你", "e\u0301", "👩🏽‍💻", "好", "🇨🇳"];
+    const text = clusters.join("");
+    const prefixes = clusters.map((_, i) => "A" + clusters.slice(0, i + 1).join(""));
+    update(text);
+    for (let now = 16; now < 200; now += 16) {
+      tick(now);
+      expect(prefixes).toContain(container.textContent);
+    }
+    update(text + "\uD83D");
+    expect(pending.size).toBe(0);
+    update(text + "😀\r");
+    tick(400);
+    expect(container.textContent).toBe("A" + text + "😀");
+    update(text + "😀\r\nnext");
+    tick(420);
+    expect(container.textContent!.replace("\r\n", "\n")).not.toContain("\r");
+    tick(600);
+    expect(container.textContent!.replace("\r\n", "\n")).toBe("A" + text + "😀\nnext");
+  });
+
+  it("holds partial fence markers, mounts a neutral shell and paces code through close", () => {
+    const { tick, pending } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="Intro" />);
+    const update = (text: string) => rerender(<MarkdownContent streaming content={"Intro\n\n" + text} />);
+    update("``");
+    tick(100);
+    expect(container.textContent).toBe("Intro");
+    update("```t");
+    tick(150);
+    expect(screen.getByText("text")).toBeInTheDocument();
+    expect(screen.queryByText("t")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Wrap lines"));
+    const pre = container.querySelector("pre")!;
+    const code = "**" + "x".repeat(100) + "**";
+    const source = "```ts\n" + code;
+    update(source);
+    tick(170);
+    expect(screen.getByText("ts")).toBeInTheDocument();
+    expect(pre.textContent!.startsWith("**")).toBe(true);
+    expect(pre.textContent!.length).toBeLessThan(20);
+    update(source + "\n``");
+    tick(340);
+    expect(pre.textContent).toBe(code);
+    update(source + "\n```\n\n" + "z".repeat(90));
+    tick(370);
+    expect(pre.textContent).toBe(code);
+    expect(container.querySelectorAll("p")[1]?.textContent).toMatch(/^z{1,20}$/);
+    tick(550);
+    expect(pending.size).toBe(0);
+    expect(container.querySelector("pre")).toBe(pre);
+    rerender(<MarkdownContent content={"Intro\n\n" + source + "\n```\n\n" + "z".repeat(90)} />);
+    expect(container.querySelector("pre")).toBe(pre);
+    expect(screen.getByLabelText("Disable line wrap")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("reveals complete spans and a table delimiter without partial autolinks or markers", () => {
     const { tick } = fakeFrames();
-    const { container, rerender } = render(<MarkdownContent streaming content="Hi" />);
-    rerender(<MarkdownContent streaming content="Hia😀xxxx" />);
-    tick(20);
-    expect(container.textContent).toBe("Hia😀");
-    rerender(<MarkdownContent streaming content="New" />);
-    rerender(<MarkdownContent streaming content={"Newa\r\nxxxx"} />);
-    tick(40);
-    tick(60);
-    expect(container.textContent?.replace("\r\n", "\n")).toBe("Newa\nxx");
+    const { container, rerender } = render(<MarkdownContent streaming content="Start " />);
+    const spans = "Start **hi** `code` [link](https://example.com/a_(b))";
+    rerender(<MarkdownContent streaming content={spans + "\n\n| a | b |\n| --- | --- |\n| c | d |"} />);
+    for (let now = 16; now <= 192; now += 16) {
+      tick(now);
+      expect(container.textContent).not.toMatch(/[*`\[\]-]|https/);
+      const link = container.querySelector("a");
+      if (link) expect(link).toHaveAttribute("href", "https://example.com/a_(b)");
+    }
+    expect(container.querySelector("strong")).toHaveTextContent("hi");
+    expect(container.querySelector("code")).toHaveTextContent("code");
+    expect(container.querySelector("td")).toHaveTextContent("c");
+  });
+
+  it("takes a complete fence header on the first tick and ignores prose syntax inside it", () => {
+    const { tick } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content={"Intro\n\n"} />);
+    const source = "Intro\n\n~~~~ts:file.ts\n[link](https://example.com)\n~~~\n~~~~\nDone";
+    rerender(<MarkdownContent streaming content={source} />);
+    tick(3);
+    expect(screen.getByText("ts · file.ts")).toBeInTheDocument();
+    const code = container.querySelector("pre code")!;
+    expect(code.textContent).toBe("");
+    tick(90);
+    expect(code.textContent).toMatch(/^\[link\]\(h/);
+    expect(container.querySelector("a")).toBeNull();
+    tick(180);
+    expect(code.textContent).toBe("[link](https://example.com)\n~~~");
+    expect(screen.getByText("Done")).toBeInTheDocument();
+  });
+
+  it("bounds the wait for an unresolved suffix even while appends keep arriving", () => {
+    const { tick } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="Start " />);
+    rerender(<MarkdownContent streaming content="Start **hi" />);
+    tick(100);
+    expect(container.textContent).toBe("Start");
+    rerender(<MarkdownContent streaming content="Start **hi there" />);
+    tick(180);
+    expect(container.textContent).toContain("**hi");
+  });
+
+  it("holds a selected live answer until release and prioritizes authoritative changes", () => {
+    const { tick, pending } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="Start" />);
+    const update = (content: string) => rerender(<MarkdownContent streaming content={content} />);
+    const select = () => {
+      window.getSelection()!.selectAllChildren(container.querySelector("p")!);
+      fireEvent(document, new Event("selectionchange"));
+    };
+    update("Start more");
+    select();
+    update("Start more text");
+    tick(220);
+    expect(container.textContent).toBe("Start");
+    expect(pending.size).toBe(0);
+    window.getSelection()!.removeAllRanges();
+    fireEvent(document, new Event("selectionchange"));
+    expect(container.textContent).toBe("Start more text");
+    select();
+    update("Replacement");
+    expect(container.textContent).toBe("Replacement");
+    select();
+    rerender(<MarkdownContent content="Saved" />);
+    expect(container.textContent).toBe("Saved");
+  });
+
+  it("flushes prefix snapshots and unpaced text while retaining the streaming shell", () => {
+    const { pending } = fakeFrames();
+    const { container, rerender } = render(<MarkdownContent streaming content="A" />);
+    rerender(<MarkdownContent streaming content="A queued" />);
+    expect(pending.size).toBe(1);
+    rerender(<MarkdownContent streaming content="A queued snapshot" snapshotGen={1} />);
+    expect(container.textContent).toBe("A queued snapshot");
+    expect(pending.size).toBe(0);
+    rerender(<MarkdownContent streaming content="A queued snapshot!" snapshotGen={1} />);
+    expect(pending.size).toBe(1);
+    rerender(<MarkdownContent streaming content="A queued snapshot!" snapshotGen={1} pace={false} />);
+    expect(container.textContent).toBe("A queued snapshot!");
+    expect(pending.size).toBe(0);
+    rerender(<MarkdownContent streaming variant="commentary" content="Checking" />);
+    rerender(<MarkdownContent streaming variant="commentary" content={"Checking\n\n```ts\ncode"} />);
+    expect(container.querySelector("pre code")).toHaveTextContent("code");
+    expect(container.querySelector(".harn-stream-caret")).toBeNull();
+    expect(pending.size).toBe(0);
   });
 
   it("flushes replacements, visibility resume, reduced motion and settlement and cancels on removal", () => {
@@ -167,10 +321,10 @@ describe("streaming list boundaries", () => {
     const next = "a longer item in the next batch";
     rerender(<MarkdownContent streaming content={first + "\n- " + next} />);
     expect(container.querySelectorAll("li")).toHaveLength(10);
-    tick(20);
+    tick(60);
     const tail = container.querySelector("ul:last-of-type li")!;
-    expect(tail.textContent).toBe("a longe");
-    tick(150);
+    expect(tail.textContent).toBe("a longer");
+    tick(180);
     expect(tail.textContent).toBe(next);
   });
 
@@ -179,7 +333,7 @@ describe("streaming list boundaries", () => {
     const { container, rerender } = render(<MarkdownContent streaming content="- a" />);
     rerender(<MarkdownContent streaming content="- abcdefghij" />);
     tick(20);
-    expect(container.querySelector("li")!.textContent).toBe("abcd");
+    expect(container.querySelector("li")!.textContent).toBe("ab");
     const chunks = splitStreamingMarkdownBlocks(list);
     expect(chunks.map((chunk) => chunk.text).join("")).toBe(list);
     expect(chunks.map((chunk) => chunk.offset)).toEqual([0, list.indexOf("- item 10"), list.indexOf("- item 20")]);

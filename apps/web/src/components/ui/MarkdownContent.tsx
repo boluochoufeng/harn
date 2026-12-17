@@ -13,6 +13,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parseCodeFenceInfo } from "./syntaxHighlight";
 import { CodeBlock } from "./CodeBlock";
+import { fenceAfterLine, revealOffset, unclosedFence } from "./markdownReveal";
 
 const REMARK_PLUGINS = [remarkGfm];
 const StreamingFenceContext = createContext(false);
@@ -92,7 +93,7 @@ function simpleListCuts(lines: string[]): number[] {
 export function splitStreamingMarkdownBlocks(source: string, streaming = true): MarkdownChunk[] {
   if (!source) return [];
   if (hasReferenceDefinitions(source)) {
-    return [{ offset: 0, text: source, isUnclosedFence: detectUnclosedFence(source) }];
+    return [{ offset: 0, text: source, isUnclosedFence: !!unclosedFence(source) }];
   }
 
   const lines = source.split("\n");
@@ -101,8 +102,7 @@ export function splitStreamingMarkdownBlocks(source: string, streaming = true): 
   let chunkLines: string[] = [];
   let cursorOffset = 0;
 
-  let activeFenceChar: "`" | "~" | null = null;
-  let activeFenceLen = 0;
+  let activeFence: string | null = null;
 
   const flushChunk = (unclosedFence: boolean) => {
     const text = chunkLines.join("\n");
@@ -126,23 +126,9 @@ export function splitStreamingMarkdownBlocks(source: string, streaming = true): 
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    const trimmedStart = line.trimStart();
+    activeFence = fenceAfterLine(line, activeFence);
 
-    if (activeFenceChar === null) {
-      const openMatch = /^(?:(?:[-+*]|\d+[.)])\s+)?(`{3,}|~{3,})/.exec(trimmedStart);
-      if (openMatch) {
-        activeFenceChar = openMatch[1]![0] as "`" | "~";
-        activeFenceLen = openMatch[1]!.length;
-      }
-    } else {
-      const closePattern = new RegExp(`^${activeFenceChar}{${activeFenceLen},}\\s*$`);
-      if (closePattern.test(trimmedStart)) {
-        activeFenceChar = null;
-        activeFenceLen = 0;
-      }
-    }
-
-    if (activeFenceChar === null && line.trim() === "") {
+    if (activeFence === null && line.trim() === "") {
       const nextLine = lines[i + 1];
       const nextIsContinuation =
         nextLine !== undefined &&
@@ -166,29 +152,10 @@ export function splitStreamingMarkdownBlocks(source: string, streaming = true): 
   }
 
   if (chunkLines.length > 0) {
-    flushChunk(activeFenceChar !== null);
+    flushChunk(activeFence !== null);
   }
 
   return chunks;
-}
-
-function detectUnclosedFence(source: string): boolean {
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  for (const line of source.split("\n")) {
-    const trimmed = line.trimStart();
-    if (fenceChar === null) {
-      const m = /^(?:(?:[-+*]|\d+[.)])\s+)?(`{3,}|~{3,})/.exec(trimmed);
-      if (m) {
-        fenceChar = m[1]![0] as "`" | "~";
-        fenceLen = m[1]!.length;
-      }
-    } else if (new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`).test(trimmed)) {
-      fenceChar = null;
-      fenceLen = 0;
-    }
-  }
-  return fenceChar !== null;
 }
 
 function extractTextContent(node: ReactNode): string {
@@ -315,38 +282,34 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
 /** Limit expensive unsplittable blocks to roughly eleven parses per second. */
 const HEAVY_TAIL_LENGTH = 4096;
 const HEAVY_TAIL_INTERVAL_MS = 90;
-/** Exponential reveal time constant and maximum wait for each outstanding prefix. */
-const REVEAL_TIME_MS = 65;
-const MAX_LAG_MS = 150;
-const FRAME_MS = 1000 / 60;
+/** Spreads a typical Codex burst across the gap to the next one, bounding visual latency. */
+const REVEAL_WINDOW_MS = 180;
 
-function useTailText(content: string, tail: MarkdownChunk | undefined, streaming: boolean) {
-  const text = tail?.text ?? "";
-  const heavy = text.length > HEAVY_TAIL_LENGTH;
-  const mode = !streaming ? "instant"
-    : heavy ? "throttle"
-    : tail?.isUnclosedFence ? "instant" : "reveal";
-  const offset = tail?.offset ?? 0;
-  const [visible, setVisible] = useState(text);
-  const append = useRef<((next: string) => void) | null>(null);
-  const previous = useRef({ content, offset, mode });
-  const lastReveal = useRef(-Infinity);
-  // Hide only a newly split tail on its first render. Reconnect snapshots are already complete.
-  const split = mode === "reveal" && previous.current.mode === mode &&
-    offset > previous.current.offset && content.startsWith(previous.current.content) &&
-    !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+function useMarkdownReveal(content: string, enabled: boolean, snapshotGen: number) {
+  const root = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(content);
+  const append = useRef<((next: string, reset: boolean) => void) | null>(null);
+  const previous = useRef({ content, enabled, snapshotGen });
+  const motion = useMemo(
+    () => enabled ? globalThis.matchMedia?.("(prefers-reduced-motion: reduce)") : undefined,
+    [enabled],
+  );
+  const replaced = content !== previous.current.content && !content.startsWith(previous.current.content);
+  const reset = !enabled || motion?.matches || !previous.current.enabled ||
+    snapshotGen !== previous.current.snapshotGen || replaced;
 
-  // Keep one clock across appends. Restarting the frame on every delta can starve the reveal.
+  // One clock per live answer, independent of Markdown chunk boundaries and fence state.
   useLayoutEffect(() => {
-    if (mode === "instant") return;
-    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    let target = split ? "" : text;
+    if (!enabled) return;
+    let target = content;
     let shown = target.length;
-    let watermark = shown;
-    let deadline = 0;
-    let lastTick = performance.now();
+    let baseOffset = shown;
+    const arrivals: { added: number; receivedAt: number }[] = [];
+    const mountedAt = performance.now();
+    let lastReveal = -Infinity;
     let frame: number | null = null;
     let timer: number | null = null;
+    let held = false;
     setVisible(target);
 
     const cancel = () => {
@@ -356,74 +319,106 @@ function useTailText(content: string, tail: MarkdownChunk | undefined, streaming
     };
     const flush = () => {
       cancel();
-      lastTick = performance.now();
-      shown = target.length;
+      arrivals.length = 0;
+      shown = baseOffset = target.length;
+      lastReveal = performance.now();
       setVisible(target);
+    };
+    const selectionChanged = () => {
+      const selection = window.getSelection();
+      if (root.current && selection && !selection.isCollapsed &&
+          selection.rangeCount && selection.getRangeAt(0).intersectsNode(root.current)) {
+        held = true;
+        cancel();
+      } else if (held) {
+        held = false;
+        flush();
+      }
     };
     const reveal = (now: number) => {
       frame = null;
-      // Frame timestamps can precede the commit clock. Rate-limit only actual reveals.
-      if (now - lastReveal.current >= FRAME_MS - 1 || now >= deadline) {
-        const dt = Math.max(1, now - lastTick);
-        lastReveal.current = now;
-        lastTick = now;
-        shown += Math.ceil((target.length - shown) * (1 - Math.exp(-dt / REVEAL_TIME_MS)));
-        if (now >= deadline) shown = Math.max(shown, watermark);
-        // Offsets are UTF-16 code units. Finish a split code point or line ending.
-        if (shown < target.length &&
-            (/[\uDC00-\uDFFF]/.test(target[shown]!) ||
-              (target[shown - 1] === "\r" && target[shown] === "\n"))) shown++;
-        if (shown >= watermark) {
-          watermark = target.length;
-          deadline = now + MAX_LAG_MS;
-        }
+      selectionChanged();
+      if (held) return;
+      while (arrivals.length && now - arrivals[0]!.receivedAt >= REVEAL_WINDOW_MS) {
+        baseOffset += arrivals.shift()!.added;
+      }
+      let ideal = baseOffset;
+      for (const { added, receivedAt } of arrivals) {
+        ideal += added * Math.max(0, now - receivedAt) / REVEAL_WINDOW_MS;
+      }
+      // The first frame timestamp may predate the store commit.
+      const minimum = shown === baseOffset ? shown + 1 : shown;
+      const candidate = Math.min(target.length, Math.max(Math.ceil(ideal), minimum));
+      const offset = revealOffset(target, shown, candidate, baseOffset);
+      if (offset > shown) {
+        shown = offset;
+        lastReveal = now;
         setVisible(target.slice(0, shown));
       }
-      if (shown < target.length) frame = requestAnimationFrame(reveal);
+      if (shown < target.length) {
+        frame = requestAnimationFrame(reveal);
+      } else {
+        arrivals.length = 0;
+        baseOffset = shown;
+      }
     };
-    append.current = (next) => {
-      if (next === target) return;
-      const replaced = !next.startsWith(target);
-      target = next;
-      if (replaced || motion?.matches) {
+    append.current = (next, immediate) => {
+      if (immediate) {
+        target = next;
         flush();
-      } else if (mode === "throttle") {
+        return;
+      }
+      // Keep an incomplete UTF-16 pair or CRLF for the following delivery.
+      const complete = next.replace(/[\uD800-\uDBFF\r]$/, "");
+      if (complete === target) return;
+      const added = complete.length - target.length;
+      target = complete;
+      selectionChanged();
+      if (held || shown === target.length) return;
+      const now = performance.now();
+      arrivals.push({ added, receivedAt: now });
+      if (target.length > HEAVY_TAIL_LENGTH &&
+          (splitStreamingMarkdownBlocks(target).at(-1)?.text.length ?? 0) > HEAVY_TAIL_LENGTH) {
         if (timer !== null) return;
-        const delay = HEAVY_TAIL_INTERVAL_MS - (performance.now() - lastTick);
+        cancel();
+        const delay = HEAVY_TAIL_INTERVAL_MS - (now - Math.max(mountedAt, lastReveal));
         if (delay <= 0) flush();
         else timer = window.setTimeout(flush, delay);
-      } else if (frame === null) {
-        lastTick = performance.now();
-        deadline = lastTick + MAX_LAG_MS;
-        watermark = target.length;
-        frame = requestAnimationFrame(reveal);
+        return;
       }
+      if (timer !== null) cancel();
+      if (frame === null) frame = requestAnimationFrame(reveal);
     };
     const resume = () => {
       if (document.visibilityState === "visible") flush();
     };
     motion?.addEventListener("change", flush);
     document.addEventListener("visibilitychange", resume);
+    document.addEventListener("selectionchange", selectionChanged);
     return () => {
       cancel();
       append.current = null;
       motion?.removeEventListener("change", flush);
       document.removeEventListener("visibilitychange", resume);
+      document.removeEventListener("selectionchange", selectionChanged);
     };
-  }, [mode, offset]);
+  }, [enabled, motion, snapshotGen]);
 
   useLayoutEffect(() => {
-    previous.current = { content, offset, mode };
-    append.current?.(text);
-  }, [content, offset, mode, text]);
-  if (split) return "";
-  return mode === "instant" || !text.startsWith(visible) ? text : visible;
+    if (content !== previous.current.content) append.current?.(content, reset);
+    previous.current = { content, enabled, snapshotGen };
+  }, [content, enabled, reset, snapshotGen]);
+  return { root, visible: reset ? content : visible };
 }
 
 export interface MarkdownContentProps {
   content: string;
   /** True while tokens are actively appending to this message. */
   streaming?: boolean;
+  /** Allows the active writing item to reveal new text over successive frames. */
+  pace?: boolean;
+  /** Forces an immediate replacement even when a fresh snapshot extends the live prefix. */
+  snapshotGen?: number;
   /** Compact muted styling for intermediate `commentary` updates. */
   variant?: "final" | "commentary";
 }
@@ -432,21 +427,23 @@ export const MarkdownContent = memo(function MarkdownContent({
   content,
   streaming = false,
   variant = "final",
+  pace = true,
+  snapshotGen = 0,
 }: MarkdownContentProps) {
-  const chunks = useMemo(() => splitStreamingMarkdownBlocks(content, streaming), [content, streaming]);
+  const { root, visible } = useMarkdownReveal(content, streaming && pace && variant === "final", snapshotGen);
+  const chunks = useMemo(() => splitStreamingMarkdownBlocks(visible, streaming), [visible, streaming]);
   const rootClass = variant === "commentary" ? "harn-md harn-md-commentary" : "harn-md";
   const tailChunk = chunks[chunks.length - 1];
-  const tailText = useTailText(content, tailChunk, streaming);
   const showProseCaret = streaming && (!tailChunk || !tailChunk.isUnclosedFence);
 
   return (
-    <div className={rootClass}>
+    <div ref={root} className={rootClass}>
       {chunks.map((chunk, idx) => {
         const isTail = idx === chunks.length - 1;
         return (
           <MemoMarkdownBlock
             key={`md_${chunk.offset}`}
-            text={isTail ? tailText : chunk.text}
+            text={chunk.text}
             listContinues={chunk.listContinues}
             streamingFence={streaming && isTail && chunk.isUnclosedFence}
           />

@@ -425,7 +425,9 @@ const TurnArticle = memo(function TurnArticle({
                   <div className="min-w-0 flex-1">
                     <MarkdownContent
                       content={item.text}
-                      streaming={item.streaming && item.seq !== matchSeq}
+                      streaming={item.streaming}
+                      pace={item.pace && item.seq !== matchSeq}
+                      snapshotGen={item.snapshotGen}
                       variant={isCommentary ? "commentary" : "final"}
                     />
                     {item.incomplete && (

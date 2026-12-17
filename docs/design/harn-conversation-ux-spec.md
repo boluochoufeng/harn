@@ -1,7 +1,7 @@
 # Harn 对话交互与页面展示规格书（Conversation UX Spec）
 
 > **关联规格**：[harn-mvp-spec.md](harn-mvp-spec.md) · [harn-architecture.md](harn-architecture.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md)
-> **版本**：v2.1（定稿 · 2026-12-12；Phase 1 / 2 / 3A 已落地 · 2026-12-13；流式隔离对齐 `add78d6` · 2026-12-15；增补试用反馈的流式顺滑度、页脚拆解与侧边回合导航修订 · 2026-12-16）
+> **版本**：v2.1（定稿 · 2026-12-12；Phase 1 / 2 / 3A 已落地 · 2026-12-13；流式隔离对齐 `add78d6` · 2026-12-15；试用反馈 UX 打磨修订并完成切片 1–3 落地 · 2026-12-16）
 > **读者**：前端/桌面开发、Rust 后端开发与辅助开发 Agent
 
 ---
@@ -97,10 +97,10 @@ Review these changes       Run project tests       Trace a symbol…
 ### 4.4 最终答复、Markdown、本轮改动条与页脚
 - **Markdown 与代码**：`react-markdown` + `remark-gfm`（禁用原始 HTML、自动外链媒体、危险协议），完整支持 GFM 标题层级（`18/16/14px`）、嵌套列表、只读任务清单、引用块、可横滚 `13px` 表格与安全外链。
 - **代码块与语法高亮**：独立 `--harn-code-bg` 表面 + `28px` 顶栏（语言/可选文件名 + Copy `1.2s` 对勾反馈 + Wrap）+ 按需懒加载轻量语法高亮（**仅代码表面内使用低饱和 4 语义色：关键字、类型、函数、字符串 + 中性斜体注释**，双主题对比度 ≥ 4.5:1，与 UI 5 态语义色清晰隔离）。
-- **流式防闪烁与顺滑度（待下一轮全链路优化）**：已闭合前置 Markdown 块按偏移锚定 key + memo 缓存，仅重解析末尾活跃块；出现开围栏立即建外壳流式填纯文本，闭合或节流后补高亮。实测 Codex 在正文、代码块与工具调用场景仍有顿挫感，后续按**先量化打点、再根治**推进：
-  1. **后端流消费核验（`crates/harn-daemon/src/runtime/turn/stream.rs`）**：实测 durable 事件（工具调用/思考）串行 `await` Turso 单写提交是否阻塞后续 Codex 流读取，以及上游推包粒度，必要时解耦读流与落盘；
-  2. **前端连续平滑揭示（`MarkdownContent.tsx`）**：消除 `useTailText` 仅作用于末尾块造成的跨段瞬移与 `150ms` deadline 猛跳，使未闭合代码块同样平滑输出，并降低每帧 `react-markdown` + `remark-gfm` 全量重解析开销；
-  3. **工具输出与追底协同（`WorkRail.tsx`、`useStageScroll.ts`）**：平滑工具输出高度变化与自动滚底，避免高度突变放大视觉顿挫（`prefers-reduced-motion`、落定、历史快照与检索命中保持即时展示）。
+- **流式防闪烁与顺滑度**：已闭合前置 Markdown 块按偏移锚定 key（`md_${chunk.offset}`）+ memo 缓存，仅重解析末尾活跃块；未闭合围栏保留 `MarkdownPre → CodeBlock` 节点层级（`Wrap`/滚动状态跨闭合与落定保留），以纯文本流式填充并在闭合或落定后补高亮。实测 `harnd` 后端持久化与 `StreamHub` / WebSocket 转发均在 `< 5ms` 级，主要顿挫源于上游 Codex 突发推包（正文与代码块间歇突增，代码块突发显著大于正文），因此后端流路径保持不变，平滑完全收口在前端：
+  1. **整条消息有界线性揭示（`MarkdownContent.tsx`、`markdownReveal.ts`）**：在 `splitStreamingMarkdownBlocks` 之前由 `useMarkdownReveal` 维护整条活跃 `final_answer` 的单调可见偏移，按 `REVEAL_WINDOW_MS = 180`（`180ms`）有界线性到达窗口跟随原生 `requestAnimationFrame` 推进（不设硬编码帧率上限，无新增偏移时跳过更新），消除跨段瞬移与未闭合代码块猛跳；内置围栏头/尾、行内语法、GFM 表格、Unicode 字素/代理对与 CRLF 边界保护，超长不可拆分尾块（`> 4096` 字符）回退至 `90ms` 节流；
+  2. **门控与即时回落（`threadStreamStore.ts`、`timelineProjection.ts`、`TimelineStream.tsx`）**：仅在 `activeTurnLive?.kind === "writing"` 且 `!turn.settled` 的活跃 `final_answer` 且非检索命中时启用 `pace`（`commentary`、思考、工具运行、审批待决与已落定内容均即时展示）；用户划词选中当前消息时暂停推进并在取消选中后立即补齐；`prefers-reduced-motion`、页面恢复可见、非前缀替换及 `snapshotGen` 变更（权威快照到达）立即全量 flush；
+  3. **工具输出与追底协同（`WorkRail.tsx`、`index.css`、`useStageScroll.ts`）**：`WorkRail` 全部操作日志与文本保持即时输出，无延迟队列；仅在 `prefers-reduced-motion: no-preference` 下为主工具流式 1–4 行尾流（非待批、未展开、非检索命中）施加 `110ms` 高度过渡（`.harn-live-tail`）及思考预览 `100ms` 淡入（`.harn-reasoning-preview`）；`useStageScroll.ts` 保持无弹簧直接对齐底部，主动上滚立即脱离。
 - **本轮改动条（`Reported edits`）**：移除旧版挂在对话流最底部的全局 `N files changed` 卡片；仅在本轮工具确认改文件时，在页脚上方渲染单行汇总条：
 
 ```text
@@ -176,5 +176,5 @@ Review these changes       Run project tests       Trace a symbol…
 | **Phase 1** · 骨架与阅读/响应质变（纯前端） | ✅ 已完成 | 统一 `760/680px` 左对齐 Turn 文档流、Workspace Brief、轻量化提问块；`react-markdown` + `remark-gfm` + 懒加载低饱和 4 色高亮 + 代码顶栏/Copy/Wrap + 流式防闪烁；本地即时回显与对账、单槽位 `26px` 流内/吸底活跃状态条、终态残留清理、移除底部全局 Diff 卡；IME 安全 `Enter` 发送 / `Shift+Enter` 换行、自适应 Composer、线程独立草稿、长粘贴折叠、作用域内 `@`、`↑` 召回、划词 `Quote/New tab/Copy`、`Use in next reply`；`ResizeObserver` 意图滚动 + `Jump to latest ↓` + rAF 合并与 Turn 级 memo + `Turn X/Y` 索引 + 临时 `24px` 面包屑 + `ContextRing` 续写；可见性已读与 `Mod+J` / `Mod+[` 往返基础闭环 | 慢冷启动新线程发消息无空白闪烁、不重复气泡；流式代码块与长回复 60fps 且上滚不抢视口；双主题与 `prefers-reduced-motion` 完整可用 |
 | **Phase 2** · 执行过程可审计 + 轻量 `harnd` 协作 | ✅ 已完成（`2A`/`2B`/`2C`） | 按 `turn_id` 重构 `WorkRail`（思考 `summary_index` 2 行预览与自动缩行、命令 4 行尾流与 `220px` 抽屉、滑动窗口 `Earlier work · N`、逐条展示工具调用、并发工具状态、自动/手动三态折叠）；`Reported edits` 汇总条 + `Captured patch` + 过滤跳转右侧 Diff + 页脚真实用量 popover + 支持搜折叠步骤的 `Mod+F`；`harnd` 协作：线程托管 `Queue next` 队列、ACP/Codex `Plan` 事件归一化、结构化附件元数据持久化、审批敏感回答脱敏 | 多轮思考/工具交替自动压缩与滑动窗口生效；离页后队列精确执行一次且 `Stop` 暂停不误发；Diff 本轮过滤与全局工作区统计绝不串账 |
 | **Phase 3A** · 对话 ↔ Diff 精确往返与过期保护 | ✅ 已完成 | `Captured patch` 行/hunk 级 `Old`/`New` 跳转、`diff_note` 结构化批注附件与零重复回放、`sent_turn_id` 持久化回链（`View message`）、跨线程 `Back to <Thread>` 原位与草稿恢复、目标行 + 上下文唯一偏移重定位、过时/歧义/断连/重连保护及 `annotation.send_batch` 严格锚点防错发 | 双 Agent（Codex + Cursor）同 worktree 编辑/批注/回链/刷新与代码改写后过期保护实测全闭环 |
-| **UX 打磨（试用反馈修订）** | 🚧 进行中 | ✅ 切片 1：Codex 权限四档显式重设计（去 `own`，改为 `read-only` / `workspace-write` / `auto`（默认，Approve for me） / `full-access`）及各 Agent 驱动默认受控自动审批档位对齐；✅ 切片 2：Turn 页脚拆解（去掉 `Timing & usage` 合并弹窗与 `delta` 术语）、顶栏 `Turn X of Y ▾` 替换为侧边小横条（Turn Tick Rail）、子线程无用户提问时 `Earlier work · N` 排布清理及草稿菜单 `Escape` 修复；⏳ 切片 3：Codex 全链路流式输出顿挫排查与优化（正文、代码块、工具调用与追底） | 真机 Codex 长回复/代码块/工具调用流式顺滑无跳块；权限选择器语义自解释且各 Agent 默认落至受控自动审批档位；侧边小横条导航与页脚信息清晰无冗余 |
+| **UX 打磨（试用反馈修订）** | ✅ 已完成 | ✅ 切片 1：Codex 权限四档显式重设计（去 `own`，改为 `read-only` / `workspace-write` / `auto`（默认，Approve for me） / `full-access`）及各 Agent 驱动默认受控自动审批档位对齐；✅ 切片 2：Turn 页脚拆解（去掉 `Timing & usage` 合并弹窗与 `delta` 术语）、顶栏 `Turn X of Y ▾` 替换为侧边小横条（Turn Tick Rail）、子线程无用户提问时 `Earlier work · N` 排布清理及草稿菜单 `Escape` 修复；✅ 切片 3：全链路打点确认 `harnd` 落盘与转发 `< 5ms`（后端保持不变），前端落地整条消息 `180ms` 有界线性原生 `rAF` 揭示（含围栏/行内/表格/Unicode/划词保护、`MarkdownPre → CodeBlock` 状态保留与 `4096` 超长尾块 `90ms` 节流）、`pace` / `snapshotGen` 即时回落、`WorkRail` 主工具尾流 `110ms` 高度过渡与思考预览 `100ms` 淡入及无弹簧追底（详见 §4.4） | 真机 Codex 长回复/代码块/工具调用流式顺滑无跳块；权限选择器语义自解释且各 Agent 默认落至受控自动审批档位；侧边小横条导航与页脚信息清晰无冗余 |
 | **Phase 3B+** · 交接确认流与长会话调优 | ⏳ 待实施 | Hand Off 确认流增强；与 [harn-agy-acp-plan.md](harn-agy-acp-plan.md) P1 候选合流的原生 Steer、Slash Commands 与原生图片/多媒体附件；对比优先 Checkpoint；200+ Turn 长会话分片挂载与本地性能压测 | 双 Agent 同 worktree 交接闭环，长会话及窄分屏零明显卡顿 |

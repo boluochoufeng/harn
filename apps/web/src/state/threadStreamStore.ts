@@ -40,6 +40,8 @@ export interface LiveThreadStream {
   turnId: TurnId;
   items: readonly StreamSnapshotItem[];
   updatedAtMs: number;
+  /** Distinguishes authoritative snapshots from ordinary prefix extensions. */
+  snapshotGen: number;
 }
 
 function streamItemKey(item: StreamDelta | StreamSnapshotItem): string {
@@ -96,7 +98,12 @@ function applyStreamDeltas(
       }
     }
   }
-  return { turnId, items: [...items.values()], updatedAtMs: batch.at(-1)!.created_at_ms };
+  return {
+    turnId,
+    items: [...items.values()],
+    updatedAtMs: batch.at(-1)!.created_at_ms,
+    snapshotGen: previous?.turnId === turnId ? previous.snapshotGen : 0,
+  };
 }
 
 /** Prepends a failed send's draft back ahead of any follow-up text/chips typed in the meantime. */
@@ -216,6 +223,7 @@ export interface ThreadStreamSnapshot {
 export class ThreadStreamStore {
   private readonly eventsByThreadId: Record<ThreadId, ThreadEvent[]> = {};
   private readonly threadEventListeners = new Map<ThreadId, Set<() => void>>();
+  private snapshotGen = 0;
   private liveStreamByThreadId: Record<ThreadId, LiveThreadStream> = {};
   private readonly pendingStreamDeltaQueue = new Map<ThreadId, ThreadStreamDeltaNotification[]>();
   // A terminal marker replaces the turn's item IDs for as long as we retain its history.
@@ -752,7 +760,9 @@ export class ThreadStreamStore {
 
     this.pendingStreamDeltaQueue.delete(thread_id);
     if (items.length > 0) {
-      this.liveStreamByThreadId[thread_id] = { turnId: turn_id, items, updatedAtMs: updated_at_ms };
+      this.liveStreamByThreadId[thread_id] = {
+        turnId: turn_id, items, updatedAtMs: updated_at_ms, snapshotGen: ++this.snapshotGen,
+      };
     } else {
       delete this.liveStreamByThreadId[thread_id];
     }

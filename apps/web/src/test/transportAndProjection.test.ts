@@ -884,6 +884,7 @@ describe("dual-channel thread streams", () => {
     const projected = projectThreadTimeline([], status, {
       ...opts,
       liveStream: {
+        snapshotGen: 0,
         turnId: "turn", updatedAtMs: 20,
         items: [{ kind: "reasoning", item_id: "r", summary_parts: ["  "], started_at_ms: 11 }],
       },
@@ -895,7 +896,7 @@ describe("dual-channel thread streams", () => {
 
   it("keeps earlier active indexes immutable across durable appends and anchors snapshot time", () => {
     const cache = new TimelineProjectionCache();
-    const live = { turnId: "turn", items: snapshot.items, updatedAtMs: 20 };
+    const live = { turnId: "turn", snapshotGen: 1, items: snapshot.items, updatedAtMs: 20 };
     const before = projectThreadTimelineIncremental(cache, [], status, {
       liveTurnId: "turn", statusUpdatedAtMs: 10,
     });
@@ -919,9 +920,25 @@ describe("dual-channel thread streams", () => {
     expect(before.turns[0]?.items).toEqual([]);
   });
 
+  it("paces only the latest writing item and yields to a blocking decision", () => {
+    const liveStream = { turnId: base.turn_id, updatedAtMs: 20, snapshotGen: 3, items: [
+      { kind: "assistant_message", item_id: "a", text: "Earlier", started_at_ms: 11 },
+      { kind: "assistant_message", item_id: "b", text: "Now", started_at_ms: 14 },
+    ] } as const;
+    const writing = projectThreadTimeline([], status, { liveStream });
+    expect(writing.turns[0]?.items).toMatchObject([
+      { pace: false }, { pace: true, snapshotGen: 3 },
+    ]);
+    const decision = projectThreadTimeline([], {
+      state: "needs_decision", turn_id: base.turn_id, approval_id: "approval",
+    }, { liveStream });
+    expect(decision.turns[0]?.items).toMatchObject([{ pace: false }, { pace: false }]);
+  });
+
   it("shows Updating you while the assistant streams commentary", () => {
     const projection = projectThreadTimeline([], status, {
       liveStream: {
+        snapshotGen: 0,
         turnId: base.turn_id,
         updatedAtMs: 20,
         items: [{
@@ -933,6 +950,7 @@ describe("dual-channel thread streams", () => {
         }],
       },
     });
+    expect(projection.turns[0]?.items[0]).toMatchObject({ pace: false });
     expect(projection.activeTurnLive).toMatchObject({ kind: "updating", label: "Updating you" });
   });
 
@@ -968,7 +986,7 @@ describe("dual-channel thread streams", () => {
         { kind: "tool", status: "running", output: "line", lastOutputAtMs: 10 },
         { kind: "reasoning", streaming: true, summaryParts: ["First", "Second"] },
       ] },
-      { kind: "assistant", text: "Hello", streaming: true, phase: "final_answer" },
+      { kind: "assistant", text: "Hello", streaming: true, phase: "final_answer", pace: false, snapshotGen: 0 },
     ]);
 
     for (const delta of deltas) store.ingestStreamDelta({ ...base, delta });
@@ -1005,6 +1023,7 @@ describe("dual-channel thread streams", () => {
     store.ingestStreamSnapshot(snapshot);
     store.flushPendingDeltas();
     expect(live()?.items).toEqual(snapshot.items);
+    expect(live()?.snapshotGen).toBe(1);
     const projected = projectThreadTimeline([], status, { liveStream: live() });
     expect(projected.turns[0]?.items).toMatchObject([
       { steps: [
@@ -1016,6 +1035,9 @@ describe("dual-channel thread streams", () => {
     store.ingestStreamDelta(chunk);
     store.flushPendingDeltas();
     expect(live()?.items[2]).toMatchObject({ text: "Hello!" });
+    expect(live()?.snapshotGen).toBe(1);
+    store.ingestStreamSnapshot(snapshot);
+    expect(live()?.snapshotGen).toBe(2);
     store.ingestStreamSnapshot({ ...snapshot, items: [] });
     expect(live()).toBeNull();
 
@@ -1276,6 +1298,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
         withTurn2Streaming,
         { state: "running", turn_id: "turn_2" },
         { liveStream: {
+          snapshotGen: 0,
           turnId: "turn_2",
           items: [{ kind: "assistant_message", item_id: "a2", text, started_at_ms: now + 2200 }],
           updatedAtMs: now + 2200,
@@ -1753,6 +1776,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
     ];
     const projMcpRunning = projectThreadTimeline(mcpProgressEvents, statusRunning, {
       liveStream: {
+        snapshotGen: 0,
         turnId: base.turn_id,
         updatedAtMs: now + 5_000,
         items: [{
