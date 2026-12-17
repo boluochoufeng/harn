@@ -50,14 +50,21 @@ pub(crate) struct ThreadRuntime {
 struct ActiveTurnState {
     turn_id: TurnId,
     cancel_requested: bool,
-    ownership: TurnOwnership,
     cancel_reason: Option<WorkerCancelReason>,
     phase: ActiveTurnPhase,
 }
 
 enum ActiveTurnPhase {
-    Launching { launch_done: Arc<Notify> },
-    Streaming { decisions: PendingDecisionQueue },
+    Launching {
+        launch_done: Arc<Notify>,
+        ownership: TurnOwnership,
+    },
+    Streaming {
+        decisions: PendingDecisionQueue,
+        ownership: TurnOwnership,
+    },
+    /// Caller-owned fallback eviction; terminal worker ownership is recovered from storage.
+    Closing { close_done: Arc<Notify> },
 }
 
 struct VisibleDecision {
@@ -75,16 +82,28 @@ struct PendingDecisionQueue {
 }
 
 impl ActiveTurnState {
+    fn ownership(&self) -> Option<&TurnOwnership> {
+        match &self.phase {
+            ActiveTurnPhase::Launching { ownership, .. }
+            | ActiveTurnPhase::Streaming { ownership, .. } => Some(ownership),
+            ActiveTurnPhase::Closing { .. } => None,
+        }
+    }
+
     fn decisions(&self, turn_id: &TurnId) -> Option<&PendingDecisionQueue> {
         match &self.phase {
-            ActiveTurnPhase::Streaming { decisions } if self.turn_id == *turn_id => Some(decisions),
+            ActiveTurnPhase::Streaming { decisions, .. } if self.turn_id == *turn_id => {
+                Some(decisions)
+            }
             _ => None,
         }
     }
 
     fn decisions_mut(&mut self, turn_id: &TurnId) -> Option<&mut PendingDecisionQueue> {
         match &mut self.phase {
-            ActiveTurnPhase::Streaming { decisions } if self.turn_id == *turn_id => Some(decisions),
+            ActiveTurnPhase::Streaming { decisions, .. } if self.turn_id == *turn_id => {
+                Some(decisions)
+            }
             _ => None,
         }
     }
@@ -92,10 +111,14 @@ impl ActiveTurnState {
 
 impl Drop for ActiveTurnState {
     fn drop(&mut self) {
-        // Wake any `teardown_sessions_for_threads` waiter even when a launch fails or is removed
-        // early, so no cleanup path can leave teardown blocked until timeout.
-        if let ActiveTurnPhase::Launching { launch_done } = &self.phase {
-            launch_done.notify_waiters();
+        // Wake any `teardown_sessions_for_threads` waiter even when a launch or caller-owned close
+        // fails or is removed early, so no cleanup path can leave teardown blocked until timeout.
+        match &self.phase {
+            ActiveTurnPhase::Launching {
+                launch_done: done, ..
+            }
+            | ActiveTurnPhase::Closing { close_done: done } => done.notify_waiters(),
+            ActiveTurnPhase::Streaming { .. } => {}
         }
     }
 }
@@ -107,6 +130,8 @@ pub(super) enum CancelOwner {
     Launcher,
     /// Leaves terminal convergence to the stream consumer.
     Consumer,
+    /// Defers convergence to an in-flight caller-owned session close.
+    Closing,
     /// Requires the caller to converge when no active turn owns the session.
     Caller,
 }
@@ -149,7 +174,7 @@ impl ThreadRuntime {
         }
     }
 
-    /// Counts both launching and streaming turns.
+    /// Counts launching, streaming, and caller-owned closing turns.
     pub(super) fn active_turn_count(&self) -> u32 {
         self.active_turn_count.load(Ordering::Acquire)
     }
@@ -166,7 +191,7 @@ impl ThreadRuntime {
         lock.lock_owned().await
     }
 
-    /// Checks both launch reservations and streaming turns.
+    /// Checks launch reservations, streaming turns, and caller-owned closes.
     pub(super) async fn has_active_turn(&self, thread_id: &ThreadId) -> bool {
         self.active_turns.lock().await.contains_key(thread_id)
     }
@@ -277,6 +302,32 @@ impl ThreadRuntime {
         Ok((dispatch, guards))
     }
 
+    /// Reserves the closing phase before releasing the thread lock for a caller-evicted session.
+    pub(super) async fn claim_closing(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        cancel_reason: Option<WorkerCancelReason>,
+    ) -> ActiveTurnCountGuard {
+        let mut active = self.active_turns.lock().await;
+        let previous = active.insert(
+            thread_id.clone(),
+            ActiveTurnState {
+                turn_id: turn_id.clone(),
+                cancel_requested: true,
+                cancel_reason,
+                phase: ActiveTurnPhase::Closing {
+                    close_done: Arc::new(Notify::new()),
+                },
+            },
+        );
+        assert!(
+            previous.is_none(),
+            "caller-owned close requires no active turn entry for thread {thread_id}"
+        );
+        self.track_active_turn()
+    }
+
     fn claim_locked(
         &self,
         active: &mut HashMap<ThreadId, ActiveTurnState>,
@@ -290,12 +341,16 @@ impl ThreadRuntime {
                 turn_id: turn_id.clone(),
                 phase: ActiveTurnPhase::Launching {
                     launch_done: Arc::new(Notify::new()),
+                    ownership: TurnOwnership::from(input),
                 },
                 cancel_requested: false,
-                ownership: TurnOwnership::from(input),
                 cancel_reason: None,
             },
         );
+        self.track_active_turn()
+    }
+
+    fn track_active_turn(&self) -> ActiveTurnCountGuard {
         self.active_turn_count.fetch_add(1, Ordering::AcqRel);
         ActiveTurnCountGuard {
             counter: Arc::clone(&self.active_turn_count),
@@ -404,14 +459,24 @@ impl ThreadRuntime {
             else {
                 return;
             };
-            let ActiveTurnPhase::Launching { launch_done } = &state.phase else {
+            let ActiveTurnPhase::Launching {
+                launch_done,
+                ownership,
+            } = std::mem::replace(
+                &mut state.phase,
+                ActiveTurnPhase::Streaming {
+                    decisions: PendingDecisionQueue::default(),
+                    ownership: TurnOwnership::User,
+                },
+            )
+            else {
                 unreachable!("each claimed turn starts a single consumer")
             };
-            let notify = Arc::clone(launch_done);
             state.phase = ActiveTurnPhase::Streaming {
                 decisions: PendingDecisionQueue::default(),
+                ownership,
             };
-            notify
+            launch_done
         };
         tasks.retain(|_, (_, existing)| !existing.is_finished());
         let thread_id = turn.thread_id.clone();
@@ -452,13 +517,13 @@ impl ThreadRuntime {
         &self,
         thread: &ThreadId,
         turn: &TurnId,
-    ) -> Option<(TurnOwnership, Option<WorkerCancelReason>)> {
+    ) -> Option<(Option<TurnOwnership>, Option<WorkerCancelReason>)> {
         self.active_turns
             .lock()
             .await
             .get(thread)
             .filter(|state| state.turn_id == *turn)
-            .map(|state| (state.ownership.clone(), state.cancel_reason))
+            .map(|state| (state.ownership().cloned(), state.cancel_reason))
     }
 
     /// Requests cancellation without exposing an idle thread before the owner finishes.
@@ -480,6 +545,7 @@ impl ThreadRuntime {
         match state.phase {
             ActiveTurnPhase::Launching { .. } => CancelOwner::Launcher,
             ActiveTurnPhase::Streaming { .. } => CancelOwner::Consumer,
+            ActiveTurnPhase::Closing { .. } => CancelOwner::Closing,
         }
     }
 
@@ -611,24 +677,28 @@ impl ThreadRuntime {
         }
         let id_set: HashSet<ThreadId> = thread_ids.iter().cloned().collect();
 
-        // 1. Wait for any in-flight `ActiveTurnPhase::Launching` turns to finish launching/cancelling so
-        // no newly created session escapes eviction below.
+        // 1. Wait for any in-flight `Launching` or caller-owned `Closing` turns to finish so no
+        // newly created session escapes eviction and no evicted session outlives teardown.
         for thread_id in thread_ids {
             loop {
                 let notified = {
-                    // A parent wake or user claim may already have passed the removal fence.
+                    // A parent wake, user claim, or caller-owned close may already have passed the removal fence.
                     let _guard = self.lock_thread(thread_id).await;
                     let mut active = self.active_turns.lock().await;
                     let Some(state) = active.get_mut(thread_id) else {
                         break;
                     };
-                    let ActiveTurnPhase::Launching { launch_done } = &state.phase else {
+                    let (ActiveTurnPhase::Launching {
+                        launch_done: done, ..
+                    }
+                    | ActiveTurnPhase::Closing { close_done: done }) = &state.phase
+                    else {
                         break;
                     };
                     state.cancel_requested = true;
                     state.cancel_reason = Some(WorkerCancelReason::WorkspaceRemoved);
-                    // Register while the phase is locked so promotion cannot wake us too early.
-                    Arc::clone(launch_done).notified_owned()
+                    // Register while the phase is locked so transition or cleanup cannot wake early.
+                    Arc::clone(done).notified_owned()
                 };
                 if time::timeout(SESSION_CLOSE_TIMEOUT, notified)
                     .await
@@ -636,7 +706,7 @@ impl ThreadRuntime {
                 {
                     tracing::warn!(
                         thread_id = %thread_id,
-                        "timed out waiting for launching turn during workspace teardown"
+                        "timed out waiting for launching or closing turn during workspace teardown"
                     );
                     break;
                 }
@@ -700,7 +770,7 @@ impl ThreadRuntime {
     pub(super) async fn shutdown(&self) {
         self.worker_auth.revoke_all();
         // Precondition: `DaemonRuntime::shutdown` has already drained/aborted `owned_ops`, so no
-        // turn remains in `ActiveTurnPhase::Launching` that needs a launch-barrier wait.
+        // turn remains in `Launching` or `Closing` that needs a barrier wait.
         let slots = self
             .sessions
             .lock()

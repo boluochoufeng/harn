@@ -5,18 +5,24 @@ mod thread_delete;
 mod worker_teardown;
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use harn_daemon::{DaemonConfig, DaemonError, DaemonServer, DriverRegistry};
 use harn_protocol::{
-    EventAppendedNotification, EventKind, EventPayload, HomeIsolation,
-    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_QUEUE,
-    METHOD_THREAD_SEND_MESSAGE, NOTIF_EVENT_APPENDED, NOTIF_THREAD_STATUS_CHANGED, QueueAction,
-    QueuedMessage, SystemSubscribeEventsResult, Thread, ThreadCancelTurnParams,
-    ThreadCancelTurnResult, ThreadId, ThreadQueue, ThreadQueueParams, ThreadSendMessageParams,
-    ThreadStatus, ThreadStatusChangedNotification, TurnId,
+    CatalogChangedNotification, EventAppendedNotification, EventKind, EventPayload, HomeIsolation,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CANCEL_TURN,
+    METHOD_THREAD_DELETE, METHOD_THREAD_QUEUE, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
+    METHOD_WORKSPACE_REMOVE, NOTIF_CATALOG_CHANGED, NOTIF_EVENT_APPENDED,
+    NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_THREAD_STATUS_CHANGED, QueueAction, QueuedMessage,
+    RPC_CODE_INVALID_STATE_TRANSITION, RemoveMode, RpcResponse, SystemStatusResult,
+    SystemSubscribeEventsResult, Thread, ThreadCancelTurnParams, ThreadCancelTurnResult,
+    ThreadDeleteParams, ThreadId, ThreadQueue, ThreadQueueParams, ThreadSendMessageParams,
+    ThreadStatus, ThreadStatusChangedNotification, TurnId, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceRemoveParams,
+    WorkspaceRemoveResult,
 };
 use harn_store::{Store, StoreError, TursoStore};
 use tokio::time::timeout;
@@ -26,7 +32,7 @@ use super::scripted_driver::{
     ScriptedFakeDriver, create_thread, seed_project_ws_provider, send_message,
     wait_for_thread_status,
 };
-use crate::common::{RpcClient, ShortTempDir};
+use crate::common::{RpcClient, ShortTempDir, init_git_repo};
 
 async fn start(
     temp: &ShortTempDir,
@@ -464,5 +470,407 @@ async fn caller_cancels_orphans_even_when_cached_session_accepts_or_does_not_kno
             Some(&turn_id)
         );
     }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_orphan_cancel_closes_restarted_session_before_exposing_idle() {
+    let temp = ShortTempDir::new("orphan-close");
+    let driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = driver.telemetry();
+    telemetry
+        .restart_after_interrupt
+        .store(true, Ordering::Release);
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()),
+        DriverRegistry::empty().with_driver(driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (_, ws, provider) =
+        seed_project_ws_provider(&mut client, &temp.repo_dir(), HomeIsolation::Managed).await;
+    let id = create_thread(&mut client, &ws, &provider.id, None).await.id;
+
+    for (index, name) in ["trn_orphan_ok", "trn_orphan_unknown"]
+        .into_iter()
+        .enumerate()
+    {
+        let (close_entered, release_close) = driver.pause_next_close();
+        send_message(&mut client, &id, "warm up").await;
+        wait_for_thread_status(&mut client, &ws, &id, |s| *s == ThreadStatus::Ready).await;
+        let mut sub = RpcClient::connect(server.socket_path()).await;
+        let _: SystemSubscribeEventsResult =
+            sub.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+        while sub.next_notification().await.method != NOTIF_PROJECTION_SNAPSHOT_END {}
+
+        let turn_id = TurnId::try_new(name).unwrap();
+        let running = ThreadStatus::Running {
+            turn_id: turn_id.clone(),
+        };
+        server
+            .store()
+            .transition_thread_status(&id, &ThreadStatus::Ready, running.clone())
+            .await
+            .unwrap();
+
+        let socket_path = server.socket_path().to_path_buf();
+        let cancel_thread_id = id.clone();
+        let first_cancel = tokio::spawn(async move {
+            let mut caller = RpcClient::connect(&socket_path).await;
+            caller
+                .call::<_, ThreadCancelTurnResult>(
+                    METHOD_THREAD_CANCEL_TURN,
+                    Some(ThreadCancelTurnParams {
+                        thread_id: cancel_thread_id,
+                    }),
+                )
+                .await
+        });
+        timeout(Duration::from_secs(5), close_entered.notified())
+            .await
+            .expect("caller-owned orphan cancel must initiate session close");
+        assert!(!first_cancel.is_finished());
+
+        // A concurrent cancel must not block on the closing session or expose `Idle` early.
+        let second_cancel: ThreadCancelTurnResult = timeout(
+            Duration::from_secs(5),
+            client.call(
+                METHOD_THREAD_CANCEL_TURN,
+                Some(ThreadCancelTurnParams {
+                    thread_id: id.clone(),
+                }),
+            ),
+        )
+        .await
+        .expect("thread lock must be released during close");
+        assert!(second_cancel.ok);
+        assert_eq!(
+            server
+                .store()
+                .get_thread(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            running
+        );
+
+        let send_err = client
+            .call_err(
+                METHOD_THREAD_SEND_MESSAGE,
+                Some(ThreadSendMessageParams {
+                    thread_id: id.clone(),
+                    text: "must not overlap closing session".to_owned(),
+                    context: None,
+                    reasoning_effort: None,
+                }),
+            )
+            .await;
+        assert_eq!(send_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+        let delete_err = client
+            .call_err(
+                METHOD_THREAD_DELETE,
+                Some(ThreadDeleteParams {
+                    thread_id: id.clone(),
+                }),
+            )
+            .await;
+        assert_eq!(delete_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+        let status: SystemStatusResult = client.call(METHOD_SYSTEM_STATUS, None::<()>).await;
+        assert_eq!(status.active_turns, 1);
+
+        // Fence on a catalog broadcast so any premature `Idle` publication would precede it.
+        let fence = create_thread(&mut client, &ws, &provider.id, Some("fence"))
+            .await
+            .id;
+        loop {
+            let notif = sub.next_notification().await;
+            match notif.method.as_str() {
+                NOTIF_THREAD_STATUS_CHANGED => {
+                    let change: ThreadStatusChangedNotification =
+                        serde_json::from_value(notif.params.unwrap()).unwrap();
+                    assert!(
+                        !(change.thread_id == id && change.status == ThreadStatus::Idle),
+                        "must not broadcast Idle before session close completes"
+                    );
+                }
+                NOTIF_EVENT_APPENDED => {
+                    let event: EventAppendedNotification =
+                        serde_json::from_value(notif.params.unwrap()).unwrap();
+                    assert!(
+                        !(event.thread_id == id
+                            && event.payload.kind() == EventKind::TurnCancelled),
+                        "must not append TurnCancelled before session close completes"
+                    );
+                }
+                NOTIF_CATALOG_CHANGED => {
+                    let change: CatalogChangedNotification =
+                        serde_json::from_value(notif.params.unwrap()).unwrap();
+                    if matches!(change, CatalogChangedNotification::ThreadUpserted { thread } if thread.id == fence)
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        release_close.notify_one();
+        let first_res = timeout(Duration::from_secs(5), first_cancel)
+            .await
+            .expect("first cancel must finish once close is released")
+            .unwrap();
+        assert!(first_res.ok);
+        assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), index + 1);
+        assert_eq!(
+            server
+                .store()
+                .get_thread(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ThreadStatus::Idle
+        );
+        loop {
+            let notif = sub.next_notification().await;
+            if notif.method == NOTIF_THREAD_STATUS_CHANGED {
+                let change: ThreadStatusChangedNotification =
+                    serde_json::from_value(notif.params.unwrap()).unwrap();
+                if change.thread_id == id && change.status == ThreadStatus::Idle {
+                    break;
+                }
+            }
+        }
+        let status: SystemStatusResult = client.call(METHOD_SYSTEM_STATUS, None::<()>).await;
+        assert_eq!(status.active_turns, 0);
+        let events = server
+            .store()
+            .list_thread_events(&id, None, 100)
+            .await
+            .unwrap();
+        let cancelled = events
+            .iter()
+            .filter(
+                |e| matches!(&e.payload, EventPayload::TurnCancelled(ev) if ev.turn_id == turn_id),
+            )
+            .count();
+        assert_eq!(cancelled, 1);
+    }
+
+    send_message(&mut client, &id, "resumed after orphan close").await;
+    wait_for_thread_status(&mut client, &ws, &id, |s| *s == ThreadStatus::Ready).await;
+    {
+        let specs = telemetry.start_specs.lock().unwrap();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(
+            specs[2].existing_session_id.as_deref(),
+            Some("fake_codex_session_1")
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_orphan_cancel_yields_to_workspace_removal_fence() {
+    let temp = ShortTempDir::new("orphan-rm");
+    let repo = init_git_repo(&temp.path("repo"), "main");
+    let driver = Arc::new(ScriptedFakeDriver::new());
+    let telemetry = driver.telemetry();
+    telemetry
+        .restart_after_interrupt
+        .store(true, Ordering::Release);
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()),
+        DriverRegistry::empty().with_driver(driver.clone()),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (project_id, _root_ws, provider) =
+        seed_project_ws_provider(&mut client, &repo, HomeIsolation::Managed).await;
+    let ws = client
+        .call::<_, WorkspaceCreateResult>(
+            METHOD_WORKSPACE_CREATE,
+            Some(WorkspaceCreateParams {
+                project_id,
+                name: None,
+                mode: WorkspaceCreateMode::NewWorktree {
+                    branch_name: Some("feat/orphan-rm".to_owned()),
+                    base_ref: None,
+                    parent_workspace_id: None,
+                },
+            }),
+        )
+        .await
+        .workspace;
+
+    // Seed an orphan thread A (first in teardown order) with a cached session gated on close.
+    let thread_a = create_thread(&mut client, &ws.id, &provider.id, Some("A"))
+        .await
+        .id;
+    let (close_entered, release_close) = driver.pause_next_close();
+    send_message(&mut client, &thread_a, "warm up").await;
+    wait_for_thread_status(&mut client, &ws.id, &thread_a, |s| {
+        *s == ThreadStatus::Ready
+    })
+    .await;
+    server
+        .store()
+        .transition_thread_status(
+            &thread_a,
+            &ThreadStatus::Ready,
+            ThreadStatus::Running {
+                turn_id: TurnId::try_new("trn_orphan_ok").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pause thread B (second in teardown order) in `Launching` so teardown waits after passing A.
+    let thread_b = create_thread(&mut client, &ws.id, &provider.id, Some("B"))
+        .await
+        .id;
+    let listed: Vec<ThreadId> = server
+        .store()
+        .list_threads(Some(&ws.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(listed, vec![thread_a.clone(), thread_b.clone()]);
+    let (start_entered, release_start) = driver.pause_next_start();
+    let launch_task = tokio::spawn({
+        let path = server.socket_path().to_path_buf();
+        let thread_id = thread_b.clone();
+        async move {
+            let mut caller = RpcClient::connect(&path).await;
+            caller
+                .call_err(
+                    METHOD_THREAD_SEND_MESSAGE,
+                    Some(ThreadSendMessageParams {
+                        thread_id,
+                        text: "hold_open".to_owned(),
+                        context: None,
+                        reasoning_effort: None,
+                    }),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), start_entered.notified())
+        .await
+        .expect("thread B must pause in Launching");
+    let turn_b = server
+        .store()
+        .get_thread(&thread_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .active_turn_id()
+        .expect("launching thread B has an active turn")
+        .clone();
+
+    let remove_task = tokio::spawn({
+        let path = server.socket_path().to_path_buf();
+        let workspace_id = ws.id.clone();
+        async move {
+            let mut caller = RpcClient::connect(&path).await;
+            caller
+                .call::<_, WorkspaceRemoveResult>(
+                    METHOD_WORKSPACE_REMOVE,
+                    Some(WorkspaceRemoveParams {
+                        workspace_id,
+                        remove_mode: RemoveMode::Force,
+                        child_policy: WorkspaceChildPolicy::KeepChildren,
+                    }),
+                )
+                .await
+        }
+    });
+
+    // Wait until teardown passes A and marks B's `Launching` entry as `cancel_requested`.
+    let mut revision = 0;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match client
+                .call_raw(
+                    METHOD_THREAD_QUEUE,
+                    Some(ThreadQueueParams {
+                        thread_id: thread_b.clone(),
+                        revision,
+                        action: QueueAction::Enqueue {
+                            turn_id: turn_b.clone(),
+                            message: QueuedMessage {
+                                text: "probe".to_owned(),
+                                context: None,
+                                reasoning_effort: None,
+                            },
+                        },
+                    }),
+                )
+                .await
+            {
+                RpcResponse::Err { .. } => break,
+                RpcResponse::Ok { result, .. } => {
+                    let queued: ThreadQueue = serde_json::from_value(result).unwrap();
+                    let cleared: ThreadQueue = client
+                        .call(
+                            METHOD_THREAD_QUEUE,
+                            Some(ThreadQueueParams {
+                                thread_id: thread_b.clone(),
+                                revision: queued.revision,
+                                action: QueueAction::Remove { index: 0 },
+                            }),
+                        )
+                        .await;
+                    revision = cleared.revision;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("teardown must mark thread B as cancelling while waiting on its launch");
+
+    // Caller-owned cancel on A must reject instead of detaching A's slot past teardown's barrier.
+    let cancel_err = timeout(
+        Duration::from_secs(5),
+        client.call_err(
+            METHOD_THREAD_CANCEL_TURN,
+            Some(ThreadCancelTurnParams {
+                thread_id: thread_a,
+            }),
+        ),
+    )
+    .await
+    .expect("cancel during workspace removal must fail fast");
+    assert_eq!(cancel_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+    assert!(cancel_err.message.contains("removed"));
+
+    // Release B's launch: teardown still owns A's slot and must finish closing A before disk delete.
+    release_start.notify_one();
+    let launch_err = timeout(Duration::from_secs(5), launch_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(launch_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+    timeout(Duration::from_secs(5), close_entered.notified())
+        .await
+        .expect("teardown must close A's cached session");
+    assert!(!remove_task.is_finished());
+    assert!(Path::new(&ws.path).exists());
+
+    release_close.notify_one();
+    let removed = timeout(Duration::from_secs(5), remove_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.removed_workspace_ids, vec![ws.id]);
+    assert!(!Path::new(&ws.path).exists());
+    assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 2);
     server.shutdown().await.unwrap();
 }

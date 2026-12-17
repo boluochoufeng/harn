@@ -318,10 +318,17 @@ impl DaemonRuntime {
             .request_cancel_with_reason(&thread.id, turn_id, reason)
             .await;
 
-        // While launching, the `thread_send_message` owner checks `cancel_requested` and owns
-        // convergence cleanly without detaching the slot or prematurely exposing `Idle`.
-        if owner == CancelOwner::Launcher {
+        // While launching or closing a caller-evicted session, that owner handles convergence
+        // cleanly without detaching the slot again or prematurely exposing `Idle`.
+        if matches!(owner, CancelOwner::Launcher | CancelOwner::Closing) {
             return Ok(());
+        }
+        if owner == CancelOwner::Caller {
+            // Respect the workspace removal fence under `thread_guard` so `teardown_sessions_for_threads`
+            // cannot pass this thread in its single-pass barrier before we detach the slot.
+            self.workspaces
+                .guards
+                .ensure_not_removing(&thread.workspace_id)?;
         }
 
         let maybe_slot = self.threads.get_existing_session_slot(&thread.id).await;
@@ -352,6 +359,26 @@ impl DaemonRuntime {
         };
         // A live consumer owns buffered terminal events, including after UnknownTurn.
         if owner == CancelOwner::Caller {
+            let mut thread_guard = thread_guard;
+            let closing_guard = if let Some(generation) = evict
+                && let Some(session) = self
+                    .threads
+                    .take_session_if_generation(&thread.id, generation)
+                    .await
+            {
+                // Keep the turn active until the evicted session exits, blocking concurrent cancels
+                // from exposing `Idle` early.
+                let guard = self
+                    .threads
+                    .claim_closing(&thread.id, turn_id, reason)
+                    .await;
+                drop(thread_guard);
+                close_session_bounded(&thread.id, session).await;
+                thread_guard = self.threads.lock_thread(&thread.id).await;
+                Some(guard)
+            } else {
+                None
+            };
             let result = self
                 .converge_turn_locked(
                     &thread.id,
@@ -365,15 +392,8 @@ impl DaemonRuntime {
                     self.shutdown_on_store_error(error);
                     rpc_error
                 });
-            if let Some(generation) = evict
-                && let Some(session) = self
-                    .threads
-                    .take_session_if_generation(&thread.id, generation)
-                    .await
-            {
-                drop(thread_guard);
-                close_session_bounded(&thread.id, session).await;
-            }
+            drop(closing_guard);
+            drop(thread_guard);
             result?;
         }
         Ok(())

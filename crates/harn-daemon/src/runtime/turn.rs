@@ -183,8 +183,13 @@ impl DaemonRuntime {
             self.flush_partial_in_flight_locked(thread_id, workspace_id, turn_id)
                 .await;
         }
-        let (ownership, reason) = match self.threads.ownership(thread_id, turn_id).await {
-            Some(meta) => meta,
+        let (recorded_ownership, reason) = self
+            .threads
+            .ownership(thread_id, turn_id)
+            .await
+            .unwrap_or((None, None));
+        let ownership = match recorded_ownership {
+            Some(ownership) => ownership,
             None => {
                 // A caller-owned cancellation can outlive a drained consumer.
                 let mut ownership = TurnOwnership::User;
@@ -206,7 +211,7 @@ impl DaemonRuntime {
                         }
                     }
                 }
-                (ownership, None)
+                ownership
             }
         };
         let failed = |error: ErrorEvent| {
