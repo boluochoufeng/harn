@@ -1,7 +1,7 @@
 # Harn 对话交互与页面展示规格书（Conversation UX Spec）
 
 > **关联规格**：[harn-mvp-spec.md](harn-mvp-spec.md) · [harn-architecture.md](harn-architecture.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md)
-> **版本**：v2.1（定稿 · 2026-12-12；Phase 1 / 2 / 3A 已落地 · 2026-12-13；流式隔离对齐 `add78d6` · 2026-12-15；试用反馈 UX 打磨修订并完成切片 1–3 落地 · 2026-12-16）
+> **版本**：v2.1（定稿 · 2026-12-12；Phase 1 / 2 / 3A 已落地 · 2026-12-13；流式隔离对齐 `add78d6` · 2026-12-15；试用反馈 UX 打磨切片 1–3 落地 · 2026-12-16；对齐 `87ab4e3` 补记 `W1`/PR 1/PR 2 并标注 `⏳` 现状偏离 · 2026-12-17）
 > **读者**：前端/桌面开发、Rust 后端开发与辅助开发 Agent
 
 ---
@@ -17,7 +17,7 @@ Harn 是**多工作区 / 多 Agent 并行工程工作台**，而非通用聊天�
 2. **阅读权优先（Reading > Updates）**：用户始终掌控焦点、文本选区、展开态与滚动位置。后台流式输出不得抢滚动条、不得强制折叠用户已打开的步骤。
 3. **过程与结论分层（Process vs Deliverable）**：执行中突出当前步骤与进展；完成后将过程折叠为一行耗时，让最终答复（`final_answer`）成为视觉主角，并保留按真实时间线可下钻审计的完整证据链。
 4. **即时响应但不造假（Immediate Ack, Evidence-Based Progress）**：点击发送下一帧即给出本地回显；一切状态、耗时、用量、修改计数与完成态严格依据权威事件流，绝不编造假思考、假进度百分比或无分母缓存率。
-5. **静置克制，切换顺手（Density by Editing）**：无头像、无左右交错气泡、无重复 Agent 名字、无一事件一大卡片；严格延续 **Warm-Neutral Obsidian / Paper Light** 与 **5 态语义色彩**（[tokens.css](../../apps/web/src/styles/tokens.css)）。
+5. **静置克制，切换顺手（Density by Editing）**：无头像、无左右交错气泡（*⏳ 当前用户提问块仍为右对齐气泡，见 §4.1*）、无重复 Agent 名字、无一事件一大卡片；严格延续 **Warm-Neutral Obsidian / Paper Light** 与 **5 态语义色彩**（[tokens.css](../../apps/web/src/styles/tokens.css)）。
 
 ---
 
@@ -25,10 +25,10 @@ Harn 是**多工作区 / 多 Agent 并行工程工作台**，而非通用聊天�
 
 ### 2.1 三层稳定空间
 1. **顶栏 Orientation（44px，[StageHeader.tsx](../../apps/web/src/components/stage/StageHeader.tsx)）**：
-   - 左侧：Thread 标签页（`StatusGlyph` + 短标题 + 并行多 Agent 时弱化 provider 标识 + 数字快捷键 + 紧邻的 `+` 新建按钮）+ 可见更多菜单（Hand Off 等线程操作，右键作快捷）；侧边栏收起时显示紧凑 `repo / branch`（含远程 host）面包屑。
-   - 右侧：`Open`、`Diff · Working tree +N -M`、分屏图标面板入口（与 `+` 新建线程区分）。
+   - 左侧：Thread 标签页（`StatusGlyph` + 短标题 + 1 层子 Worker `CornerDownRight` 缩进 + 并行多 Agent 时弱化 provider 标识 + 数字快捷键 + 紧邻的 `+` 新建按钮）+ 可见更多菜单（Hand Off、New thread、空闲线程删除 `Delete thread...` 等操作，标签右键作快捷）+ `Mod+[` 返回上一来源按钮；侧边栏收起时显示紧凑 `repo / branch`（含远程 host）面包屑。
+   - 右侧：`Open`（*⏳ live 模式暂为桌面壳占位提示*）、`Diff · Working tree +N -M`（*⏳ 当前仅显示 `Diff` 与 `+N -M`*）、分屏图标面板入口（与 `+` 新建线程区分；*⏳ 当前新增侧栏按钮仍复用 `+` 图标，仅折叠恢复时显示 `PanelRight`*）。
 2. **独立纵向滚动区 Reading（[WorkspaceStage.tsx](../../apps/web/src/components/stage/WorkspaceStage.tsx)）**：
-   - 与右侧 Inspector 各自独立滚动；点击对话内文件或批注锚点时联动定位右侧 Diff/Preview，不离开当前阅读流。
+   - 与右侧 Inspector 各自独立滚动；点击对话内文件或批注锚点时联动定位右侧 Diff/Preview，不离开当前阅读流（*⏳ 当前仅 `file`/`diff_note` 胶囊跳转 Diff，`dom` 胶囊与普通 Markdown 链接暂未联动*）。
 3. **底部输入坞 Action Dock（[Composer.tsx](../../apps/web/src/components/stage/Composer.tsx)）**：
    - 与阅读列**同宽居中**；新建线程、运行中、待审批共用同一输入容器与焦点位置，避免页面切换跳动。
 
@@ -36,10 +36,10 @@ Harn 是**多工作区 / 多 Agent 并行工程工作台**，而非通用聊天�
 - **统一列宽计算**：`NewThreadCanvas`、`TimelineStream`、活跃状态条、Slash/`@` 菜单与 `Composer` 共用同一列容器：
   - `width = min(760px, stageWidth - 2 * gutter)`（`>840px` 时 `gutter = 28px`，`680–840px` 时 `24px`，`<680px` 时 `16px`）。
   - **正文 prose 软上限 `680px`（约 `82ch`）左对齐**；代码块、表格、用户提问块与审批卡片可铺满 `760px`。
-  - 打开右侧 Inspector 会把对话区压窄至 `<440px` 时，Inspector 临时以右侧浮层覆盖（带显式关闭与焦点返回），不改写用户原有分栏偏好。
+  - 打开右侧 Inspector 会把对话区压窄至 `<440px` 时，Inspector 临时以右侧浮层覆盖（带显式关闭与焦点返回；*⏳ 当前关闭浮层暂未恢复焦点*），不改写用户原有分栏偏好。
 - **字号与间距**：
   - 最终回复 `14/23px`（直接落在 `--harn-canvas` 上，不套多余大卡片）；用户提问与输入 `14/21px`；执行轨与过程叙述 `13/20px`（`--harn-fg-2`）；代码块 `12.5–13/20px`（`--harn-code-bg`）；元信息 `12/18px`（`--harn-fg-muted`，`tabular-nums`）。
-  - Turn 间距 `32px`，提问→执行轨 `16px`，执行轨→结论 `12px`，正文段距 `10px`，同组步骤内 `4px`。
+  - Turn 间距 `32px`（*⏳ 当前为 `40px` / `gap-10`*），提问→执行轨 `16px`，执行轨→结论 `12px`，正文段距 `10px`，同组步骤内 `4px`。
 
 ---
 
@@ -54,9 +54,9 @@ Working tree · 3 changed files  +41 -8                Open Diff
 Review these changes       Run project tests       Trace a symbol…
 ```
 
-- **真实上下文感知**：展示当前分支/变更名、远程 host 与当前比较范围的真实统计；仅在确认有变更时提供 `Review these changes`，干净工作区则换为 `Map this repository`；有未发批注时显示 `Review N notes`。快捷意图仅填入可编辑草稿，绝不自动发送。
-- **零白屏首轮过渡**：提交后下一帧 Brief 淡出（80ms）、同一左边缘淡入本地待确认提问块（140ms）并在下方立刻出现活跃状态条（`Creating thread…` / `Sending…`），清空输入框并保留焦点。结合 [runtime/turn/launch.rs](../../crates/harn-daemon/src/runtime/turn/launch.rs) 人工直发先置 `running`、再启动会话并持久化 `user_message` + `turn_started`（队列出队路径则在单事务中原子提交 `running` + `user_message` + 队列变更）的生命周期：
-  - 按 `turn_id` / `event_seq`（及可选客户端请求 ID）原地对账防重复气泡；
+- **真实上下文感知**：展示当前分支/变更名、远程 host 与当前比较范围的真实统计；仅在确认有变更时提供 `Review these changes`，干净工作区则换为 `Map this repository`；有未发批注时显示 `Review N notes`。快捷意图仅填入可编辑草稿，绝不自动发送（*⏳ 当前 `Review N notes` 点击直接打开右侧 Diff 面板*）。
+- **零白屏首轮过渡**：提交后下一帧 Brief 淡出（80ms；*⏳ 当前直接卸载*）、同一左边缘淡入本地待确认提问块（140ms）并在下方立刻出现活跃状态条（`Creating thread…` / `Sending…`），清空输入框并保留焦点。结合 [runtime/turn/launch.rs](../../crates/harn-daemon/src/runtime/turn/launch.rs) 人工直发先置 `running`、再启动会话并持久化 `user_message` + `turn_started`（队列出队路径则在单事务中原子提交 `running` + `user_message` + 队列变更）的生命周期：
+  - 按 `turn_id` / `event_seq`（及可选客户端请求 ID；*⏳ 当前 `ThreadSendMessageParams` 无该字段*）原地对账防重复气泡；
   - 冷启动持久化前失败 → 保留并恢复草稿；持久化后启动失败 → 落为一条失败 Turn，绝不重复回填草稿。
 
 ---
@@ -64,10 +64,10 @@ Review these changes       Run project tests       Trace a symbol…
 ## 4. Turn 视觉结构与思考/工具交替规则
 
 ### 4.1 用户提问块（Prompt Anchor）
-- 取消右对齐 IM 气泡，改为**全列宽、低对比度左对齐浅底块**（`--harn-elevated`，圆角 `8px`，内边距 `10px 14px`）。
+- 取消右对齐 IM 气泡，改为**全列宽、低对比度左对齐浅底块**（`--harn-elevated`，圆角 `8px`，内边距 `10px 14px`）。*（⏳ 当前 `TimelineStream.tsx` 仍为右对齐 `justify-end`、`w-fit max-w-[80%]`、`rounded-[14px]` 气泡。）*
 - **无常驻 `You + 时间` 标题行**（保留 `sr-only` `"You"` 语义标签），时间与 Copy 在 hover / 键盘 focus-within 时显现。
 - 保留换行、粘贴代码与链接；超过 8 行在发送后自动折叠并提供 `Show all N lines`（保持首行指令与附件可见）。
-- 附带上下文（Diff 批注批次、Preview DOM 选区、文件片段、划词引用、长粘贴）在发送前与发送后复用**同一套结构化胶囊**（最多显 2 个 + `+N more`），支持就地展开查验精确内容或直跳来源。其中 `diff_note` 胶囊携带结构化批注引用（`annotation_id`、`scope`、`side`、`start_line`/`end_line`、`hunk_fingerprint` 与锚点代码上下文快照），区分批量发送（`annotation.send_batch`）与手工附加草稿，保留原始代码摘录且避免与正文重复渲染，点击直达 Diff 对应侧与行区间。
+- 附带上下文（Diff 批注批次、Preview DOM 选区、文件片段、划词引用、长粘贴）在发送前与发送后复用**同一套结构化胶囊**（最多显 2 个 + `+N more`；*⏳ 当前 `Composer` 发送前上限为 4 个，仅已发送为 2 个*），支持就地展开查验精确内容或直跳来源。其中 `diff_note` 胶囊携带结构化批注引用（`annotation_id`、`scope`、`side`、`start_line`/`end_line`、`hunk_fingerprint` 与锚点代码上下文快照），区分批量发送（`annotation.send_batch`）与手工附加草稿，保留原始代码摘录且避免与正文重复渲染，点击直达 Diff 对应侧与行区间。
 
 ### 4.2 单槽位活跃状态条（消灭空白卡死感）
 - 整个舞台同时只存在 **1 条 `26px` 活跃状态条**，位于活跃 Turn 末尾正常文档流，同时赋予 `position: sticky; bottom: 0`：
@@ -77,16 +77,16 @@ Review these changes       Run project tests       Trace a symbol…
   - 本地刚提交 → `Sending…`
   - 后端进入 `running` 但尚无内容 → `Starting <driver>…` → `Waiting for agent · 6s`（静默超 10s 追加 `Last update 10s ago`）
   - 收到 `reasoning` delta → `Thinking · 12s`
-  - 工具调用 / 多工具并行 → `Running <cmd> · 18s` / `N calls open · 1 awaiting approval`（已知命令无输出超 10s 追加 `No output for 10s`）
+  - 工具调用 / 多工具并行 → `Running <cmd> · 18s` / `N calls open · 1 awaiting approval`（*⏳ 当前 `needs_decision` 短路返回 `Approval needed` / `Clarification needed`，不拼接 `N calls open`*；已知命令无输出超 10s 追加 `No output for 10s`）
   - 收到 `commentary` → `Updating you`；收到 `final_answer` → `Writing response`；`Thinking` / `Updating you` / `Writing response` 连续静默 ≥ 10s 时，主文案回落为 `Waiting for agent` 并切回旋转图标（保留 `· Last update ... ago`，`running_tool` 保持工具名与 `No output for 10s` 不变）；`MarkdownReply` 通过单次 10s `setTimeout` 隐藏 `.harn-stream-caret` 且不移除 `remend` 尾块补全、不重解析 Markdown
-  - 待审批/追问 → `Approval needed · Review`；断连 → `Reconnecting · last update 18s ago`；终态 → `120ms` 平滑收起。
+  - 待审批/追问 → `Approval needed · Review` / `Clarification needed`；上下文压缩 → `Compacting context`；断连 → `Reconnecting · last update 18s ago`；终态 → `120ms` 平滑收起（*⏳ 当前终态直接卸载*）。
 
 ### 4.3 思考与工具多轮交替（`WorkRail`）规则
 - **条件式 Plan 标题**：仅当驱动提供真实 Plan 快照时，用 **`Plan · 2/5 done · <当前步>`** 替换通用 `Work` 标题（点击展开只读步骤清单）；无 Plan 数据时零占位，回退标准 WorkRail。Codex 与 ACP 的 `plan_updated` 快照按轮次整体替换，清空或移除时隐藏标题。纯 Markdown 计划只展示原文，不估算进度。
 - **思考（Reasoning）**：实时阶段经 `StreamHub` 按 `summary_index` 累积，完成后在持久化 `reasoning` 事件中以 `summary_parts` 与实测 `duration_ms` 为准；仅在**活跃思考时**展示粗体小标题 + 下方 2 行滚动摘要预览 + `2.4s` 轻透明度扫光；一旦切入工具调用，该段思考**立刻自动缩为单行标题 + 真实时长**；无内容时不渲染空壳行。
-- **工具（Shell / File / Read·Search / Generic / Decision Audit）**：
+- **工具与活动（Shell / File / Read·Search / Fetch / Think / SubAgent / ImageGeneration / Generic / Decision Audit / `context_compaction` / `sub_agent` 活动行）**：
   - 审批前标 `Proposed`，有执行证据后标 `Running`；仅当前主命令展示 4 行实时尾部输出，展开为最高 `220px` 独立滚动抽屉（过滤终端控制符、处理 `\r`、禁 HTML 注入、Copy 纯命令/输出）；并发工具按首次出现顺序就地更新，保留 1 条主尾流 + 2 条紧凑同行。
-  - 工具调用按发生顺序逐条展示，连续读取或搜索也各占一行，可分别查看输出；驱动提供 `auto_review` 元数据时，独立标注 `Auto-approved` / `Sent for review`、模式与触发原因（缺失时不虚构来源）。
+  - 工具调用按发生顺序逐条展示，连续读取或搜索也各占一行，可分别查看输出；驱动提供 `auto_review` 元数据时，独立标注 `Auto-approved` / `Sent for review` / `Auto-denied`、模式、触发原因与可展开 `Reason`（缺失时不虚构来源）。
   - 失败命令以红色 `exit N` 留在轨中，不误判整轮失败。
   - 中间 `commentary` 以 `13/20px` 次级字色 + 细竖线按真实发生顺序保留在轨中（若整轮仅有 commentary 也必须可见）。
 - **滑动窗口与自动收敛**：
@@ -96,7 +96,7 @@ Review these changes       Run project tests       Trace a symbol…
 
 ### 4.4 最终答复、Markdown、本轮改动条与页脚
 - **Markdown 与代码**：`react-markdown` + `remark-gfm` + `remark-cjk-friendly`（禁用原始 HTML、自动外链媒体、危险协议），完整支持 GFM 标题层级（`18/16/14px`）、嵌套列表、只读任务清单、引用块、可横滚 `13px` 表格、CJK 邻接强调与安全外链。
-- **代码块与语法高亮**：独立 `--harn-code-bg` 表面 + `28px` 顶栏（语言/可选文件名 + Copy `1.2s` 对勾反馈 + Wrap）+ 按需懒加载轻量语法高亮（**仅代码表面内使用低饱和 4 语义色：关键字、类型、函数、字符串 + 中性斜体注释**，双主题对比度 ≥ 4.5:1，与 UI 5 态语义色清晰隔离）。
+- **代码块与语法高亮**：独立 `--harn-code-bg` 表面 + `28px` 顶栏（语言/可选文件名 + Copy `1.2s` 对勾反馈 + Wrap）+ 按需懒加载轻量语法高亮（**仅代码表面内使用低饱和 4 语义色：关键字、类型、函数、字符串 + 中性斜体注释**；*⏳ 当前 `WorkRail` 的工具与 sub-agent 图标亦复用了 `--harn-syn-*`*，双主题对比度 ≥ 4.5:1，与 UI 5 态语义色清晰隔离）。
 - **流式防闪烁与顺滑度**：通过增量分块器（`createBlockSplitter`）在纯追加且无 `\r` 或引用定义时复用已闭合前置块，按偏移锚定 key（`md_${chunk.offset}`）+ `MemoMarkdownBlock` 缓存，仅重解析末尾活跃块；单层简单列表按 `10` 行 / `1024` 字符批量切分以控制尾块解析成本。未闭合围栏保留 `MarkdownPre → CodeBlock` 节点层级（`Wrap`/滚动状态跨闭合与落定保留），以纯文本流式填充并在闭合或落定后补高亮；非围栏活跃尾块仅经 `remend(..., { linkMode: "text-only" })` 做语法尾部补全。实测 `harnd` 后端持久化与 `StreamHub` / WebSocket 转发均在 `< 5ms` 级，顿挫主要源于上游 Codex/`agy` 突发或粗粒度推包，因此后端流路径保持不变，平滑完全收口在前端：
   1. **自适应单时钟揭示（`MarkdownContent.tsx`、`markdownReveal.ts`、`markdownRevealScheduler.ts`）**：`useMarkdownReveal` 维护整条活跃回复的单调可见偏移，按 `REVEAL_WINDOW_MS = 350` 线性叠加各次到达窗口，按词与无空格脚本字符（含 CJK）推进；全局单时钟调度器以 `ARRIVAL_STEP_MS = 60`（约 17 Hz）为基线、以 `flushSync` 近 3 次中位耗时受 `1/4` 主线程预算约束自动退让、遇 `navigator.scheduling.isInputPending()` 让出、按近 16 帧下四分位刷新周期在空闲间隙用定时器休眠（提前 2 帧唤醒），并在 `document.hidden` 时退至 `100ms` 步进。内置围栏头/部分围栏行、`FenceCursor`、Unicode 字素/代理对（局部 `64` 字符窗口）与 CRLF 边界保护；已闭合链接目标单步跳过，未闭合链接停在 `](` 仅显示标签；
   2. **按词渐显与选区保护（`markdownWordFade.tsx`、`index.css`）**：在 `prefers-reduced-motion: no-preference` 下，通过 `rehypeWordFade` 与 `WordGroup` 对最近 `WORD_FADE_MS = 300`（上限 `1500` 字符，跳过 `a`/`code`/`pre`/`kbd`/`svg`/`math` 子树）的新增词元施加 `300ms ease-out` 颜色渐显（`@starting-style { color: transparent }`），对行内链接/代码与新块级元素施加 `300ms` 透明度渐显；用户划词命中渐显区间时通过共享 `selectionchange` 监听按值稳定的 `hold` 区间固定该组 DOM 边界，避免渐显结束收拢节点打断选区；
@@ -111,18 +111,18 @@ Review these changes       Run project tests       Trace a symbol…
 
   - 点击 `›` 展开只读 **`Captured patch`**（该次工具捕获的原始 hunk，即便其他线程随后改了工作区也不串账）；可解析出可靠 `@@` 坐标的新增/删除行与 hunk 标题支持点击和键盘操作直达右侧 Diff 对应 `Old`/`New` 行区间，缺少可靠坐标时保持原文与文件级跳转；
   - 点击 **`Review ↗`** 打开右侧 Diff 面板并按本轮涉及路径过滤（附显式 `Show all N` 切回全局 Diff，不影响全工作区统计与批注校验）；点击单个文件直达该文件并 `600ms` 边框高亮提示。
-- **划词微菜单与页脚**：选中回复/代码/日志浮现 `Quote` / `New tab`（同 worktree 新草稿 + 来源回链）/ `Copy`；非阻塞追问旁提供 `Use in next reply`；`24px` 页脚不再使用把耗时与 token 强行合进弹窗的 `Timing & usage` 按钮及 `Input delta / Output delta` 内部术语——左侧在有 `WorkRail` 时提供 `View work`（耗时已在上方 `Worked for ...` 直出），无 `WorkRail` 时直出耗时（如 `2m 37s`）；有本轮 token 上报时独立平铺轻量用量（如 `261k in · 5.8k out`，或紧凑总量悬停看 `In / Out` 明细）；右侧 hover/focus 显现 `Copy`、`Hand Off`、`...`。
+- **划词微菜单与页脚**：选中回复/代码/日志浮现 `Quote` / `New tab`（同 worktree 新草稿 + 来源回链）/ `Copy`；非阻塞追问旁提供 `Use in next reply`；`24px` 页脚不再使用把耗时与 token 强行合进弹窗的 `Timing & usage` 按钮及 `Input delta / Output delta` 内部术语——左侧在有 `WorkRail` 时提供 `View work`（耗时已在上方 `Worked for ...` 直出），无 `WorkRail` 时直出耗时（如 `2m 37s`）；有本轮 token 上报时独立平铺轻量用量（如 `261k in · 5.8k out`，或紧凑总量悬停看 `In / Out` 明细）；右侧 hover/focus 显现 `Copy`、`Hand Off`、`...`（*⏳ 当前仅 `Copy` 与 `Hand Off`，暂无 `...` 溢出按钮*）。
 
 ---
 
 ## 5. 审批、恢复、导航与 Composer 交互
 
 ### 5.1 内联审批与追问（[InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx)）
-- 通过 `approval_id` / `tool_call_id` 就地锚定在关联动作旁（即便 WorkRail 折叠也露出），标明分支/host/provider 与精确命令或提案补丁（不拿实时 Diff 冒充提案补丁）；含 `auto_review` 元数据时一并展示转人工审查来源与触发原因。
-- 保留驱动原生选项语义（`Allow once` 为主按钮，`Deny` + 可选理由并列，不混淆 `Deny always`/`Cancel turn`）；仅在焦点位于具体按钮时由 `Space`/`Enter` 激活，**绝不做全局盲按 Enter 批准**；结构化问答通过 `QuestionItem.allow_multiple` 支持多选（对接 ACP `elicitation.form` 数组字段）；完成后原地收缩为审计行，`is_secret` 标记的回答仅向驱动传递原值，写入历史和推送给订阅者前替换为 `[REDACTED]`，同组普通回答保留。
+- 通过 `approval_id` / `tool_call_id` 就地锚定在关联动作旁（即便 WorkRail 折叠也露出），标明分支/host/provider 与精确命令或提案补丁（不拿实时 Diff 冒充提案补丁；*⏳ 当前 `InlineDecisionCard` 统一渲染在 `bodyItems` 末尾，且暂未展示分支/host/provider*）；含 `auto_review` 元数据时一并展示转人工审查来源与触发原因。
+- 保留驱动原生选项语义（`Allow once` 为主按钮，*⏳ 当前按 `allowOptions` 首项 `idx === 0` 高亮，未显式匹配 `allow_once`*；`Deny` + 可选理由并列，不混淆 `Deny always`/`Cancel turn`）；仅在焦点位于具体按钮时由 `Space`/`Enter` 激活，**绝不做全局盲按 Enter 批准**；结构化问答通过 `QuestionItem.allow_multiple` 支持多选（对接 ACP `elicitation.form` 数组字段）；完成后原地收缩为审计行，`is_secret` 标记的回答仅向驱动传递原值，写入历史和推送给订阅者前替换为 `[REDACTED]`，同组普通回答保留。
 
 ### 5.2 多任务注意力与长会话定位
-- **注意力跳转往返闭环**：按 `Needs decision > Error > Ready` 优先级跳转（`Mod+J` 聚焦中性标题，`Mod+K` 置顶检索待处理线程，不设顶部 Focus Bar 导航栏）；`Mod+[` 原路恢复来源标签页、草稿、滚动锚点与 Inspector 行号；`Ready` 标记延迟到新结果实际进入聚焦视口后再触发 `mark_read`。
+- **注意力跳转往返闭环**：按 `Needs decision > Error > Ready` 优先级跳转（`Mod+J` 聚焦中性标题，`Mod+K` 置顶检索待处理线程，不设顶部 Focus Bar 导航栏）；`Mod+[` 原路恢复来源标签页、草稿、滚动锚点与 Inspector 行号（*⏳ 当前暂未恢复 Inspector 行号*）；`Ready` 标记延迟到新结果实际进入聚焦视口后再触发 `mark_read`。
 - **Diff ↔ 对话精确往返与过期锚点保护**：
   - 从 `Captured patch` 或 `diff_note` 进入右侧 Diff 时记录来源上下文（线程、Turn、滚动位置与未发送草稿），Diff 面板提供 `Back to <Thread>` 原路返回并恢复草稿（跨线程跳转不覆盖原来源）；已发送批注通过 `sent_turn_id` 持久化接收轮次（已合入 [0001_init.sql](../../crates/harn-store/migrations/0001_init.sql)），刷新或重启后仍可从批注卡片点击 `View message` 直达精确接收 Turn。
   - Diff 定位基于当前 `workspace.diff` 的目标行与前后最多 2 行上下文做严格匹配，仅在唯一确认时执行行号平移重定位；遇到改写、歧义、比较范围不符、文件缺失、二进制/截断或断连时绝不误高亮且不改写批注状态，保留历史快照/备注与明确原因；重连进入 `connected` 时同步清空断连前缓存 diff 避免闪现旧行；`annotation.send_batch` 在入队发送前重新校验锚点并拒绝已漂移、歧义或失效项（`-32012`）。
@@ -132,9 +132,9 @@ Review these changes       Run project tests       Trace a symbol…
   3. 线程内 **`Mod+F`** 检索（覆盖含折叠 `WorkRail` 在内的全部已加载内容，临时仅展开当前命中祖先，`Esc` 恢复检索前展开态与位置）。
 
 ### 5.3 Composer 与运行中追问队列
-- **输入手感**：自适应 2–8 行（≤ 舞台高度 30%）；**默认 `Enter` 发送 / `Shift+Enter` 换行**（保留 `Cmd/Ctrl+Enter` 备用，严格优先保护 CJK IME `isComposing`/`keyCode === 229` 与弹出菜单选词，屏蔽 `e.repeat` 连发）。
-- **快捷上下文**：按线程独立保存草稿与附件；作用域内 **`@`** 拾取变更/最近文件（标明 `Path only`）；≥50 行或 4 KiB **长粘贴自动折叠**为可展开编辑芯片；空输入框按 **`↑`** 召回本线程历史提问。
-- **运行中队列（`Queue next ↵`）**：运行中在输入区内置 `28px` 折叠队列带（明确语义为“本轮成功后执行”，支持 Edit/删除，遇 `■ Stop` 或终态失败自动暂停）：
+- **输入手感**：自适应 2–8 行（≤ 舞台高度 30%；*⏳ 当前按视口高度 `window.innerHeight * 0.3` 计算*）；**默认 `Enter` 发送 / `Shift+Enter` 换行**（保留 `Cmd/Ctrl+Enter` 备用，严格优先保护 CJK IME `isComposing`/`keyCode === 229` 与弹出菜单选词，屏蔽 `e.repeat` 连发）。
+- **快捷上下文**：按线程独立保存草稿与附件；作用域内 **`@`** 拾取变更/最近文件（标明 `Path only`）；本地斜杠命令 `/handoff [instruction]`；≥50 行或 4 KiB **长粘贴自动折叠**为可展开编辑芯片；空输入框按 **`↑`** 召回本线程历史提问。
+- **运行中队列（`Queue next ↵`）**：运行中在输入区内置 `28px` 折叠队列带（明确语义为“本轮成功后执行”，有活跃 `Auto` Worker 时显示 `After workers`，支持 Edit/删除，遇 `■ Stop` 或终态失败自动暂停；*⏳ 下图仅作目标示意：当前队列带右侧为 `Pause`/`Resume` 按钮无 `⋯`，Composer 底部左侧无 `+` 按钮*）：
 
 ```text
 ● Running cargo test · 28s elapsed
@@ -162,7 +162,7 @@ Review these changes       Run project tests       Trace a symbol…
 ## 6. 动效、滚动与性能规格
 
 - **克制动效语法**（基于 `--harn-ease: cubic-bezier(0.22, 1, 0.36, 1)` 与 `140ms`）：
-  - 按压 `70ms` / 悬停 `100ms`；首轮 Brief `80ms` 淡出 + 提问 `+4px / 140ms` 淡入；状态文案固定槽位 `100ms` 淡切；新步骤 `+2px / 120ms` 仅入场一次；
+  - 按压 `70ms` / 悬停 `100ms`；首轮 Brief `80ms` 淡出 + 提问 `+4px / 140ms` 淡入；状态文案固定槽位 `100ms` 淡切；新步骤 `+2px / 120ms` 仅入场一次；*（⏳ 当前按压 `70ms`、Brief `80ms` 淡出、新步骤 `+2px / 120ms` 入场与下方短抽屉 `160ms` 过渡暂未实现。）*
   - 活跃思考小标签 `2.4s` 轻透明度扫光；流式正文 `2px` 尾光标 `1.1s` 缓闪；短抽屉 `160ms` 高度+透明度过渡（长轨迹仅淡入）；Copy `1.2s` 对勾反馈；Diff 目标 `600ms` 边框渐隐；
   - 历史回放与拖拽分栏一律不做入场动画；活跃流式正文仅允许 §4.4 的 `300ms` 颜色/透明度渐显（不做位移或弹跳）；`prefers-reduced-motion` 关闭所有脉冲、扫光、渐显、位移与平滑滚动。
 - **滚动所有权**：挂在真实滚动容器上，按线程记录 `following` / `reading history`，通过 `ResizeObserver` 按帧直接对齐底部（不排队叠加 `scrollIntoView({ behavior: "smooth" })`）；跟随态采用从末尾逆向遍历可见 Turn（`O(visible turns)`）并过滤浏览器容器收缩造成的 bottom shrink-clamp 假回滚，同时保留用户任何主动上滚立即脱离并在输入区上方 8px 浮现 `Jump to latest ↓`（有待审批时优先 `Review approval ↓`）。
@@ -178,4 +178,5 @@ Review these changes       Run project tests       Trace a symbol…
 | **Phase 2** · 执行过程可审计 + 轻量 `harnd` 协作 | ✅ 已完成（`2A`/`2B`/`2C`） | 按 `turn_id` 重构 `WorkRail`（思考 `summary_index` 2 行预览与自动缩行、命令 4 行尾流与 `220px` 抽屉、滑动窗口 `Earlier work · N`、逐条展示工具调用、并发工具状态、自动/手动三态折叠）；`Reported edits` 汇总条 + `Captured patch` + 过滤跳转右侧 Diff + 页脚真实用量 popover + 支持搜折叠步骤的 `Mod+F`；`harnd` 协作：线程托管 `Queue next` 队列、ACP/Codex `Plan` 事件归一化、结构化附件元数据持久化、审批敏感回答脱敏 | 多轮思考/工具交替自动压缩与滑动窗口生效；离页后队列精确执行一次且 `Stop` 暂停不误发；Diff 本轮过滤与全局工作区统计绝不串账 |
 | **Phase 3A** · 对话 ↔ Diff 精确往返与过期保护 | ✅ 已完成 | `Captured patch` 行/hunk 级 `Old`/`New` 跳转、`diff_note` 结构化批注附件与零重复回放、`sent_turn_id` 持久化回链（`View message`）、跨线程 `Back to <Thread>` 原位与草稿恢复、目标行 + 上下文唯一偏移重定位、过时/歧义/断连/重连保护及 `annotation.send_batch` 严格锚点防错发 | 双 Agent（Codex + Cursor）同 worktree 编辑/批注/回链/刷新与代码改写后过期保护实测全闭环 |
 | **UX 打磨（试用反馈修订）** | ✅ 已完成 | ✅ 切片 1：Codex 权限四档显式重设计（去 `own`，改为 `read-only` / `workspace-write` / `auto`（默认，Approve for me） / `full-access`）及各 Agent 驱动默认受控自动审批档位对齐；✅ 切片 2：Turn 页脚拆解（去掉 `Timing & usage` 合并弹窗与 `delta` 术语）、顶栏 `Turn X of Y ▾` 替换为侧边小横条（Turn Tick Rail）、子线程无用户提问时 `Earlier work · N` 排布清理及草稿菜单 `Escape` 修复；✅ 切片 3：全链路打点确认 `harnd` 落盘与转发 `< 5ms`（后端保持不变），前端落地自适应单时钟流式揭示（`350ms` 到达窗口、`60ms` 基线 + `1/4` 主线程耗时退让、`remend` 尾块补全、`remark-cjk-friendly`、增量分块、链接目标跳过/未闭合保护、`300ms` 按词渐显与选区保持、`final`/`commentary` `pace` 与 `revealFromStart`/`snapshotGen` 回落）、`WorkRail` 主工具尾流 `110ms` 高度过渡与思考预览 `100ms` 淡入及无弹簧追底（详见 §4.4） | 真机 Codex 长回复/代码块/工具调用流式顺滑无跳块；权限选择器语义自解释且各 Agent 默认落至受控自动审批档位；侧边小横条导航与页脚信息清晰无冗余 |
-| **Phase 3B+** · 交接确认流与长会话调优 | ⏳ 待实施 | Hand Off 确认流增强；与 [harn-agy-acp-plan.md](harn-agy-acp-plan.md) P1 候选合流的原生 Steer、Slash Commands 与原生图片/多媒体附件；对比优先 Checkpoint；200+ Turn 长会话分片挂载与本地性能压测 | 双 Agent 同 worktree 交接闭环，长会话及窄分屏零明显卡顿 |
+| **Worker UI（`W1`）与生命周期（PR 1/PR 2）** | ✅ 已完成 | `W1`：子 Worker 标签 1 层缩进、`WorkerBatchCard`/`WorkerBrief`/`WorkerWake`（`WorkRail` 外部）、空闲/错误态 `WorkerStatusBar` 与队列 `After workers`；PR 1：`Mod+Shift+N` 新建隔离工作区、`NewWorkspaceModal` 防抖预检、`project_folder` 不可单删提示、`RemoveWorkspaceModal`/`RemoveProjectModal` 复用 `RemovalForm` 快照确认；PR 2：`StageHeader` 更多菜单/标签右键与 `CommandPaletteModal` 接入 `Delete thread...`，`DeleteThreadModal` 展示保留项/分离数/未交付结果警告与阻塞原因、默认聚焦 `Cancel` 并支持 `thread_removed` 跨端同步清理 | 详见 [harn-worker-dispatch-design.md §7](harn-worker-dispatch-design.md#7-web-前端状态与交互)；Vitest 与 Orca 真实浏览器 E2E 全绿 |
+| **Phase 3B+** · 交接确认流与长会话调优 | ⏳ 待实施 | Hand Off live 后端接线与确认流增强（当前仅 mock 模式可用）；与 [harn-agy-acp-plan.md](harn-agy-acp-plan.md) P1 候选合流的原生 Steer、Slash Commands 与原生图片/多媒体附件；对比优先 Checkpoint；200+ Turn 长会话分片挂载与本地性能压测；以及正文标注 `⏳` 的目标视觉/动效/焦点缺口收口 | 双 Agent 同 worktree 交接闭环，长会话及窄分屏零明显卡顿 |

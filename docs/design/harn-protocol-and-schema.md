@@ -2,7 +2,7 @@
 
 > **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-roadmap-and-agents-guide.md](harn-roadmap-and-agents-guide.md)
 > **版本与定位**：v1.1（**开局参考草图 / Starting Baseline** · 2026-12-03；经 [Spike 1](../spikes/spike1-codex-app-server.md)、[Spike 2](../spikes/spike2-acp-agents.md)、[Spike 3](../spikes/spike3-turso-storage.md) 实测校准）
-> **真相源边界**：本文档**仅钉死高稳定性的架构不变量**（Turso 存储约束、状态机流转规则、线缆帧机制与权限红线）。具体 RPC 方法字段与事件 Payload 在 `crates/harn-protocol` 落地后**一律以 Rust 代码为唯一真相源（SSOT）**，通过 `ts-rs`（`12.0.1`）自动导出 `apps/web/src/generated/protocol.ts`，不再手工同步本文档字段表。MVP 驱动范围限定为 **原生 Codex + 通用 ACP**（暂不含 Claude Code）。
+> **真相源边界（2026-12-17 校准，对齐 `87ab4e3`）**：本文档为开局参考草图，**仅保留高稳定性架构不变量**，不再手工同步全文字段表与 DDL。现行唯一真相源（SSOT）为：[0001_init.sql](../../crates/harn-store/migrations/0001_init.sql)（已演进至 14 张 `STRICT` 表 + 13 条索引）、[crates/harn-protocol/src/](../../crates/harn-protocol/src/)（`ts-rs` 导出 [protocol.ts](../../apps/web/src/generated/protocol.ts)，已增可选回环 WS、13 个 RPC、8 个通知、`-32012`/`-32013` 错误码）与 [store.rs](../../crates/harn-store/src/store.rs)（`delete_thread` 已直接替换为 `delete_idle_thread`）。驱动模型已收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`。
 
 ---
 
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     project_id          TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     parent_workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
     name                TEXT NOT NULL,
-    vcs_kind            TEXT NOT NULL CHECK (vcs_kind IN ('git_worktree', 'git_branch', 'jj_workspace')),
+    vcs_kind            TEXT NOT NULL CHECK (vcs_kind IN ('project_folder', 'git_worktree', 'jj_workspace')), -- 原 git_branch 已替换为 project_folder；完整约束与 idx_workspaces_project_root 见 0001_init.sql
     path                TEXT NOT NULL,
     branch_or_change    TEXT NOT NULL,
     base_ref            TEXT NOT NULL,
@@ -282,8 +282,8 @@ stateDiagram-v2
 | | `system.subscribe_events` | `after_seq`, `workspace_id?` | 开始在当前连接推送实时通知流（自动先补发 `> after_seq` 增量） |
 | **`project`** | `project.list` / `add` / `remove` | `root_path`, `name?` | `Project` 列表 / 创建结果 |
 | **`workspace`** | `workspace.list` | `project_id?` | `Workspace` 树（含 `parent_workspace_id` 与聚合状态） |
-| | `workspace.create` | `project_id`, `mode` (`NewWorktree` \| `ExistingBranch`), `parent_workspace_id?` | 新建 `Workspace`（含默认首个 Thread 或空工作区） |
-| | `workspace.remove` | `workspace_id`, `remove_mode` (`Safe` \| `Force`), `child_policy` (`KeepChildren` \| `RemoveChildren`) | 删除回执 |
+| | `workspace.create` | `project_id`, `mode` (`NewWorktree` \| `ExistingBranchWorktree`；原 `ExistingBranch` 已废弃，`parent_workspace_id` 嵌套于 `NewWorktree`) | 新建 linked worktree `Workspace`（不自动建默认 Thread） |
+| | `workspace.remove` | `workspace_id`, `remove_mode` (`Safe` \| `Force`), `child_policy`（`RemoveChildren` 含 `expected_descendant_ids`） | 删除回执（禁止删 `project_folder`；`project.remove` 另含 `expected_workspace_ids`） |
 | | `workspace.diff` | `workspace_id`, `scope` (`WorkingTree` \| `AgainstBase`) | 文件级 `FileDiff[]`（含 hunk 与行号） |
 | | `workspace.checkpoints` / `restore_checkpoint` | `workspace_id`, `checkpoint_id` | Checkpoint 列表 / 恢复结果 |
 | | `workspace.set_memory_limit` | `workspace_id`, `limit_mb: Option<u32>` | 更新后的 `Workspace` |
@@ -316,7 +316,7 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | `-32001` | `not_found` | 实体 ID 不存在 |
 | `-32002` | `invalid_state_transition` | 如向 `running` 线程重复发消息、审批已过期 |
-| `-32010` | `dirty_workspace` | `RemoveMode::Safe` 删除含未提交改动或含子工作区的目录 |
+| `-32010` | `dirty_workspace` | `RemoveMode::Safe` 删除含未提交改动的工作区（`data` 含 `dirty_files` / `dirty_workspace_ids`；含子工作区不报此错） |
 | `-32011` | `branch_in_use` | 目标分支已被另一 Worktree 检出（`data.conflict_path` 附冲突路径） |
 | `-32020` | `driver_unavailable` | 未安装 CLI 或未完成登录（`data.install_hint`） |
 | `-32021` | `rate_limited` | 驱动触发限流（`data.reset_at_ms` 附预计重置时间） |

@@ -4,11 +4,13 @@
 > **版本**：v1.0（初始 Phase 0 MVP 规格基线 · 2026-12-03）
 > **读者**：前端/桌面开发、Rust 后端开发与辅助开发 Agent
 >
-> **演进说明（2026-12-14）**：本文保留最初的 MVP 产品与异常态契约参考；以下 4 项已随迭代演进，实施时一律以最新架构/专题文档和当前代码为准：
-> 1. **驱动模型（F3）**：已移除通用 `Custom ACP` 与 OpenCode 预设，收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`（见 [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) `R3.5`）。
+> **演进说明（2026-12-17，对齐 `87ab4e3`）**：本文保留最初的 MVP 产品与异常态契约参考；以下 6 项已随迭代演进，实施时一律以最新架构/专题文档和当前代码为准（不再逐行重写历史基线）：
+> 1. **驱动模型（F3）与权限（F5）**：已收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`（见 [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) `R3.5`）；Codex 权限已重设计为 `read-only` / `workspace-write` / `auto` / `full-access`（已移除 `ask`/`own`）；live 模式下已有线程锁定模型与账号。
 > 2. **注意力导航（F4）**：Web UI 已取消顶部 Focus Bar 导航栏，改为 `Mod+J` / `Mod+[` 轮询跳转与 `Mod+K`（Search & Jump）置顶检索（保留后端 `FocusCounts` 与侧栏状态点）。
-> 3. **跨 Agent 异步 Worker 派发（§1.3）**：已提前至当前最优先推进阶段，排在 Hand Off / Shell / Preview / SSH 之前（见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md) 与 [harn-roadmap-and-agents-guide.md](harn-roadmap-and-agents-guide.md)）。
-> 4. **客户端形态与对话舞台（§1.3）**：当前优先以本地浏览器 Web 工作台（`apps/web` + 回环 `/ws`）迭代，`apps/desktop`（Tauri v2）、Checkpoint 与 Linux `cgroups v2` 延后；对话舞台交互细节以 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 为准。
+> 3. **跨 Agent 异步 Worker 派发（§1.3）**：Slice 1（`W1`）已落地，Slice 2（`W2`）待实施（见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）。
+> 4. **客户端形态与对话舞台（§1.3）**：当前优先以本地浏览器 Web 工作台（`apps/web`）迭代，`apps/desktop`（Tauri v2）、Checkpoint 与 Linux `cgroups v2` 延后；默认 `Enter` 发送、`Shift+Enter` 换行（`Mod+Enter` 备用）；对话舞台交互细节以 [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) 为准。
+> 5. **工作区/线程生命周期与 CLI（F2 / §5.2）**：`project.add` 接受 Git 仓库或普通目录并原子建唯一不可单删根 `project_folder`；`workspace.create` 仅建 linked worktree（`NewWorktree` / `ExistingBranchWorktree`，无 `--no-worktree`）；删除使用枚举 `remove_mode`（`safe` / `force`）并校验 `expected_*_ids` 快照（`-32013`）；新增 `thread.delete` / `harn thread rm`（限空闲线程）。实时 CLI 命令面以 [cli.rs](../../crates/harn-cli/src/cli.rs) 为准。
+> 6. **当前 live 模式未实现项（mock-only）**：`F1` SSH 远端下发、`F8` Tab Hand Off、`F9` 轻量预览 / Design Mode、`F10` 附属 Shell 与 `$EDITOR` 外跳在当前 live `harnd` 模式下尚未接入（受 `hasExtensions` 门控）。
 
 ---
 
@@ -153,7 +155,7 @@
 | **5** | **Linux 触发 `cgroups v2` 内存超限（OOM Kill）** | 捕获 cgroup OOM 事件与非零退出信号，清理该工作区残留子进程，记录 `error` 事件 | 线程标 `❗` 并弹入 Focus Bar，清晰提示“工作区进程树超出内存上限（如 4 GB）已自动终止，宿主机未受影响”，附一键调高当前工作区限额入口 |
 | **6** | **外部 IDE 手改代码致 Diff 批注行号偏移** | 比对 `hunk_fingerprint` 尝试在邻近行重锚定；若对应代码已被删除则标记批注为 `detached` | 偏移成功无缝跟随；已被删除的批注归入文件顶部“已失效批注”折叠区，避免把过时行号错发给 Agent |
 | **7** | **反代 iframe 无法正常加载/鉴权站点** | 反代透传上游错误状态并在响应头不可兼容时返回诊断码 | 预览栏顶部给出温和提示“该页面限制 iframe 嵌入或 Cookie 鉴权受阻”，高亮 **Open in System Browser** 按钮 |
-| **8** | **删除含未提交改动或含子 Worktree 的工作区** | 默认拒绝硬删（`dirty_workspace` 错误），需前端显式传 `force: true` | 弹窗列出未提交文件数与子工作区列表，要求用户显式勾选确认（“强制丢弃未提交改动”）后才执行清理 |
+| **8** | **删除含未提交改动的工作区** | `Safe` 拒绝（`dirty_workspace`），需显式传枚举 `remove_mode: "force"`（*注：原基线误写 `force: true`；`RemoveChildren` 与 `project.remove` 另校验快照 `-32013`*） | 弹窗列出未提交文件数与子工作区列表，要求用户显式确认后才执行清理 |
 | **9** | **同分支已被另一 Worktree 检出** | `GitVcs` 前置检测 `git worktree list --porcelain` 返回明确冲突工作区路径 | 阻止创建并提示“分支 `feat/auth` 已在路径 X 中打开”，提供一键跳转到已有工作区或改建新分支 |
 
 ---
@@ -182,7 +184,7 @@
 harn status [--json]                              # 查看 daemon 运行态、活跃环境与 Focus Bar 计数
 harn env ls [--json]                              # 列出本地与已配置 SSH 环境及连接状态
 harn ws ls [--project <id>] [--json]              # 列出所有工作区（含父子层级与状态）
-harn ws create <project> [--branch <name>] [--parent <ws_id>] [--no-worktree] [--json]
+harn ws create <project> [--branch <name>] [--parent <ws_id>] [--no-worktree] [--json] # (历史草案；现为 --existing-branch / --base-ref / --name，见 cli.rs)
 harn ws rm <ws_id> [--force] [--json]             # 安全删除工作区
 harn thread ls <ws_id> [--json]                   # 列出工作区内全部线程与状态
 harn thread new <ws_id> --driver <codex|acp> [--account <id>] [--model <id>] [--json]

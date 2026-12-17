@@ -1,6 +1,6 @@
 # Harn · Agy ACP 适配迭代计划
 
-> 2026-12-16 · A1 至 A4 已真机验收，A5 已实现（自动化与离线回放通过，实机账号验收待补） · 调研基线 `75d97bd` · 实采覆盖 `agy 1.5.29` / `1.5.31` · ACP v1
+> 2026-12-16（现状链接与实现对齐：2026-12-17） · A1 至 A4 已真机验收，A5 已实现（自动化与离线回放通过，实机账号验收待补） · 调研基线 `75d97bd` · 实采覆盖 `agy 1.5.29` / `1.5.31` · ACP v1
 >
 > [通用 ACP 调研](../spikes/spike2-acp-agents.md) · [聊天与队列约定](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -34,7 +34,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 **实现路径**
 
-[驱动探测](../../crates/harn-agent/src/acp/driver.rs)支持为单个 ACP 实例指定 `provider.probe_health.model_id`。[模型映射](../../crates/harn-agent/src/acp/state.rs)仅为选中的模型返回档位 ID、显示名和当前值。[daemon](../../crates/harn-daemon/src/runtime.rs) 通过 `thread.model_changed` 推送会话配置并在重新订阅时提供快照。[WorkspaceStage](../../apps/web/src/components/stage/WorkspaceStage.tsx) 优先使用线程配置。[队列](../../crates/harn-daemon/src/runtime/queue.rs)保留入队时的强度，[ACP 会话](../../crates/harn-agent/src/acp/session.rs)在发出每轮正文前应用选择。
+[驱动探测](../../crates/harn-agent/src/acp/driver.rs)支持为单个 ACP 实例指定 `provider.probe_health.model_id`。[模型映射](../../crates/harn-agent/src/acp/state.rs)仅为选中的模型返回档位 ID、显示名和当前值。[daemon](../../crates/harn-daemon/src/runtime/events.rs) 通过 `thread.model_changed` 推送会话配置并在重新订阅时提供快照。[useStageComposerConfig](../../apps/web/src/components/stage/useStageComposerConfig.ts) 优先使用线程配置。[队列](../../crates/harn-daemon/src/runtime/queue.rs)保留入队时的强度，[ACP 会话](../../crates/harn-agent/src/acp/session.rs)在发出每轮正文前应用选择。
 
 1. **首轮选择**　在探测会话中读取当前模型的 `ThoughtLevel` 选项。草稿切到尚无档位信息的模型时，按需在临时会话中选中该模型并读取返回的 `configOptions`，不切换正在运行的线程。按实例和模型关联结果，迟到的响应不能覆盖新选择。区分加载中、探测失败与模型确实没有档位。
 2. **选项刷新**　采用配置响应和 `config_option_update` 的完整选项集。实际会话的选项优先于探测结果。`currentValue` 表示当前值，切换模型后可能沿用上一模型的值。显示服务端标签，发送原始 ID。无档位时隐藏选择器并清除草稿中的失效选择。
@@ -52,7 +52,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 **审查后复验 · 2026-12-13**
 
 - [x] 手选的 ACP 思考强度只对下一条消息生效。发送或入队成功后清除已使用的选择，保留等待期间新选的档位。使用 `agy 1.5.30` 和 Gemini 4 Neon，网页首轮选择 Low，第二个客户端将同一会话切到 High。网页随之更新，第三轮未指定强度，实际沿用 High。第四轮选择 Low，入队的第五轮按 Medium 执行。五轮均返回 `end_turn`。
-- [x] [Web](../../apps/web/src/state/workbenchStore.tsx) 通过独立连接探测非默认模型，同一目录项的并发探测共享请求。测试期间延迟真实 Carbon 探测，连续选择 Carbon、Neon、Carbon 只触发一次 Carbon 探测。探测结束前，原聊天连接的单次允许已送达 Agy，命令返回 `42`。[回归测试](../../apps/web/src/test/liveMode.test.tsx)覆盖探测失败后关闭连接和再次探测。
+- [x] [Web](../../apps/web/src/state/workbenchStore.tsx) 通过独立连接探测非默认模型，同一目录项的并发探测共享请求。测试期间延迟真实 Carbon 探测，连续选择 Carbon、Neon、Carbon 只触发一次 Carbon 探测。探测结束前，原聊天连接的单次允许已送达 Agy，命令返回 `42`。[回归测试](../../apps/web/src/test/liveMode.test.tsx)覆盖探测失败后关闭连接和再次探测。*（注：后续已改为在 [providerHealthStore.ts](../../apps/web/src/state/providerHealthStore.ts) 复用同一条并发主 WebSocket，由 `harnd` 经 `FrameAction::Spawn` 并发派发，回归测试已更新为断言单连接复用。）*
 - [x] daemon 移出会话后会清除单线程模型配置。旧会话关闭时若已有新会话接管，则保留新配置。[回归测试](../../crates/harn-daemon/tests/integration/runtime/turns.rs)验证驱动流报错、清空和重试的顺序。使用真实 Neon 会话时，测试代理在第二次生成结束后断开 ACP 输入，并在下一次真实恢复握手后模拟返回错误。订阅端收到 `model: null`，网页从 Low 回到目录默认 High。再次恢复并选 Medium 后，模型成功生成。
 
 ## A2 · 套餐、账户额度与轮次用量
@@ -67,7 +67,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 [ACP 边界](../../crates/harn-agent/src/acp/agy.rs)在健康探测的 `session/new` 中按能力读取套餐，保留 ID 和名称。实例页通过重新探测更新套餐，聊天的恢复与加载不改写实例信息。套餐和登录状态相互独立。
 
-仅对一等驱动 `DriverKind::Agy`（原注册 ID 为 `agy`）的实例执行 `agy usage --json`，与 ACP 共用可执行文件和账户环境。[实例页](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)首次缺少快照时自动查询，支持单独刷新。Web 通过独立连接调用 `provider.refresh_quota`，避免等待 CLI 时阻塞聊天。成功后替换快照并广播 `quota.updated`。单实例刷新失败返回错误，批量刷新对失败实例返回缓存及错误信息。
+仅对一等驱动 `DriverKind::Agy`（原注册 ID 为 `agy`）的实例执行 `agy usage --json`，与 ACP 共用可执行文件和账户环境。[实例页](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)首次缺少快照时自动查询，支持单独刷新。Web 复用同一条并发主 WebSocket 调用 `provider.refresh_quota`（`harnd` 经 `FrameAction::Spawn` 并发派发，避免等待 CLI 时阻塞聊天）。成功后替换快照并广播 `quota.updated`。单实例刷新失败返回错误，批量刷新对失败实例返回缓存及错误信息。
 
 `QuotaSnapshot.model_groups` 保留组名、额度池 ID、名称、剩余比例和重置时间。剩余量以百分之一百分点存储，只有确切的零会显示耗尽。单组数据不参与 [ledger](../../crates/harn-ledger/src/quota.rs) 层的账户限流判断（前端旧 `apps/web/src/lib/quota.ts` 已于 T2.2 退役，统一消费后端 `QuotaAvailability` SSOT）。Agy 轮末用量按轮累加，输入按总量减输出计算，包含缓存读取。上下文占用仍由 `usage_update` 独立报告。
 
@@ -83,7 +83,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 在[实例设置](../../apps/web/src/components/modals/settings/ProvidersSettingsSection.tsx)的 Agy 卡片中编辑 Additional system instructions。保存后从下次新建、恢复或加载会话开始应用，活动会话保留原指令。留空保存可清除。该设置由 `provider.set_system_prompt` 写入 Harn 数据库的 `provider_instances.system_prompt_append`，仅适用于 `DriverKind::Agy` 实例（原注册 ID 为 `agy`）。指令以明文保存在本机，实例列表也会返回该字段，勿填入密钥。
 
-[daemon](../../crates/harn-daemon/src/runtime.rs) 通过 `SessionStartSpec` 传递设置。[ACP 驱动](../../crates/harn-agent/src/acp/driver.rs)在实际建连时核对 [Agy 能力](../../crates/harn-agent/src/acp/agy.rs)，仅在支持且已配置时随对应会话请求发送一次 `_meta.antigravity.systemPrompt.append`。健康探测和模型探测不传指令。缺少能力时实例页提示未应用，驱动记录不含正文的警告，聊天仍可继续。
+[daemon](../../crates/harn-daemon/src/runtime/turn/launch.rs) 通过 `SessionStartSpec` 传递设置。[ACP 驱动](../../crates/harn-agent/src/acp/driver.rs)在实际建连时核对 [Agy 能力](../../crates/harn-agent/src/acp/agy.rs)，仅在支持且已配置时随对应会话请求发送一次 `_meta.antigravity.systemPrompt.append`。健康探测和模型探测不传指令。缺少能力时实例页提示未应用，驱动记录不含正文的警告，聊天仍可继续。
 
 **验收记录 · 2026-12-12**
 
@@ -105,7 +105,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 | `{"decision":"approved","mode":"accept-edits"}` | 工具完成后显示 Auto-approved 和模式 |
 | `{"decision":"escalated","mode":"accept-edits","trigger":{"type":"default_fallback"}}` | 审批卡片和工具历史显示 Sent for review、模式及触发原因 |
 
-[daemon](../../crates/harn-daemon/src/runtime.rs) 在 `approval_requested` 与最终 `tool_result` 的可选 `auto_review` 中只保留决策、模式和转人工的触发类型。[工具记录](../../apps/web/src/components/stage/WorkRail.tsx)单独展示执行状态。缺少明确决策或模式时不标注来源，缺少原因时省略原因。只有权限请求会触发审批，沿用原有选项和权限模式。
+[Agy 边界](../../crates/harn-agent/src/acp/agy.rs)在解析 `autoReview` 时仅构造决策、模式与转人工触发类型（`Approved { mode }` / `Escalated { mode, trigger, rationale: None }`），[daemon](../../crates/harn-daemon/src/runtime/mapping.rs)（与 [stream.rs](../../crates/harn-daemon/src/runtime/turn/stream.rs)）在 `approval_requested` 与最终 `tool_result` 中原样透传（共享 `ToolAutoReview` 另含 `rationale` 与 `Denied` 变体）。[工具记录](../../apps/web/src/components/stage/WorkRail.tsx)单独展示执行状态。缺少明确决策或模式时不标注来源，缺少原因时省略原因。只有权限请求会触发审批，沿用原有选项和权限模式。
 
 **验收记录 · 2026-12-12**
 
@@ -120,7 +120,7 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 - **方言底座与步末收敛**：在 [config.rs](../../crates/harn-agent/src/acp/config.rs) 新增 `AcpDialect`（仅 `AcpAgent::Agy` 开启，Qwen 与 Cursor 保持标准行为），在 [agy.rs](../../crates/harn-agent/src/acp/agy.rs) 与 [turn.rs](../../crates/harn-agent/src/acp/turn.rs) 中启用：非零 `usage_update` 先 `flush_text()` 再发出 `UsageReported`（避免模型等待内部 subagent 时界面长期停留 `Writing response`）；`invoke_subagent` 归类为 `ToolCallKind::SubAgent`（优先取 `Role`，回退 `TypeName` / `"invoke_subagent"`）；过滤未追踪的 `<childUuid>:` 转发子工具通知（不打断文本流；经 `session/request_permission` 提升的子工具保留跟踪直至完成）。所有 ACP 驱动统一按标准 ACP v1 `ContentChunk.message_id` 变更切分文本项。明确**不做**本地 `brain/` 目录轮询或 `conversations/<id>.db` 的 SQLite/protobuf 解析。
 - **有界 Drift 诊断**：在 [drift.rs](../../crates/harn-agent/src/acp/drift.rs) 与 [transport.rs](../../crates/harn-agent/src/acp/transport.rs) 对未知 JSON-RPC request/notification、未知 `session/update` tag、未处理的已知 `SessionUpdate` 变体（跳过 `SessionState` 已处理的 `CurrentModeUpdate` / `ConfigOptionUpdate`）以及不支持的 elicitation mode/schema 做按会话去重（上限 `1024`）的 ASCII 白名单（`[A-Za-z0-9_./-]`）`tracing::debug!` 记录，不输出正文与密钥。
 - **`elicitation.form` 问答**：[driver.rs](../../crates/harn-agent/src/acp/driver.rs) 握手声明 `clientCapabilities.elicitation.form`（不声明 `url`）。[elicitation.rs](../../crates/harn-agent/src/acp/elicitation.rs) 校验会话/请求作用域，拒绝 `url` / 未知 mode 与未知属性类型（回 `decline`），对失效/非活跃/取消状态回 `cancel`；支持空表单确认（`Accept`/`Decline`）、字符串（含 `enum`/`oneOf` 同名消歧）、布尔、整数、浮点与多选数组，识别 `writeOnly`、`format: "password"` 与 `_meta` 敏感标记（校验失败返回静态原因且不移除挂起表单；提交的敏感值同步加入 [redaction.rs](../../crates/harn-agent/src/redaction.rs) 的 `SecretRedactor`，`harnd` 持久化与广播仍替换为 `[REDACTED]`）。[agent.rs](../../crates/harn-protocol/src/agent.rs) 为 `QuestionItem` 增加 `allow_multiple` 并同步生成 [protocol.ts](../../apps/web/src/generated/protocol.ts)，同步更新 [InlineDecisionCard.tsx](../../apps/web/src/components/stage/InlineDecisionCard.tsx) 与 [format.rs](../../crates/harn-cli/src/format.rs)。
-- **Stop 后重启 Agy 运行时**：`DriverInstanceProfile::restart_session_after_interrupt` 仅对 `Agy` 为 `true`。[session.rs](../../crates/harn-agent/src/acp/session.rs) 在被取消/中断的 turn 排空后退出 actor 并回收子进程（跳过 `session/close`）；若上游在 `shutdown_timeout` 内未响应 `PromptResponse`，立即强杀进程组并补发 `TurnInterrupted`。[stream.rs](../../crates/harn-daemon/src/runtime/turn/stream.rs) 与 [decisions.rs](../../crates/harn-daemon/src/runtime/turn/decisions.rs) 在暴露 `Idle` 前驱逐并关闭旧会话槽位（覆盖 `TurnInterrupted` 以及已请求取消后的 `TurnCompleted` / `TurnFailed`），确保后续 turn 或 `WorkerWake` 以 `existing_session_id` 拉起新进程。
+- **Stop 后重启 Agy 运行时**：`DriverInstanceProfile::restart_session_after_interrupt` 仅对 `Agy` 为 `true`。[session.rs](../../crates/harn-agent/src/acp/session.rs) 在被取消/中断的 turn 排空后退出 actor 并回收子进程（跳过 `session/close`）；若上游在 `shutdown_timeout` 内未响应 `PromptResponse`，立即强杀进程组并补发 `TurnInterrupted`。[stream.rs](../../crates/harn-daemon/src/runtime/turn/stream.rs) 在暴露 `Idle` 前驱逐并关闭旧会话槽位（覆盖 `TurnInterrupted` 以及已请求取消后的 `TurnCompleted` / `TurnFailed`），确保后续 turn 或 `WorkerWake` 以 `existing_session_id` 拉起新进程。*（注：[decisions.rs](../../crates/harn-daemon/src/runtime/turn/decisions.rs) 的 `CancelOwner::Caller` 无消费任务兜底路径当前先 `converge_turn_locked` 暴露 `Idle`、再摘除槽位并在释放线程锁后关闭，跟踪于 [#27](https://github.com/boluochoufeng/harn/issues/27)。）*
 
 **验证记录 · 2026-12-16**
 
