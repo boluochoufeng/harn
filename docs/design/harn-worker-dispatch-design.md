@@ -1,6 +1,6 @@
 # Harn 跨 Agent 异步 Worker 派发架构设计（Worker Dispatch）
 
-> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15；现状与 PR 2 对齐：2026-12-17；`W2` 终稿定稿：2026-12-17；`W2` 落地同步：2026-12-18） · **代码基线**：`5461f54`（`W1` Slice 1 已合入 `4a05db4`..`089eec3`，叠加 PR 1 工作区生命周期 `5b70bd3`、PR 2 空闲线程删除 `87ab4e3` 与 `W2.1` `5461f54`；`W2.2` `harn worker` CLI 随本轮一并完成，精确字段以 [harn-protocol](../../crates/harn-protocol/src/) 为准）
+> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15；现状与 PR 2 对齐：2026-12-17；`W2` 终稿定稿：2026-12-17；`W2` 落地同步：2026-12-18） · **代码基线**：`9b44df8`（`W1` Slice 1 已合入 `4a05db4`..`089eec3`，叠加 PR 1 工作区生命周期 `5b70bd3`、PR 2 空闲线程删除 `87ab4e3` 与 `W2` `5461f54` / `9b44df8`；精确字段以 [harn-protocol](../../crates/harn-protocol/src/) 为准）
 > **关联文档**：[全产品领域重构计划（前置 R1–R4）](harn-domain-refactor-plan.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [系统架构](harn-architecture.md) · [协议与 Schema 基线](harn-protocol-and-schema.md) · [工程规范](../../AGENTS.md)
 
 ---

@@ -1,7 +1,7 @@
 # Harn 架构设计文档（Architecture Design Document）
 
 > **项目名称**：**Harn**（CLI：`harn`｜常驻守护进程：`harnd`｜数据目录：`~/.harn/`）
-> **版本**：v1.3（2026-12-18 · 代码基线 `165d75e` · 多客户端架构与 GPUI 桌面路线）
+> **版本**：v1.3（2026-12-18 · 代码基线 `9b44df8` · 多客户端架构与 GPUI 桌面路线）
 > **关联文档**：[多客户端架构与状态归属](harn-client-architecture.md) · [垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 > **开源与隐私宪章**：MIT / Apache-2.0 开源 · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
 
@@ -23,7 +23,7 @@
 在此 4 根底座之上，所有协作模式统一退化为**顶层可插拔执行拓扑（Execution Topologies）**：
 - **单节点**：普通单线程结构化 Chat；
 - **同工作区并行**：`1 Worktree : N Threads`（同一工作目录多标签协作，如 Claude 写码 + Codex 审阅）；
-- **1 层轻量父子（Slice 1 `W1` 已落地，Slice 2 `W2` 规划中，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：跨模型异步 Worker 派发（硬锁深度 1，数据模型与调度状态机按任意深度同构预留）；
+- **1 层轻量父子（Slice 1 `W1` 与 Slice 2 `W2` 均已落地，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：跨模型异步 Worker 派发（硬锁深度 1，数据模型与调度状态机按任意深度同构预留）；
 - **人机共编 DAG（V1）**：AI 生成任务图草案 → 人类审改与设断点 → `harnd` 按拓扑序确定性调度，支持单节点换模型重跑。
 
 ### 1.2 明确非目标（Explicit Anti-Goals）
@@ -195,7 +195,7 @@ erDiagram
 
 ### 4.2 跨 Agent 协作拓扑：异步 Worker 派发与确定性交接
 当前协作拓扑聚焦两条互补路径：
-- **跨 Agent 异步 Worker 派发（Slice 1 `W1` 已落地，Slice 2 `W2` 待实施，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：主线程 Agent 通过 `harnd mcp-worker-bridge` 异步并行派发 1 到 N 个异构 Worker 线程（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI），完成后自动聚合唤醒父线程，全程保持人类可围观、可审批、可中止。
+- **跨 Agent 异步 Worker 派发（Slice 1 `W1` 与 Slice 2 `W2` 均已落地，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：主线程 Agent 通过 `harnd mcp-worker-bridge`（或 `harn worker` CLI）异步并行派发 1 到 N 个异构 Worker 线程（Slice 1 同工作区并行评审/多轮复审；Slice 2 `new_child` 隔离开发与 `harn worker` CLI），完成后自动聚合唤醒父线程，全程保持人类可围观、可审批、可中止。
 - **一键 Tab Hand Off（确定性交接，规划于 `A3.2`）**：在当前或子 Worktree 新开目标 Agent 标签页接棒，零 LLM 摘要调用、零回溯 MCP 负担。
 
 **交接装配流水线（不调 LLM、不建内置回溯 MCP Server）**：
@@ -282,7 +282,7 @@ harn/
 │   ├── harn-ledger/               # AccountHomes 私有隔离目录 + QuotaTracker + UsageLedger
 │   ├── harn-agent/                # AgentDriver Trait + 原生 Codex + 共享 ACP v1 (Agy/Qwen/Cursor) + PGID 回收与隔离启动
 │   ├── harn-daemon/               # 常驻守护进程 harnd（Unix Socket + 可选回环 WS + runtime/{turn,workers,stream_hub}/workspace/annotations/mcp_bridge）
-│   ├── harn-cli/                  # 机器可读 CLI `harn`（status / project / ws / provider / thread，支持 --json）
+│   ├── harn-cli/                  # 机器可读 CLI `harn`（status / project / ws / provider / thread / worker，支持 --json）
 │   ├── [harn-client/]             # D1 起：Desktop 与 CLI 共用的 Rust RPC 客户端库
 │   ├── [harn-shell/]              # 规划中 (A3.1)：独立解耦的附属人类 Shell (portable-pty)
 │   ├── [harn-preview/]            # 规划中 (A3.3)：本地 HTTP 反代 + 注入式 DOM Picker (Design Mode)
@@ -309,15 +309,14 @@ harn/
 ## 6. 分阶段演进路线图与验收标准
 
 ### Phase 0 — MVP（跑通日常高频自用与多 Agent 协作闭环）
-- **已完成交付（基线 `165d75e`）**：
+- **已完成交付（基线 `9b44df8`）**：
   1. `harn-protocol`（强类型 `EventPayload`、`StreamDelta`/`StreamSnapshotItem`、`QuotaAvailability`、`ts-rs` 自动导出）+ `harn-store`（嵌入式 Turso 独立写线程、`WAL + NORMAL`、group-commit 与热查询缓存）+ `harnd`（Unix Socket + 可选回环 WS 并发 RPC、Catalog 快照/增量同步、`StreamHub` 实时流与持久化里程碑解耦、commit-first 原子回合收敛）+ `harn --json` CLI。
   2. `harn-agent` 四个一等 `DriverKind`（原生 **Codex** 四档显式权限 + 共享 ACP v1 **Antigravity / Qwen Code / Cursor Agent**，含 Agy ACP `A5` `AcpDialect` / drift 诊断 / `elicitation.form` / 中断后重启）、`harn-ledger` 多账号隔离与配额/限流追踪、共享 Unix PGID 进程组回收。
   3. `GitVcs` 与工作区/线程生命周期（`5b70bd3` / `87ab4e3`：`project_folder` 根工作区、linked worktree 创建与 `workspace.preflight_create`、移除快照校验 `-32013`、锁定 worktree 与子模块检查、独立 `thread.delete` / `harn thread rm|delete|remove` / `DeleteThreadModal` 与跨端清理）以及双侧行级/范围批注持久化、重锚定与批量发送。
-  4. 跨 Agent 异步 Worker 派发 Slice 1（`W1`，同工作区并行评审与多轮复审，`harnd mcp-worker-bridge`、单事务派发与唤醒仲裁、Web Worker 卡片/线程分组/控制条）。
+  4. 跨 Agent 异步 Worker 派发 Slice 1（`W1`，同工作区并行评审与多轮复审，`harnd mcp-worker-bridge`、单事务派发与唤醒仲裁、Web Worker 卡片/线程分组/控制条）与 Slice 2（`W2`，`5461f54` / `9b44df8`：混合批次与幂等派发、`new_child` 隔离 worktree 开发、有界终端变更摘要与 `harn worker list|dispatch|status|cancel` CLI）。
   5. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、`ReadingViewport` 实时流叠加隔离与自适应单时钟 Markdown 揭示（`350ms` 窗口 / `60ms` 基线步进，约 `17Hz`）、可折叠 `WorkRail`、`TurnTickRail`、`Queue next` 持久化排队、`Ctrl+F` 检索、Diff 审阅与双向跳转），并完成全栈领域重构 Tier 1/2 与 Rust 模块/测试结构收口。
-- **下一阶段可并行推进**：
+- **下一阶段**：
   - 客户端从 [D0 原生交互验证](harn-roadmap-and-agents-guide.md#track-d) 开始。D1–D6 逐步交付共享通信、工作台、会话、审阅与桌面打包。
-  - **跨 Agent 异步 Worker 派发 Slice 2（`W2`，详见 [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md)）**：`new_child` 隔离开发、变更统计与 `harn worker` CLI。
 - **后续 Phase 0 收口**：
   - 确定性 Tab Hand Off（`A3.2`）、附属人类 Shell（`A3.1`）、轻量反代预览与元素点选（`A3.3`）、SSH 远端静态 `harnd` 自动下发与重连（`A4` / `B5`），以及按需启用的 Linux `cgroups v2` 内存封顶与轻量 Checkpoint。
 - **验收标准**：本地/SSH 远端各并行 5 个活跃 Worktree 时，`harnd` 自身常驻内存 < 50 MB；SSH 远端与本地功能一致；启用 cgroup 封顶后单工作区 OOM 不影响 SSH 连接与其他工作区。

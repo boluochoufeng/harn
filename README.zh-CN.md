@@ -19,7 +19,7 @@
 ### 让不同 Coding Agent 在同一代码库中协作
 - 当前已支持 **Codex**（原生 `codex app-server`）以及基于共享 ACP v1 驱动的 **Antigravity**（`agy`）、**Qwen Code**（`qwen`）和 **Cursor Agent**（`cursor-agent`），架构上持续面向更多编程 Agent 扩展。
 - 支持在同一个 Git worktree 下开启多个独立对话标签页（`1:N`），可以混合使用不同 Agent 协同推进——例如一个线程负责写代码，另一个线程换别的 Agent 审阅或补充修改。
-- 支持派发多个 Worker 在同一 worktree 中并行审阅，结果汇总后可自动唤醒主线程。
+- 支持派发多个 Worker 在同一 worktree 中并行审阅，或在各自派生的子 worktree 中隔离开发并回报有界变更摘要（保留分支供人工审阅），结果汇总后可自动唤醒主线程。
 - 通过统一的 Diff 审阅视图（`Working tree` 与 `Against base`）查看改动，支持在旧/新代码侧划行批注，并把审阅意见一键批量发给**任意** Agent 线程（包括交给另一个 Agent 处理），且支持批注、补丁与 Diff 行之间的双向精确跳转。
 
 ### 基于 Git Worktree 干净地并行推进多任务
@@ -34,7 +34,7 @@
 
 ### 本地优先且可脚本化
 - 数据全部保存在本机 `~/.harn/`，无默认外发遥测。
-- 提供 `harn` CLI（`status`、`project`、`ws`、`provider`、`thread`），支持 `--json` 输出，便于脚本自动化。
+- 提供 `harn` CLI（`status`、`project`、`ws`、`provider`、`thread`、`worker`），支持 `--json` 输出，便于脚本自动化。
 
 ---
 
@@ -83,6 +83,7 @@ cargo run -p harn-cli -- project add /path/to/repo --json
 cargo run -p harn-cli -- provider ls --json
 cargo run -p harn-cli -- ws ls --json
 cargo run -p harn-cli -- thread ls --json
+cargo run -p harn-cli -- worker list --json
 ```
 
 如需隔离测试且不触碰 `~/.harn/`，可给 `harnd` 传入 `--data-dir` 与 `--socket`（对应给 `harn` 传入 `--socket` 或 `HARN_SOCKET`）。
@@ -93,7 +94,6 @@ cargo run -p harn-cli -- thread ls --json
 
 以下功能规划中，尚未落地：
 
-- **Worker 隔离开发**：让 Worker 在各自的子 worktree 中修改代码，汇报变更供用户审阅。
 - **跨 Agent 一键交接（Hand Off）**：在同 worktree 或新建子 worktree 中把任务从 A Agent 直接交接给 B Agent，自动生成确定性上下文快照并强制安全降级权限。
 - **更多 Agent 与原生交互扩展**：持续接入更多 Coding Agent 运行时，并补充原生 Steer、Slash Commands、图片/多媒体附件等能力。
 - **内置终端**：每个 worktree 附带可折叠的人类交互终端。

@@ -19,7 +19,7 @@
 ### Collaborate across different coding agents in one codebase
 - Works today with **Codex** (native `codex app-server`) as well as **Antigravity** (`agy`), **Qwen Code** (`qwen`), and **Cursor Agent** (`cursor-agent`) over the shared ACP v1 transport, and is built to expand to additional coding agents over time.
 - Run multiple independent conversations (`1:N` tabs) from different agents inside the same Git worktree — for example, implement with one agent while reviewing or refining with another.
-- Dispatch workers to review changes in parallel in the same worktree. The parent thread can resume when the reviews finish.
+- Dispatch workers in parallel to review changes in the same worktree or edit in isolated child worktrees (reporting bounded change summaries and keeping branches for review). The parent thread can resume when the batch finishes.
 - Review changes in one shared Diff view (`Working tree` and `Against base`), leave line or range comments on either side, and batch-send review notes straight to **any** agent thread — with two-way jumps between conversation items and exact diff lines.
 
 ### Parallelize tasks cleanly with Git worktrees
@@ -34,7 +34,7 @@
 
 ### Local-first and scriptable
 - All state lives locally on your machine (`~/.harn/`) with zero default outbound telemetry.
-- Inspect or automate workflows from the terminal with the `harn` CLI (`status`, `project`, `ws`, `provider`, `thread`) using `--json` output.
+- Inspect or automate workflows from the terminal with the `harn` CLI (`status`, `project`, `ws`, `provider`, `thread`, `worker`) using `--json` output.
 
 ---
 
@@ -83,6 +83,7 @@ cargo run -p harn-cli -- project add /path/to/repo --json
 cargo run -p harn-cli -- provider ls --json
 cargo run -p harn-cli -- ws ls --json
 cargo run -p harn-cli -- thread ls --json
+cargo run -p harn-cli -- worker list --json
 ```
 
 To run an isolated instance without touching `~/.harn/`, pass `--data-dir` and `--socket` to `harnd` (and `--socket` or `HARN_SOCKET` to `harn`).
@@ -93,7 +94,6 @@ To run an isolated instance without touching `~/.harn/`, pass `--data-dir` and `
 
 Planned user-facing capabilities not yet implemented:
 
-- **Isolated worker development** will let workers make changes in child worktrees and report them for review.
 - **One-click cross-agent handoff**: Pass a task directly from one agent to another in the same or a child worktree, with a deterministic context snapshot and automatic permission downgrade for safety.
 - **More coding agents & richer interactions**: Expand to additional agent runtimes and native capabilities (such as native steer, slash commands, and media attachments).
 - **Built-in terminal**: A collapsible human shell per worktree right inside the workbench.

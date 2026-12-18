@@ -6,11 +6,11 @@
 
 ## 1. 客户端定位
 
-| 客户端 | 当前状态（`165d75e`） | 长期职责 |
+| 客户端 | 当前状态（`9b44df8`） | 长期职责 |
 | --- | --- | --- |
 | Desktop · `apps/desktop` | 仅占位目录 | 采用 GPUI + GPUI Kit 构建原生主力工作台，优先支持长会话、多面板、键盘操作、Diff 审阅和系统集成。取消 Tauri 桌面壳计划。 |
 | Web · `apps/web` | 已有 React + TypeScript 工作台，可连接本机 `harnd` | 长期保留现有会话、工作区和审阅能力，逐步优化窄屏交互、跨设备查看与移动审批。 |
-| CLI · `crates/harn-cli` | 已有 `harn` 命令、`--json` 和 `thread send --follow` | 保持轻量，服务终端操作、脚本自动化和无头环境诊断。按实际需求增加命令。 |
+| CLI · `crates/harn-cli` | 已有 `harn` 命令（含 `worker`）、`--json` 和 `thread send --follow` | 保持轻量，服务终端操作、脚本自动化和无头环境诊断。按实际需求增加命令。 |
 
 三个客户端共享业务规则，功能入口按场景取舍。例如最终审批结果必须一致，桌面快捷键、手机布局和 CLI 参数可以分别设计。Web 和 Desktop 均直接连接守护进程，无需执行 `harn` 命令。
 
