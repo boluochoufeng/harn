@@ -1,6 +1,6 @@
 # Harn · Agy ACP 适配迭代计划
 
-> 2026-12-16（现状链接与实现对齐：2026-12-17） · A1 至 A4 已真机验收，A5 已实现（自动化与离线回放通过，实机账号验收待补） · 调研基线 `75d97bd` · 实采覆盖 `agy 1.5.29` / `1.5.31` · ACP v1
+> 2026-12-16（现状链接与实现对齐：2026-12-18） · A1 至 A5 已真机验收 · 调研基线 `75d97bd` · 实采覆盖 `agy 1.5.29` / `1.5.31` / `1.5.32` · ACP v1
 >
 > [通用 ACP 调研](../spikes/spike2-acp-agents.md) · [聊天与队列约定](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -14,7 +14,7 @@
 | A2 已完成 | P0 | 实例页显示套餐、各额度池剩余量和重置时间 | 确认实例账户环境与额度池映射 |
 | A3 已完成 | P0 | 自定义系统指令随会话创建、恢复和加载生效 | Agy 实例设置与会话握手 |
 | A4 已完成 | P1 | 工具记录区分自动放行与转人工审查 | Agy 返回的 `autoReview` 元数据 |
-| A5 已实现 | P1 | `AcpDialect` 底座、drift 诊断、`elicitation.form` 问答与 Stop 后重启运行时 | `agy 1.5.31` 实采样本与标准 ACP v1 `elicitation/create` |
+| A5 已完成 | P1 | `AcpDialect` 底座、drift 诊断、`elicitation.form` 问答与 Stop 后重启运行时 | `agy 1.5.31` 实采样本与标准 ACP v1 `elicitation/create` |
 
 A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用 ACP 驱动和现有 RPC，标准配置按能力处理，私有字段集中在 ACP 边界解析。保持用户当前权限模式，不改写 Agy 全局配置。
 
@@ -126,7 +126,10 @@ A2、A3 彼此独立，A4 的采样结果不影响前三项交付。沿用通用
 
 - [x] 由 `agy 1.5.31` 25 帧实采报文脱敏生成 [acp_agy_1_5_31_subagent.ndjson](../../crates/harn-agent/tests/fixtures/acp_agy_1_5_31_subagent.ndjson)，在 [replay.rs](../../crates/harn-agent/tests/agent/acp/replay.rs) 验证 `invoke_subagent` 归类、两次模型步末在 `UsageReported` 前关闭与推理/正文分离。
 - [x] [live.rs](../../crates/harn-agent/tests/agent/acp/live.rs)、[turn.rs](../../crates/harn-agent/src/acp/turn.rs)、[drift.rs](../../crates/harn-agent/src/acp/drift.rs)、[workers.rs](../../crates/harn-daemon/tests/integration/runtime/workers.rs) 与 [liveInteraction.test.tsx](../../apps/web/src/test/liveInteraction.test.tsx) / [streamingMarkdown.test.tsx](../../apps/web/src/test/streamingMarkdown.test.tsx) 覆盖表单校验与脱敏、多选提交、drift 限流、`Agy` 协作/卡死取消回收、取消后 `TurnFailed` 驱逐、提升子工具完成态与 10 s 静默回落。
-- [ ] 待补：使用真实 `agy` 账号端到端验证 `elicitation/create` 表单问答与 Stop 后 `session/resume` 续发。
+- [x] **2026-12-18 实机验收（`agy 1.5.32` · `Gemini 4 Neon` · `auto` 模式）**：在独立 `HARN_HOME`、临时 Git 仓库、未继承 `HARN_SOCKET` 的 `harnd` 与专用 Web 页面（经透明 stdio 代理核对原始 ACP 报文，复用本机登录）完成两条端到端用例，浏览器控制台与 `harnd` 均无 `WARN`/`ERROR`（drift 仅去重记录 `available_commands_update` 与 `session_info_update`）：
+  - `elicitation/create` 表单问答（12 条事件）：提示调用 `ask_question` 后，`agy` 发出 `mode: "form"` 请求（单选 `oneOf` + 多选 `items.anyOf` 及可选 `*_other` 文本字段）；在 Web 勾选 `Blue` 与 `Alpha`/`Gamma` 提交后，报文返回 `{"action":"accept","content":{"q1":"2","q2":["1","3"]}}`，省略未填可选项，模型回复 `Color: Blue; Tags: Alpha, Gamma`（`end_turn`），落盘 `question_answered` 为 `{"q1":["Blue"],"q2":["Alpha","Gamma"]}`，刷新后回放无残留待决卡片。
+  - Stop 后重启与 `session/resume` 续发（20 条事件）：首轮约定随机标记并收到 `ACK`；次轮在流式输出途中点击 Web `Stop`，报文确认 `session/cancel` → `stopReason: "cancelled"` → 直接关闭 stdin（0 条 `session/close`）→ 旧 `agy` 进程以 `exit_code=0` 退出，`harnd` 在线程转 `idle` 前记录 `closed agent session cleanly`；第三轮续发拉起新 `agy` 进程，以同一 `sessionId` 发送 `session/resume`（重新接入 `WorkerBridge` 并重设 `mode=auto`），成功回忆首轮标记（`end_turn`），刷新后三轮记录与 `Turn interrupted` 状态回放一致。
+  - 仅由自动化 / mock / 回放覆盖的分支：敏感字段（`password`/`writeOnly`）脱敏、空表单确认与 `decline`、取消后卡死的 `shutdown_timeout` 超时强杀，以及 `CancelOwner::Caller` 兜底路径。
 
 ## 后续候选
 
