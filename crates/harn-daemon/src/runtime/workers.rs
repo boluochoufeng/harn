@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 pub(super) use policy::{
     MAX_RESULT_SUMMARY_BYTES, bound_wake_items, build_worker_brief_prompt,
-    build_worker_wake_prompt, truncate_utf8,
+    build_worker_wake_prompt, summarize_worker_diff, truncate_utf8, unavailable_change_report,
 };
 
 use super::turn::TurnInput;
-use super::{ClaimedTurn, DaemonRuntime, map_store_error, thread_to_dto};
+use super::{ClaimedTurn, DaemonRuntime, map_store_error, thread_to_dto, workspace_to_dto};
 use crate::ids::{
     next_thread_id, next_turn_id, next_worker_batch_id, next_worker_run_id, now_unix_ms,
 };
@@ -26,9 +26,10 @@ use harn_protocol::{
     ProviderSetWorkerAccessResult, RpcErrorKind, RpcErrorObject, ThreadId, ThreadStatus, TurnId,
     WorkerAccess, WorkerBriefEvent, WorkerCancelParams, WorkerCancelReason, WorkerCancelResult,
     WorkerDeliveryState, WorkerDispatchParams, WorkerDispatchResult, WorkerListTargetsResult,
-    WorkerRunId, WorkerRunStatus, WorkerRunSummary, WorkerStatusParams, WorkerStatusResult,
-    WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskTarget, WorkerWakeMode,
-    WorkerWakeNowParams, WorkerWakeNowResult,
+    WorkerRunId, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace, WorkerStatusParams,
+    WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskTarget,
+    WorkerWakeMode, WorkerWakeNowParams, WorkerWakeNowResult, WorkerWorkspaceMode,
+    WorkerWriteAccess,
 };
 use harn_store::{
     NewWorkerBatch, NewWorkerRun, ThreadRecord, WakeClaimMode, WorkerDispatch, WorkerThreadTarget,
@@ -72,6 +73,7 @@ fn normalize_dispatch(params: &mut WorkerDispatchParams) -> Result<(), RpcErrorO
     }
     trim_optional(&mut params.idempotency_key, "idempotency key")?;
     let mut children = HashSet::new();
+    let mut branches = HashSet::new();
     for task in &mut params.tasks {
         if task.brief.trim().is_empty() || task.brief.len() > policy::MAX_BRIEF_BYTES {
             return Err(RpcErrorObject::invalid_params(
@@ -97,7 +99,23 @@ fn normalize_dispatch(params: &mut WorkerDispatchParams) -> Result<(), RpcErrorO
             }
         }
         match &mut task.target {
-            WorkerTaskTarget::NewThread { model_id, .. } => trim_optional(model_id, "model ID")?,
+            WorkerTaskTarget::NewThread {
+                model_id,
+                workspace,
+                ..
+            } => {
+                trim_optional(model_id, "model ID")?;
+                if let WorkerWorkspaceMode::NewChild { branch_name } = workspace {
+                    trim_optional(branch_name, "branch name")?;
+                    if let Some(name) = branch_name
+                        && !branches.insert(name.clone())
+                    {
+                        return Err(RpcErrorObject::invalid_params(
+                            "duplicate worker branch name",
+                        ));
+                    }
+                }
+            }
             WorkerTaskTarget::ExistingWorker { worker_thread_id }
                 if !children.insert(worker_thread_id.clone()) =>
             {
@@ -231,7 +249,7 @@ impl DaemonRuntime {
                     provider_instance_id: p.id,
                     driver_kind: p.driver_kind,
                     label: p.label,
-                    protection_note: policy::protection_note(p.driver_kind).into(),
+                    protection: policy::protection_notes(p.driver_kind),
                     models,
                 })
             });
@@ -246,6 +264,23 @@ impl DaemonRuntime {
         params: WorkerDispatchParams,
     ) -> Result<WorkerDispatchResult, RpcErrorObject> {
         self.worker_dispatch_with_origin(params, None).await
+    }
+
+    async fn replay_dispatch(
+        &self,
+        params: &WorkerDispatchParams,
+        origin: &DispatchOrigin,
+        hash: &str,
+    ) -> Result<Option<WorkerDispatchResult>, RpcErrorObject> {
+        let Some(key) = params.idempotency_key.as_deref() else {
+            return Ok(None);
+        };
+        let batch = self
+            .store
+            .lookup_worker_dispatch(&params.parent_thread_id, origin, key, hash)
+            .await
+            .map_err(|e| map_store_error(&e))?;
+        Ok(batch.map(|batch| WorkerDispatchResult { batch }))
     }
 
     /// Prepares provider inputs before serializing reservation with parent and project changes.
@@ -278,19 +313,27 @@ impl DaemonRuntime {
             ));
         }
         let workspace = self.load_workspace(&parent.workspace_id).await?;
-        let batch_id = next_worker_batch_id();
         let request_hash = policy::compute_dispatch_request_hash(params.wake_mode, &params.tasks);
-        let mut runs = Vec::new();
-        let mut inputs = Vec::new();
-        let mut contexts = Vec::new();
-        for task in params.tasks {
-            let preview = policy::brief_preview(&task.brief);
-            let (target, provider) = match task.target {
-                WorkerTaskTarget::NewThread {
-                    provider_instance_id,
-                    model_id,
-                } => {
-                    let provider = self.provider_record(&provider_instance_id).await?;
+        if let Some(replay) = self
+            .replay_dispatch(&params, &origin, &request_hash)
+            .await?
+        {
+            return Ok(replay);
+        }
+        let mut permissions = Vec::new();
+        let mut needs_child = false;
+        for task in &params.tasks {
+            let WorkerTaskTarget::NewThread {
+                provider_instance_id,
+                workspace,
+                ..
+            } = &task.target
+            else {
+                continue;
+            };
+            let provider = self.provider_record(provider_instance_id).await?;
+            permissions.push(match workspace {
+                WorkerWorkspaceMode::Inherit {} => {
                     let modes = if provider.driver_kind == DriverKind::Qwen
                         && let ProviderHealthStatus::Healthy {
                             allowed_permission_modes,
@@ -303,50 +346,17 @@ impl DaemonRuntime {
                     } else {
                         Vec::new()
                     };
-                    (
-                        WorkerThreadTarget::NewThread {
-                            thread_id: next_thread_id(),
-                            provider_instance_id,
-                            model_id,
-                            permission_mode: policy::review_mode(provider.driver_kind, &modes),
-                            title: preview.clone(),
-                        },
-                        provider,
-                    )
+                    policy::review_mode(provider.driver_kind, &modes)
                 }
-                WorkerTaskTarget::ExistingWorker { worker_thread_id } => {
-                    let child = self.load_thread(&worker_thread_id).await?;
-                    (
-                        WorkerThreadTarget::ExistingWorker(worker_thread_id),
-                        self.provider_record(&child.provider_instance_id).await?,
-                    )
+                WorkerWorkspaceMode::NewChild { .. } => {
+                    needs_child = true;
+                    self.resolve_default_permission_mode(&provider).await?
                 }
-                _ => return Err(RpcErrorObject::invalid_params("unsupported worker target")),
-            };
-            // A driver preparation failure belongs to the reserved run. Replays never launch.
-            contexts.push(self.send_context(workspace.clone(), provider).await);
-            let run_id = next_worker_run_id();
-            let brief = WorkerBriefEvent {
-                batch_id: batch_id.clone(),
-                run_id: run_id.clone(),
-                parent_thread_id: parent.id.clone(),
-                brief: task.brief,
-                paths: task.paths,
-                readonly_hint: true,
-            };
-            runs.push(NewWorkerRun {
-                run_id,
-                child_turn_id: next_turn_id(),
-                target,
-                brief: brief.brief.clone(),
-                brief_preview: preview,
-                paths: brief.paths.clone(),
-                readonly_hint: brief.readonly_hint,
-            });
-            inputs.push(TurnInput::WorkerBrief {
-                brief,
-                wake_mode: params.wake_mode,
-                reasoning_effort: task.reasoning_effort,
+                _ => {
+                    return Err(RpcErrorObject::invalid_params(
+                        "unsupported worker workspace",
+                    ));
+                }
             });
         }
         self.run_owned(move |runtime| async move {
@@ -378,34 +388,180 @@ impl DaemonRuntime {
                     "parent no longer eligible for dispatch",
                 ));
             }
-            let publication = runtime.projections.catalog_and_append().await;
-            let request = NewWorkerBatch {
-                request_key: params
-                    .idempotency_key
-                    .unwrap_or_else(|| batch_id.to_string()),
-                batch_id,
-                parent_thread_id: parent.id,
-                origin,
-                wake_mode: params.wake_mode,
-                request_hash,
-                runs,
-                created_at_ms: now_unix_ms(),
+            if let Some(replay) = runtime
+                .replay_dispatch(&params, &origin, &request_hash)
+                .await?
+            {
+                return Ok(replay);
+            }
+            let mut existing = HashMap::new();
+            for task in &params.tasks {
+                if let WorkerTaskTarget::ExistingWorker { worker_thread_id } = &task.target {
+                    let child = runtime.load_thread(worker_thread_id).await?;
+                    runtime
+                        .workspaces
+                        .guards
+                        .ensure_not_removing(&child.workspace_id)?;
+                    let placement = runtime
+                        .store
+                        .latest_worker_run_for_child(&parent.id, worker_thread_id)
+                        .await
+                        .map_err(|e| map_store_error(&e))?
+                        .ok_or_else(not_found)?;
+                    existing.insert(child.id, placement);
+                }
+            }
+            let mut worktrees = if needs_child {
+                Some(runtime.prepare_worker_worktrees(&workspace).await?)
+            } else {
+                None
             };
-            let (dispatch, guards) = runtime
-                .threads
-                .reserve_workers(runtime.store(), request, &inputs)
-                .await
-                .map_err(|e| map_store_error(&e))?;
-            let (batch, created, reused, events) = match dispatch {
-                WorkerDispatch::Replayed(batch) => return Ok(WorkerDispatchResult { batch }),
+            let reservation = async {
+                let batch_id = next_worker_batch_id();
+                let mut new_workspaces = Vec::new();
+                let mut runs = Vec::new();
+                let mut inputs = Vec::new();
+                let mut permissions = permissions.into_iter();
+                for task in params.tasks {
+                    let preview = policy::brief_preview(&task.brief);
+                    let (target, placement, write_access) = match task.target {
+                        WorkerTaskTarget::ExistingWorker { worker_thread_id } => {
+                            let (placement, access) = existing
+                                .remove(&worker_thread_id)
+                                .expect("each distinct child was resolved under the project lock");
+                            (
+                                WorkerThreadTarget::ExistingWorker(worker_thread_id),
+                                placement,
+                                access,
+                            )
+                        }
+                        WorkerTaskTarget::NewThread {
+                            provider_instance_id,
+                            model_id,
+                            workspace: mode,
+                        } => {
+                            let (workspace_id, placement, access) = match mode {
+                                WorkerWorkspaceMode::Inherit {} => (
+                                    workspace.id.clone(),
+                                    WorkerRunWorkspace::Inherit,
+                                    WorkerWriteAccess::ReadOnly,
+                                ),
+                                WorkerWorkspaceMode::NewChild { branch_name } => {
+                                    let new = worktrees
+                                        .as_mut()
+                                        .expect("a new child requires a pinned batch base")
+                                        .create(branch_name)
+                                        .await?;
+                                    let id = new.id.clone();
+                                    let placement = WorkerRunWorkspace::Isolated {
+                                        workspace_id: Some(id.clone()),
+                                        branch_or_change: new.branch_or_change.clone(),
+                                        base_ref: new.base_ref.clone(),
+                                    };
+                                    new_workspaces.push(new);
+                                    (id, placement, WorkerWriteAccess::ReadWrite)
+                                }
+                                _ => unreachable!(
+                                    "permission resolution accepts only supported workspace modes"
+                                ),
+                            };
+                            (
+                                WorkerThreadTarget::NewThread {
+                                    thread_id: next_thread_id(),
+                                    workspace_id,
+                                    provider_instance_id,
+                                    model_id,
+                                    permission_mode: permissions
+                                        .next()
+                                        .expect("each new thread has a prepared permission mode"),
+                                    title: preview.clone(),
+                                },
+                                placement,
+                                access,
+                            )
+                        }
+                        _ => {
+                            return Err(RpcErrorObject::invalid_params(
+                                "unsupported worker target",
+                            ));
+                        }
+                    };
+                    let run_id = next_worker_run_id();
+                    runs.push(NewWorkerRun {
+                        run_id: run_id.clone(),
+                        child_turn_id: next_turn_id(),
+                        target,
+                        brief: task.brief.clone(),
+                        brief_preview: preview,
+                        paths: task.paths.clone(),
+                        workspace: placement.clone(),
+                        write_access,
+                    });
+                    inputs.push(TurnInput::WorkerBrief {
+                        brief: WorkerBriefEvent {
+                            batch_id: batch_id.clone(),
+                            run_id,
+                            parent_thread_id: parent.id.clone(),
+                            brief: task.brief,
+                            paths: task.paths,
+                            workspace: placement,
+                            write_access,
+                        },
+                        wake_mode: params.wake_mode,
+                        reasoning_effort: task.reasoning_effort,
+                    });
+                }
+                let publication = runtime.projections.catalog_and_append().await;
+                let request = NewWorkerBatch {
+                    request_key: params
+                        .idempotency_key
+                        .unwrap_or_else(|| batch_id.to_string()),
+                    batch_id,
+                    parent_thread_id: parent.id,
+                    origin,
+                    wake_mode: params.wake_mode,
+                    request_hash,
+                    new_workspaces,
+                    runs,
+                    created_at_ms: now_unix_ms(),
+                };
+                let (dispatch, guards) = runtime
+                    .threads
+                    .reserve_workers(runtime.store(), request, &inputs)
+                    .await
+                    .map_err(|e| map_store_error(&e))?;
+                Ok((dispatch, guards, inputs, publication))
+            }
+            .await;
+            let Ok((
                 WorkerDispatch::Created {
                     batch,
-                    created_threads,
-                    reused_threads,
+                    created_workspaces,
+                    created_threads: created,
+                    reused_threads: reused,
                     events,
-                } => (batch, created_threads, reused_threads, events),
-                _ => unreachable!("store returns a reservation or a replay"),
+                },
+                guards,
+                inputs,
+                publication,
+            )) = reservation
+            else {
+                let result = match reservation {
+                    Err(error) => Err(error),
+                    Ok((WorkerDispatch::Replayed(batch), _, _, publication)) => {
+                        drop(publication);
+                        Ok(WorkerDispatchResult { batch })
+                    }
+                    _ => unreachable!("store returns a reservation or a replay"),
+                };
+                if let Some(worktrees) = worktrees {
+                    worktrees.rollback().await;
+                }
+                return result;
             };
+            for ws in created_workspaces {
+                publication.publish_workspace(workspace_to_dto(ws));
+            }
             for thread in &created {
                 publication.publish_child(thread_to_dto(thread.clone()));
             }
@@ -416,12 +572,14 @@ impl DaemonRuntime {
             }
             publication.publish_focus(runtime.store()).await;
             let mut claims = Vec::new();
-            let mut launches = inputs.into_iter().zip(contexts).zip(guards);
+            let mut launches = inputs.into_iter().zip(guards);
             for event in events {
-                if let Some(((input, context), turn_guard)) = launches.next() {
+                let mut workspace_id = workspace.id.clone();
+                if let Some((input, turn_guard)) = launches.next() {
                     let thread = children
                         .remove(&event.thread_id)
                         .expect("each brief reserves one child");
+                    workspace_id = thread.workspace_id.clone();
                     claims.push(ClaimedTurn {
                         thread,
                         turn_id: event
@@ -429,7 +587,7 @@ impl DaemonRuntime {
                             .clone()
                             .expect("each brief starts a child turn"),
                         turn_guard,
-                        context: Some(context),
+                        context: None,
                         input,
                         input_seq: Some(event.seq),
                     });
@@ -437,7 +595,7 @@ impl DaemonRuntime {
                 publication.publish_event(EventAppendedNotification {
                     seq: event.seq,
                     thread_id: event.thread_id,
-                    workspace_id: workspace.id.clone(),
+                    workspace_id,
                     turn_id: event.turn_id,
                     payload: event.payload,
                     created_at_ms: event.created_at_ms,

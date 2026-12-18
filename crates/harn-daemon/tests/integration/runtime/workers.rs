@@ -1,6 +1,7 @@
 //! Exercises dispatch, scheduling, settlement and recovery over the daemon socket.
 
 mod bridge;
+mod isolated;
 
 use super::scripted_driver::{
     ScriptedFakeDriver, create_thread, seed_project_ws_provider, send_message,
@@ -66,6 +67,7 @@ pub(super) fn request(
             .iter()
             .map(|brief| WorkerTaskSpec {
                 target: WorkerTaskTarget::NewThread {
+                    workspace: harn_protocol::WorkerWorkspaceMode::Inherit {},
                     provider_instance_id: parent.provider_instance_id.clone(),
                     model_id: None,
                 },
@@ -220,7 +222,7 @@ async fn parallel_auto_is_ordered_scoped_and_merged_before_queue() {
     let targets: WorkerListTargetsResult =
         client.call(METHOD_WORKER_LIST_TARGETS, None::<()>).await;
     assert_eq!(
-        targets.targets[0].protection_note,
+        targets.targets[0].protection.read_only,
         "Sandboxed read-only (prompts on escalation)"
     );
     assert_eq!(targets.targets[0].models.len(), 1);
@@ -535,7 +537,7 @@ async fn manual_results_do_not_block_queue_and_require_named_wake() {
     assert!(matches!(runs[0].status, WorkerRunStatus::Running));
     let completed = |i: usize| {
         let WorkerRunStatus::Settled {
-            outcome: WorkerRunOutcome::Completed { summary, usage },
+            outcome: WorkerRunOutcome::Completed { summary, usage, .. },
             ..
         } = &runs[i].status
         else {
@@ -734,6 +736,8 @@ async fn restart_fails_orphaned_workers_and_quarantines_abandoned_claims() {
                 created_at_ms: batch.created_at_ms,
                 payload: EventPayload::WorkerWake(WorkerWakeEvent {
                     runs: vec![WorkerWakeItem {
+                        workspace: run.workspace.clone(),
+                        changes: harn_protocol::WorkerChangeReport::NotTracked,
                         batch_id: batch.batch_id.clone(),
                         run_id: run.run_id.clone(),
                         worker_thread_id: run.worker_thread_id.clone(),
@@ -1062,6 +1066,7 @@ async fn dispatch_normalizes_replay_and_launch_fields_but_preserves_brief() {
         let mut params = request(&parent, WorkerWakeMode::Manual, &[brief]);
         params.idempotency_key = Some(key.into());
         params.tasks[0].target = WorkerTaskTarget::NewThread {
+            workspace: harn_protocol::WorkerWorkspaceMode::Inherit {},
             provider_instance_id: parent.provider_instance_id.clone(),
             model_id: Some(model.into()),
         };
@@ -1360,6 +1365,7 @@ async fn caller_orphan_cancel_settles_worker_run_after_restarted_session_close()
     server
         .store()
         .dispatch_worker_batch(NewWorkerBatch {
+            new_workspaces: vec![],
             batch_id: batch_id.clone(),
             parent_thread_id: parent.id.clone(),
             origin: DispatchOrigin::Explicit,
@@ -1373,7 +1379,8 @@ async fn caller_orphan_cancel_settles_worker_run_after_restarted_session_close()
                 brief: "orphan".into(),
                 brief_preview: "orphan".into(),
                 paths: vec![],
-                readonly_hint: true,
+                workspace: harn_protocol::WorkerRunWorkspace::Inherit,
+                write_access: harn_protocol::WorkerWriteAccess::ReadOnly,
             }],
             created_at_ms: 1,
         })

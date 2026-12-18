@@ -4,17 +4,17 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
 use harn_protocol::{
-    AutoWakeHold, DispatchOrigin, EventPayload, EventSeq, ProviderInstanceId, ThreadId, ThreadRole,
-    ThreadStatus, TurnId, WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerBriefEvent,
-    WorkerCancelReason, WorkerDispatchedEvent, WorkerDispatchedRun, WorkerRunOutcome,
-    WorkerWakeMode, WorkspaceId,
+    AutoWakeHold, EventPayload, EventSeq, ProviderInstanceId, ThreadId, ThreadRole, ThreadStatus,
+    TurnId, WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerBriefEvent, WorkerCancelReason,
+    WorkerDispatchedEvent, WorkerDispatchedRun, WorkerRunOutcome, WorkerRunWorkspace,
+    WorkerWakeMode, WorkerWriteAccess,
 };
 use tokio::sync::oneshot;
 use turso::Connection;
 use turso::transaction::Transaction;
 
 use super::super::codec::{decode_thread_row, map_turso_error, req_i64, req_text};
-use super::super::worker::batches;
+use super::super::worker::{batch_by_id, dispatch_source, lookup_dispatch};
 use super::thread::{append_events_in_tx, exec_create_thread};
 use super::{immediate, now_unix_ms};
 use crate::{
@@ -189,62 +189,33 @@ fn invalid(id: impl ToString, reason: &str) -> StoreError {
     }
 }
 
-/// Reloads a complete batch, rejecting an empty or missing batch.
-pub(super) async fn batch_by_id(
-    conn: &Connection,
-    id: &WorkerBatchId,
-) -> Result<WorkerBatchSummary, StoreError> {
-    batches(conn, "b.id = ?1", [id.as_str()])
-        .await?
-        .pop()
-        .ok_or_else(|| StoreError::CorruptedData {
-            location: "worker_batches",
-            detail: format!("missing runs for batch {id}"),
-        })
-}
-
 async fn reserve_batch(
     tx: &Transaction<'_>,
     batch: NewWorkerBatch,
 ) -> Result<WorkerDispatch, StoreError> {
     let parent = &batch.parent_thread_id;
-    let source = match batch.origin {
-        DispatchOrigin::AgentTurn { source_turn_id } => Some(source_turn_id),
-        DispatchOrigin::Explicit => None,
-        _ => return Err(invalid(parent, "unsupported dispatch origin")),
-    };
-    let key = (
-        parent.as_str(),
-        source.as_ref().map(TurnId::as_str),
-        batch.request_key.as_str(),
-    );
-    // Use NULL-safe equality so explicit requests share one namespace per parent.
-    let mut rows = tx
-        .query(
-            "SELECT id, request_hash FROM worker_batches
-        WHERE parent_thread_id=?1 AND source_turn_id IS ?2 AND request_key=?3",
-            key,
-        )
-        .await
-        .map_err(map_turso_error)?;
-    let existing = rows.next().await.map_err(map_turso_error)?;
-    drop(rows);
-    if let Some(row) = existing {
-        if req_text(&row, 1, "worker_batches.request_hash")? != batch.request_hash {
-            return Err(invalid(
-                parent,
-                "idempotency key already used with different parameters",
-            ));
-        }
-        let id = WorkerBatchId::try_new(req_text(&row, 0, "worker_batches.id")?)?;
-        return Ok(WorkerDispatch::Replayed(batch_by_id(tx, &id).await?));
+    let source = dispatch_source(parent, batch.origin)?;
+    if let Some(existing) = lookup_dispatch(
+        tx,
+        parent,
+        source.as_ref(),
+        &batch.request_key,
+        &batch.request_hash,
+    )
+    .await?
+    {
+        return Ok(WorkerDispatch::Replayed(existing));
     }
     if batch.runs.is_empty() {
         return Err(invalid(parent, "empty dispatch"));
     }
+    let mut created_workspaces = Vec::with_capacity(batch.new_workspaces.len());
+    for workspace in batch.new_workspaces {
+        created_workspaces.push(super::catalog::exec_create_workspace(tx, workspace).await?);
+    }
     let mut rows = tx
         .query(
-            "SELECT workspace_id,dispatch_depth FROM threads WHERE id=?1",
+            "SELECT dispatch_depth FROM threads WHERE id=?1",
             [parent.as_str()],
         )
         .await
@@ -258,8 +229,7 @@ async fn reserve_batch(
             id: parent.to_string(),
         })?;
     drop(rows);
-    let workspace = WorkspaceId::try_new(req_text(&row, 0, "threads.workspace_id")?)?;
-    let depth = u8::try_from(req_i64(&row, 1, "threads.dispatch_depth")?)
+    let depth = u8::try_from(req_i64(&row, 0, "threads.dispatch_depth")?)
         .ok()
         .and_then(|d| d.checked_add(1))
         .and_then(NonZeroU8::new)
@@ -295,6 +265,7 @@ async fn reserve_batch(
         let child = match run.target {
             WorkerThreadTarget::NewThread {
                 thread_id,
+                workspace_id,
                 provider_instance_id,
                 model_id,
                 permission_mode,
@@ -302,7 +273,7 @@ async fn reserve_batch(
             } => {
                 let thread = NewThread {
                     id: thread_id,
-                    workspace_id: workspace.clone(),
+                    workspace_id,
                     parent_thread_id: Some(parent.clone()),
                     role: ThreadRole::Worker {
                         dispatch_depth: depth,
@@ -331,8 +302,8 @@ async fn reserve_batch(
                     .query(
                         "UPDATE threads SET status = 'running', active_turn_id = ?1, \
                              error_code = NULL, error_message = NULL, updated_at_ms = ?2 \
-                         WHERE id = ?3 AND parent_thread_id = ?4 AND workspace_id = ?5 \
-                             AND dispatch_depth = ?6 AND status IN ('idle', 'ready', 'error') \
+                         WHERE id = ?3 AND parent_thread_id = ?4 \
+                             AND dispatch_depth = ?5 AND status IN ('idle', 'ready', 'error') \
                          RETURNING id, workspace_id, parent_thread_id, provider_instance_id, \
                              model_id, permission_mode, provider_session_id, title, status, \
                              active_turn_id, pending_approval_id, error_code, error_message, \
@@ -343,7 +314,6 @@ async fn reserve_batch(
                             now,
                             child.as_str(),
                             parent.as_str(),
-                            workspace.as_str(),
                             i64::from(depth.get()),
                         ),
                     )
@@ -357,12 +327,33 @@ async fn reserve_batch(
                 child
             }
         };
+        let access = match run.write_access {
+            WorkerWriteAccess::ReadOnly => "read_only",
+            WorkerWriteAccess::ReadWrite => "read_write",
+            _ => return Err(invalid(&child, "unsupported worker write access")),
+        };
+        let (mode, workspace_id, metadata) = match &run.workspace {
+            WorkerRunWorkspace::Inherit => ("inherit", None, None),
+            WorkerRunWorkspace::Isolated {
+                workspace_id,
+                branch_or_change,
+                base_ref,
+            } => (
+                "isolated",
+                workspace_id.as_ref().map(|id| id.as_str()),
+                Some(serde_json::to_string(
+                    &serde_json::json!({"branch_or_change": branch_or_change, "base_ref": base_ref}),
+                )?),
+            ),
+            _ => return Err(invalid(&child, "unsupported worker workspace")),
+        };
         let inserted = tx
             .execute(
                 "INSERT INTO worker_runs \
              (id, batch_id, ordinal, worker_thread_id, child_turn_id, provider_instance_id, \
-              provider_driver_kind, provider_label, brief, state, created_at_ms) \
-             SELECT ?1, ?2, ?3, t.id, ?4, p.id, p.driver_kind, p.label, ?5, 'running', ?6 \
+              provider_driver_kind, provider_label, brief, state, created_at_ms, \
+              write_access, workspace_mode, workspace_id, workspace_json) \
+             SELECT ?1, ?2, ?3, t.id, ?4, p.id, p.driver_kind, p.label, ?5, 'running', ?6, ?8, ?9, ?10, ?11 \
              FROM threads t JOIN provider_instances p ON p.id = t.provider_instance_id \
              WHERE t.id = ?7 AND p.allow_as_worker = 1",
                 (
@@ -373,6 +364,10 @@ async fn reserve_batch(
                     run.brief.as_str(),
                     now,
                     child.as_str(),
+                    access,
+                    mode,
+                    workspace_id,
+                    metadata,
                 ),
             )
             .await
@@ -391,7 +386,8 @@ async fn reserve_batch(
                 parent_thread_id: parent.clone(),
                 brief: run.brief,
                 paths: run.paths,
-                readonly_hint: run.readonly_hint,
+                workspace: run.workspace,
+                write_access: run.write_access,
             }),
         });
     }
@@ -407,7 +403,8 @@ async fn reserve_batch(
                 .clone()
                 .expect("a newly reserved child exists until the dispatch commits"),
             child_turn_id: run.child_turn_id.clone(),
-            workspace_id: workspace.clone(),
+            workspace: run.workspace.clone(),
+            write_access: run.write_access,
             provider: run.provider.clone(),
             brief_preview,
         })
@@ -435,6 +432,7 @@ async fn reserve_batch(
         .collect();
     Ok(WorkerDispatch::Created {
         batch: summary,
+        created_workspaces,
         created_threads,
         reused_threads,
         events,

@@ -493,3 +493,24 @@ it("detaches children and worker links without mutating the prior catalog or acc
   expect(applyThreadQueueChanged(next, { ...route, queue })).toBe(next);
   expect(mergeWorkerBatch(next, workerBatch(child.id))).toBe(next);
 });
+
+it.each(["workspaces_removed", "project_removed"] as const)("clears both workspace and thread links on %s", (kind) => {
+  const batch = workerBatch("parent");
+  const workspace = { mode: "isolated", workspace_id: "removed", branch_or_change: "topic", base_ref: "abc" } as const;
+  batch.runs[0]!.workspace = workspace;
+  const state = {
+    ...createInitialCatalogState(),
+    threads: [makeThread("parent", "ws_1"), makeThread("child", "removed"),
+      { ...makeThread("orphan", "ws_1"), parent_thread_id: "child" }],
+    workerBatches: { parent: [batch], child: [workerBatch("child")] },
+  };
+  const next = applyCatalogChanged(state, {
+    kind, removed_workspace_ids: ["removed"], detached_child_ids: [], project_id: "gone",
+  }).state;
+  expect(next.threads[1]?.parent_thread_id).toBeNull();
+  expect(next.workerBatches.child).toBeUndefined();
+  expect(next.workerBatches.parent?.[0]?.runs[0]).toMatchObject({
+    worker_thread_id: null, workspace: { ...workspace, workspace_id: null },
+  });
+  expect(batch.runs[0]?.workspace).toBe(workspace);
+});

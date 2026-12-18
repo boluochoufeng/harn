@@ -23,6 +23,8 @@ import type {
   WorkerBatchId,
   WorkerDispatchedRun,
   WorkerRunId,
+  WorkerRunWorkspace,
+  WorkerWriteAccess,
   WorkerWakeItem,
   WorkerWakeMode,
 } from "@/generated/protocol";
@@ -101,7 +103,8 @@ export type TimelineItem =
       parentThreadId: ThreadId;
       brief: string;
       paths: string[];
-      readonlyHint: boolean;
+      workspace: WorkerRunWorkspace;
+      writeAccess: WorkerWriteAccess;
       createdAtMs: number;
     }
   | {
@@ -801,7 +804,8 @@ function applyTurnEvents(
           parentThreadId: ev.payload.parent_thread_id,
           brief: ev.payload.brief,
           paths: ev.payload.paths,
-          readonlyHint: ev.payload.readonly_hint,
+          workspace: ev.payload.workspace,
+          writeAccess: ev.payload.write_access,
           createdAtMs: ev.created_at_ms,
         });
         break;

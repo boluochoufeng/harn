@@ -353,8 +353,10 @@ pub enum WorkerCommitEffect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WorkerThreadTarget {
-    /// Creates a child in the parent's workspace.
+    /// Creates a child in the selected workspace.
     NewThread {
+        /// Identifies the workspace reserved for this child.
+        workspace_id: WorkspaceId,
         /// Supplies the preallocated conversation identifier.
         thread_id: ThreadId,
         /// Selects the account backing the new conversation.
@@ -385,8 +387,10 @@ pub struct NewWorkerRun {
     pub brief_preview: String,
     /// Lists paths included in the briefing.
     pub paths: Vec<String>,
-    /// Records a best-effort read-only request.
-    pub readonly_hint: bool,
+    /// Preserves the original placement.
+    pub workspace: harn_protocol::WorkerRunWorkspace,
+    /// Records the requested access policy.
+    pub write_access: harn_protocol::WorkerWriteAccess,
 }
 
 /// Carries a prepared batch into the writer's idempotency boundary.
@@ -404,6 +408,8 @@ pub struct NewWorkerBatch {
     pub request_key: String,
     /// Detects different normalized parameters under the same key.
     pub request_hash: String,
+    /// Registers isolated worktrees atomically with their threads.
+    pub new_workspaces: Vec<NewWorkspace>,
     /// Orders the assignments for storage and event publication.
     pub runs: Vec<NewWorkerRun>,
     /// Records dispatch in Unix milliseconds.
@@ -418,6 +424,8 @@ pub enum WorkerDispatch {
     Created {
         /// Reports the committed assignments.
         batch: WorkerBatchSummary,
+        /// Lists workspaces registered by this reservation.
+        created_workspaces: Vec<WorkspaceRecord>,
         /// Lists newly created children in assignment order.
         created_threads: Vec<ThreadRecord>,
         /// Lists previously existing children after reservation in assignment order.

@@ -3299,9 +3299,13 @@ brief: string,
  */
 paths: Array<string>,
 /**
- * Indicates a best-effort read-only request.
+ * Captures placement at dispatch.
  */
-readonly_hint: boolean, };
+workspace: WorkerRunWorkspace,
+/**
+ * Records the intended permission policy.
+ */
+write_access: WorkerWriteAccess, };
 
 /**
  * Stops a single assignment.
@@ -3331,6 +3335,44 @@ export type WorkerCancelResult = {
 run: WorkerRunSummary, };
 
 /**
+ * Describes cumulative changes at worker completion.
+ */
+export type WorkerChangeReport = { "kind": "not_tracked" } | { "kind": "summary" } & WorkerDiffSummary | { "kind": "unavailable",
+/**
+ * Explains why statistics could not be read.
+ */
+reason: string, };
+
+/**
+ * Summarizes one file without patch contents.
+ */
+export type WorkerChangedFile = {
+/**
+ * Classifies the change against the baseline.
+ */
+status: DiffFileStatus,
+/**
+ * Identifies the display path, including deleted files.
+ */
+path: string,
+/**
+ * Records the source path for renames.
+ */
+old_path?: string,
+/**
+ * Counts inserted lines.
+ */
+additions: number,
+/**
+ * Counts removed lines.
+ */
+deletions: number,
+/**
+ * Indicates that line statistics are unavailable for binary data.
+ */
+is_binary: boolean, };
+
+/**
  * Tracks the delivery attempt that owns a settled result.
  */
 export type WorkerDeliveryState = { "state": "pending" } | { "state": "claimed",
@@ -3346,6 +3388,31 @@ parent_turn_id: TurnId, } | { "state": "submitted",
  * Identifies the consuming turn.
  */
 parent_turn_id: TurnId, };
+
+/**
+ * Preserves upstream totals before clipping the file list.
+ */
+export type WorkerDiffSummary = {
+/**
+ * Counts files returned by the VCS.
+ */
+total_files: number,
+/**
+ * Counts added lines across the diff.
+ */
+total_additions: number,
+/**
+ * Counts deleted lines across the diff.
+ */
+total_deletions: number,
+/**
+ * Indicates partial statistics or omitted files.
+ */
+is_truncated: boolean,
+/**
+ * Lists retained entries in VCS order.
+ */
+files: Array<WorkerChangedFile>, };
 
 /**
  * Requests a batch on behalf of one parent.
@@ -3411,9 +3478,13 @@ worker_thread_id: ThreadId,
  */
 child_turn_id: TurnId,
 /**
- * Identifies the child's workspace.
+ * Captures placement at dispatch.
  */
-workspace_id: WorkspaceId,
+workspace: WorkerRunWorkspace,
+/**
+ * Records the intended permission policy.
+ */
+write_access: WorkerWriteAccess,
 /**
  * Captures the selected account.
  */
@@ -3441,6 +3512,19 @@ targets: Array<WorkerTarget>, };
  * Classifies a result in a wake event.
  */
 export type WorkerOutcomeKind = "completed" | "failed" | "cancelled";
+
+/**
+ * Explains the provider's enforcement for each worker policy.
+ */
+export type WorkerProtectionNotes = {
+/**
+ * Describes review restrictions.
+ */
+read_only: string,
+/**
+ * Describes isolated edit permissions.
+ */
+read_write: string, };
 
 /**
  * Keeps the account's display information after deletion.
@@ -3492,7 +3576,11 @@ summary: WorkerResultSummary,
 /**
  * Aggregates committed usage deltas when available.
  */
-usage: WorkerTurnUsage | null, } | { "kind": "failed",
+usage: WorkerTurnUsage | null,
+/**
+ * Reports workspace changes at completion.
+ */
+changes: WorkerChangeReport, } | { "kind": "failed",
 /**
  * Identifies the error category.
  */
@@ -3540,6 +3628,14 @@ worker_thread_id: ThreadId | null,
  */
 child_turn_id: TurnId,
 /**
+ * Captures placement at dispatch.
+ */
+workspace: WorkerRunWorkspace,
+/**
+ * Records the intended permission policy.
+ */
+write_access: WorkerWriteAccess,
+/**
  * Preserves the account at dispatch.
  */
 provider: WorkerProviderSnapshot,
@@ -3555,6 +3651,23 @@ status: WorkerRunStatus,
  * Records dispatch in Unix milliseconds.
  */
 created_at_ms: number, };
+
+/**
+ * Retains the dispatch baseline after workspace removal.
+ */
+export type WorkerRunWorkspace = { "mode": "inherit" } | { "mode": "isolated",
+/**
+ * Links to the worktree while it exists.
+ */
+workspace_id: WorkspaceId | null,
+/**
+ * Preserves the initial branch or change name.
+ */
+branch_or_change: string,
+/**
+ * Pins the parent's full commit OID at dispatch.
+ */
+base_ref: string, };
 
 /**
  * Queries one parent's batches without consuming results.
@@ -3615,7 +3728,7 @@ label: string,
 /**
  * Explains the driver's actual permission guarantees.
  */
-protection_note: string,
+protection: WorkerProtectionNotes,
 /**
  * Lists available models and reasoning efforts.
  */
@@ -3657,7 +3770,11 @@ provider_instance_id: ProviderInstanceId,
 /**
  * Overrides the account's default model.
  */
-model_id?: string, } | { "target": "existing_worker",
+model_id?: string,
+/**
+ * Selects placement and initial permissions.
+ */
+workspace: WorkerWorkspaceMode, } | { "target": "existing_worker",
 /**
  * Identifies the child to reuse.
  */
@@ -3712,7 +3829,15 @@ outcome_kind: WorkerOutcomeKind,
 /**
  * Preserves the result text supplied to the parent.
  */
-summary: string, };
+summary: string,
+/**
+ * Identifies the original workspace.
+ */
+workspace: WorkerRunWorkspace,
+/**
+ * Reports changes within the wake budget.
+ */
+changes: WorkerChangeReport, };
 
 /**
  * Controls when the parent receives results.
@@ -3744,6 +3869,20 @@ export type WorkerWakeNowResult = {
  * Identifies the turn consuming the results.
  */
 parent_turn_id: TurnId, };
+
+/**
+ * Selects where a new worker starts.
+ */
+export type WorkerWorkspaceMode = { "mode": "inherit", } | { "mode": "new_child",
+/**
+ * Overrides the generated local branch name.
+ */
+branch_name?: string, };
+
+/**
+ * Records the intended write policy independently of provider enforcement.
+ */
+export type WorkerWriteAccess = "read_only" | "read_write";
 
 /**
  * Persisted workspace metadata returned over RPC.

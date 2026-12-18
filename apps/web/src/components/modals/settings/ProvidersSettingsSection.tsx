@@ -10,7 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
-import { driverDisplayName, driverWorkerProtectionNote, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
+import { driverDisplayName, driverWorkerProtectionNotes, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ModelQuotaGroups } from "@/components/ui/ModelQuotaGroups";
@@ -65,6 +65,7 @@ function hasIndependentQuota(health: ProviderHealthStatus | undefined) {
 }
 
 function WorkerAccessSwitch({ inst }: { inst: ProviderInstance }) {
+  const notes = driverWorkerProtectionNotes(inst.driver_kind);
   const { setProviderWorkerAccess } = useWorkbench();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -85,7 +86,8 @@ function WorkerAccessSwitch({ inst }: { inst: ProviderInstance }) {
     <div className="flex items-center justify-between gap-3 border-t border-[var(--harn-border)] pt-3">
       <div>
         <div className="text-[13px] font-medium">Allow as worker</div>
-        <div className="text-[12px] text-[var(--harn-fg-muted)]">{driverWorkerProtectionNote(inst.driver_kind)}</div>
+        <div className="text-[12px] text-[var(--harn-fg-muted)]"><span>Read-only</span> · <span>{notes.read_only}</span></div>
+        <div className="text-[12px] text-[var(--harn-fg-muted)]"><span>Isolated write</span> · <span>{notes.read_write}</span></div>
         {error && <div role="alert" className="text-[12px] text-[var(--harn-error)]">{error}</div>}
       </div>
       <button

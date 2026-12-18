@@ -8,7 +8,8 @@ use harn_protocol::{
     ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent, AssistantMessagePhase,
     DriverKind, EventAppendedNotification, EventPayload, ProviderInstanceId, QuestionAskedEvent,
     ThreadId, ThreadStreamDeltaNotification, ToolCallStatus, TurnId, UsageReportedEvent,
-    WorkerResultSummary, WorkerRunOutcome, WorkerTurnUsage, WorkspaceId,
+    WorkerChangeReport, WorkerResultSummary, WorkerRunOutcome, WorkerRunWorkspace, WorkerTurnUsage,
+    WorkspaceId,
 };
 use harn_store::{NewEvent, StoreError};
 
@@ -22,12 +23,20 @@ use crate::runtime::quotas::QuotaCommitOrder;
 use crate::runtime::thread_runtime::{
     ActiveTurnCountGuard, SessionSlot, close_session_bounded, take_slot_if_generation,
 };
-use crate::runtime::workers::{MAX_RESULT_SUMMARY_BYTES, truncate_utf8};
+use crate::runtime::workers::{
+    MAX_RESULT_SUMMARY_BYTES, summarize_worker_diff, truncate_utf8, unavailable_change_report,
+};
 use crate::runtime::{DaemonRuntime, PendingDecisionItem};
 
+struct WorkerDiffTarget {
+    workspace_path: std::path::PathBuf,
+    base_ref: String,
+}
+
 /// Accumulates only the current assignment's committed output and usage.
-#[derive(Default)]
 pub(super) struct WorkerResult {
+    diff_target: Option<WorkerDiffTarget>,
+    changes: WorkerChangeReport,
     answer: Option<WorkerResultSummary>,
     final_answer: bool,
     denied_tool_count: u32,
@@ -35,6 +44,25 @@ pub(super) struct WorkerResult {
 }
 
 impl WorkerResult {
+    /// Tracks cumulative changes only for isolated assignments.
+    pub(super) fn new(workspace: &WorkerRunWorkspace, path: &str) -> Self {
+        let diff_target = match workspace {
+            WorkerRunWorkspace::Isolated { base_ref, .. } => Some(WorkerDiffTarget {
+                workspace_path: path.into(),
+                base_ref: base_ref.clone(),
+            }),
+            _ => None,
+        };
+        Self {
+            diff_target,
+            changes: WorkerChangeReport::NotTracked,
+            answer: None,
+            final_answer: false,
+            denied_tool_count: 0,
+            usage: None,
+        }
+    }
+
     fn observe(&mut self, event: &DriverEvent) {
         match event {
             DriverEvent::AssistantMessageCompleted { text, phase, .. }
@@ -67,6 +95,7 @@ impl WorkerResult {
         WorkerRunOutcome::Completed {
             summary,
             usage: self.usage,
+            changes: self.changes,
         }
     }
 }
@@ -155,6 +184,32 @@ impl DaemonRuntime {
                     break None;
                 }
             };
+            if matches!(event, DriverEvent::TurnCompleted { .. })
+                && let Some(worker) = result.as_mut()
+                && let Some(target) = worker.diff_target.take()
+                // Non-restarting drivers still commit `TurnCompleted` after a cancel request.
+                && !(restart_session_after_interrupt
+                    && self
+                        .threads
+                        .cancel_requested(&thread_id, Some(&turn_id))
+                        .await)
+                && self.threads.is_streaming(&thread_id, &turn_id).await
+            {
+                worker.changes = match self
+                    .vcs
+                    .diff(
+                        &target.workspace_path,
+                        harn_vcs::VcsDiffScope::AgainstBase {
+                            base_ref: target.base_ref,
+                        },
+                        harn_protocol::DiffDetail::Summary,
+                    )
+                    .await
+                {
+                    Ok(diff) => summarize_worker_diff(diff),
+                    Err(error) => unavailable_change_report(&error.to_string()),
+                };
+            }
             let guard = self.threads.lock_thread(&thread_id).await;
             if restart_session_after_interrupt
                 && let DriverEvent::TurnInterrupted { duration_ms, .. }

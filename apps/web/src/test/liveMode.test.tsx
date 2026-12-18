@@ -1788,6 +1788,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     render(<App transport={transport} />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
     const toggle = await screen.findByRole("switch", { name: /Allow as worker/ });
+    expect(screen.getByText("Read-only")).toBeVisible();
+    expect(screen.getByText("Isolated write")).toBeVisible();
+    expect(screen.getByText("Workspace-write sandbox (auto-review on escalation)")).toBeVisible();
     expect(screen.getByText("Sandboxed read-only (prompts on escalation)")).toBeVisible();
     expect(toggle).toBeChecked();
     fireEvent.click(toggle);

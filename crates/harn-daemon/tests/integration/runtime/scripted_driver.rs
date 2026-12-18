@@ -410,6 +410,12 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
 
     let directive = prompt
         .strip_prefix("Review only. Do not modify files or repository state.\n\n")
+        .or_else(|| {
+            prompt
+                .strip_prefix("Work in the isolated worktree on ")?
+                .split_once("\n\n")
+                .map(|(_, task)| task)
+        })
         .unwrap_or(&prompt);
     match directive {
         "worker_usage" => emit_dedup_usage_and_finish(&tx, turn_id),

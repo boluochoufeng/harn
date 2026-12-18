@@ -29,6 +29,7 @@ async fn fixture() -> (TursoStore, SeedFixture) {
 
 fn request(seed: &SeedFixture, key: &str, names: &[&str]) -> NewWorkerBatch {
     NewWorkerBatch {
+        new_workspaces: vec![],
         batch_id: WorkerBatchId::try_new(key).expect("fixture keys are valid batch IDs"),
         parent_thread_id: seed.thread.clone(),
         origin: DispatchOrigin::Explicit,
@@ -44,6 +45,7 @@ fn request(seed: &SeedFixture, key: &str, names: &[&str]) -> NewWorkerBatch {
                 child_turn_id: TurnId::try_new(format!("turn-{name}"))
                     .expect("fixture names yield valid turn IDs"),
                 target: WorkerThreadTarget::NewThread {
+                    workspace_id: seed.workspace.clone(),
                     thread_id: ThreadId::try_new(*name).expect("fixture names are valid child IDs"),
                     provider_instance_id: seed.provider.clone(),
                     model_id: None,
@@ -53,7 +55,8 @@ fn request(seed: &SeedFixture, key: &str, names: &[&str]) -> NewWorkerBatch {
                 brief: format!("review {name}"),
                 brief_preview: "review".into(),
                 paths: vec!["src".into()],
-                readonly_hint: true,
+                workspace: harn_protocol::WorkerRunWorkspace::Inherit,
+                write_access: harn_protocol::WorkerWriteAccess::ReadOnly,
             })
             .collect(),
     }
@@ -70,6 +73,7 @@ async fn dispatch(store: &TursoStore, request: NewWorkerBatch) -> WorkerBatchSum
         events,
         created_threads,
         reused_threads,
+        ..
     } = store
         .dispatch_worker_batch(request)
         .await
@@ -149,6 +153,7 @@ fn settlement(run: &WorkerRunSummary) -> ThreadTransitionCommit {
             expected_child_turn_id: turn,
             settled_at_ms: 3000,
             outcome: WorkerRunOutcome::Completed {
+                changes: harn_protocol::WorkerChangeReport::NotTracked,
                 summary: WorkerResultSummary::Empty,
                 usage: None,
             },
@@ -176,6 +181,8 @@ fn claim(
                 runs: runs
                     .iter()
                     .map(|run| WorkerWakeItem {
+                        workspace: run.workspace.clone(),
+                        changes: harn_protocol::WorkerChangeReport::NotTracked,
                         batch_id: batch.batch_id.clone(),
                         run_id: run.run_id.clone(),
                         worker_thread_id: run.worker_thread_id.clone(),
@@ -904,8 +911,8 @@ async fn schema_enforces_strict_rows_both_partial_keys_and_one_active_child() {
     }
     let insert_run = "INSERT INTO worker_runs
         (id,batch_id,ordinal,worker_thread_id,child_turn_id,provider_driver_kind,
-         provider_label,brief,state,created_at_ms)
-        VALUES ('other','first',0,'child','new-turn','codex','label','task','running',0)";
+         provider_label,brief,state,created_at_ms,write_access,workspace_mode)
+        VALUES ('other','first',0,'child','new-turn','codex','label','task','running',0,'read_only','inherit')";
     assert!(matches!(
         conn.execute(insert_run, ()).await,
         Err(turso::Error::Constraint(_))
@@ -913,6 +920,11 @@ async fn schema_enforces_strict_rows_both_partial_keys_and_one_active_child() {
     for sql in [
         "UPDATE worker_batches SET wake_mode='invalid'",
         "UPDATE worker_batches SET created_at_ms='bad'",
+        "UPDATE worker_runs SET workspace_mode='isolated'",
+        "UPDATE worker_runs SET workspace_mode='other'",
+        "UPDATE worker_runs SET workspace_json='{}'",
+        "UPDATE worker_runs SET workspace_id='ws_1'",
+        "UPDATE worker_runs SET write_access='bad'",
         "UPDATE worker_runs SET ordinal=-1",
         "UPDATE worker_runs SET ordinal='bad'",
         "UPDATE worker_runs SET provider_driver_kind='invalid'",
@@ -1176,4 +1188,88 @@ async fn delete_worker_delivery_matrix_and_sorted_detach() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn isolated_runs_retain_snapshots_across_workspace_deletion_and_reuse() {
+    use harn_protocol::{VcsKind, WorkerRunWorkspace, WorkerWriteAccess};
+    let (store, seed) = fixture().await;
+    let id = WorkspaceId::try_new("ws_child").unwrap();
+    let mut first = request(&seed, "manual", &["isolated"]);
+    first.wake_mode = WorkerWakeMode::Manual;
+    first.new_workspaces.push(harn_store::NewWorkspace {
+        id: id.clone(),
+        project_id: seed.project.clone(),
+        parent_workspace_id: Some(seed.workspace.clone()),
+        name: "topic".into(),
+        vcs_kind: VcsKind::GitWorktree,
+        path: "/topic".into(),
+        branch_or_change: "topic".into(),
+        base_ref: "abc".into(),
+        preview_port: None,
+        memory_limit_mb: None,
+        sort_order: 1,
+        created_at_ms: 1,
+    });
+    let WorkerThreadTarget::NewThread { workspace_id, .. } = &mut first.runs[0].target else {
+        panic!()
+    };
+    *workspace_id = id.clone();
+    let snapshot = |workspace_id| WorkerRunWorkspace::Isolated {
+        workspace_id,
+        branch_or_change: "topic".into(),
+        base_ref: "abc".into(),
+    };
+    first.runs[0].workspace = snapshot(Some(id.clone()));
+    first.runs[0].write_access = WorkerWriteAccess::ReadWrite;
+    let batch = dispatch(&store, first).await;
+    let child = batch.runs[0].worker_thread_id.as_ref().unwrap();
+    assert_eq!(
+        store
+            .count_running_workers_outside(std::slice::from_ref(&seed.workspace))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .count_running_workers_outside(&[seed.workspace.clone(), id.clone()])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .latest_worker_run_for_child(&seed.thread, child)
+            .await
+            .unwrap(),
+        Some((snapshot(Some(id.clone())), WorkerWriteAccess::ReadWrite))
+    );
+    store
+        .transition_thread_status_with_event(settlement(&batch.runs[0]))
+        .await
+        .unwrap();
+    let mut reuse = request(&seed, "auto", &["again"]);
+    reuse.created_at_ms = 4000;
+    reuse.runs[0].target = WorkerThreadTarget::ExistingWorker(child.clone());
+    reuse.runs[0].workspace = snapshot(Some(id.clone()));
+    let next = dispatch(&store, reuse).await;
+    assert_eq!(
+        store
+            .latest_worker_run_for_child(&seed.thread, child)
+            .await
+            .unwrap(),
+        Some((snapshot(Some(id.clone())), WorkerWriteAccess::ReadOnly))
+    );
+    store
+        .transition_thread_status_with_event(settlement(&next.runs[0]))
+        .await
+        .unwrap();
+    let refreshed = store.delete_workspaces(&[id]).await.unwrap();
+    assert_eq!(refreshed.len(), 2);
+    for batch in refreshed {
+        assert_eq!(batch.runs[0].worker_thread_id, None);
+        assert_eq!(batch.runs[0].workspace, snapshot(None));
+    }
+    store.close().await.unwrap();
 }

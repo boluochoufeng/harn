@@ -1251,3 +1251,60 @@ async fn preflight_distinguishes_unborn_refs_detached_head_and_parent_context() 
         missing
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_checkout_rolls_back_only_its_registered_branch() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+    git_cmd(&repo, &["branch", "existing"]);
+    let hook = repo.join(".git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let target = temp.path().join("child");
+    for branch in ["fresh", "existing"] {
+        let result = vcs
+            .create_workspace(
+                &repo,
+                NewWorktreeSpec {
+                    target_dir: target.clone(),
+                    branch: WorktreeBranch::NewBranch {
+                        branch_name: branch.into(),
+                        base_ref: "main".into(),
+                    },
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(!target.exists());
+        assert_eq!(
+            git_cmd(&repo, &["branch", "--list", "--format=%(refname:short)"]),
+            "existing\nmain"
+        );
+        assert_eq!(vcs.list_worktrees(&repo).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rollback_requires_the_expected_tip() {
+    let (_temp, repo) = init_temp_repo("main");
+    let vcs = GitVcs::new();
+    let oid = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["branch", "topic"]);
+    vcs.delete_local_branch_at_oid(&repo, "topic", &oid)
+        .await
+        .unwrap();
+    assert!(git_cmd(&repo, &["branch", "--list", "topic"]).is_empty());
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "advance"]);
+    git_cmd(&repo, &["branch", "topic"]);
+    assert!(
+        vcs.delete_local_branch_at_oid(&repo, "topic", &oid)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        git_cmd(&repo, &["rev-parse", "topic"]),
+        git_cmd(&repo, &["rev-parse", "HEAD"])
+    );
+}

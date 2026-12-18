@@ -1,4 +1,4 @@
-import { detachWorker } from "@/lib/workerThreads";
+import { detachWorkers } from "@/lib/workerThreads";
 import type {
   CatalogChangedNotification,
   CatalogSnapshotNotification,
@@ -156,20 +156,7 @@ export function applyCatalogChanged(
       const threads = state.threads.filter((t) => t.id !== id).map((t) =>
         t.parent_thread_id === id || detached.has(t.id) ? { ...t, parent_thread_id: null } : t,
       );
-      let workerBatches = omitKeys(state.workerBatches, threadIds);
-      for (const [parent, batches] of Object.entries(workerBatches)) {
-        let updated = batches;
-        batches.forEach((batch, index) => {
-          const nextBatch = detachWorker(batch, id);
-          if (nextBatch === batch) return;
-          if (updated === batches) updated = batches.slice();
-          updated[index] = nextBatch;
-        });
-        if (updated !== batches) {
-          if (workerBatches === state.workerBatches) workerBatches = { ...workerBatches };
-          workerBatches[parent] = updated;
-        }
-      }
+      const workerBatches = removeWorkerLinks(state, threadIds);
       return {
         state: {
           ...state,
@@ -243,9 +230,10 @@ export function applyCatalogChanged(
           ...state,
           projects,
           workspaces,
-          threads,
+          threads: threads.map((t) => t.parent_thread_id != null && threadIds.has(t.parent_thread_id)
+            ? { ...t, parent_thread_id: null } : t),
           sessionModels: omitKeys(state.sessionModels, threadIds),
-          workerBatches: omitKeys(state.workerBatches, threadIds),
+          workerBatches: removeWorkerLinks(state, threadIds, workspaceIds),
           queues: omitKeys(state.queues, threadIds),
         },
         removed: { projectIds, workspaceIds, threadIds, preferredProjectId },
@@ -347,4 +335,26 @@ export function mergeWorkerBatch(state: CatalogState, batch: WorkerBatchSummary)
   else next[index] = batch;
   next.sort((a, b) => a.created_at_ms - b.created_at_ms);
   return { ...state, workerBatches: { ...state.workerBatches, [parent]: next } };
+}
+
+function removeWorkerLinks(
+  state: CatalogState,
+  threadIds: ReadonlySet<ThreadId>,
+  workspaceIds?: ReadonlySet<WorkspaceId>,
+) {
+  let workerBatches = omitKeys(state.workerBatches, threadIds);
+  for (const [parent, batches] of Object.entries(workerBatches)) {
+    let updated = batches;
+    batches.forEach((batch, index) => {
+      const nextBatch = detachWorkers(batch, threadIds, workspaceIds);
+      if (nextBatch === batch) return;
+      if (updated === batches) updated = batches.slice();
+      updated[index] = nextBatch;
+    });
+    if (updated !== batches) {
+      if (workerBatches === state.workerBatches) workerBatches = { ...workerBatches };
+      workerBatches[parent] = updated;
+    }
+  }
+  return workerBatches;
 }

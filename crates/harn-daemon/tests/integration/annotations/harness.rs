@@ -304,6 +304,16 @@ impl WorkspaceVcs for FaultInjectableGitVcs {
         self.inner.list_worktrees(repo_root)
     }
 
+    fn delete_local_branch_at_oid<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        branch_name: &'a str,
+        expected_oid: &'a str,
+    ) -> VcsBoxFuture<'a, Result<(), VcsError>> {
+        self.inner
+            .delete_local_branch_at_oid(repo_root, branch_name, expected_oid)
+    }
+
     fn remove_workspace<'a>(
         &'a self,
         repo_root: &'a Path,

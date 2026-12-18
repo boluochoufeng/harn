@@ -10,7 +10,7 @@ use harn_protocol::{
     ProviderInstanceId, RPC_CODE_METHOD_NOT_FOUND, RpcErrorObject, RpcFrame, RpcRequest,
     RpcResponse, SystemHelloParams, ThreadId, WorkerBatchId, WorkerCancelParams,
     WorkerDispatchParams, WorkerRunId, WorkerStatusParams, WorkerTaskSpec, WorkerTaskTarget,
-    WorkerWakeMode, decode_frame,
+    WorkerWakeMode, WorkerWorkspaceMode, decode_frame,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -147,16 +147,23 @@ fn tools() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": ["brief"],
+        "if": {"required": ["branch_name"]},
+        "then": {"required": ["workspace_mode"], "properties": {"workspace_mode": {"const": "new_child"}}},
         "oneOf": [
             {"required": ["provider_instance_id"], "not": {"required": ["worker_thread_id"]}},
             {
                 "required": ["worker_thread_id"],
-                "not": {"anyOf": [{"required": ["provider_instance_id"]}, {"required": ["model_id"]}]}
+                "not": {"anyOf": [
+                    {"required": ["provider_instance_id"]}, {"required": ["model_id"]},
+                    {"required": ["workspace_mode"]}, {"required": ["branch_name"]}
+                ]}
             }
         ],
         "properties": {
             "provider_instance_id": string,
             "model_id": string,
+            "workspace_mode": {"type": "string", "enum": ["inherit", "new_child"]},
+            "branch_name": {"type": "string", "description": "Optional branch only for new_child."},
             "worker_thread_id": string,
             "brief": string,
             "paths": {"type": "array", "items": string},
@@ -172,7 +179,7 @@ fn tools() -> Value {
         },
         {
             "name": "worker_dispatch",
-            "description": "Start parallel reviews or continue existing worker conversations. Results return automatically.",
+            "description": "Start parallel workers or continue existing conversations. New workers default to read-only review. Use new_child for edits in a Git worktree from the parent's committed HEAD, excluding uncommitted changes. Worktrees provide no OS/shell sandbox. Results return automatically.",
             "annotations": {
                 "readOnlyHint": false, "destructiveHint": false,
                 "idempotentHint": false, "openWorldHint": false
@@ -220,8 +227,17 @@ struct DispatchArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FlatWorkspaceMode {
+    Inherit,
+    NewChild,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FlatTask {
+    workspace_mode: Option<FlatWorkspaceMode>,
+    branch_name: Option<String>,
     provider_instance_id: Option<ProviderInstanceId>,
     model_id: Option<String>,
     worker_thread_id: Option<ThreadId>,
@@ -244,12 +260,23 @@ impl TryFrom<FlatTask> for WorkerTaskSpec {
                 (Some(provider_instance_id), None, model_id) => WorkerTaskTarget::NewThread {
                     provider_instance_id,
                     model_id,
+                    workspace: match task.workspace_mode {
+                        Some(FlatWorkspaceMode::NewChild) => WorkerWorkspaceMode::NewChild {
+                            branch_name: task.branch_name,
+                        },
+                        _ if task.branch_name.is_some() => {
+                            return Err("branch_name requires new_child".into());
+                        }
+                        _ => WorkerWorkspaceMode::Inherit {},
+                    },
                 },
-                (None, Some(worker_thread_id), None) => {
+                (None, Some(worker_thread_id), None)
+                    if task.workspace_mode.is_none() && task.branch_name.is_none() =>
+                {
                     WorkerTaskTarget::ExistingWorker { worker_thread_id }
                 }
                 _ => return Err(
-                    "select provider_instance_id with optional model_id, or worker_thread_id alone"
+                    "select provider_instance_id with optional model_id, workspace_mode and branch_name, or worker_thread_id alone"
                         .into(),
                 ),
             };
@@ -355,7 +382,10 @@ mod tests {
             task["oneOf"][1],
             json!({
                 "required": ["worker_thread_id"],
-                "not": {"anyOf": [{"required": ["provider_instance_id"]}, {"required": ["model_id"]}]}
+                "not": {"anyOf": [
+                    {"required": ["provider_instance_id"]}, {"required": ["model_id"]},
+                    {"required": ["workspace_mode"]}, {"required": ["branch_name"]}
+                ]}
             })
         );
     }
@@ -379,6 +409,9 @@ mod tests {
         let mut call = json!({"name":"worker_dispatch","arguments":{"tasks":[{"brief":"review"}]}});
         for task in [
             json!({"brief":"missing"}),
+            json!({"brief":"reuse","worker_thread_id":"t","workspace_mode":"inherit"}),
+            json!({"brief":"reuse","worker_thread_id":"t","branch_name":"topic"}),
+            json!({"brief":"review","provider_instance_id":"p","branch_name":"topic"}),
             json!({"brief":"both","provider_instance_id":"p","worker_thread_id":"t"}),
             json!({"brief":"override","worker_thread_id":"t","model_id":"m"}),
         ] {
@@ -390,6 +423,13 @@ mod tests {
             serde_json::from_value(decode_call(call.clone(), &parent).unwrap().1).unwrap()
         };
         let first = dispatch(&call);
+        call["arguments"]["tasks"][0]["workspace_mode"] = json!("inherit");
+        assert_eq!(dispatch(&call).tasks, first.tasks);
+        call["arguments"]["tasks"][0]["workspace_mode"] = json!("new_child");
+        call["arguments"]["tasks"][0]["branch_name"] = json!("topic");
+        assert!(
+            matches!(&dispatch(&call).tasks[0].target,WorkerTaskTarget::NewThread{workspace:WorkerWorkspaceMode::NewChild{branch_name:Some(name)},..} if name=="topic")
+        );
         assert_eq!(first.parent_thread_id, parent);
         assert_eq!(first.wake_mode, WorkerWakeMode::Auto);
         assert!(first.idempotency_key.is_some());

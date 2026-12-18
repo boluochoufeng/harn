@@ -20,7 +20,7 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
         let (server, store, mut client, parent) = start(
             &temp,
             Arc::new(ScriptedFakeDriver::new()),
-            Fault::SeparateWorkerCheckout,
+            Fault::ReadGate(Arc::default()),
         )
         .await;
         let workspace = store
@@ -53,6 +53,7 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
         // Leave the reservation without a consumer so only the pre-disk sweep can settle it.
         store
             .dispatch_worker_batch(NewWorkerBatch {
+                new_workspaces: vec![],
                 batch_id: batch_id.clone(),
                 parent_thread_id: parent.id.clone(),
                 origin: DispatchOrigin::Explicit,
@@ -64,6 +65,7 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
                     run_id: WorkerRunId::try_new("wrun_removal").unwrap(),
                     child_turn_id: TurnId::try_new("trn_removal").unwrap(),
                     target: WorkerThreadTarget::NewThread {
+                        workspace_id: checkout.id.clone(),
                         thread_id: ThreadId::try_new("thr_worker").unwrap(),
                         provider_instance_id: parent.provider_instance_id,
                         model_id: None,
@@ -73,7 +75,12 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
                     brief: "review".into(),
                     brief_preview: "review".into(),
                     paths: vec![],
-                    readonly_hint: true,
+                    workspace: harn_protocol::WorkerRunWorkspace::Isolated {
+                        workspace_id: Some(checkout.id.clone()),
+                        branch_or_change: checkout.branch_or_change.clone(),
+                        base_ref: checkout.base_ref.clone(),
+                    },
+                    write_access: harn_protocol::WorkerWriteAccess::ReadWrite,
                 }],
             })
             .await

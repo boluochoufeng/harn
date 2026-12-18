@@ -115,7 +115,8 @@ impl DaemonRuntime {
         .await
     }
 
-    async fn resolve_default_permission_mode(
+    /// Selects initial edit permissions from the driver profile or advertised modes.
+    pub(super) async fn resolve_default_permission_mode(
         self: &Arc<Self>,
         provider: &ProviderInstanceRecord,
     ) -> Result<Option<String>, RpcErrorObject> {

@@ -12,6 +12,7 @@ import {
   METHOD_PROVIDER_SET_WORKER_ACCESS,
   METHOD_WORKER_CANCEL,
   METHOD_WORKER_LIST_TARGETS,
+  METHOD_WORKER_DISPATCH,
   METHOD_WORKER_STATUS,
   METHOD_WORKER_STOP_ALL,
   METHOD_WORKER_WAKE_NOW,
@@ -107,6 +108,43 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     transport.close();
   });
 
+  it("isolates mock workers and keeps historical placement when the checkout is removed", async () => {
+    const transport = new MockTransport();
+    const parent = { parent_thread_id: "thr_main" };
+    const { targets } = await transport.call(METHOD_WORKER_LIST_TARGETS, {});
+    const { provider_instance_id, protection } = targets[0]!;
+    expect(protection.read_write).toBeTruthy();
+    const { batch } = await transport.call(METHOD_WORKER_DISPATCH, {
+      ...parent, wake_mode: "manual",
+      tasks: [{
+        target: { target: "new_thread", provider_instance_id, workspace: { mode: "new_child", branch_name: "worker/topic" } },
+        brief: "edit", paths: [],
+      }],
+    });
+    const run = batch.runs[0]!;
+    expect(run.write_access).toBe("read_write");
+    const { workspace } = run;
+    if (workspace.mode !== "isolated" || !workspace.workspace_id) throw new Error("Missing child workspace");
+    expect(workspace.branch_or_change).toBe("worker/topic");
+    expect(workspace.workspace_id).not.toBe(batch.workspace_id);
+    await transport.call(METHOD_WORKER_CANCEL, { ...parent, run_id: run.run_id });
+    const { batch: reused } = await transport.call(METHOD_WORKER_DISPATCH, {
+      ...parent, wake_mode: "manual", tasks: [{
+        target: { target: "existing_worker", worker_thread_id: run.worker_thread_id! }, brief: "continue", paths: [],
+      }],
+    });
+    expect(reused.runs[0]?.workspace).toEqual(workspace);
+    await transport.call(METHOD_WORKSPACE_REMOVE, {
+      workspace_id: workspace.workspace_id, child_policy: { kind: "keep_children" }, remove_mode: "force",
+    });
+    const { batches } = await transport.call(METHOD_WORKER_STATUS, parent);
+    expect(batches).toHaveLength(2);
+    for (const b of batches) expect(b.runs[0]).toMatchObject({
+      worker_thread_id: null, workspace: { ...workspace, workspace_id: null }, status: { state: "settled" },
+    });
+    transport.close();
+  });
+
   it("lists only enabled worker targets and publishes cancellation, stop and wake results", async () => {
     const parent = { parent_thread_id: "thr_main" };
     const batch = { ...workerBatch(parent.parent_thread_id), workspace_id: "ws_main" };
@@ -162,7 +200,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const parent = { parent_thread_id: "thr_main" };
     const batch = workerBatch(parent.parent_thread_id, {
       state: "settled", settled_at_ms: 9, delivery: { state: "uncertain_delivery", parent_turn_id: "attempt" },
-      outcome: { kind: "completed", summary: { kind: "text", text: "Done", truncated: false }, usage: null },
+      outcome: { kind: "completed", changes: { kind: "not_tracked" }, summary: { kind: "text", text: "Done", truncated: false }, usage: null },
     });
     const transport = new MockTransport({
       workerBatches: [{ ...batch, workspace_id: "ws_main", wake_mode: "manual" }],
@@ -2007,7 +2045,7 @@ describe("worker projections", () => {
   it("excludes manual reviews and submitted history from queue holds", () => {
     const delivered = workerBatch("trace", {
       state: "settled", delivery: { state: "submitted", parent_turn_id: "wake" }, settled_at_ms: 10,
-      outcome: { kind: "completed", summary: { kind: "empty" }, usage: null },
+      outcome: { kind: "completed", changes: { kind: "not_tracked" }, summary: { kind: "empty" }, usage: null },
     });
     expect(summarizeAutoWorkers([{ ...workerBatch("trace"), wake_mode: "manual" }, delivered]))
       .toMatchObject({ hasWaitingAutoWorkers: false, runningCount: 0, totalInActiveCount: 0 });

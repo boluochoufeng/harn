@@ -9,8 +9,8 @@ use tokio::fs;
 
 use crate::error::VcsError;
 use crate::vcs::{
-    ChildWorktreeSpec, CreatedWorkspace, NewWorktreeSpec, WorktreeBranch, WorktreeInfo,
-    WorktreePreflightTarget,
+    ChildWorktreeSpec, CreatedWorkspace, NewWorktreeSpec, WorkspaceVcs, WorktreeBranch,
+    WorktreeInfo, WorktreePreflightTarget,
 };
 
 use super::{GitVcs, ResolvedBaseRef, normalize_path, resolve_against_abs_repo};
@@ -109,27 +109,51 @@ impl GitVcs {
         let target_dir = resolve_against_abs_repo(abs_repo_root, target_dir);
         Self::validate_target_dir(worktrees, &target_dir).await?;
 
-        self.run_git_checked(
-            abs_repo_root,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-b"),
-                OsStr::new(&branch_name),
-                OsStr::new("--"),
-                target_dir.as_os_str(),
-                OsStr::new(&resolved_base.start_point),
-            ],
-        )
-        .await?;
-
-        let canonical_dir = normalize_path(&target_dir).await;
-        let head_commit = self
-            .resolve_commit_oid(&canonical_dir, "HEAD")
+        let base_oid = self
+            .resolve_commit_oid(abs_repo_root, &resolved_base.start_point)
             .await?
             .ok_or_else(|| VcsError::RefNotFound {
-                reference: "HEAD".to_owned(),
+                reference: resolved_base.start_point.clone(),
             })?;
+        let result = async {
+            self.run_git_checked(
+                abs_repo_root,
+                [
+                    OsStr::new("worktree"),
+                    OsStr::new("add"),
+                    OsStr::new("-b"),
+                    OsStr::new(&branch_name),
+                    OsStr::new("--"),
+                    target_dir.as_os_str(),
+                    OsStr::new(&base_oid),
+                ],
+            )
+            .await?;
+
+            let canonical_dir = normalize_path(&target_dir).await;
+            let head_commit = self
+                .resolve_commit_oid(&canonical_dir, "HEAD")
+                .await?
+                .ok_or_else(|| VcsError::RefNotFound {
+                    reference: "HEAD".to_owned(),
+                })?;
+
+            Ok((canonical_dir, head_commit))
+        }
+        .await;
+        let (canonical_dir, head_commit) = match result {
+            Ok(created) => created,
+            Err(error) => {
+                // Git can register the worktree before a post-checkout hook fails.
+                if let Err(rollback) = self
+                    .rollback_partial_add(abs_repo_root, &target_dir, &branch_name, &base_oid)
+                    .await
+                {
+                    tracing::warn!(%rollback, %branch_name, path = %target_dir.display(), "failed to roll back partial worktree creation");
+                }
+                return Err(error);
+            }
+        };
 
         tracing::debug!(
             branch = %branch_name,
@@ -145,6 +169,28 @@ impl GitVcs {
             base_ref: resolved_base.recorded,
             head_commit,
         })
+    }
+
+    async fn rollback_partial_add(
+        &self,
+        repo: &Path,
+        target: &Path,
+        branch: &str,
+        base_oid: &str,
+    ) -> Result<(), VcsError> {
+        let path = normalize_path(target).await;
+        if self
+            .list_worktrees_for_abs_repo(repo)
+            .await?
+            .iter()
+            .any(|wt| wt.path == path && wt.branch() == Some(branch))
+        {
+            self.remove_workspace(repo, &path, RemoveMode::Force)
+                .await?;
+            self.delete_local_branch_at_oid(repo, branch, base_oid)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn create_new_worktree_existing_branch(

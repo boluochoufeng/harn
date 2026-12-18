@@ -28,6 +28,7 @@ import {
   METHOD_THREAD_SEND_MESSAGE,
   METHOD_PROVIDER_SET_WORKER_ACCESS,
   METHOD_WORKER_LIST_TARGETS,
+  METHOD_WORKER_DISPATCH,
   METHOD_WORKER_STATUS,
   METHOD_WORKER_CANCEL,
   METHOD_WORKER_WAKE_NOW,
@@ -82,17 +83,19 @@ import {
   type ThreadStatus,
   type TurnId,
   type WorkerBatchSummary,
+  type WorkerRunWorkspace,
   type WorkerRunSummary,
   type WorkerWakeItem,
+  type WorkerWriteAccess,
   type Workspace,
   type WorkspaceId,
   type WorkspaceCreatePreflightParams,
   type WorkspaceCreatePreflightResult,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
-import { driverDisplayName, driverWorkerProtectionNote } from "@/lib/driver";
+import { driverDisplayName, driverWorkerProtectionNotes } from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
-import { detachWorker, threadDeletionRules, summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
+import { detachWorkers, threadDeletionRules, summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
 import { collectDescendantWorkspaces, sameWorkspaceIds } from "@/lib/workspaceTree";
 import {
   HarnRpcError,
@@ -538,73 +541,8 @@ export class MockTransport implements RpcTransport {
 
       case METHOD_WORKSPACE_CREATE: {
         const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_CREATE]["params"];
-        if (p.mode.kind === "existing_branch_worktree" && "parent_workspace_id" in p.mode) {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: "Existing branches require a top-level worktree",
-          });
-        }
-        const parentId = p.mode.kind === "new_worktree" ? p.mode.parent_workspace_id : null;
-        const { project, outcome } = this.checkWorktree({
-          project_id: p.project_id,
-          parent_workspace_id: parentId,
-          base_ref: p.mode.base_ref,
-        });
-        if (outcome.kind !== "ready") {
-          throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: outcome.kind });
-        }
-        const projectWorkspaces = this.workspaces.filter((w) => w.project_id === project.id);
-        const auto = p.mode.kind === "new_worktree" && p.mode.branch_name == null;
-        let wsId: WorkspaceId;
-        let branch: string;
-        let conflict: Workspace | undefined;
-        for (let attempt = 0; ; attempt++) {
-          wsId = this.genId("ws");
-          branch = auto
-            ? `harn-${wsId.replace(/^ws_/, "").padStart(10, "0")}`
-            : (p.mode.branch_name ?? "");
-          if (!branch || branch.trim() !== branch) {
-            throw new HarnRpcError({
-              code: RPC_CODE_INVALID_PARAMS,
-              message: "Invalid branch name",
-            });
-          }
-          conflict = projectWorkspaces.find((w) => w.branch_or_change === branch);
-          if (!auto || !conflict || attempt >= MAX_AUTO_BRANCH_RETRIES) break;
-        }
-        if (conflict) {
-          throw new HarnRpcError({
-            code: RPC_CODE_BRANCH_IN_USE,
-            message: `Branch "${branch}" is already checked out at ${conflict.path}`,
-            data: { kind: "branch_in_use", conflict_path: conflict.path },
-          });
-        }
-
-        const now = Date.now();
-        const slug = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
-        const nextSortOrder =
-          projectWorkspaces.reduce((max, w) => Math.max(max, w.sort_order), -1) + 1;
-        const ws: Workspace = {
-          id: wsId,
-          project_id: project.id,
-          parent_workspace_id: parentId ?? null,
-          name: p.name?.trim() || branch,
-          vcs_kind: "git_worktree",
-          path: `${project.root_path}/.worktrees/${slug}-${wsId}`,
-          branch_or_change: branch,
-          base_ref: outcome.resolved_base_ref,
-          preview_port: null,
-          memory_limit_mb: 4096,
-          sort_order: nextSortOrder,
-          created_at_ms: now,
-          updated_at_ms: now,
-        };
-        this.workspaces.push(ws);
-        this.dirtyFilesByWs.set(ws.id, 0);
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: { kind: "workspace_upserted", workspace: { ...ws } },
-        });
+        const ws = this.prepareWorktree(p);
+        this.registerWorktree(ws);
         return { workspace: ws } as RpcMethodMap[M]["result"];
       }
 
@@ -656,6 +594,11 @@ export class MockTransport implements RpcTransport {
         }
 
         if (p.child_policy.kind === "keep_children") {
+          if (this.workerBatches.some((batch) => batch.workspace_id === target.id &&
+            batch.runs.some((r) => r.status.state === "running" && this.threads.some((t) =>
+              t.id === r.worker_thread_id && t.workspace_id !== target.id)))) {
+            throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Stop running workers first" });
+          }
           for (const ws of this.workspaces) {
             if (ws.parent_workspace_id === target.id) {
               ws.parent_workspace_id = null;
@@ -1142,12 +1085,93 @@ export class MockTransport implements RpcTransport {
             provider_instance_id: inst.id,
             label: inst.label,
             driver_kind: inst.driver_kind,
-            protection_note: driverWorkerProtectionNote(inst.driver_kind),
+            protection: driverWorkerProtectionNotes(inst.driver_kind),
             models: health.models,
             quota_availability: inst.quota_availability,
           }];
         });
         return { targets } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_WORKER_DISPATCH: {
+        const p = params as RpcMethodMap[typeof METHOD_WORKER_DISPATCH]["params"];
+        const parent = this.requireThread(p.parent_thread_id);
+        const root = this.requireWorkspace(parent.workspace_id);
+        if (parent.role.kind === "worker") {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Worker dispatch depth exceeded" });
+        }
+        const batch: WorkerBatchSummary = {
+          batch_id: this.genId("wbt"), parent_thread_id: parent.id, workspace_id: root.id,
+          origin: { kind: "explicit" }, wake_mode: p.wake_mode, runs: [], created_at_ms: Date.now(),
+        };
+        const pending: Workspace[] = [];
+        const children = p.tasks.map(({ target, brief }) => {
+          let workspace: WorkerRunWorkspace = { mode: "inherit" };
+          let writeAccess: WorkerWriteAccess = "read_only";
+          let child: Thread;
+          if (target.target === "existing_worker") {
+            child = this.requireThread(target.worker_thread_id);
+            const prior = this.workerBatches.filter((b) => b.parent_thread_id === parent.id)
+              .flatMap((b) => b.runs).find((r) => r.worker_thread_id === child.id);
+            if (!prior || "turn_id" in child.status || batch.runs.some((r) => r.worker_thread_id === child.id)) {
+              throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Worker unavailable" });
+            }
+            workspace = prior.workspace;
+            writeAccess = prior.write_access;
+          } else {
+            let ws = root;
+            if (target.workspace.mode === "new_child") {
+              ws = this.prepareWorktree({
+                project_id: root.project_id,
+                mode: { kind: "new_worktree", parent_workspace_id: root.id,
+                  branch_name: target.workspace.branch_name?.trim(), base_ref: MOCK_HEAD_OID },
+              }, pending);
+              pending.push(ws);
+              workspace = { mode: "isolated", workspace_id: ws.id, branch_or_change: ws.branch_or_change, base_ref: ws.base_ref };
+              writeAccess = "read_write";
+            }
+            child = {
+              id: this.genId("thr"), workspace_id: ws.id, parent_thread_id: parent.id,
+              role: { kind: "worker", dispatch_depth: 1 }, hold_auto_wake: false,
+              provider_instance_id: target.provider_instance_id, model_id: target.model_id,
+              permission_mode: ws === root ? "read-only" : this.defaultPermissionMode(target.provider_instance_id),
+              provider_session_id: null, title: brief, status: { state: "idle" },
+              total_input_tokens: 0, total_output_tokens: 0, created_at_ms: batch.created_at_ms, updated_at_ms: batch.created_at_ms,
+            };
+          }
+          const inst = this.providerInstances.find((i) => i.id === child.provider_instance_id);
+          if (!inst?.allow_as_worker) throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Worker unavailable" });
+          batch.runs.push({
+            run_id: this.genId("wrun"), worker_thread_id: child.id, child_turn_id: this.genId("turn"),
+            workspace, write_access: writeAccess,
+            provider: { instance_id: inst.id, label: inst.label, driver_kind: inst.driver_kind },
+            brief, status: { state: "running" }, created_at_ms: batch.created_at_ms,
+          });
+          return child;
+        });
+        this.workerBatches.unshift(batch);
+        pending.forEach((ws) => this.registerWorktree(ws));
+        children.forEach((child, i) => {
+          const run = batch.runs[i]!;
+          if (p.tasks[i]!.target.target === "new_thread") {
+            this.threads.push(child);
+            this.emit({ method: NOTIF_CATALOG_CHANGED, params: { kind: "thread_upserted", thread: { ...child } } });
+          }
+          this.setThreadStatus(child, { state: "running", turn_id: run.child_turn_id });
+          this.appendEvent(child, run.child_turn_id, { kind: "worker_brief", payload: {
+            batch_id: batch.batch_id, run_id: run.run_id, parent_thread_id: parent.id, brief: run.brief,
+            paths: p.tasks[i]!.paths, workspace: run.workspace, write_access: run.write_access,
+          } });
+        });
+        this.appendEvent(parent, null, { kind: "worker_dispatched", payload: {
+          batch_id: batch.batch_id, wake_mode: batch.wake_mode,
+          runs: batch.runs.map((r, i) => ({
+            run_id: r.run_id, child_turn_id: r.child_turn_id, worker_thread_id: children[i]!.id,
+            provider: r.provider, workspace: r.workspace, write_access: r.write_access, brief_preview: r.brief,
+          })),
+        } });
+        this.publishWorkerBatch(batch);
+        return { batch } as RpcMethodMap[M]["result"];
       }
 
       case METHOD_WORKER_STATUS: {
@@ -1233,6 +1257,8 @@ export class MockTransport implements RpcTransport {
             run_id: run.run_id,
             worker_thread_id: run.worker_thread_id,
             child_turn_id: run.child_turn_id,
+            workspace: run.workspace,
+            changes: outcome.kind === "completed" ? outcome.changes : { kind: "not_tracked" },
             outcome_kind: outcome.kind,
             summary: outcome.kind === "failed" ? outcome.message : outcome.kind === "cancelled"
               ? outcome.reason : outcome.summary.kind === "text" ? outcome.summary.text : outcome.summary.kind,
@@ -1471,7 +1497,7 @@ export class MockTransport implements RpcTransport {
         this.workerBatches = this.workerBatches
           .filter((batch) => batch.parent_thread_id !== thread_id)
           .map((batch) => {
-            const next = detachWorker(batch, thread_id);
+            const next = detachWorkers(batch, new Set([thread_id]));
             if (next !== batch) affected.push(next);
             return next;
           });
@@ -1594,6 +1620,82 @@ export class MockTransport implements RpcTransport {
         dirty_files: total,
         dirty_workspace_ids: dirty.map((ws) => ws.id),
       },
+    });
+  }
+
+  private prepareWorktree(
+    p: RpcMethodMap[typeof METHOD_WORKSPACE_CREATE]["params"],
+    pending: Workspace[] = [],
+  ): Workspace {
+    if (p.mode.kind === "existing_branch_worktree" && "parent_workspace_id" in p.mode) {
+      throw new HarnRpcError({
+        code: RPC_CODE_INVALID_PARAMS,
+        message: "Existing branches require a top-level worktree",
+      });
+    }
+    const parentId = p.mode.kind === "new_worktree" ? p.mode.parent_workspace_id : null;
+    const { project, outcome } = this.checkWorktree({
+      project_id: p.project_id,
+      parent_workspace_id: parentId,
+      base_ref: p.mode.base_ref,
+    });
+    if (outcome.kind !== "ready") {
+      throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: outcome.kind });
+    }
+    const projectWorkspaces = [...this.workspaces, ...pending].filter((w) => w.project_id === project.id);
+    const auto = p.mode.kind === "new_worktree" && p.mode.branch_name == null;
+    let wsId: WorkspaceId;
+    let branch: string;
+    let conflict: Workspace | undefined;
+    for (let attempt = 0; ; attempt++) {
+      wsId = this.genId("ws");
+      branch = auto
+        ? `harn-${wsId.replace(/^ws_/, "").padStart(10, "0")}`
+        : (p.mode.branch_name ?? "");
+      if (!branch || branch.trim() !== branch) {
+        throw new HarnRpcError({
+          code: RPC_CODE_INVALID_PARAMS,
+          message: "Invalid branch name",
+        });
+      }
+      conflict = projectWorkspaces.find((w) => w.branch_or_change === branch);
+      if (!auto || !conflict || attempt >= MAX_AUTO_BRANCH_RETRIES) break;
+    }
+    if (conflict) {
+      throw new HarnRpcError({
+        code: RPC_CODE_BRANCH_IN_USE,
+        message: `Branch "${branch}" is already checked out at ${conflict.path}`,
+        data: { kind: "branch_in_use", conflict_path: conflict.path },
+      });
+    }
+
+    const now = Date.now();
+    const slug = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
+    const nextSortOrder =
+      projectWorkspaces.reduce((max, w) => Math.max(max, w.sort_order), -1) + 1;
+    return {
+      id: wsId,
+      project_id: project.id,
+      parent_workspace_id: parentId ?? null,
+      name: p.name?.trim() || branch,
+      vcs_kind: "git_worktree",
+      path: `${project.root_path}/.worktrees/${slug}-${wsId}`,
+      branch_or_change: branch,
+      base_ref: outcome.resolved_base_ref,
+      preview_port: null,
+      memory_limit_mb: 4096,
+      sort_order: nextSortOrder,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+  }
+
+  private registerWorktree(ws: Workspace) {
+    this.workspaces.push(ws);
+    this.dirtyFilesByWs.set(ws.id, 0);
+    this.emit({
+      method: NOTIF_CATALOG_CHANGED,
+      params: { kind: "workspace_upserted", workspace: { ...ws } },
     });
   }
 
@@ -2239,6 +2341,23 @@ export class MockTransport implements RpcTransport {
         this.threads.splice(i, 1);
       }
     }
+    this.threads = this.threads.map((t) => t.parent_thread_id != null && removedThreadIds.has(t.parent_thread_id)
+      ? { ...t, parent_thread_id: null } : t);
+    this.workerBatches = this.workerBatches.filter((b) => !removedThreadIds.has(b.parent_thread_id))
+      .map((batch) => {
+        const detached = detachWorkers(batch, removedThreadIds, removedSet);
+        if (detached === batch) return batch;
+        const runs = detached.runs.map((run): WorkerRunSummary =>
+          run.worker_thread_id == null && run.status.state === "running" ? {
+            ...run, status: {
+              state: "settled", settled_at_ms: Date.now(), delivery: { state: "pending" },
+              outcome: { kind: "cancelled", reason: "workspace_removed" },
+            },
+          } : run);
+        const updated = { ...detached, runs };
+        this.publishWorkerBatch(updated);
+        return updated;
+      });
     for (let i = this.events.length - 1; i >= 0; i--) {
       const ev = this.events[i];
       if (ev && removedThreadIds.has(ev.thread_id)) {
@@ -2536,6 +2655,8 @@ export class MockTransport implements RpcTransport {
 }
 
 const MAX_AUTO_BRANCH_RETRIES = 8;
+/** Models a stable committed parent HEAD for isolated mock dispatch. */
+const MOCK_HEAD_OID = "a".repeat(40);
 
 function mockGitRepo(path: string): boolean {
   const normalized = normalizeMockPosixPath(path);

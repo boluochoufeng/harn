@@ -245,6 +245,13 @@ impl ProjectionHub {
 }
 
 impl Publication<'_, DispatchOrder<'_>> {
+    /// Registers an isolated workspace before any of its children.
+    pub(super) fn publish_workspace(&self, workspace: harn_protocol::Workspace) {
+        self.hub
+            .event_bus
+            .publish_catalog_changed(CatalogChangedNotification::WorkspaceUpserted { workspace });
+    }
+
     /// Announces a new child before its first event.
     pub(super) fn publish_child(&self, thread: harn_protocol::Thread) {
         self.hub

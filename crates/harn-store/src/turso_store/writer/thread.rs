@@ -363,7 +363,7 @@ async fn exec_delete_idle_thread(
         .map_err(map_turso_error)?;
     let mut affected_worker_batches = Vec::new();
     for batch_id in affected_batch_ids {
-        affected_worker_batches.push(super::worker::batch_by_id(tx, &batch_id).await?);
+        affected_worker_batches.push(super::super::worker::batch_by_id(tx, &batch_id).await?);
     }
     Ok(DeletedThread {
         workspace_id,

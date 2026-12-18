@@ -211,6 +211,11 @@ impl DaemonRuntime {
                 }
                 let (outcome_kind, summary) = wake_summary(&outcome);
                 runs.push(WorkerWakeItem {
+                    workspace: run.workspace,
+                    changes: match outcome {
+                        WorkerRunOutcome::Completed { changes, .. } => changes,
+                        _ => harn_protocol::WorkerChangeReport::NotTracked,
+                    },
                     batch_id: batch.batch_id.clone(),
                     run_id: run.run_id,
                     worker_thread_id: run.worker_thread_id,

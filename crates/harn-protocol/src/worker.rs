@@ -64,6 +64,110 @@ pub struct WorkerTaskSpec {
     pub reasoning_effort: Option<String>,
 }
 
+/// Selects where a new worker starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum WorkerWorkspaceMode {
+    /// Shares the parent's working directory.
+    Inherit {},
+    /// Branches from the parent's committed HEAD.
+    NewChild {
+        /// Overrides the generated local branch name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        branch_name: Option<String>,
+    },
+}
+
+/// Records the intended write policy independently of provider enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkerWriteAccess {
+    /// Requests review without modifications.
+    ReadOnly,
+    /// Allows edits in the worker's workspace.
+    ReadWrite,
+}
+
+/// Retains the dispatch baseline after workspace removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkerRunWorkspace {
+    /// Uses the parent's working directory.
+    Inherit,
+    /// Tracks cumulative changes in a separate worktree.
+    Isolated {
+        /// Links to the worktree while it exists.
+        workspace_id: Option<WorkspaceId>,
+        /// Preserves the initial branch or change name.
+        branch_or_change: String,
+        /// Pins the parent's full commit OID at dispatch.
+        base_ref: String,
+    },
+}
+
+/// Describes cumulative changes at worker completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkerChangeReport {
+    /// Omits tracking for shared workspaces.
+    NotTracked,
+    /// Reports bounded file statistics.
+    Summary(WorkerDiffSummary),
+    /// Retains the diff failure without failing the turn.
+    Unavailable {
+        /// Explains why statistics could not be read.
+        reason: String,
+    },
+}
+
+/// Preserves upstream totals before clipping the file list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkerDiffSummary {
+    /// Counts files returned by the VCS.
+    pub total_files: u32,
+    /// Counts added lines across the diff.
+    pub total_additions: u32,
+    /// Counts deleted lines across the diff.
+    pub total_deletions: u32,
+    /// Indicates partial statistics or omitted files.
+    pub is_truncated: bool,
+    /// Lists retained entries in VCS order.
+    pub files: Vec<WorkerChangedFile>,
+}
+
+/// Summarizes one file without patch contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkerChangedFile {
+    /// Classifies the change against the baseline.
+    pub status: crate::DiffFileStatus,
+    /// Identifies the display path, including deleted files.
+    pub path: String,
+    /// Records the source path for renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub old_path: Option<String>,
+    /// Counts inserted lines.
+    pub additions: u32,
+    /// Counts removed lines.
+    pub deletions: u32,
+    /// Indicates that line statistics are unavailable for binary data.
+    pub is_binary: bool,
+}
+
+/// Explains the provider's enforcement for each worker policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkerProtectionNotes {
+    /// Describes review restrictions.
+    pub read_only: String,
+    /// Describes isolated edit permissions.
+    pub read_write: String,
+}
+
 /// Selects exactly one way to start a worker turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "target", rename_all = "snake_case")]
@@ -77,6 +181,8 @@ pub enum WorkerTaskTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         model_id: Option<String>,
+        /// Selects placement and initial permissions.
+        workspace: WorkerWorkspaceMode,
     },
     /// Continues a previous assignment in its original conversation.
     ExistingWorker {
@@ -139,6 +245,8 @@ pub enum WorkerRunOutcome {
         summary: WorkerResultSummary,
         /// Aggregates committed usage deltas when available.
         usage: Option<WorkerTurnUsage>,
+        /// Reports workspace changes at completion.
+        changes: WorkerChangeReport,
     },
     /// Reports a launch or execution failure.
     Failed {
@@ -299,6 +407,10 @@ pub struct WorkerRunSummary {
     pub worker_thread_id: Option<ThreadId>,
     /// Retains the original turn even after settlement.
     pub child_turn_id: TurnId,
+    /// Captures placement at dispatch.
+    pub workspace: WorkerRunWorkspace,
+    /// Records the intended permission policy.
+    pub write_access: WorkerWriteAccess,
     /// Preserves the account at dispatch.
     pub provider: WorkerProviderSnapshot,
     /// Contains the assignment instructions.
@@ -337,8 +449,10 @@ pub struct WorkerDispatchedRun {
     pub worker_thread_id: ThreadId,
     /// Identifies the reserved child turn.
     pub child_turn_id: TurnId,
-    /// Identifies the child's workspace.
-    pub workspace_id: WorkspaceId,
+    /// Captures placement at dispatch.
+    pub workspace: WorkerRunWorkspace,
+    /// Records the intended permission policy.
+    pub write_access: WorkerWriteAccess,
     /// Captures the selected account.
     pub provider: WorkerProviderSnapshot,
     /// Shows a bounded preview of the assignment.
@@ -369,8 +483,10 @@ pub struct WorkerBriefEvent {
     pub brief: String,
     /// Lists relevant workspace paths.
     pub paths: Vec<String>,
-    /// Indicates a best-effort read-only request.
-    pub readonly_hint: bool,
+    /// Captures placement at dispatch.
+    pub workspace: WorkerRunWorkspace,
+    /// Records the intended permission policy.
+    pub write_access: WorkerWriteAccess,
 }
 
 /// Summarizes a settled assignment included in a parent wake.
@@ -388,6 +504,10 @@ pub struct WorkerWakeItem {
     pub outcome_kind: WorkerOutcomeKind,
     /// Preserves the result text supplied to the parent.
     pub summary: String,
+    /// Identifies the original workspace.
+    pub workspace: WorkerRunWorkspace,
+    /// Reports changes within the wake budget.
+    pub changes: WorkerChangeReport,
 }
 
 /// Starts a parent turn with selected results.
@@ -427,7 +547,7 @@ pub struct WorkerTarget {
     /// Displays the account name.
     pub label: String,
     /// Explains the driver's actual permission guarantees.
-    pub protection_note: String,
+    pub protection: WorkerProtectionNotes,
     /// Lists available models and reasoning efforts.
     pub models: Vec<ModelInfo>,
     /// Reports current quota availability.
@@ -531,4 +651,35 @@ pub struct WorkerStopAllParams {
 pub struct WorkerStopAllResult {
     /// Identifies the affected runs.
     pub run_ids: Vec<WorkerRunId>,
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    //! Checks tagged workspace inputs and durable change reports.
+    use super::*;
+
+    #[test]
+    fn inherit_rejects_branch_name() {
+        assert!(
+            serde_json::from_str::<WorkerWorkspaceMode>(r#"{"mode":"inherit","branch_name":"x"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn summary_round_trips() {
+        let report = WorkerChangeReport::Summary(WorkerDiffSummary {
+            total_files: 1,
+            total_additions: 2,
+            total_deletions: 0,
+            is_truncated: true,
+            files: vec![],
+        });
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["kind"], "summary");
+        assert_eq!(
+            serde_json::from_value::<WorkerChangeReport>(json).unwrap(),
+            report
+        );
+    }
 }

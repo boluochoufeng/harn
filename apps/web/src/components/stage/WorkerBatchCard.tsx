@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useTransition } from "react";
 import { ArrowLeft, ArrowUpRight, ChevronRight, Loader2, Users } from "lucide-react";
-import type { ThreadId, WorkerRunOutcome } from "@/generated/protocol";
+import type { ThreadId, WorkerRunOutcome, WorkerChangeReport, WorkerResultSummary } from "@/generated/protocol";
 import { driverDisplayName } from "@/lib/driver";
 import { summarizeWorkers } from "@/lib/workerThreads";
 import type { TimelineItem } from "@/state/timelineProjection";
@@ -19,7 +19,24 @@ function WorkerResult({ outcome }: { outcome: WorkerRunOutcome }) {
   if (outcome.kind === "cancelled") {
     return <span>Cancelled · {outcome.reason.replaceAll("_", " ")}</span>;
   }
-  const { summary } = outcome;
+  return <>
+    <WorkerAnswer summary={outcome.summary} />
+    <WorkerChanges changes={outcome.changes} />
+  </>;
+}
+
+function WorkerChanges({ changes }: { changes: WorkerChangeReport }) {
+  if (changes.kind === "not_tracked") return null;
+  if (changes.kind === "unavailable") return <p title={changes.reason}>Changes unavailable</p>;
+  return (
+    <p className="tabular-nums">
+      {changes.total_files} files (+{changes.total_additions} / -{changes.total_deletions})
+      {changes.is_truncated && " · Truncated"}
+    </p>
+  );
+}
+
+function WorkerAnswer({ summary }: { summary: WorkerResultSummary }) {
   if (summary.kind === "empty_after_denial") {
     return <span className="text-[var(--harn-decision-fg)]">No output · approval denied</span>;
   }
@@ -71,7 +88,7 @@ export function WorkerBatchCard({ item, parentThreadId, readOnly }: {
     <section data-trace-seq={item.seq} aria-label="Worker batch" className={card}>
       <header className="flex flex-wrap items-center gap-2 px-3 py-2">
         <Users size={14} />
-        <strong className="font-medium text-[var(--harn-fg)]">{manual ? "Manual review" : "Workers"}</strong>
+        <strong className="font-medium text-[var(--harn-fg)]">{manual ? "Manual workers" : "Workers"}</strong>
         <span className="mr-auto text-[12px] text-[var(--harn-fg-muted)] tabular-nums">
           {batch ? progress : loadFailed ? "Status unavailable" : "Loading…"}
         </span>
@@ -98,7 +115,8 @@ export function WorkerBatchCard({ item, parentThreadId, readOnly }: {
       {item.runs.map((run) => {
         const live = batch?.runs.find((r) => r.run_id === run.run_id);
         const childId = live ? live.worker_thread_id : run.worker_thread_id;
-        const child = wb.threads.find((t) => t.id === childId);
+        const workspace = live?.workspace ?? run.workspace;
+        const child = childId == null ? undefined : wb.threads.find((t) => t.id === childId);
         const running = live?.status.state === "running";
         const approval = running && child?.status.state === "needs_decision";
         return (
@@ -106,6 +124,7 @@ export function WorkerBatchCard({ item, parentThreadId, readOnly }: {
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-medium text-[var(--harn-fg)]">{run.provider.label}</span>
               <span className={badge}>{driverDisplayName(run.provider.driver_kind)}</span>
+              {workspace.mode === "isolated" && <span className={badge}>{workspace.branch_or_change}</span>}
               <div className="mr-auto" />
               {running && !approval && (
                 <span className="inline-flex items-center gap-1 text-[12px] text-[var(--harn-running)]">
@@ -145,7 +164,8 @@ export function WorkerBrief({ item }: { item: Extract<TimelineItem, { kind: "wor
     <section data-trace-seq={item.seq} className={`${card} space-y-2 p-3 wrap-anywhere`}>
       <header className="flex items-center gap-2">
         <strong className="font-medium">Worker task</strong>
-        {item.readonlyHint && <span className={badge}>Read-only</span>}
+        <span className={badge}>{item.writeAccess === "read_only" ? "Read-only" : "Isolated write"}</span>
+        {item.workspace.mode === "isolated" && <span className={badge}>{item.workspace.branch_or_change}</span>}
         {parent && (
           <button type="button" className={`${workerActionClass} ml-auto`}
             onClick={() => wb.selectThread(parent.workspace_id, parent.id)}>
@@ -187,7 +207,9 @@ export function WorkerWake({ item, matched }: {
               {child?.title ?? "Worker"} <span className={badge}>{run.outcome_kind}</span>
               {child && <ArrowUpRight size={12} />}
             </button>
+            {run.workspace.mode === "isolated" && <span className={badge}>{run.workspace.branch_or_change}</span>}
             <p className="whitespace-pre-wrap wrap-anywhere text-[var(--harn-fg-2)]">{run.summary}</p>
+            <WorkerChanges changes={run.changes} />
           </div>
         );
       })}

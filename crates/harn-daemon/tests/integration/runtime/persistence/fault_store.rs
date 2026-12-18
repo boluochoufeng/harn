@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, EnvironmentId, EventKind, EventSeq, FocusCounts,
-    ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerAccess,
-    WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, DispatchOrigin, EnvironmentId, EventKind,
+    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus,
+    TurnId, WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerCancelReason,
+    WorkerRunWorkspace, WorkerWriteAccess, WorkspaceId,
 };
 use harn_store::{
     AnnotationPatch, AnnotationRecord, BoxFuture, DeletedThread, EnvironmentRecord, NewAnnotation,
@@ -26,8 +27,6 @@ pub(super) enum Fault {
     RequireDecisionCompletion,
     /// Leaves writes unaffected while a test pauses reads.
     ReadGate(Arc<ReadGates>),
-    /// Projects worker children into the removal fixture's separate checkout.
-    SeparateWorkerCheckout,
 }
 
 /// Forwards reads and unaffected writes to the Turso store.
@@ -131,23 +130,6 @@ impl Store for FaultInjectingStore {
         self.inner.transition_thread_status_with_event(commit)
     }
 
-    fn list_threads(
-        &self,
-        workspace_id: Option<&WorkspaceId>,
-    ) -> BoxFuture<'_, Result<Vec<ThreadRecord>, StoreError>> {
-        if self.fault == Fault::SeparateWorkerCheckout
-            && workspace_id.is_some_and(|id| id.as_str() == "ws_workers")
-        {
-            // W1 always creates children beside the parent. Only override teardown membership.
-            return Box::pin(async {
-                let mut threads = self.inner.list_threads(None).await?;
-                threads.retain(|t| t.role.is_worker());
-                Ok(threads)
-            });
-        }
-        self.inner.list_threads(workspace_id)
-    }
-
     fn get_worker_batch(
         &self,
         id: &WorkerBatchId,
@@ -190,6 +172,7 @@ impl Store for FaultInjectingStore {
     }
 
     delegate! {
+        list_threads(workspace_id: Option<&WorkspaceId>) -> Vec<ThreadRecord>;
         migrate() -> ();
         set_provider_worker_access(instance_id: &ProviderInstanceId, access: WorkerAccess, updated_at_ms: i64) -> ();
         set_thread_hold_auto_wake(thread_id: &ThreadId, hold: AutoWakeHold, updated_at_ms: i64) -> ();
@@ -212,7 +195,10 @@ impl Store for FaultInjectingStore {
         list_workspaces(project_id: Option<&ProjectId>) -> Vec<WorkspaceRecord>;
         list_descendant_workspaces(parent_workspace_id: &WorkspaceId) -> Vec<WorkspaceRecord>;
         delete_workspace(workspace_id: &WorkspaceId) -> ();
-        delete_workspaces(workspace_ids: &[WorkspaceId]) -> ();
+        lookup_worker_dispatch(parent: &ThreadId, origin: &DispatchOrigin, key: &str, hash: &str) -> Option<WorkerBatchSummary>;
+        latest_worker_run_for_child(parent: &ThreadId, child: &ThreadId) -> Option<(WorkerRunWorkspace,WorkerWriteAccess)>;
+        count_running_workers_outside(workspace_ids: &[WorkspaceId]) -> i64;
+        delete_workspaces(workspace_ids: &[WorkspaceId]) -> Vec<WorkerBatchSummary>;
         create_provider_instance(instance: NewProviderInstance) -> ProviderInstanceRecord;
         get_provider_instance(instance_id: &ProviderInstanceId) -> Option<ProviderInstanceRecord>;
         set_provider_system_prompt(instance_id: &ProviderInstanceId, append: Option<String>, updated_at_ms: i64) -> ();

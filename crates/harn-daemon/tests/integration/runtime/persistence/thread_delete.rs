@@ -155,7 +155,7 @@ async fn delete_serializes_with_settlement_and_publishes_detached_batch() {
 }
 
 #[tokio::test]
-async fn delete_after_reuse_preflight_prevents_worker_reservation() {
+async fn delete_before_project_lock_prevents_worker_reuse() {
     let temp = ShortTempDir::new("reusedel");
     let gates = Arc::new(super::fault_store::ReadGates::default());
     let (server, store, mut client, parent) = start(
@@ -181,7 +181,7 @@ async fn delete_after_reuse_preflight_prevents_worker_reservation() {
     };
     let gate = ReadGate::default();
     let (read, resume) = (gate.entered.clone(), gate.release.clone());
-    *gates.thread_gate.lock().unwrap() = Some((child.clone(), gate));
+    *gates.thread_gate.lock().unwrap() = Some((parent.id.clone(), gate));
     let mut other = RpcClient::connect(server.socket_path()).await;
     let (err, ()) = tokio::join!(
         client.call_err(METHOD_WORKER_DISPATCH, Some(reuse)),

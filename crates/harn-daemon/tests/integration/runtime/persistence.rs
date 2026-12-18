@@ -276,10 +276,7 @@ async fn failed_turn(fault: Fault, prompt: &str) {
             "injected completion failure".into(),
             "injected terminal failure".into(),
         ],
-        Fault::ReadGate(_)
-        | Fault::UsageDelta(_)
-        | Fault::RequireDecisionCompletion
-        | Fault::SeparateWorkerCheckout => {
+        Fault::ReadGate(_) | Fault::UsageDelta(_) | Fault::RequireDecisionCompletion => {
             unreachable!()
         }
     };

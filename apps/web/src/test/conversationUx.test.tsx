@@ -2153,17 +2153,39 @@ describe("Phase 2 conversation traces", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to parent" }));
     const batch = workerBatch(thread.id, {
       state: "settled", settled_at_ms: 9, delivery: { state: "pending" },
-      outcome: { kind: "completed", summary: { kind: "empty_after_denial", denied_tool_count: 1 }, usage: null },
+      outcome: { kind: "completed", changes: { kind: "unavailable", reason: "missing checkout" }, summary: { kind: "empty_after_denial", denied_tool_count: 1 }, usage: null },
     });
     act(() => transport.emit({ method: NOTIF_WORKER_BATCH_CHANGED, params: {
       workspace_id: workspace.id, parent_thread_id: thread.id, batch,
     } }));
     expect(await screen.findByText("No output · approval denied")).toBeVisible();
+    expect(screen.getByText("Changes unavailable")).toBeVisible();
     expect(screen.getByTitle(/Review thread .*right-click/)).toHaveTextContent("2");
     fireEvent.keyDown(window, { key: "2", ctrlKey: true });
     expect(await screen.findByText("Review the diff carefully")).toBeVisible();
     fireEvent.keyDown(window, { key: "3", ctrlKey: true });
     expect(await screen.findByLabelText("Thread Handoff")).toBeInTheDocument();
+  });
+
+  it("retains isolated changes on empty results after removal", async () => {
+    const { project, workspace, instance, thread } = traceSeed({ state: "idle" });
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
+      events: [dispatched],
+    });
+    const batch = workerBatch(thread.id, {
+      state: "settled", settled_at_ms: 9, delivery: { state: "pending" },
+      outcome: { kind: "completed", summary: { kind: "empty" }, usage: null,
+        changes: { kind: "summary", total_files: 70, total_additions: 83, total_deletions: 4, is_truncated: true, files: [] } },
+    });
+    batch.runs[0]!.worker_thread_id = null;
+    batch.runs[0]!.workspace = { mode: "isolated", workspace_id: null, branch_or_change: "fix/worker", base_ref: "abc" };
+    transport.historicalBatches = [batch];
+    render(<App transport={transport} />);
+    expect(await screen.findByText("Completed (no output)")).toBeVisible();
+    expect(screen.getByText("fix/worker")).toBeVisible();
+    expect(screen.getByText("70 files (+83 / -4) · Truncated")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open worker" })).toBeNull();
   });
 
   it("reloads an unavailable historical worker batch after reconnecting", async () => {
@@ -2192,7 +2214,7 @@ describe("Phase 2 conversation traces", () => {
     });
     const settled = {
       state: "settled", settled_at_ms: 9,
-      outcome: { kind: "completed", summary: { kind: "text", text: "Reviewed", truncated: false }, usage: null },
+      outcome: { kind: "completed", changes: { kind: "not_tracked" }, summary: { kind: "text", text: "Reviewed", truncated: false }, usage: null },
     } as const;
     const pending = workerBatch(thread.id, { ...settled, delivery: { state: "pending" } });
     transport.historicalBatches = [{
@@ -2202,7 +2224,7 @@ describe("Phase 2 conversation traces", () => {
     const call = vi.spyOn(transport, "call");
     render(<App transport={transport} />);
     const wakeBatch = await screen.findByRole("button", { name: "Wake batch" });
-    expect(screen.getByText("Manual review")).toBeVisible();
+    expect(screen.getByText("Manual workers")).toBeVisible();
     expect(screen.getByText("1/2 settled")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Wake now" })).toBeNull();
     const request = { parent_thread_id: thread.id, batch_id: "batch" };
@@ -2271,7 +2293,7 @@ describe("Phase 2 conversation traces", () => {
     expect(screen.getByText("Next after this turn · 1")).toBeVisible();
     const settled = {
       state: "settled", settled_at_ms: 9,
-      outcome: { kind: "completed", summary: { kind: "empty" }, usage: null },
+      outcome: { kind: "completed", changes: { kind: "not_tracked" }, summary: { kind: "empty" }, usage: null },
     } as const;
     const pending = workerBatch(thread.id, { ...settled, delivery: { state: "pending" } });
     push({ ...pending, runs: [...pending.runs, { ...running.runs[0]!, run_id: "second" }] });
@@ -3403,7 +3425,7 @@ describe("Phase 2 conversation traces", () => {
           parent_thread_id: thread.id,
           brief: "Audit auth middleware",
           paths: ["src/auth.rs"],
-          readonly_hint: true,
+          workspace: { mode: "inherit" }, write_access: "read_only",
         },
       },
       ...workerStepEvents,

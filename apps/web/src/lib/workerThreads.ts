@@ -1,6 +1,6 @@
 //! Workspace tab order and delivery progress derived from worker projections.
 
-import type { Thread, ThreadId, TurnId, WorkerBatchSummary } from "@/generated/protocol";
+import type { Thread, ThreadId, TurnId, WorkspaceId, WorkerBatchSummary } from "@/generated/protocol";
 
 export function orderWorkspaceThreads(threads: readonly Thread[]): Thread[] {
   const roots = new Set(threads.filter((t) => t.role.kind === "user").map((t) => t.id));
@@ -54,14 +54,25 @@ export function summarizeAutoWorkers(batches: readonly WorkerBatchSummary[] | un
   return { ...summary, hasWaitingAutoWorkers: summary.activeBatches.length > 0 };
 }
 
-export function detachWorker(batch: WorkerBatchSummary, threadId: ThreadId): WorkerBatchSummary {
-  if (!batch.runs.some((run) => run.worker_thread_id === threadId)) return batch;
-  return {
-    ...batch,
-    runs: batch.runs.map((run) =>
-      run.worker_thread_id === threadId ? { ...run, worker_thread_id: null } : run,
-    ),
-  };
+export function detachWorkers(
+  batch: WorkerBatchSummary,
+  threadIds: ReadonlySet<ThreadId>,
+  workspaceIds?: ReadonlySet<WorkspaceId>,
+): WorkerBatchSummary {
+  let runs = batch.runs;
+  batch.runs.forEach((run, index) => {
+    const { worker_thread_id, workspace } = run;
+    const detachChild = worker_thread_id != null && threadIds.has(worker_thread_id);
+    const detachWorkspace = workspace.mode === "isolated" && workspace.workspace_id != null && workspaceIds?.has(workspace.workspace_id);
+    if (!detachChild && !detachWorkspace) return;
+    if (runs === batch.runs) runs = runs.slice();
+    runs[index] = {
+      ...run,
+      worker_thread_id: detachChild ? null : worker_thread_id,
+      workspace: detachWorkspace ? { ...workspace, workspace_id: null } : workspace,
+    };
+  });
+  return runs === batch.runs ? batch : { ...batch, runs };
 }
 
 export function threadDeletionRules(thread: Thread, queued: number, batches: WorkerBatchSummary[]) {

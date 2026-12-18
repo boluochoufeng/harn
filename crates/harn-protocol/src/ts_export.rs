@@ -99,13 +99,15 @@ use crate::worker::{
     METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
     METHOD_WORKER_STOP_ALL, METHOD_WORKER_WAKE_NOW, ProviderSetWorkerAccessParams,
     ProviderSetWorkerAccessResult, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
-    WorkerCancelParams, WorkerCancelReason, WorkerCancelResult, WorkerDeliveryState,
-    WorkerDispatchParams, WorkerDispatchResult, WorkerDispatchedEvent, WorkerDispatchedRun,
-    WorkerListTargetsParams, WorkerListTargetsResult, WorkerOutcomeKind, WorkerProviderSnapshot,
-    WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerStatusParams,
-    WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskSpec,
-    WorkerTaskTarget, WorkerTurnUsage, WorkerWakeEvent, WorkerWakeItem, WorkerWakeMode,
-    WorkerWakeNowParams, WorkerWakeNowResult,
+    WorkerCancelParams, WorkerCancelReason, WorkerCancelResult, WorkerChangeReport,
+    WorkerChangedFile, WorkerDeliveryState, WorkerDiffSummary, WorkerDispatchParams,
+    WorkerDispatchResult, WorkerDispatchedEvent, WorkerDispatchedRun, WorkerListTargetsParams,
+    WorkerListTargetsResult, WorkerOutcomeKind, WorkerProtectionNotes, WorkerProviderSnapshot,
+    WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace,
+    WorkerStatusParams, WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget,
+    WorkerTaskSpec, WorkerTaskTarget, WorkerTurnUsage, WorkerWakeEvent, WorkerWakeItem,
+    WorkerWakeMode, WorkerWakeNowParams, WorkerWakeNowResult, WorkerWorkspaceMode,
+    WorkerWriteAccess,
 };
 use crate::workspace::{
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
@@ -492,6 +494,13 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<WorkerRunId>();
     collector.collect::<ThreadRole>();
     collector.collect::<WorkerTaskSpec>();
+    collector.collect::<WorkerWorkspaceMode>();
+    collector.collect::<WorkerWriteAccess>();
+    collector.collect::<WorkerRunWorkspace>();
+    collector.collect::<WorkerChangeReport>();
+    collector.collect::<WorkerDiffSummary>();
+    collector.collect::<WorkerChangedFile>();
+    collector.collect::<WorkerProtectionNotes>();
     collector.collect::<WorkerTaskTarget>();
     collector.collect::<DispatchOrigin>();
     collector.collect::<WorkerProviderSnapshot>();

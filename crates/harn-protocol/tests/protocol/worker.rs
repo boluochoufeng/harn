@@ -37,7 +37,7 @@ fn worker_roles_and_targets_reject_invalid_states() {
     assert_json_round_trip(&hello);
     let dispatch: WorkerDispatchParams = serde_json::from_value(json!({
         "parent_thread_id":"parent","wake_mode":"auto","tasks":[
-            {"target":{"target":"new_thread","provider_instance_id":"account"},"brief":"review"},
+            {"target":{"target":"new_thread","workspace":{"mode":"inherit"},"provider_instance_id":"account"},"brief":"review"},
             {"target":{"target":"existing_worker","worker_thread_id":"child"},"brief":"verify","paths":["src"]}
         ]
     })).unwrap();
@@ -45,7 +45,7 @@ fn worker_roles_and_targets_reject_invalid_states() {
     assert_eq!(
         serde_json::to_value(&dispatch).unwrap()["tasks"][0],
         json!({
-            "target": {"target": "new_thread", "provider_instance_id": "account"},
+            "target": {"target": "new_thread","workspace":{"mode":"inherit"}, "provider_instance_id": "account"},
             "brief": "review",
             "paths": []
         })
@@ -56,7 +56,7 @@ fn worker_roles_and_targets_reject_invalid_states() {
 fn worker_events_and_settled_projection_preserve_child_turn() {
     let provider = json!({"instance_id":null,"driver_kind":"codex","label":"account"});
     let run = json!({"run_id":"run","worker_thread_id":"child","child_turn_id":"turn",
-        "workspace_id":"ws","provider":provider,"brief_preview":"review"});
+        "workspace":{"mode":"inherit"},"write_access":"read_only","provider":provider,"brief_preview":"review"});
     for (kind, payload) in [
         (
             "worker_dispatched",
@@ -65,12 +65,12 @@ fn worker_events_and_settled_projection_preserve_child_turn() {
         (
             "worker_brief",
             json!({"batch_id":"batch","run_id":"run","parent_thread_id":"parent",
-            "brief":"review","paths":[],"readonly_hint":true}),
+            "brief":"review","paths":[],"workspace":{"mode":"inherit"},"write_access":"read_only"}),
         ),
         (
             "worker_wake",
             json!({"runs":[{"batch_id":"batch","run_id":"run","worker_thread_id":"child",
-            "child_turn_id":"turn","outcome_kind":"completed","summary":"done"}]}),
+            "child_turn_id":"turn","outcome_kind":"completed","summary":"done","workspace":{"mode":"inherit"},"changes":{"kind":"not_tracked"}}]}),
         ),
     ] {
         let event =
@@ -85,9 +85,9 @@ fn worker_events_and_settled_projection_preserve_child_turn() {
     }
     let projection = json!({"parent_thread_id":"parent","workspace_id":"ws","batch":{
         "parent_thread_id":"parent","workspace_id":"ws","batch_id":"batch","origin":{"kind":"explicit"},
-        "wake_mode":"manual","created_at_ms":1,"runs":[{"run_id":"run","worker_thread_id":null,
+        "wake_mode":"manual","created_at_ms":1,"runs":[{"run_id":"run","worker_thread_id":null,"workspace":{"mode":"inherit"},"write_access":"read_only",
         "provider":provider,"child_turn_id":"turn","brief":"review","created_at_ms":1,
-        "status":{"state":"settled","settled_at_ms":2,"outcome":{"kind":"completed",
+        "status":{"state":"settled","settled_at_ms":2,"outcome":{"kind":"completed","changes":{"kind":"not_tracked"},
         "summary":{"kind":"empty_after_denial","denied_tool_count":1},"usage":{"input_tokens":2,"output_tokens":0}},
         "delivery":{"state":"uncertain_delivery","parent_turn_id":"attempt"}}}]
     }});

@@ -63,8 +63,14 @@ impl WorktreePaths {
 
     /// Reclaims the project directory only if no checkout or other entry remains.
     pub(super) async fn remove_project_dir_if_empty(&self, project_id: &ProjectId) {
-        if let Ok(dir) = self.project_dir(project_id) {
-            let _ = tokio::fs::remove_dir(dir).await;
+        if let Ok(dir) = self.project_dir(project_id)
+            && let Err(error) = tokio::fs::remove_dir(&dir).await
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            )
+        {
+            tracing::warn!(%error, path = %dir.display(), "failed to remove project worktree directory");
         }
     }
 }

@@ -113,6 +113,10 @@ CREATE TABLE IF NOT EXISTS worker_runs (
     ordinal               INTEGER NOT NULL CHECK (ordinal >= 0),
     worker_thread_id      TEXT REFERENCES threads(id) ON DELETE SET NULL,
     child_turn_id         TEXT NOT NULL,   -- 派发单事务预留并在结算后保留的精确子回合 ID
+    write_access          TEXT NOT NULL CHECK (write_access IN ('read_only', 'read_write')),
+    workspace_mode        TEXT NOT NULL CHECK (workspace_mode IN ('inherit', 'isolated')),
+    workspace_id          TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    workspace_json        TEXT,            -- inherit 为 NULL；isolated 为 {"branch_or_change","base_ref"}
     provider_instance_id  TEXT REFERENCES provider_instances(id) ON DELETE SET NULL,
     provider_driver_kind  TEXT NOT NULL CHECK (provider_driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
     provider_label        TEXT NOT NULL,
@@ -135,6 +139,11 @@ CREATE TABLE IF NOT EXISTS worker_runs (
         (delivery_state = 'pending' AND delivered_to_turn_id IS NULL)
         OR
         (delivery_state != 'pending' AND delivered_to_turn_id IS NOT NULL)
+    ),
+    CHECK (
+        (workspace_mode = 'inherit' AND workspace_id IS NULL AND workspace_json IS NULL)
+        OR
+        (workspace_mode = 'isolated' AND workspace_json IS NOT NULL)
     )
 ) STRICT;
 

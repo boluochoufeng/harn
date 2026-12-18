@@ -13,9 +13,10 @@ use std::path::Path;
 use std::thread;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, EnvironmentId, EventSeq, FocusCounts, ProjectId,
-    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerAccess, WorkerBatchId,
-    WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, DispatchOrigin, EnvironmentId, EventSeq,
+    FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId,
+    WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace,
+    WorkerWriteAccess, WorkspaceId,
 };
 use tokio::sync::{mpsc, oneshot};
 use turso::Builder;
@@ -300,11 +301,11 @@ impl Store for TursoStore {
     fn delete_workspaces(
         &self,
         workspace_ids: &[WorkspaceId],
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>> {
         let workspace_ids = workspace_ids.to_vec();
         Box::pin(async move {
             if workspace_ids.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
             self.send_write(|reply| {
                 WriteCommand::Catalog(CatalogWrite::DeleteWorkspaces {
@@ -589,6 +590,53 @@ impl Store for TursoStore {
                 })
             })
             .await
+        })
+    }
+
+    fn lookup_worker_dispatch(
+        &self,
+        parent: &ThreadId,
+        origin: &DispatchOrigin,
+        key: &str,
+        hash: &str,
+    ) -> BoxFuture<'_, Result<Option<WorkerBatchSummary>, StoreError>> {
+        let origin = origin.clone();
+        let (parent, key, hash) = (parent.clone(), key.to_owned(), hash.to_owned());
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let source = worker::dispatch_source(&parent, origin)?;
+            let result =
+                worker::lookup_dispatch(guard.connection(), &parent, source.as_ref(), &key, &hash)
+                    .await;
+            guard.recycle();
+            result
+        })
+    }
+
+    fn latest_worker_run_for_child(
+        &self,
+        parent: &ThreadId,
+        child: &ThreadId,
+    ) -> BoxFuture<'_, Result<Option<(WorkerRunWorkspace, WorkerWriteAccess)>, StoreError>> {
+        let (parent, child) = (parent.clone(), child.clone());
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let result = worker::latest_run(guard.connection(), &parent, &child).await;
+            guard.recycle();
+            result
+        })
+    }
+
+    fn count_running_workers_outside(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> BoxFuture<'_, Result<i64, StoreError>> {
+        let ids = workspace_ids.to_vec();
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let result = worker::outside_workers(guard.connection(), &ids).await;
+            guard.recycle();
+            result
         })
     }
 

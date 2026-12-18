@@ -233,8 +233,8 @@ pub struct WorkspaceDiff {
 
 /// Object-safe asynchronous VCS boundary isolating Git (MVP) and future Jujutsu (V1) backends.
 ///
-/// Mutating methods ([`Self::create_workspace`], [`Self::create_child_workspace`], and
-/// [`Self::remove_workspace`]) are **not cancel-safe**: dropping their future mid-flight may leave
+/// Mutating methods ([`Self::create_workspace`], [`Self::create_child_workspace`],
+/// [`Self::delete_local_branch_at_oid`], and [`Self::remove_workspace`]) are **not cancel-safe**: dropping their future mid-flight may leave
 /// a Git subprocess's filesystem mutation partially applied.
 pub trait WorkspaceVcs: Send + Sync {
     /// Verifies that `workspace_path` is a repository or linked worktree root.
@@ -396,6 +396,18 @@ pub trait WorkspaceVcs: Send + Sync {
         workspace_path: &'a Path,
         base_ref: &'a str,
     ) -> BoxFuture<'a, Result<VcsSnapshotFacts, VcsError>>;
+
+    /// Rolls back a local branch only if its tip still matches the start commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid names or failed compare-and-delete operations.
+    fn delete_local_branch_at_oid<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        branch_name: &'a str,
+        expected_oid: &'a str,
+    ) -> BoxFuture<'a, Result<(), VcsError>>;
 
     /// Removes a linked worktree according to `mode` and prunes stale worktree metadata.
     ///

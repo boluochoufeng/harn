@@ -1,11 +1,15 @@
 //! Project, workspace, and provider-instance write commands and SQL executors.
 
-use harn_protocol::{ProjectId, ProviderInstanceId, WorkspaceId};
+use harn_protocol::{
+    ProjectId, ProviderInstanceId, WorkerBatchId, WorkerBatchSummary, WorkspaceId,
+};
 use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Value};
 
-use super::super::codec::{map_turso_error, opt_i64_value, opt_str_value, opt_string_value};
+use super::super::codec::{
+    map_turso_error, opt_i64_value, opt_str_value, opt_string_value, req_text,
+};
 use crate::error::StoreError;
 use crate::models::{
     NewProject, NewProviderInstance, NewRootWorkspace, NewWorkspace, ProjectRecord,
@@ -35,7 +39,7 @@ pub(in crate::turso_store) enum CatalogWrite {
     },
     DeleteWorkspaces {
         workspace_ids: Vec<WorkspaceId>,
-        reply: oneshot::Sender<Result<(), StoreError>>,
+        reply: oneshot::Sender<Result<Vec<WorkerBatchSummary>, StoreError>>,
     },
     CreateProviderInstance {
         instance: NewProviderInstance,
@@ -208,7 +212,8 @@ async fn exec_delete_project(conn: &Connection, project_id: &ProjectId) -> Resul
     Ok(())
 }
 
-async fn exec_create_workspace(
+/// Registers a workspace on the caller's connection or transaction.
+pub(super) async fn exec_create_workspace(
     conn: &Connection,
     workspace: NewWorkspace,
 ) -> Result<WorkspaceRecord, StoreError> {
@@ -295,33 +300,41 @@ async fn exec_delete_workspace(
 async fn exec_delete_workspaces(
     conn: &mut Connection,
     workspace_ids: &[WorkspaceId],
-) -> Result<(), StoreError> {
-    if workspace_ids.is_empty() {
-        return Ok(());
-    }
-
-    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
-        .await
-        .map_err(map_turso_error)?;
-
-    let result = async {
+) -> Result<Vec<WorkerBatchSummary>, StoreError> {
+    super::immediate(conn, async |tx| {
+        let mut rows = tx
+            .query(
+                "SELECT DISTINCT r.batch_id FROM worker_runs r
+                 JOIN worker_batches b ON b.id = r.batch_id
+                 JOIN threads p ON p.id = b.parent_thread_id
+                 LEFT JOIN threads c ON c.id = r.worker_thread_id
+                 WHERE p.workspace_id NOT IN (SELECT value FROM json_each(?1))
+                   AND (c.workspace_id IN (SELECT value FROM json_each(?1))
+                        OR r.workspace_id IN (SELECT value FROM json_each(?1)))
+                 ORDER BY r.batch_id ASC",
+                [serde_json::to_string(workspace_ids)?],
+            )
+            .await
+            .map_err(map_turso_error)?;
+        let mut affected = Vec::new();
+        while let Some(row) = rows.next().await.map_err(map_turso_error)? {
+            affected.push(WorkerBatchId::try_new(req_text(
+                &row,
+                0,
+                "worker_runs.batch_id",
+            )?)?);
+        }
+        drop(rows);
         for workspace_id in workspace_ids {
-            exec_delete_workspace(&tx, workspace_id).await?;
+            exec_delete_workspace(tx, workspace_id).await?;
         }
-        Ok(())
-    }
-    .await;
-
-    match result {
-        Ok(()) => {
-            tx.commit().await.map_err(map_turso_error)?;
-            Ok(())
+        let mut batches = Vec::with_capacity(affected.len());
+        for id in affected {
+            batches.push(super::super::worker::batch_by_id(tx, &id).await?);
         }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
-        }
-    }
+        Ok(batches)
+    })
+    .await
 }
 
 async fn exec_create_provider_instance(

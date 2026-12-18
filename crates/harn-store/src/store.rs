@@ -6,9 +6,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, EnvironmentId, EventSeq, FocusCounts, ProjectId,
-    ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerAccess, WorkerBatchId,
-    WorkerBatchSummary, WorkerCancelReason, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, DispatchOrigin, EnvironmentId, EventSeq,
+    FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId,
+    WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace,
+    WorkerWriteAccess, WorkspaceId,
 };
 
 use crate::error::StoreError;
@@ -132,7 +133,7 @@ pub trait Store: Send + Sync {
     -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Atomically deletes `workspace_ids` in caller-supplied order inside a single immediate
-    /// transaction.
+    /// transaction and returns surviving batches with detached links.
     ///
     /// Callers removing a parent/child subtree should order leaves before parents. Cascades to
     /// threads, events, annotations, checkpoints, and artifacts, and detaches any surviving direct
@@ -146,7 +147,7 @@ pub trait Store: Send + Sync {
     fn delete_workspaces(
         &self,
         workspace_ids: &[WorkspaceId],
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
+    ) -> BoxFuture<'_, Result<Vec<WorkerBatchSummary>, StoreError>>;
 
     /// Inserts a new provider account instance row.
     ///
@@ -363,6 +364,42 @@ pub trait Store: Send + Sync {
         hold: AutoWakeHold,
         updated_at_ms: i64,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Looks up a matching request and rejects reuse with different parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidStateTransition`] for an invalid origin or conflicting key
+    /// hash, or propagates storage and decoding failures.
+    fn lookup_worker_dispatch(
+        &self,
+        parent: &ThreadId,
+        origin: &DispatchOrigin,
+        key: &str,
+        hash: &str,
+    ) -> BoxFuture<'_, Result<Option<WorkerBatchSummary>, StoreError>>;
+
+    /// Recovers placement and access from the most recent dispatch by this parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedData`] for malformed workspace metadata, or propagates
+    /// storage failures.
+    fn latest_worker_run_for_child(
+        &self,
+        parent: &ThreadId,
+        child: &ThreadId,
+    ) -> BoxFuture<'_, Result<Option<(WorkerRunWorkspace, WorkerWriteAccess)>, StoreError>>;
+
+    /// Counts running children outside the workspaces being removed with their parents.
+    ///
+    /// # Errors
+    ///
+    /// Propagates serialization or storage failures from the count query.
+    fn count_running_workers_outside(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> BoxFuture<'_, Result<i64, StoreError>>;
 
     /// Replays an identical request or atomically reserves every child and appends the events.
     ///

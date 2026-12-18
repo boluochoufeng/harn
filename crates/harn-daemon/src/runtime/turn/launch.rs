@@ -225,7 +225,12 @@ impl DaemonRuntime {
                     reasoning_effort,
                     ..
                 } => (
-                    build_worker_brief_prompt(&brief.brief, &brief.paths, brief.readonly_hint),
+                    build_worker_brief_prompt(
+                        &brief.brief,
+                        &brief.paths,
+                        &brief.workspace,
+                        brief.write_access,
+                    ),
                     reasoning_effort.clone(),
                 ),
                 TurnInput::WorkerWake { runs } => (build_worker_wake_prompt(runs), None),
@@ -278,8 +283,15 @@ impl DaemonRuntime {
                                 provider_session_id,
                                 stream,
                                 turn_guard,
-                                result: matches!(input, TurnInput::WorkerBrief { .. })
-                                    .then(Default::default),
+                                result: match &input {
+                                    TurnInput::WorkerBrief { brief, .. } => {
+                                        Some(super::stream::WorkerResult::new(
+                                            &brief.workspace,
+                                            &context.workspace.path,
+                                        ))
+                                    }
+                                    _ => None,
+                                },
                             },
                         )
                         .await;

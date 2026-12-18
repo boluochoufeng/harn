@@ -300,6 +300,21 @@ impl WorkspaceVcs for GitVcs {
         Box::pin(self.snapshot_facts_impl(workspace_path, base_ref))
     }
 
+    fn delete_local_branch_at_oid<'a>(
+        &'a self,
+        repo_root: &'a Path,
+        branch_name: &'a str,
+        expected_oid: &'a str,
+    ) -> BoxFuture<'a, Result<(), VcsError>> {
+        Box::pin(async move {
+            self.validate_branch_name(repo_root, branch_name).await?;
+            let reference = format!("{LOCAL_BRANCH_REF_PREFIX}{branch_name}");
+            self.run_git_checked(repo_root, ["update-ref", "-d", &reference, expected_oid])
+                .await?;
+            Ok(())
+        })
+    }
+
     fn remove_workspace<'a>(
         &'a self,
         repo_root: &'a Path,
