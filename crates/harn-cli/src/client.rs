@@ -13,9 +13,10 @@ use harn_protocol::{
     METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
     METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
-    ProjectAddResult, ProjectListParams, ProjectListResult, ProjectRemoveParams,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKER_CANCEL,
+    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
+    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION,
+    ProjectAddParams, ProjectAddResult, ProjectListParams, ProjectListResult, ProjectRemoveParams,
     ProjectRemoveResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
     ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
     ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, RequestId, RpcErrorKind,
@@ -26,9 +27,11 @@ use harn_protocol::{
     ThreadDeleteParams, ThreadDeleteResult, ThreadEventsParams, ThreadEventsResult,
     ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
     ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
-    decode_frame, encode_ndjson_line,
+    ThreadSendMessageResult, WorkerCancelParams, WorkerCancelResult, WorkerDispatchParams,
+    WorkerDispatchResult, WorkerListTargetsResult, WorkerStatusParams, WorkerStatusResult,
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame,
+    encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -221,6 +224,39 @@ impl DaemonClient {
             DRIVER_RPC_TIMEOUT,
         )
         .await
+    }
+
+    /// Lists worker targets with their current driver capabilities.
+    pub(crate) async fn worker_list_targets(&mut self) -> Result<WorkerListTargetsResult> {
+        self.call_no_params(METHOD_WORKER_LIST_TARGETS, DRIVER_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Dispatches a batch that may provision isolated worktrees.
+    pub(crate) async fn worker_dispatch(
+        &mut self,
+        params: &WorkerDispatchParams,
+    ) -> Result<WorkerDispatchResult> {
+        self.call(METHOD_WORKER_DISPATCH, Some(params), VCS_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Reads batches belonging to the specified parent.
+    pub(crate) async fn worker_status(
+        &mut self,
+        params: &WorkerStatusParams,
+    ) -> Result<WorkerStatusResult> {
+        self.call(METHOD_WORKER_STATUS, Some(params), RPC_TIMEOUT)
+            .await
+    }
+
+    /// Requests cancellation and returns the current run snapshot.
+    pub(crate) async fn worker_cancel(
+        &mut self,
+        params: &WorkerCancelParams,
+    ) -> Result<WorkerCancelResult> {
+        self.call(METHOD_WORKER_CANCEL, Some(params), DRIVER_RPC_TIMEOUT)
+            .await
     }
 
     pub(crate) async fn thread_list(

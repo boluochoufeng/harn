@@ -6,14 +6,17 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 use harn_protocol::{
     AgentActivity, ApprovalAction, ApprovalDecision, ApprovalResolution, AuthStatus,
-    ContextCompactionPhase, EventPayload, Project, ProjectAddResult, ProjectListResult,
-    ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
-    ProviderListInstancesResult, ProviderProbeHealthResult, ProviderRefreshQuotaResult,
-    QuestionItem, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
-    ThreadCreateResult, ThreadDeleteResult, ThreadEventsResult, ThreadListResult,
-    ThreadSendMessageResult, ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus,
-    ToolResultEvent, Workspace, WorkspaceCreateResult, WorkspaceId, WorkspaceListResult,
-    WorkspaceRemoveResult,
+    ContextCompactionPhase, DispatchOrigin, EventPayload, Project, ProjectAddResult,
+    ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus,
+    ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
+    ProviderRefreshQuotaResult, QuestionItem, QuotaAvailability, SubAgentActivityKind,
+    SystemHelloResult, SystemStatusResult, Thread, ThreadCreateResult, ThreadDeleteResult,
+    ThreadEventsResult, ThreadListResult, ThreadSendMessageResult, ThreadStatus, ToolCallEvent,
+    ToolCallInput, ToolCallStatus, ToolResultEvent, WorkerBatchSummary, WorkerCancelReason,
+    WorkerCancelResult, WorkerChangeReport, WorkerDeliveryState, WorkerDispatchResult,
+    WorkerListTargetsResult, WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus,
+    WorkerRunSummary, WorkerRunWorkspace, WorkerStatusResult, WorkerWakeMode, WorkerWriteAccess,
+    Workspace, WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -397,6 +400,224 @@ pub(crate) fn render_provider_quota(
             }
             Ok(out.trim_end().to_owned())
         }
+    }
+}
+
+/// Lists enabled targets and the protection offered for each access mode.
+pub(crate) fn render_worker_targets(
+    format: OutputFormat,
+    res: &WorkerListTargetsResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => {
+            if res.targets.is_empty() {
+                return Ok("No worker targets enabled.".into());
+            }
+            let mut out = String::new();
+            for target in &res.targets {
+                let quota = match target.quota_availability {
+                    QuotaAvailability::Available => "available".into(),
+                    QuotaAvailability::RateLimited {
+                        earliest_reset_at_ms: Some(ms),
+                    } => format!("rate_limited(reset={ms})"),
+                    QuotaAvailability::RateLimited {
+                        earliest_reset_at_ms: None,
+                    } => "rate_limited".into(),
+                    _ => "unknown".into(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{} ({}) driver={} models={} quota={quota}\n  read_only={}\n  read_write={}",
+                    target.provider_instance_id,
+                    target.label,
+                    target.driver_kind,
+                    target.models.len(),
+                    target.protection.read_only,
+                    target.protection.read_write
+                );
+            }
+            Ok(out.trim_end().to_owned())
+        }
+    }
+}
+
+/// Shows the batch returned by a new or replayed dispatch.
+pub(crate) fn render_worker_dispatched(
+    format: OutputFormat,
+    res: &WorkerDispatchResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_worker_batch(&res.batch)),
+    }
+}
+
+/// Shows each matching batch with its current run states.
+pub(crate) fn render_worker_status(
+    format: OutputFormat,
+    res: &WorkerStatusResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human if res.batches.is_empty() => Ok("No worker batches found.".into()),
+        OutputFormat::Human => Ok(res
+            .batches
+            .iter()
+            .map(format_worker_batch)
+            .collect::<Vec<_>>()
+            .join("\n")),
+    }
+}
+
+/// Reports the run state observed by the cancellation request.
+pub(crate) fn render_worker_cancel(
+    format: OutputFormat,
+    res: &WorkerCancelResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format_worker_run(&res.run)),
+    }
+}
+
+fn format_worker_batch(batch: &WorkerBatchSummary) -> String {
+    let wake = match batch.wake_mode {
+        WorkerWakeMode::Manual => "manual",
+        WorkerWakeMode::Auto => "auto",
+        _ => "unknown",
+    };
+    let origin = match &batch.origin {
+        DispatchOrigin::Explicit => "explicit".into(),
+        DispatchOrigin::AgentTurn { source_turn_id } => format!("agent_turn({source_turn_id})"),
+        _ => "unknown".into(),
+    };
+    let mut out = format!(
+        "batch {} parent={} wake_mode={wake} origin={origin} runs={}",
+        batch.batch_id,
+        batch.parent_thread_id,
+        batch.runs.len()
+    );
+    for run in &batch.runs {
+        let _ = write!(out, "\n  {}", format_worker_run(run));
+    }
+    out
+}
+
+fn format_worker_run(run: &WorkerRunSummary) -> String {
+    let workspace = match &run.workspace {
+        WorkerRunWorkspace::Inherit => "inherit".into(),
+        WorkerRunWorkspace::Isolated {
+            branch_or_change,
+            workspace_id,
+            ..
+        } => {
+            let id = workspace_id
+                .as_ref()
+                .map_or("detached", WorkspaceId::as_str);
+            format!("isolated({branch_or_change}, {id})")
+        }
+        _ => "unknown".into(),
+    };
+    let access = match run.write_access {
+        WorkerWriteAccess::ReadOnly => "read_only",
+        WorkerWriteAccess::ReadWrite => "read_write",
+        _ => "unknown",
+    };
+    let thread = run
+        .worker_thread_id
+        .as_ref()
+        .map_or("detached", |id| id.as_str());
+    let (status, detail) = match &run.status {
+        WorkerRunStatus::Running => ("running".into(), None),
+        WorkerRunStatus::Settled {
+            outcome, delivery, ..
+        } => {
+            let delivery = match delivery {
+                WorkerDeliveryState::Pending => "pending",
+                WorkerDeliveryState::Claimed { .. } => "claimed",
+                WorkerDeliveryState::UncertainDelivery { .. } => "uncertain_delivery",
+                WorkerDeliveryState::Submitted { .. } => "submitted",
+                _ => "unknown",
+            };
+            let (head, detail) = format_worker_outcome(outcome);
+            (format!("{head} delivery={delivery}"), detail)
+        }
+        _ => ("unknown".into(), None),
+    };
+    let mut out = format!(
+        "run {} status={status} workspace={workspace} write_access={access} provider={}/{} thread={thread}",
+        run.run_id, run.provider.label, run.provider.driver_kind
+    );
+    if let Some(detail) = detail {
+        let _ = write!(out, " {detail}");
+    }
+    out
+}
+
+fn inline_text(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+fn format_worker_outcome(outcome: &WorkerRunOutcome) -> (String, Option<String>) {
+    match outcome {
+        WorkerRunOutcome::Completed {
+            summary, changes, ..
+        } => {
+            let mut detail = String::new();
+            match changes {
+                WorkerChangeReport::Summary(diff) => {
+                    let _ = write!(
+                        detail,
+                        "changes={} files (+{}/-{})",
+                        diff.total_files, diff.total_additions, diff.total_deletions
+                    );
+                    if diff.is_truncated {
+                        detail.push_str(" truncated");
+                    }
+                    detail.push(' ');
+                }
+                WorkerChangeReport::Unavailable { reason } => {
+                    let _ = write!(
+                        detail,
+                        "changes=unavailable({}) ",
+                        inline_text(reason.trim())
+                    );
+                }
+                WorkerChangeReport::NotTracked => {}
+                _ => detail.push_str("changes=unknown "),
+            }
+            match summary {
+                WorkerResultSummary::Text { text, truncated } => {
+                    let _ = write!(detail, "summary={}", inline_text(text));
+                    if *truncated {
+                        detail.push_str(" [truncated]");
+                    }
+                }
+                WorkerResultSummary::EmptyAfterDenial { denied_tool_count } => {
+                    let _ = write!(detail, "summary=empty_after_denial({denied_tool_count})");
+                }
+                WorkerResultSummary::Empty => detail.push_str("summary=empty"),
+                _ => detail.push_str("summary=unknown"),
+            }
+            ("completed".into(), Some(detail))
+        }
+        WorkerRunOutcome::Failed { code, message } => {
+            let detail = (!message.trim().is_empty())
+                .then(|| format!("message={}", inline_text(message.trim())));
+            (format!("failed({code})"), detail)
+        }
+        WorkerRunOutcome::Cancelled { reason } => {
+            let reason = match reason {
+                WorkerCancelReason::UserStopAll => "user_stop_all",
+                WorkerCancelReason::WorkerCancel => "worker_cancel",
+                WorkerCancelReason::WorkspaceRemoved => "workspace_removed",
+                WorkerCancelReason::ParentRemoved => "parent_removed",
+                _ => "unknown",
+            };
+            (format!("cancelled({reason})"), None)
+        }
+        _ => ("unknown".into(), None),
     }
 }
 
@@ -825,9 +1046,216 @@ fn format_rss(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use harn_protocol::{EventSeq, FocusCounts};
+    use harn_protocol::{
+        DriverKind, EventSeq, FocusCounts, WorkerDiffSummary, WorkerProtectionNotes,
+        WorkerProviderSnapshot, WorkerTarget,
+    };
 
     use super::*;
+
+    #[test]
+    fn renders_worker_targets_with_quota_and_protection() {
+        let mut res = WorkerListTargetsResult { targets: vec![] };
+        assert_eq!(
+            render_worker_targets(OutputFormat::Human, &res).unwrap(),
+            "No worker targets enabled."
+        );
+        res.targets.push(WorkerTarget {
+            provider_instance_id: "a".parse().unwrap(),
+            driver_kind: DriverKind::Codex,
+            label: "Account".into(),
+            protection: WorkerProtectionNotes {
+                read_only: "review".into(),
+                read_write: "edit".into(),
+            },
+            models: vec![],
+            quota_availability: QuotaAvailability::Unknown,
+        });
+        for (quota, expected) in [
+            (QuotaAvailability::Unknown, "unknown"),
+            (QuotaAvailability::Available, "available"),
+            (
+                QuotaAvailability::RateLimited {
+                    earliest_reset_at_ms: None,
+                },
+                "rate_limited",
+            ),
+            (
+                QuotaAvailability::RateLimited {
+                    earliest_reset_at_ms: Some(123),
+                },
+                "rate_limited(reset=123)",
+            ),
+        ] {
+            res.targets[0].quota_availability = quota;
+            assert_eq!(
+                render_worker_targets(OutputFormat::Human, &res).unwrap(),
+                format!(
+                    "a (Account) driver=codex models=0 quota={expected}\n  read_only=review\n  read_write=edit"
+                )
+            );
+        }
+        assert_eq!(
+            render_worker_targets(OutputFormat::Json, &res).unwrap(),
+            render_json(&res).unwrap()
+        );
+    }
+
+    fn worker_run(id: &str, status: WorkerRunStatus) -> WorkerRunSummary {
+        WorkerRunSummary {
+            run_id: id.parse().unwrap(),
+            worker_thread_id: None,
+            child_turn_id: format!("turn_{id}").parse().unwrap(),
+            workspace: WorkerRunWorkspace::Isolated {
+                workspace_id: None,
+                branch_or_change: "topic".into(),
+                base_ref: "base".into(),
+            },
+            write_access: WorkerWriteAccess::ReadWrite,
+            provider: WorkerProviderSnapshot {
+                instance_id: None,
+                driver_kind: DriverKind::Codex,
+                label: "Account".into(),
+            },
+            brief: "fix".into(),
+            status,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn renders_worker_batches_and_cancelled_run() {
+        let mut status = WorkerStatusResult { batches: vec![] };
+        assert_eq!(
+            render_worker_status(OutputFormat::Human, &status).unwrap(),
+            "No worker batches found."
+        );
+        let settled = |outcome, delivery| WorkerRunStatus::Settled {
+            outcome,
+            delivery,
+            settled_at_ms: 2,
+        };
+        let completed = |summary, changes| WorkerRunOutcome::Completed {
+            summary,
+            changes,
+            usage: None,
+        };
+        let mut active = worker_run("r1", WorkerRunStatus::Running);
+        active.workspace = WorkerRunWorkspace::Inherit;
+        active.write_access = WorkerWriteAccess::ReadOnly;
+        active.worker_thread_id = Some("child".parse().unwrap());
+        let done = worker_run(
+            "r2",
+            settled(
+                completed(
+                    WorkerResultSummary::Text {
+                        text: "first\nsecond".into(),
+                        truncated: true,
+                    },
+                    WorkerChangeReport::Summary(WorkerDiffSummary {
+                        total_files: 3,
+                        total_additions: 7,
+                        total_deletions: 2,
+                        is_truncated: true,
+                        files: vec![],
+                    }),
+                ),
+                WorkerDeliveryState::Pending,
+            ),
+        );
+        let denied = worker_run(
+            "r3",
+            settled(
+                completed(
+                    WorkerResultSummary::EmptyAfterDenial {
+                        denied_tool_count: 2,
+                    },
+                    WorkerChangeReport::Unavailable {
+                        reason: "missing\nrepo".into(),
+                    },
+                ),
+                WorkerDeliveryState::Claimed {
+                    parent_turn_id: "t".parse().unwrap(),
+                },
+            ),
+        );
+        let failed = worker_run(
+            "r4",
+            settled(
+                WorkerRunOutcome::Failed {
+                    code: "boom".into(),
+                    message: "line1\nline2".into(),
+                },
+                WorkerDeliveryState::UncertainDelivery {
+                    parent_turn_id: "t".parse().unwrap(),
+                },
+            ),
+        );
+        let cancel = WorkerCancelResult {
+            run: worker_run(
+                "r5",
+                settled(
+                    WorkerRunOutcome::Cancelled {
+                        reason: WorkerCancelReason::WorkerCancel,
+                    },
+                    WorkerDeliveryState::Submitted {
+                        parent_turn_id: "t".parse().unwrap(),
+                    },
+                ),
+            ),
+        };
+        let dispatch = WorkerDispatchResult {
+            batch: WorkerBatchSummary {
+                batch_id: "b".parse().unwrap(),
+                parent_thread_id: "p".parse().unwrap(),
+                workspace_id: "ws".parse().unwrap(),
+                origin: DispatchOrigin::AgentTurn {
+                    source_turn_id: "src".parse().unwrap(),
+                },
+                wake_mode: WorkerWakeMode::Auto,
+                created_at_ms: 1,
+                runs: vec![active, done, denied, failed, cancel.run.clone()],
+            },
+        };
+        status.batches.push(dispatch.batch.clone());
+        let text = render_worker_status(OutputFormat::Human, &status).unwrap();
+        assert_eq!(
+            text,
+            render_worker_dispatched(OutputFormat::Human, &dispatch).unwrap()
+        );
+        assert_eq!(text.lines().count(), 6);
+        let isolated = "workspace=isolated(topic, detached) write_access=read_write provider=Account/codex thread=detached";
+        for line in [
+            "batch b parent=p wake_mode=auto origin=agent_turn(src) runs=5".to_owned(),
+            "run r1 status=running workspace=inherit write_access=read_only provider=Account/codex thread=child".to_owned(),
+            format!(
+                "run r2 status=completed delivery=pending {isolated} changes=3 files (+7/-2) truncated summary=first second [truncated]"
+            ),
+            format!(
+                "run r3 status=completed delivery=claimed {isolated} changes=unavailable(missing repo) summary=empty_after_denial(2)"
+            ),
+            format!("run r4 status=failed(boom) delivery=uncertain_delivery {isolated} message=line1 line2"),
+            format!("run r5 status=cancelled(worker_cancel) delivery=submitted {isolated}"),
+        ] {
+            assert!(text.contains(&line), "{line:?} missing in {text}");
+        }
+        assert_eq!(
+            render_worker_cancel(OutputFormat::Human, &cancel).unwrap(),
+            text.lines().last().unwrap().trim()
+        );
+        assert_eq!(
+            render_worker_status(OutputFormat::Json, &status).unwrap(),
+            render_json(&status).unwrap()
+        );
+        assert_eq!(
+            render_worker_dispatched(OutputFormat::Json, &dispatch).unwrap(),
+            render_json(&dispatch).unwrap()
+        );
+        assert_eq!(
+            render_worker_cancel(OutputFormat::Json, &cancel).unwrap(),
+            render_json(&cancel).unwrap()
+        );
+    }
 
     #[test]
     fn renders_deleted_thread_with_optional_children() {

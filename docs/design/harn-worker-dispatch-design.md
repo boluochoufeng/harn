@@ -1,6 +1,6 @@
 # Harn 跨 Agent 异步 Worker 派发架构设计（Worker Dispatch）
 
-> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15；现状与 PR 2 对齐：2026-12-17；`W2` 终稿定稿：2026-12-17） · **代码基线**：`23b0b25`（`W1` Slice 1 已合入 `4a05db4`..`089eec3`，叠加 PR 1 工作区生命周期 `5b70bd3` 与 PR 2 空闲线程删除 `87ab4e3`；**`W2` 为设计定稿，待 `W2.1` / `W2.2` 落地**，当前已落地精确字段以 [harn-protocol](../../crates/harn-protocol/src/) 为准）
+> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15；现状与 PR 2 对齐：2026-12-17；`W2` 终稿定稿：2026-12-17；`W2` 落地同步：2026-12-18） · **代码基线**：`5461f54`（`W1` Slice 1 已合入 `4a05db4`..`089eec3`，叠加 PR 1 工作区生命周期 `5b70bd3`、PR 2 空闲线程删除 `87ab4e3` 与 `W2.1` `5461f54`；`W2.2` `harn worker` CLI 随本轮一并完成，精确字段以 [harn-protocol](../../crates/harn-protocol/src/) 为准）
 > **关联文档**：[全产品领域重构计划（前置 R1–R4）](harn-domain-refactor-plan.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [系统架构](harn-architecture.md) · [协议与 Schema 基线](harn-protocol-and-schema.md) · [工程规范](../../AGENTS.md)
 
 ---
@@ -446,7 +446,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 | **`W1.4`** | `harn-daemon`（安全鉴权与 MCP 桥接） | `WorkerBridgeAuth` 预分配代次（`PendingStartup` → `Active` → `revoke`）、`ConnectionPhase::WorkerBridge` 静态白名单与准入复验、`harnd mcp-worker-bridge` 子命令（4 工具 + `server/discover` `-32601`） | token 防重放/启动期握手/代次失效/越权 RPC 拒绝/深度 1 不注入集成测试 + `mcp-worker-bridge` stdio 端到端测试 + 真机 Codex/Agy 跨模型派发与二轮复审实测 |
 | **`W1.5`** | `apps/web` | `catalogReducer` `workerBatches` + `projection.snapshot_end` 原子收口、`turn_completed` Diff 静默刷新、独立于 `WorkRail` 的 Worker Batch 卡片、`WorkerBrief`/`WorkerWake` 时间线样式、`Waiting for workers` 控制条、线程栏 1 层分组与快捷键、设置页 `Allow as worker` + `protection_note` | Vitest（`catalogReducer`、`timelineProjection`、`liveMode`、`conversationUx`）全绿 + 浏览器连真实 `harnd` 全流程验收 |
 
-### Slice 2（`W2`）：隔离并行开发（`new_child` Worktree）与 `harn worker` CLI（设计定稿，待落地）
+### Slice 2（`W2`）：隔离并行开发（`new_child` Worktree）与 `harn worker` CLI（已完成）
 
 #### 核心裁决（已与 Codex 只读审查对齐）
 1. **无 `base_policy`**：`new_child` 固定从父工作区已提交 `HEAD` OID 派生（每批钉死一次），不检查脏树、不复制或 stash 未提交改动；`preflight_worktree_create(..., Child { parent_workspace_path, base_ref_override: Some("HEAD") })` 仅 `Ready` 放行，其余全部变体（非 Git、`ParentNotInRepository`、`UnbornRepository`、orphan `HEAD` 返回的 `BaseRefNotFound` 等）映射为 `InvalidParams`（`-32602`），子进程/IO 错误经 `map_vcs_error` 保留区分。
@@ -470,8 +470,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 
 | Slice | 范围 | 核心交付 | 验收门禁 |
 | :--- | :--- | :--- | :--- |
-| **`W2.1`** | `harn-protocol` + `harn-vcs` + `harn-store` + `harn-daemon` + `mcp_bridge` + `apps/web` + 本文档 | 协议类型（单次 `protocol.ts` 同步）、`delete_local_branch_at_oid` 与 `create_new_worktree_new_branch` 部分失败清理、`0001_init.sql` 原地加列 + `delete_workspaces` 回读受影响批次 + 幂等/复用/跨工作区运行检查、`worker_dispatch_with_origin` 两段式幂等与混合批次隔离派发、`KeepChildren` 拒绝保护、`DispatchOrder::publish_workspace`、`TurnStream` 锁前 diff 摘要与两阶段字节预算、`mcp_bridge` `FlatTask` 校验、Web（`ProvidersSettingsSection` 双说明、`WorkerBatchCard` 分支与 diff 展示、`catalogReducer` 清理两类链接与 `parent_thread_id`、`mockTransport` 同步） | `HARN_UPDATE_TS=1 cargo test -p harn-protocol`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`、`(cd apps/web && npm run typecheck && npm test && npm run build)` 全绿 |
-| **`W2.2`** | `harn-cli` + 集成测试 + `harn-roadmap-and-agents-guide.md` | `harn worker list \| dispatch \| status \| cancel`（含 `--json` 与 `WorkerTaskSpec[]` `--tasks-file <path\|->`）、CLI 互斥/参数与端到端集成测试、路线图状态更新 | 上述 Rust 全仓门禁全绿 |
+| **`W2.1`** ✅ | `harn-protocol` + `harn-vcs` + `harn-store` + `harn-daemon` + `mcp_bridge` + `apps/web` + 本文档 | 协议类型（单次 `protocol.ts` 同步）、`delete_local_branch_at_oid` 与 `create_new_worktree_new_branch` 部分失败清理、`0001_init.sql` 原地加列 + `delete_workspaces` 回读受影响批次 + 幂等/复用/跨工作区运行检查、`worker_dispatch_with_origin` 两段式幂等与混合批次隔离派发、`KeepChildren` 拒绝保护、`DispatchOrder::publish_workspace`、`TurnStream` 锁前 diff 摘要与两阶段字节预算、`mcp_bridge` `FlatTask` 校验、Web（`ProvidersSettingsSection` 双说明、`WorkerBatchCard` 分支与 diff 展示、`catalogReducer` 清理两类链接与 `parent_thread_id`、`mockTransport` 同步） | `HARN_UPDATE_TS=1 cargo test -p harn-protocol`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`、`(cd apps/web && npm run typecheck && npm test && npm run build)` 全绿 |
+| **`W2.2`** ✅ | `harn-cli` + 集成测试 + `harn-roadmap-and-agents-guide.md` | `harn worker list \| dispatch \| status \| cancel`（含 `--json` 与 `WorkerTaskSpec[]` `--tasks-file <path\|->`）、CLI 互斥/参数与端到端集成测试、路线图状态更新 | 上述 Rust 全仓门禁全绿 |
 
 ---
 

@@ -10,7 +10,8 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use harn_protocol::{
     ApprovalDecision, ApprovalId, DriverKind, EventSeq, HomeIsolation, ProjectId,
-    ProviderInstanceId, RemoveMode, ThreadId, WorkspaceCreateMode, WorkspaceId,
+    ProviderInstanceId, RemoveMode, ThreadId, WorkerBatchId, WorkerRunId, WorkerTaskSpec,
+    WorkerTaskTarget, WorkerWakeMode, WorkerWorkspaceMode, WorkspaceCreateMode, WorkspaceId,
 };
 
 const ENV_HARN_HOME: &str = "HARN_HOME";
@@ -57,6 +58,35 @@ pub(crate) enum Action {
     Workspace(WorkspaceCommand),
     Provider(ProviderCommand),
     Thread(ThreadCommand),
+    Worker(WorkerCommand),
+}
+
+/// Groups worker operations by their parent conversation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkerCommand {
+    List,
+    Dispatch {
+        parent_thread_id: ThreadId,
+        wake_mode: WorkerWakeMode,
+        idempotency_key: Option<String>,
+        tasks: WorkerTasksSource,
+    },
+    Status {
+        parent_thread_id: ThreadId,
+        batch_id: Option<WorkerBatchId>,
+    },
+    Cancel {
+        parent_thread_id: ThreadId,
+        run_id: WorkerRunId,
+    },
+}
+
+/// Defers reading a task array until command execution.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkerTasksSource {
+    Inline(Box<WorkerTaskSpec>),
+    File(PathBuf),
+    Stdin,
 }
 
 /// Groups the parsed project operations.
@@ -192,6 +222,8 @@ enum TopSubcommand {
     Provider(ProviderArgs),
     #[command(about = "Create, inspect, message, approve, and cancel agent threads")]
     Thread(ThreadArgs),
+    #[command(about = "List targets, dispatch workers, and inspect or cancel runs")]
+    Worker(WorkerArgs),
 }
 
 #[derive(Debug, Args)]
@@ -708,13 +740,161 @@ struct ThreadTargetArgs {
     output: OutputArgs,
 }
 
+#[derive(Debug, Args)]
+struct WorkerArgs {
+    #[command(subcommand)]
+    command: WorkerSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerSubcommand {
+    #[command(
+        visible_alias = "ls",
+        about = "List providers enabled for worker dispatch"
+    )]
+    List(OutputArgs),
+    #[command(about = "Dispatch one task or a JSON array of tasks")]
+    Dispatch(WorkerDispatchArgs),
+    #[command(about = "Show worker batches for a parent thread")]
+    Status(WorkerStatusArgs),
+    #[command(about = "Request cancellation of a worker run")]
+    Cancel(WorkerCancelArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CliWakeMode {
+    Manual,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CliWorkspaceMode {
+    Inherit,
+    NewChild,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("dispatch_source")
+    .required(true).args(["tasks_file", "provider", "worker_thread"])))]
+struct WorkerDispatchArgs {
+    #[arg(long, value_name = "THREAD_ID", help = "Parent thread identifier")]
+    parent: ThreadId,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliWakeMode::Manual,
+        help = "When to wake the parent"
+    )]
+    wake_mode: CliWakeMode,
+
+    #[arg(
+        long,
+        value_name = "KEY",
+        help = "Replay a previous dispatch with the same key and tasks",
+        value_parser = NonEmptyStringValueParser::new()
+    )]
+    idempotency_key: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "PATH|-",
+        help = "Read a WorkerTaskSpec JSON array from a file or - for stdin"
+    )]
+    tasks_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "INSTANCE_ID",
+        help = "Start a new worker with this provider"
+    )]
+    provider: Option<ProviderInstanceId>,
+
+    #[arg(long, value_name = "THREAD_ID", help = "Reuse an existing worker")]
+    worker_thread: Option<ThreadId>,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "Instructions for a single task (required without --tasks-file)",
+        required_unless_present = "tasks_file",
+        conflicts_with = "tasks_file",
+        value_parser = parse_non_blank
+    )]
+    brief: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["tasks_file", "worker_thread"],
+        help = "Workspace for a new worker (default: inherit)"
+    )]
+    workspace_mode: Option<CliWorkspaceMode>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["tasks_file", "worker_thread"],
+        value_parser = parse_non_blank,
+        help = "Branch for --workspace-mode new-child"
+    )]
+    branch: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["tasks_file", "worker_thread"],
+        value_parser = NonEmptyStringValueParser::new(),
+        help = "Model for the new worker"
+    )]
+    model: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with = "tasks_file",
+        value_parser = NonEmptyStringValueParser::new(),
+        help = "Reasoning effort for this task"
+    )]
+    effort: Option<String>,
+
+    #[arg(
+        long = "path",
+        value_name = "PATH",
+        conflicts_with = "tasks_file",
+        value_parser = parse_non_blank,
+        help = "Workspace-relative path (repeatable)"
+    )]
+    paths: Vec<String>,
+
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(Debug, Args)]
+struct WorkerStatusArgs {
+    #[arg(long, value_name = "THREAD_ID", help = "Parent thread identifier")]
+    parent: ThreadId,
+    #[arg(long, value_name = "BATCH_ID", help = "Show only this batch")]
+    batch: Option<WorkerBatchId>,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(Debug, Args)]
+struct WorkerCancelArgs {
+    #[arg(long, value_name = "THREAD_ID", help = "Parent thread identifier")]
+    parent: ThreadId,
+    #[arg(long, value_name = "RUN_ID", help = "Worker run to cancel")]
+    run: WorkerRunId,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
 /// Parses raw CLI arguments (excluding `argv[0]`) into a typed [`Command`].
 pub(crate) fn parse_args<I>(args: I) -> Result<Command>
 where
     I: IntoIterator<Item = OsString>,
 {
     match Cli::try_parse_from(std::iter::once(OsString::from("harn")).chain(args)) {
-        Ok(parsed) => Ok(parsed.into_command()),
+        Ok(parsed) => parsed.into_command(),
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp => Ok(Command::Help(err.to_string().trim_end().to_owned())),
             ErrorKind::DisplayVersion => Ok(Command::Version),
@@ -724,7 +904,7 @@ where
 }
 
 impl Cli {
-    fn into_command(self) -> Command {
+    fn into_command(self) -> Result<Command> {
         let (format, action) = match self.command {
             TopSubcommand::Status(args) => (
                 if args.json {
@@ -746,17 +926,89 @@ impl Cli {
                 let (format, command) = into_provider_command(cmd.command);
                 (format, Action::Provider(command))
             }
+            TopSubcommand::Worker(cmd) => {
+                let (format, command) = into_worker_command(cmd.command)?;
+                (format, Action::Worker(command))
+            }
             TopSubcommand::Thread(cmd) => {
                 let (format, command) = into_thread_command(cmd.command);
                 (format, Action::Thread(command))
             }
         };
-        Command::Run(RunCommand {
+        Ok(Command::Run(RunCommand {
             format,
             socket: self.socket,
             action,
-        })
+        }))
     }
+}
+
+fn into_worker_command(command: WorkerSubcommand) -> Result<(OutputFormat, WorkerCommand)> {
+    Ok(match command {
+        WorkerSubcommand::List(output) => (output.format(), WorkerCommand::List),
+        WorkerSubcommand::Status(args) => (
+            args.output.format(),
+            WorkerCommand::Status {
+                parent_thread_id: args.parent,
+                batch_id: args.batch,
+            },
+        ),
+        WorkerSubcommand::Cancel(args) => (
+            args.output.format(),
+            WorkerCommand::Cancel {
+                parent_thread_id: args.parent,
+                run_id: args.run,
+            },
+        ),
+        WorkerSubcommand::Dispatch(args) => {
+            let tasks = if let Some(path) = args.tasks_file {
+                if path.as_os_str() == "-" {
+                    WorkerTasksSource::Stdin
+                } else {
+                    WorkerTasksSource::File(path)
+                }
+            } else {
+                let target = if let Some(worker_thread_id) = args.worker_thread {
+                    WorkerTaskTarget::ExistingWorker { worker_thread_id }
+                } else {
+                    let workspace = match args.workspace_mode {
+                        Some(CliWorkspaceMode::NewChild) => WorkerWorkspaceMode::NewChild {
+                            branch_name: args.branch,
+                        },
+                        _ if args.branch.is_some() => {
+                            bail!("--branch requires --workspace-mode new-child")
+                        }
+                        _ => WorkerWorkspaceMode::Inherit {},
+                    };
+                    WorkerTaskTarget::NewThread {
+                        provider_instance_id: args
+                            .provider
+                            .expect("clap requires exactly one dispatch source"),
+                        model_id: args.model,
+                        workspace,
+                    }
+                };
+                WorkerTasksSource::Inline(Box::new(WorkerTaskSpec {
+                    target,
+                    brief: args.brief.expect("clap requires a brief for inline tasks"),
+                    paths: args.paths,
+                    reasoning_effort: args.effort,
+                }))
+            };
+            (
+                args.output.format(),
+                WorkerCommand::Dispatch {
+                    parent_thread_id: args.parent,
+                    wake_mode: match args.wake_mode {
+                        CliWakeMode::Manual => WorkerWakeMode::Manual,
+                        CliWakeMode::Auto => WorkerWakeMode::Auto,
+                    },
+                    idempotency_key: args.idempotency_key,
+                    tasks,
+                },
+            )
+        }
+    })
 }
 
 fn into_project_command(command: ProjectSubcommand) -> (OutputFormat, ProjectCommand) {
@@ -1007,6 +1259,249 @@ mod tests {
     #[test]
     fn clap_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    fn parse_worker(args: &[&str]) -> Result<(OutputFormat, WorkerCommand)> {
+        let cmd = parse_args(std::iter::once(OsString::from("worker")).chain(os_args(args)))?;
+        let Command::Run(RunCommand {
+            format,
+            action: Action::Worker(worker),
+            ..
+        }) = cmd
+        else {
+            panic!("expected worker command for {args:?}");
+        };
+        Ok((format, worker))
+    }
+
+    #[test]
+    fn parses_worker_list_status_and_cancel() {
+        for name in ["list", "ls"] {
+            assert_eq!(
+                parse_worker(&[name]).unwrap(),
+                (OutputFormat::Human, WorkerCommand::List)
+            );
+            assert_eq!(
+                parse_worker(&[name, "--json"]).unwrap(),
+                (OutputFormat::Json, WorkerCommand::List)
+            );
+        }
+        assert_eq!(
+            parse_worker(&["status", "--parent", "p", "--batch", "b", "--json"]).unwrap(),
+            (
+                OutputFormat::Json,
+                WorkerCommand::Status {
+                    parent_thread_id: "p".parse().unwrap(),
+                    batch_id: Some("b".parse().unwrap())
+                }
+            )
+        );
+        assert_eq!(
+            parse_worker(&["cancel", "--parent", "p", "--run", "r"]).unwrap(),
+            (
+                OutputFormat::Human,
+                WorkerCommand::Cancel {
+                    parent_thread_id: "p".parse().unwrap(),
+                    run_id: "r".parse().unwrap()
+                }
+            )
+        );
+        for args in [
+            &["status"][..],
+            &["cancel", "--run", "r"],
+            &["cancel", "--parent", "p"],
+            &["dispatch", "--tasks-file", "-"],
+        ] {
+            assert!(parse_worker(args).is_err(), "{args:?}");
+        }
+    }
+
+    fn dispatch(args: &[&str]) -> Result<(OutputFormat, WorkerCommand)> {
+        parse_worker(&[&["dispatch", "--parent", "p"][..], args].concat())
+    }
+
+    #[test]
+    fn parses_worker_dispatch_sources_and_defaults() {
+        let defaults = |tasks| {
+            (
+                OutputFormat::Human,
+                WorkerCommand::Dispatch {
+                    parent_thread_id: "p".parse().unwrap(),
+                    wake_mode: WorkerWakeMode::Manual,
+                    idempotency_key: None,
+                    tasks,
+                },
+            )
+        };
+        assert_eq!(
+            dispatch(&["--tasks-file", "tasks.json"]).unwrap(),
+            defaults(WorkerTasksSource::File("tasks.json".into()))
+        );
+        assert_eq!(
+            dispatch(&["--tasks-file", "-"]).unwrap(),
+            defaults(WorkerTasksSource::Stdin)
+        );
+        for (extra, workspace) in [
+            (&[][..], WorkerWorkspaceMode::Inherit {}),
+            (
+                &["--workspace-mode", "inherit"],
+                WorkerWorkspaceMode::Inherit {},
+            ),
+            (
+                &["--workspace-mode", "new-child"],
+                WorkerWorkspaceMode::NewChild { branch_name: None },
+            ),
+        ] {
+            let args = [&["--provider", "a", "--brief", "review"][..], extra].concat();
+            assert_eq!(
+                dispatch(&args).unwrap(),
+                defaults(WorkerTasksSource::Inline(Box::new(WorkerTaskSpec {
+                    target: WorkerTaskTarget::NewThread {
+                        provider_instance_id: "a".parse().unwrap(),
+                        model_id: None,
+                        workspace
+                    },
+                    brief: "review".into(),
+                    paths: vec![],
+                    reasoning_effort: None,
+                })))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_worker_dispatch_options_for_new_and_reused_threads() {
+        for (flags, target) in [
+            (
+                &[
+                    "--provider",
+                    "a",
+                    "--workspace-mode",
+                    "new-child",
+                    "--branch",
+                    "topic",
+                    "--model",
+                    "m",
+                ][..],
+                WorkerTaskTarget::NewThread {
+                    provider_instance_id: "a".parse().unwrap(),
+                    model_id: Some("m".into()),
+                    workspace: WorkerWorkspaceMode::NewChild {
+                        branch_name: Some("topic".into()),
+                    },
+                },
+            ),
+            (
+                &["--worker-thread", "w"],
+                WorkerTaskTarget::ExistingWorker {
+                    worker_thread_id: "w".parse().unwrap(),
+                },
+            ),
+        ] {
+            let args = [
+                flags,
+                &[
+                    "--brief",
+                    "fix",
+                    "--effort",
+                    "high",
+                    "--path",
+                    "a",
+                    "--path",
+                    "b",
+                    "--wake-mode",
+                    "auto",
+                    "--idempotency-key",
+                    "key",
+                    "--json",
+                ],
+            ]
+            .concat();
+            assert_eq!(
+                dispatch(&args).unwrap(),
+                (
+                    OutputFormat::Json,
+                    WorkerCommand::Dispatch {
+                        parent_thread_id: "p".parse().unwrap(),
+                        wake_mode: WorkerWakeMode::Auto,
+                        idempotency_key: Some("key".into()),
+                        tasks: WorkerTasksSource::Inline(Box::new(WorkerTaskSpec {
+                            target,
+                            brief: "fix".into(),
+                            paths: vec!["a".into(), "b".into()],
+                            reasoning_effort: Some("high".into()),
+                        })),
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_worker_dispatch_options() {
+        for args in [
+            &["--brief", "review"][..],
+            &["--provider", "a"],
+            &["--worker-thread", "w"],
+            &[
+                "--provider",
+                "a",
+                "--worker-thread",
+                "w",
+                "--brief",
+                "review",
+            ],
+            &["--provider", "a", "--brief", " "],
+            &["--provider", "a", "--brief", "x", "--path", " "],
+            &[
+                "--provider",
+                "a",
+                "--brief",
+                "x",
+                "--workspace-mode",
+                "new-child",
+                "--branch",
+                " ",
+            ],
+            &["--tasks-file", ""],
+            &["--tasks-file", "--json"],
+        ] {
+            assert!(dispatch(args).is_err(), "{args:?}");
+        }
+        for flag in [
+            "--provider",
+            "--worker-thread",
+            "--brief",
+            "--workspace-mode",
+            "--branch",
+            "--model",
+            "--effort",
+            "--path",
+        ] {
+            assert!(
+                dispatch(&["--tasks-file", "-", flag, "new-child"]).is_err(),
+                "{flag}"
+            );
+        }
+        for flag in ["--model", "--workspace-mode", "--branch"] {
+            assert!(
+                dispatch(&["--worker-thread", "w", "--brief", "x", flag, "new-child"]).is_err(),
+                "{flag}"
+            );
+        }
+        for mode in [&[][..], &["--workspace-mode", "inherit"]] {
+            let args = [
+                &["--provider", "a", "--brief", "x", "--branch", "topic"][..],
+                mode,
+            ]
+            .concat();
+            assert!(
+                dispatch(&args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--branch requires --workspace-mode new-child")
+            );
+        }
     }
 
     #[test]

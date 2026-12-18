@@ -2,5 +2,6 @@
 
 mod status;
 mod support;
+mod worker;
 mod workflow;
 mod workspace_lifecycle;

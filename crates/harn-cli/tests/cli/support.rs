@@ -322,7 +322,10 @@ impl AgentSession for CliFakeSession {
                 turn_id: turn_id.clone(),
                 provider_turn_id: None,
             }));
-            match prompt.as_str() {
+            let directive = prompt
+                .strip_prefix("Review only. Do not modify files or repository state.\n\n")
+                .unwrap_or(&prompt);
+            match directive {
                 "need_approval" => {
                     let _ = tx.send(Ok(DriverEvent::ApprovalRequested {
                         auto_review: None,

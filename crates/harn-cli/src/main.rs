@@ -15,14 +15,15 @@ use harn_protocol::{
     ProviderRefreshQuotaParams, StreamDelta, StreamSnapshotItem, ThreadAnswerQuestionParams,
     ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadId,
     ThreadListParams, ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
-    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, Workspace,
-    WorkspaceChildPolicy, WorkspaceCreateParams, WorkspaceId, WorkspaceListParams,
-    WorkspaceRemoveParams,
+    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, WorkerCancelParams,
+    WorkerDispatchParams, WorkerStatusParams, WorkerTaskSpec, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateParams, WorkspaceId, WorkspaceListParams, WorkspaceRemoveParams,
 };
 
 use crate::cli::{
     Action, CliChildPolicy, Command, FollowMode, OutputFormat, ProjectCommand, ProviderCommand,
-    RunCommand, ThreadCommand, WorkspaceCommand, parse_args, resolve_socket_path,
+    RunCommand, ThreadCommand, WorkerCommand, WorkerTasksSource, WorkspaceCommand, parse_args,
+    resolve_socket_path,
 };
 use crate::client::DaemonClient;
 use crate::format::{
@@ -30,8 +31,9 @@ use crate::format::{
     format_tool_call_summary, render_json, render_project_added, render_project_list,
     render_project_removed, render_provider_added, render_provider_list, render_provider_probe,
     render_provider_quota, render_send_result, render_status, render_thread_created,
-    render_thread_deleted, render_thread_events, render_thread_list, render_workspace_created,
-    render_workspace_list, render_workspace_removed,
+    render_thread_deleted, render_thread_events, render_thread_list, render_worker_cancel,
+    render_worker_dispatched, render_worker_status, render_worker_targets,
+    render_workspace_created, render_workspace_list, render_workspace_removed,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -60,6 +62,7 @@ async fn main() -> Result<()> {
             Action::Project(cmd) => run_project(cmd, format, socket).await,
             Action::Workspace(cmd) => run_workspace(cmd, format, socket).await,
             Action::Provider(cmd) => run_provider(cmd, format, socket).await,
+            Action::Worker(cmd) => run_worker(cmd, format, socket).await,
             Action::Thread(cmd) => run_thread(cmd, format, socket).await,
         },
     }
@@ -275,6 +278,79 @@ async fn run_provider(
             println!("{}", render_provider_quota(format, &res)?);
         }
     }
+    Ok(())
+}
+
+fn load_worker_tasks(source: WorkerTasksSource) -> Result<Vec<WorkerTaskSpec>> {
+    match source {
+        WorkerTasksSource::Inline(task) => Ok(vec![*task]),
+        WorkerTasksSource::File(path) => {
+            let data = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read worker tasks from {}", path.display()))?;
+            serde_json::from_str(&data)
+                .with_context(|| format!("invalid WorkerTaskSpec JSON array in {}", path.display()))
+        }
+        WorkerTasksSource::Stdin => {
+            let data = std::io::read_to_string(std::io::stdin())
+                .context("failed to read worker tasks from stdin")?;
+            serde_json::from_str(&data).context("invalid WorkerTaskSpec JSON array on stdin")
+        }
+    }
+}
+
+async fn run_worker(
+    command: WorkerCommand,
+    format: OutputFormat,
+    socket: Option<PathBuf>,
+) -> Result<()> {
+    let output = match command {
+        WorkerCommand::List => {
+            let mut client = connect_for_socket(socket).await?;
+            render_worker_targets(format, &client.worker_list_targets().await?)?
+        }
+        WorkerCommand::Dispatch {
+            parent_thread_id,
+            tasks,
+            wake_mode,
+            idempotency_key,
+        } => {
+            let params = WorkerDispatchParams {
+                parent_thread_id,
+                tasks: load_worker_tasks(tasks)?,
+                wake_mode,
+                idempotency_key,
+            };
+            let mut client = connect_for_socket(socket).await?;
+            render_worker_dispatched(format, &client.worker_dispatch(&params).await?)?
+        }
+        WorkerCommand::Status {
+            parent_thread_id,
+            batch_id,
+        } => {
+            let mut client = connect_for_socket(socket).await?;
+            let res = client
+                .worker_status(&WorkerStatusParams {
+                    parent_thread_id,
+                    batch_id,
+                })
+                .await?;
+            render_worker_status(format, &res)?
+        }
+        WorkerCommand::Cancel {
+            parent_thread_id,
+            run_id,
+        } => {
+            let mut client = connect_for_socket(socket).await?;
+            let res = client
+                .worker_cancel(&WorkerCancelParams {
+                    parent_thread_id,
+                    run_id,
+                })
+                .await?;
+            render_worker_cancel(format, &res)?
+        }
+    };
+    println!("{output}");
     Ok(())
 }
 
