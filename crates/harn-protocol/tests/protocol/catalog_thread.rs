@@ -135,9 +135,6 @@ fn provider_dtos_round_trip() {
     };
     assert_json_round_trip(&HomeIsolation::Managed);
     assert_json_round_trip(&HomeIsolation::HostDefault);
-    assert_json_round_trip(&HomeIsolation::Custom {
-        path: "/tmp/custom".to_owned(),
-    });
     assert_json_round_trip(&ProviderListInstancesResult {
         instances: vec![instance.clone()],
     });
@@ -378,6 +375,25 @@ fn catalog_notifications_preserve_empty_collections_and_explicit_prompt_reset() 
             "system_prompt_append": null, "updated_at_ms": 42
         })
     );
+
+    let removed = CatalogChangedNotification::ProviderInstanceRemoved {
+        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+    };
+    assert_json_round_trip(&removed);
+    assert_eq!(
+        serde_json::to_value(removed).unwrap(),
+        json!({ "kind": "provider_instance_removed", "instance_id": "prv_1" })
+    );
+    assert_eq!(
+        harn_protocol::METHOD_PROVIDER_REMOVE_INSTANCE,
+        "provider.remove_instance"
+    );
+    assert_json_round_trip(&harn_protocol::ProviderRemoveInstanceParams {
+        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+    });
+    assert_json_round_trip(&harn_protocol::ProviderRemoveInstanceResult {
+        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+    });
 }
 
 #[test]

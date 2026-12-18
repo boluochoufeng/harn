@@ -131,6 +131,9 @@ pub(crate) enum ProviderCommand {
         label: String,
         isolation: HomeIsolation,
     },
+    Remove {
+        instance_id: ProviderInstanceId,
+    },
     Probe {
         instance_id: Option<ProviderInstanceId>,
     },
@@ -454,38 +457,15 @@ enum ProviderSubcommand {
     Ls(OutputArgs),
     #[command(about = "Add a provider account instance")]
     Add(ProviderAddArgs),
+    #[command(
+        visible_alias = "remove",
+        about = "Remove an unused provider account instance"
+    )]
+    Rm(ProviderRemoveArgs),
     #[command(about = "Probe provider health, authentication, and model availability")]
     Probe(ProviderTargetArgs),
     #[command(about = "Refresh provider quota snapshots")]
     Quota(ProviderTargetArgs),
-}
-
-#[derive(Debug, Args)]
-#[group(multiple = false)]
-struct ProviderIsolationArgs {
-    #[arg(long, help = "Use the host user's default provider credentials")]
-    host_default: bool,
-
-    #[arg(
-        long,
-        value_name = "DIR",
-        value_parser = NonEmptyStringValueParser::new(),
-        help = "Use a custom isolated home directory for this provider instance"
-    )]
-    home: Option<String>,
-}
-
-impl ProviderIsolationArgs {
-    fn into_isolation(self) -> HomeIsolation {
-        match (self.host_default, self.home) {
-            (false, None) => HomeIsolation::Managed,
-            (true, None) => HomeIsolation::HostDefault,
-            (false, Some(path)) => HomeIsolation::Custom { path },
-            (true, Some(_)) => {
-                unreachable!("clap ArgGroup prevents combining --host-default and --home")
-            }
-        }
-    }
 }
 
 #[derive(Debug, Args)]
@@ -501,8 +481,20 @@ struct ProviderAddArgs {
     )]
     label: String,
 
+    #[arg(long, help = "Use the host user's default provider credentials")]
+    host_default: bool,
+
     #[command(flatten)]
-    isolation: ProviderIsolationArgs,
+    output: OutputArgs,
+}
+
+#[derive(Debug, Args)]
+struct ProviderRemoveArgs {
+    #[arg(
+        value_name = "INSTANCE_ID",
+        help = "Provider instance identifier to remove"
+    )]
+    instance_id: ProviderInstanceId,
 
     #[command(flatten)]
     output: OutputArgs,
@@ -1088,7 +1080,17 @@ fn into_provider_command(command: ProviderSubcommand) -> (OutputFormat, Provider
             ProviderCommand::Add {
                 driver_kind: args.driver_kind,
                 label: args.label,
-                isolation: args.isolation.into_isolation(),
+                isolation: if args.host_default {
+                    HomeIsolation::HostDefault
+                } else {
+                    HomeIsolation::Managed
+                },
+            },
+        ),
+        ProviderSubcommand::Rm(args) => (
+            args.output.format(),
+            ProviderCommand::Remove {
+                instance_id: args.instance_id,
             },
         ),
         ProviderSubcommand::Probe(args) => (
@@ -1678,8 +1680,6 @@ mod tests {
                     driver_kind.as_str(),
                     "--label",
                     "Work",
-                    "--home",
-                    "/tmp/home",
                 ]))
                 .unwrap(),
                 Command::Run(RunCommand {
@@ -1688,9 +1688,7 @@ mod tests {
                     action: Action::Provider(ProviderCommand::Add {
                         driver_kind,
                         label: "Work".to_owned(),
-                        isolation: HomeIsolation::Custom {
-                            path: "/tmp/home".to_owned()
-                        },
+                        isolation: HomeIsolation::Managed,
                     }),
                 })
             );
@@ -2025,8 +2023,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_provider_remove_and_alias() {
+        for sub in ["rm", "remove"] {
+            assert_eq!(
+                parse_args(["provider", sub, "prv_1", "--json"].map(OsString::from)).unwrap(),
+                Command::Run(RunCommand {
+                    format: OutputFormat::Json,
+                    socket: None,
+                    action: Action::Provider(ProviderCommand::Remove {
+                        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
+                    }),
+                })
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_invocations() {
         for invalid in [
+            &["provider", "rm"][..],
+            &["provider", "rm", ""][..],
             &[][..],
             &["unknown"][..],
             &["project"][..],
@@ -2046,26 +2062,14 @@ mod tests {
                 "codex",
                 "--label",
                 "Work",
-                "--host-default",
                 "--home",
                 "/tmp/home",
-            ][..],
-            &[
-                "provider",
-                "add",
-                "codex",
-                "--label",
-                "Work",
-                "--home",
-                "/tmp/home",
-                "--host-default",
             ][..],
             &["provider", "add", "codex", "--label="][..],
             &["provider", "add", "acp", "--label", "Work"][..],
             &[
                 "provider", "add", "qwen", "--label", "Work", "--acp-id", "qwen",
             ][..],
-            &["provider", "add", "codex", "--label", "Work", "--home="][..],
             &[
                 "thread",
                 "new",

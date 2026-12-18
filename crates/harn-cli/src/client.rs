@@ -10,28 +10,28 @@ use harn_protocol::{
     BoundedLineReader, ClientKind, EventSeq, MAX_FRAME_BYTES, METHOD_PROJECT_ADD,
     METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
-    METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKER_CANCEL,
-    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
+    METHOD_PROVIDER_REMOVE_INSTANCE, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN,
+    METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
+    METHOD_THREAD_MARK_READ, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
+    METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
     METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION,
     ProjectAddParams, ProjectAddResult, ProjectListParams, ProjectListResult, ProjectRemoveParams,
     ProjectRemoveResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
     ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, RequestId, RpcErrorKind,
-    RpcErrorObject, RpcFrame, RpcNotification, RpcRequest, RpcResponse, SystemHelloParams,
-    SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
-    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDeleteParams, ThreadDeleteResult, ThreadEventsParams, ThreadEventsResult,
-    ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
-    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, WorkerCancelParams, WorkerCancelResult, WorkerDispatchParams,
-    WorkerDispatchResult, WorkerListTargetsResult, WorkerStatusParams, WorkerStatusResult,
-    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame,
-    encode_ndjson_line,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderRemoveInstanceParams,
+    ProviderRemoveInstanceResult, RequestId, RpcErrorKind, RpcErrorObject, RpcFrame,
+    RpcNotification, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult,
+    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
+    ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
+    ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
+    ThreadDeleteResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    ThreadMarkReadParams, ThreadMarkReadResult, ThreadResolveApprovalParams,
+    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult,
+    WorkerCancelParams, WorkerCancelResult, WorkerDispatchParams, WorkerDispatchResult,
+    WorkerListTargetsResult, WorkerStatusParams, WorkerStatusResult, WorkspaceCreateParams,
+    WorkspaceCreateResult, WorkspaceId, WorkspaceListParams, WorkspaceListResult,
+    WorkspaceRemoveParams, WorkspaceRemoveResult, decode_frame, encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -199,6 +199,14 @@ impl DaemonClient {
         params: &ProviderAddInstanceParams,
     ) -> Result<ProviderAddInstanceResult> {
         self.call(METHOD_PROVIDER_ADD_INSTANCE, Some(params), RPC_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn provider_remove_instance(
+        &mut self,
+        params: &ProviderRemoveInstanceParams,
+    ) -> Result<ProviderRemoveInstanceResult> {
+        self.call(METHOD_PROVIDER_REMOVE_INSTANCE, Some(params), RPC_TIMEOUT)
             .await
     }
 

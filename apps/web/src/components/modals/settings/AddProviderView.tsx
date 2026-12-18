@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronRight } from "lucide-react";
 import type { DriverKind, HomeIsolation, ProviderInstance } from "@/generated/protocol";
-import { driverDisplayName } from "@/lib/driver";
-import { DirectoryPicker } from "@/components/ui/DirectoryPicker";
+import { driverDisplayName, normalizeProviderLabel } from "@/lib/driver";
 import { useWorkbench } from "@/state/workbenchStore";
 
 interface AgentPreset {
@@ -17,45 +16,62 @@ const AGENT_PRESETS: readonly AgentPreset[] = [
   { driverKind: "cursor", description: "Cursor Agent CLI (cursor-agent)" },
 ];
 
-type IsolationMode = "host_default" | "managed" | "custom";
+type IsolationMode = HomeIsolation["mode"];
 
-function countMatchingInstances(instances: readonly ProviderInstance[], preset: AgentPreset): number {
-  return instances.filter((inst) => inst.driver_kind === preset.driverKind).length;
+function hasHostDefaultForDriver(
+  instances: readonly ProviderInstance[],
+  driverKind: DriverKind,
+): boolean {
+  return instances.some((inst) => inst.driver_kind === driverKind && !inst.isolated_home_dir);
+}
+
+function hasDuplicateLabelForDriver(
+  instances: readonly ProviderInstance[],
+  driverKind: DriverKind,
+  label: string,
+): boolean {
+  const normalized = normalizeProviderLabel(label);
+  return instances.some(
+    (inst) => inst.driver_kind === driverKind && normalizeProviderLabel(inst.label) === normalized,
+  );
 }
 
 function defaultLabelForPreset(instances: readonly ProviderInstance[], preset: AgentPreset): string {
   const name = driverDisplayName(preset.driverKind);
-  const existingCount = countMatchingInstances(instances, preset);
-  return existingCount === 0 ? name : `${name} #${existingCount + 1}`;
+  if (!hasDuplicateLabelForDriver(instances, preset.driverKind, name)) {
+    return name;
+  }
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${name} #${suffix}`;
+    if (!hasDuplicateLabelForDriver(instances, preset.driverKind, candidate)) {
+      return candidate;
+    }
+  }
 }
 
 function defaultIsolationForPreset(
   instances: readonly ProviderInstance[],
   preset: AgentPreset,
 ): IsolationMode {
-  return countMatchingInstances(instances, preset) === 0 ? "host_default" : "managed";
+  return hasHostDefaultForDriver(instances, preset.driverKind) ? "managed" : "host_default";
 }
 
 function isolationSummaryLabel(mode: IsolationMode): string {
-  switch (mode) {
-    case "host_default":
-      return "Host default login";
-    case "managed":
-      return "Managed isolated home";
-    case "custom":
-      return "Custom home directory";
-  }
+  return mode === "host_default" ? "Host default login" : "Separate isolated account";
 }
 
 export function AddProviderView({
+  initialDriverKind,
   onBack,
   onAdded,
 }: {
+  initialDriverKind?: DriverKind;
   onBack: () => void;
   onAdded: (instance: ProviderInstance) => void;
 }) {
   const wb = useWorkbench();
-  const initialPreset = AGENT_PRESETS[0]!;
+  const initialPreset =
+    AGENT_PRESETS.find((preset) => preset.driverKind === initialDriverKind) ?? AGENT_PRESETS[0]!;
 
   const [selectedPreset, setSelectedPreset] = useState(initialPreset);
   const [label, setLabel] = useState(() =>
@@ -66,9 +82,7 @@ export function AddProviderView({
     defaultIsolationForPreset(wb.providerInstances, initialPreset),
   );
   const [isolationTouched, setIsolationTouched] = useState(false);
-  const [customPath, setCustomPath] = useState("");
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [accountOptionsOpen, setAccountOptionsOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -92,6 +106,11 @@ export function AddProviderView({
     setError(null);
   };
 
+  const hostDefaultTaken = hasHostDefaultForDriver(wb.providerInstances, selectedPreset.driverKind);
+  const effectiveIsolationMode: IsolationMode =
+    hostDefaultTaken && isolationMode === "host_default" ? "managed" : isolationMode;
+  const selectedDriverName = driverDisplayName(selectedPreset.driverKind);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
@@ -102,24 +121,17 @@ export function AddProviderView({
       setError("Enter a display name for this provider.");
       return;
     }
-
-    if (isolationMode === "custom" && !customPath.trim()) {
-      setError("Enter or browse to an absolute credential home directory.");
+    if (hasDuplicateLabelForDriver(wb.providerInstances, selectedPreset.driverKind, trimmedLabel)) {
+      setError(`A ${selectedDriverName} account named "${trimmedLabel}" already exists.`);
       return;
     }
 
-    const isolation: HomeIsolation =
-      isolationMode === "custom"
-        ? { mode: "custom", path: customPath.trim() }
-        : { mode: isolationMode };
-
-    setPickerOpen(false);
     setIsSubmitting(true);
     try {
       const created = await wb.addProviderAccount({
         driverKind: selectedPreset.driverKind,
         label: trimmedLabel,
-        isolation,
+        isolation: { mode: effectiveIsolationMode },
       });
       if (mountedRef.current) {
         onAdded(created);
@@ -249,7 +261,7 @@ export function AddProviderView({
           />
         </div>
 
-        {/* Step 3: Collapsible Advanced isolation */}
+        {/* Step 3: Collapsible account login selector */}
         <div
           className="overflow-hidden rounded-[8px]"
           style={{
@@ -259,21 +271,21 @@ export function AddProviderView({
         >
           <button
             type="button"
-            onClick={() => setAdvancedOpen((open) => !open)}
-            aria-expanded={advancedOpen}
+            onClick={() => setAccountOptionsOpen((open) => !open)}
+            aria-expanded={accountOptionsOpen}
             className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left text-[12.5px] hover:bg-[var(--harn-hover)]"
             style={{ color: "var(--harn-fg)" }}
           >
             <span className="inline-flex items-center gap-1.5 font-medium">
-              {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <span>Advanced · Credential isolation</span>
+              {accountOptionsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>Account login</span>
             </span>
             <span className="text-[11.5px]" style={{ color: "var(--harn-fg-muted)" }}>
-              {isolationSummaryLabel(isolationMode)}
+              {isolationSummaryLabel(effectiveIsolationMode)}
             </span>
           </button>
 
-          {advancedOpen && (
+          {accountOptionsOpen && (
             <div
               className="flex flex-col gap-2 px-3 py-2.5"
               style={{ borderTop: "1px solid var(--harn-border)" }}
@@ -282,33 +294,31 @@ export function AddProviderView({
                 [
                   [
                     "host_default",
-                    "Inherit host default login",
-                    "Reuses your existing CLI login on this machine without extra setup.",
+                    "Use host default login",
+                    hostDefaultTaken
+                      ? `Already added for ${selectedDriverName}. Remove it first to re-add.`
+                      : "Reuses your existing CLI login on this machine.",
                   ],
                   [
                     "managed",
-                    "Managed isolated home",
-                    "Creates an isolated credential directory inside Harn for multi-account use.",
-                  ],
-                  [
-                    "custom",
-                    "Custom home directory",
-                    "Point to an existing absolute CODEX_HOME or credential folder.",
+                    "Separate isolated account",
+                    "Creates a private account directory inside Harn so logins stay separate.",
                   ],
                 ] as const
               ).map(([mode, title, desc]) => {
-                const selected = isolationMode === mode;
+                const disabled = mode === "host_default" && hostDefaultTaken;
+                const selected = effectiveIsolationMode === mode;
                 return (
                   <button
                     key={mode}
                     type="button"
+                    disabled={disabled}
                     aria-pressed={selected}
                     onClick={() => {
                       setIsolationTouched(true);
                       setIsolationMode(mode);
-                      if (mode !== "custom") setPickerOpen(false);
                     }}
-                    className="flex cursor-pointer items-start justify-between gap-2 rounded-[7px] px-2.5 py-2 text-left"
+                    className="flex cursor-pointer items-start justify-between gap-2 rounded-[7px] px-2.5 py-2 text-left disabled:cursor-not-allowed disabled:opacity-50"
                     style={{
                       background: selected ? "var(--harn-canvas)" : "transparent",
                       border: `1px solid ${selected ? "var(--harn-fg)" : "var(--harn-border-subtle)"}`,
@@ -332,60 +342,6 @@ export function AddProviderView({
                   </button>
                 );
               })}
-
-              {isolationMode === "custom" && (
-                <div className="pt-1">
-                  <label
-                    htmlFor="provider-custom-home"
-                    className="mb-1 block text-[12px]"
-                    style={{ color: "var(--harn-fg-2)" }}
-                  >
-                    Custom credential home path
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      id="provider-custom-home"
-                      type="text"
-                      value={customPath}
-                      onChange={(e) => setCustomPath(e.target.value)}
-                      placeholder="/absolute/path/to/home"
-                      className="harn-mono h-8 min-w-0 flex-1 rounded-[7px] px-2.5 text-[12.5px] outline-none"
-                      style={{
-                        background: "var(--harn-canvas)",
-                        border: "1px solid var(--harn-border-strong)",
-                        color: "var(--harn-fg)",
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setPickerOpen((open) => !open)}
-                      aria-expanded={pickerOpen}
-                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium hover:bg-[var(--harn-hover)]"
-                      style={{
-                        background: pickerOpen ? "var(--harn-hover)" : "var(--harn-canvas)",
-                        border: "1px solid var(--harn-border-strong)",
-                        color: "var(--harn-fg)",
-                      }}
-                    >
-                      <FolderOpen size={13} />
-                      <span>Browse</span>
-                    </button>
-                  </div>
-                  {pickerOpen && (
-                    <div className="mt-2">
-                      <DirectoryPicker
-                        initialPath={customPath}
-                        onSelect={(selected) => {
-                          setCustomPath(selected);
-                          setPickerOpen(false);
-                          setError(null);
-                        }}
-                        onClose={() => setPickerOpen(false)}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           )}
         </div>

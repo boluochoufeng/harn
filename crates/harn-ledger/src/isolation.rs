@@ -1,4 +1,4 @@
-//! Prepares private managed and custom account home directories.
+//! Prepares and removes private managed account home directories.
 
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
@@ -150,6 +150,68 @@ impl AccountHomes {
         Ok(target_dir)
     }
 
+    /// Removes the managed isolated home directory for `instance_id` if present.
+    ///
+    /// Rejects symlinks, non-directories, and paths escaping `accounts_root` before deleting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::InvalidInstanceId`] for unsafe IDs, [`LedgerError::UnsafePath`] if
+    /// the root or target path is a symlink, non-directory, or escapes the canonical root, or
+    /// [`LedgerError::Io`] on filesystem errors.
+    pub fn remove_home_dir(&self, instance_id: &ProviderInstanceId) -> Result<(), LedgerError> {
+        let target_dir = self.resolve_home_dir(instance_id)?;
+        let Some(root_meta) = read_symlink_metadata_if_exists(&self.accounts_root)? else {
+            return Ok(());
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(LedgerError::UnsafePath {
+                path: self.accounts_root.clone(),
+                reason: "accounts root must be a real directory".to_owned(),
+            });
+        }
+        let Some(target_meta) = read_symlink_metadata_if_exists(&target_dir)? else {
+            return Ok(());
+        };
+        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+            return Err(LedgerError::UnsafePath {
+                path: target_dir,
+                reason: "isolated account home must be a real directory".to_owned(),
+            });
+        }
+
+        let canon_root = fs::canonicalize(&self.accounts_root).map_err(|err| {
+            LedgerError::io(
+                "canonicalize accounts root",
+                self.accounts_root.clone(),
+                err,
+            )
+        })?;
+        let canon_target = fs::canonicalize(&target_dir).map_err(|err| {
+            LedgerError::io(
+                "canonicalize isolated account home",
+                target_dir.clone(),
+                err,
+            )
+        })?;
+        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+            return Err(LedgerError::UnsafePath {
+                path: target_dir,
+                reason: "resolved isolated account directory escapes accounts root".to_owned(),
+            });
+        }
+
+        match fs::remove_dir_all(&target_dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(LedgerError::io(
+                "remove isolated account home",
+                target_dir,
+                err,
+            )),
+        }
+    }
+
     /// Prepares the requested account home, leaving host defaults untouched.
     ///
     /// # Errors
@@ -164,26 +226,23 @@ impl AccountHomes {
         match isolation {
             HomeIsolation::HostDefault => Ok(None),
             HomeIsolation::Managed => self.ensure_home_dir(instance_id).map(Some),
-            HomeIsolation::Custom { path } => {
-                // A trailing slash would force the OS to follow a leaf symlink even with NOFOLLOW.
-                let path: PathBuf = Path::new(path.trim()).components().collect();
-                if !path.is_absolute() {
-                    return Err(LedgerError::UnsafePath {
-                        path,
-                        reason: "custom isolated home path must be non-empty and absolute"
-                            .to_owned(),
-                    });
-                }
-                ensure_private_directory(&path, true, "custom isolated home")?;
-                fs::canonicalize(&path)
-                    .map(Some)
-                    .map_err(|err| LedgerError::io("canonicalize custom isolated home", path, err))
-            }
             _ => Err(LedgerError::UnsafePath {
                 path: PathBuf::new(),
                 reason: "unsupported home isolation mode".to_owned(),
             }),
         }
+    }
+}
+
+fn read_symlink_metadata_if_exists(path: &Path) -> Result<Option<fs::Metadata>, LedgerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(LedgerError::io(
+            "inspect isolated directory",
+            path.to_path_buf(),
+            err,
+        )),
     }
 }
 

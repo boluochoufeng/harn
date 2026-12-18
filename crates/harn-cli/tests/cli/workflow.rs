@@ -251,11 +251,10 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
 }
 
 #[tokio::test]
-async fn harn_cli_rejects_empty_path_and_resolves_relative_provider_home() {
+async fn harn_cli_rejects_empty_path_and_removed_provider_home() {
     let temp = ShortTempDir::new("cli-home-empty");
     let work_dir = temp.root.join("caller-cwd");
     fs::create_dir_all(&work_dir).unwrap();
-    let canonical_work = fs::canonicalize(&work_dir).unwrap();
 
     let config = DaemonConfig::from_data_dir(temp.data_dir());
     let server = DaemonServer::start_with_drivers(
@@ -275,7 +274,7 @@ async fn harn_cli_rejects_empty_path_and_resolves_relative_provider_home() {
         "removed register command must fail"
     );
 
-    // Relative `--home` resolves against caller cwd rather than daemon cwd.
+    // Removed `--home` flag must fail cleanly.
     let prov_out = run_harn_in_dir(
         &sock,
         &work_dir,
@@ -284,29 +283,13 @@ async fn harn_cli_rejects_empty_path_and_resolves_relative_provider_home() {
             "add",
             "codex",
             "--label",
-            "Custom Relative",
+            "Removed Custom",
             "--home",
             "./custom-codex-home",
-            "--json",
         ],
     )
     .await;
-    assert!(
-        prov_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&prov_out.stderr)
-    );
-    let prov: ProviderAddInstanceResult = serde_json::from_slice(&prov_out.stdout).unwrap();
-    let expected_home = canonical_work.join("custom-codex-home");
-    assert_eq!(
-        prov.instance
-            .isolated_home_dir
-            .as_deref()
-            .map(PathBuf::from),
-        Some(expected_home.clone())
-    );
-    assert!(expected_home.is_dir());
-    assert_eq!(prov.instance.driver_kind, DriverKind::Codex);
+    assert!(!prov_out.status.success(), "removed --home flag must fail");
 
     for driver in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
         let added: ProviderAddInstanceResult = run_harn_json(
@@ -323,6 +306,70 @@ async fn harn_cli_rejects_empty_path_and_resolves_relative_provider_home() {
         .await;
         assert_eq!(added.instance.driver_kind, driver);
     }
+
+    // Duplicate label (case-insensitive) and duplicate host-default fail; `provider rm` cleans up.
+    let default_codex: ProviderAddInstanceResult = run_harn_json(
+        &sock,
+        &[
+            "provider",
+            "add",
+            "codex",
+            "--label",
+            "Main",
+            "--host-default",
+            "--json",
+        ],
+    )
+    .await;
+    let dup_default = run_harn_in_dir(
+        &sock,
+        &work_dir,
+        &[
+            "provider",
+            "add",
+            "codex",
+            "--label",
+            "Other",
+            "--host-default",
+        ],
+    )
+    .await;
+    assert!(
+        !dup_default.status.success(),
+        "duplicate host-default must fail"
+    );
+    let dup_label = run_harn_in_dir(
+        &sock,
+        &work_dir,
+        &["provider", "add", "codex", "--label", "main"],
+    )
+    .await;
+    assert!(!dup_label.status.success(), "duplicate label must fail");
+
+    let rm_out = run_harn_in_dir(
+        &sock,
+        &work_dir,
+        &["provider", "rm", default_codex.instance.id.as_str()],
+    )
+    .await;
+    assert!(
+        rm_out.status.success(),
+        "provider rm should succeed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&rm_out.stdout);
+    assert!(stdout.contains(&format!("provider removed: {}", default_codex.instance.id)));
+
+    let rm_missing = run_harn_in_dir(
+        &sock,
+        &work_dir,
+        &["provider", "remove", default_codex.instance.id.as_str()],
+    )
+    .await;
+    assert!(
+        !rm_missing.status.success(),
+        "removing missing provider must fail"
+    );
 
     server.shutdown().await.unwrap();
 }

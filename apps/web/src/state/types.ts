@@ -23,6 +23,7 @@ import type {
   ProviderInstance,
   ProviderInstanceHealth,
   ProviderInstanceId,
+  ProviderRemoveInstanceResult,
   QueueAction,
   RemoveMode,
   SystemHelloResult,
@@ -58,7 +59,7 @@ import type {
 export type ThemeMode = "dark" | "light";
 export type InspectorTab = "launcher" | "diff" | "preview" | "terminal";
 export type ConnectionState = "connecting" | "connected" | "error";
-export type SettingsTab = "providers" | "general" | "daemon";
+export type SettingsTab = "providers" | "workers" | "general" | "daemon";
 
 export interface CreateDiffAnnotationInput {
   workspaceId?: WorkspaceId;
@@ -382,6 +383,7 @@ export interface WorkbenchContextValue {
     label: string;
     isolation: HomeIsolation;
   }) => Promise<ProviderInstance>;
+  removeProviderAccount: (instanceId: ProviderInstanceId) => Promise<ProviderRemoveInstanceResult>;
   loadWorkerBatch: (parentThreadId: ThreadId, batchId: WorkerBatchId) => Promise<WorkerBatchSummary | null>;
   wakeWorkers: (parentThreadId: ThreadId, opts?: { batchId?: WorkerBatchId; retryParentTurnId?: TurnId }) => Promise<boolean>;
   stopAllWorkers: (parentThreadId: ThreadId) => Promise<boolean>;

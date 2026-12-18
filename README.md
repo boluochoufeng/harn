@@ -28,7 +28,7 @@
 
 ### Stay in control of permissions and execution
 - Choose each agent's permission mode explicitly (for example, Codex's `Use Codex's own settings`, `Ask for approval`, `Approve for me`, or `Full access`, or the modes advertised by Antigravity, Qwen Code, and Cursor Agent), and pick model / reasoning effort per thread.
-- Configure multiple isolated accounts per agent (`Host default`, Harn-managed isolated homes, or custom credential directories), view per-account quota and rate-limit status where reported, and append per-account system instructions where supported (such as Antigravity).
+- Configure multiple isolated accounts per agent (`Host default` or Harn-managed isolated homes), view per-account quota and rate-limit status where reported, and append per-account system instructions where supported (such as Antigravity).
 - Handle inline approval prompts and clarifying questions — including auto-review outcomes and expandable reasons when reported by the agent.
 - Follow live streaming responses alongside collapsible execution details (reasoning summaries, shell commands, web searches, MCP/dynamic tools, sub-agent activity, context compaction, and per-turn plans), queue follow-up instructions (`Queue next`) while a turn is running, monitor per-thread token/context usage where reported, and search across the thread with `Ctrl+F` / `Cmd+F`.
 

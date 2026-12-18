@@ -132,6 +132,7 @@ export function WorkbenchProvider({
     addProject: controller.addProject,
     removeProject: controller.removeProject,
     addProviderAccount: controller.addProviderAccount,
+    removeProviderAccount: controller.removeProviderAccount,
     loadWorkerBatch: controller.loadWorkerBatch,
     wakeWorkers: controller.wakeWorkers,
     stopAllWorkers: controller.stopAllWorkers,

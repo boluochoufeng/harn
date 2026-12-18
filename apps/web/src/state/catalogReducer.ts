@@ -8,6 +8,7 @@ import type {
   Project,
   ProjectId,
   ProviderInstance,
+  ProviderInstanceId,
   QuotaUpdatedNotification,
   Thread,
   ThreadId,
@@ -85,6 +86,7 @@ export interface CatalogRemovals {
   projectIds: ReadonlySet<ProjectId>;
   workspaceIds: ReadonlySet<WorkspaceId>;
   threadIds: ReadonlySet<ThreadId>;
+  providerInstanceIds: ReadonlySet<ProviderInstanceId>;
   preferredProjectId: ProjectId | null;
 }
 
@@ -97,6 +99,7 @@ const EMPTY_CATALOG_REMOVALS: CatalogRemovals = {
   projectIds: new Set(),
   workspaceIds: new Set(),
   threadIds: new Set(),
+  providerInstanceIds: new Set(),
   preferredProjectId: null,
 };
 
@@ -129,6 +132,7 @@ export function applyCatalogSnapshot(
       projectIds: removedIds(prevState.projects, snapshot.projects),
       workspaceIds: removedIds(prevState.workspaces, snapshot.workspaces),
       threadIds: removedIds(prevState.threads, threads),
+      providerInstanceIds: removedIds(prevState.providerInstances, snapshot.provider_instances),
       preferredProjectId: null,
     },
   };
@@ -171,6 +175,17 @@ export function applyCatalogChanged(
     case "provider_instance_upserted":
       next = { ...state, providerInstances: upsertById(state.providerInstances, change.instance) };
       break;
+    case "provider_instance_removed": {
+      const providerInstanceIds = new Set([change.instance_id]);
+      const providerInstances = state.providerInstances.filter((i) => i.id !== change.instance_id);
+      return {
+        state:
+          providerInstances.length === state.providerInstances.length
+            ? state
+            : { ...state, providerInstances },
+        removed: { ...EMPTY_CATALOG_REMOVALS, providerInstanceIds },
+      };
+    }
     case "thread_hold_auto_wake_updated":
       next = {
         ...state,
@@ -236,7 +251,13 @@ export function applyCatalogChanged(
           workerBatches: removeWorkerLinks(state, threadIds, workspaceIds),
           queues: omitKeys(state.queues, threadIds),
         },
-        removed: { projectIds, workspaceIds, threadIds, preferredProjectId },
+        removed: {
+          projectIds,
+          workspaceIds,
+          threadIds,
+          providerInstanceIds: EMPTY_CATALOG_REMOVALS.providerInstanceIds,
+          preferredProjectId,
+        },
       };
     }
   }

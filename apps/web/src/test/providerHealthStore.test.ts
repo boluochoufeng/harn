@@ -114,4 +114,15 @@ describe("ProviderHealthStore", () => {
     await pending;
     expect(store.getHealthById().a).toBe(replacement);
   });
+
+  it("removeInstances clears entries and blocks older in-flight probes from resurrecting them", async () => {
+    const { store, call } = setup();
+    const slow = deferredProbe();
+    call.mockReturnValueOnce(slow.promise);
+    const pending = store.probeProviderHealth("a");
+    store.removeInstances(new Set(["a"]));
+    slow.resolve({ instances: [account("a")] });
+    await pending;
+    expect(store.getHealthById()).toEqual({});
+  });
 });

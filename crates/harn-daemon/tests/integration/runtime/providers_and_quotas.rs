@@ -11,15 +11,18 @@ use harn_agent::{
 };
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
-    DriverKind, EventSeq, HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROVIDER_ADD_INSTANCE,
-    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, NOTIF_FOCUS_COUNTS_CHANGED,
+    CatalogChangedNotification, DriverKind, EventSeq, HomeIsolation, METHOD_PROJECT_ADD,
+    METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
+    METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_REMOVE_INSTANCE, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, NOTIF_CATALOG_CHANGED, NOTIF_FOCUS_COUNTS_CHANGED,
     NOTIF_QUOTA_UPDATED, PermissionModeOption, ProbeFreshness, ProjectAddParams, ProjectAddResult,
     ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
     ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
-    QuotaUpdatedNotification, QuotaWindow, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadCreateParams, ThreadCreateResult,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderRemoveInstanceParams,
+    ProviderRemoveInstanceResult, QuotaBucket, QuotaSnapshot, QuotaUpdatedNotification,
+    QuotaWindow, RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_NOT_FOUND,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
 };
 use tokio::sync::Notify;
 use tokio::time;
@@ -846,7 +849,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Cursor,
                 label: "AutoOnly ACP".to_owned(),
-                isolation: HomeIsolation::HostDefault,
+                isolation: HomeIsolation::Managed,
             }),
         )
         .await
@@ -932,7 +935,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Cursor,
                 label: "Unauth ACP".to_owned(),
-                isolation: HomeIsolation::HostDefault,
+                isolation: HomeIsolation::Managed,
             }),
         )
         .await
@@ -954,6 +957,220 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         "expected unauthenticated error, got: {unauth_err:?}"
     );
 
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_uniqueness_and_removal_lifecycle() {
+    let temp = ShortTempDir::new("prv-uniq-rm");
+    let mut registry = DriverRegistry::empty();
+    registry.register(Arc::new(BarrierProbeDriver::new(
+        DriverKind::Codex,
+        "codex-1.0",
+    )));
+    registry.register(Arc::new(BarrierProbeDriver::new(
+        DriverKind::Agy,
+        "agy-1.0",
+    )));
+
+    let server =
+        DaemonServer::start_with_drivers(&DaemonConfig::from_data_dir(temp.data_dir()), registry)
+            .await
+            .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+
+    let _: SystemSubscribeEventsResult = sub
+        .call(
+            METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+            Some(SystemSubscribeEventsParams {
+                after_seq: EventSeq::ZERO,
+                workspace_id: None,
+            }),
+        )
+        .await;
+    while sub.next_notification().await.method != harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END {}
+
+    let default_codex = client
+        .call::<_, ProviderAddInstanceResult>(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "Primary".to_owned(),
+                isolation: HomeIsolation::HostDefault,
+            }),
+        )
+        .await
+        .instance;
+
+    // Second host default for the same driver is rejected.
+    let dup_default = client
+        .call_err(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "Backup".to_owned(),
+                isolation: HomeIsolation::HostDefault,
+            }),
+        )
+        .await;
+    assert_eq!(dup_default.code, RPC_CODE_INVALID_PARAMS);
+
+    // Case-insensitive duplicate label for the same driver is rejected without leaking a home dir.
+    let dup_label = client
+        .call_err(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "  primary ".to_owned(),
+                isolation: HomeIsolation::Managed,
+            }),
+        )
+        .await;
+    assert_eq!(dup_label.code, RPC_CODE_INVALID_PARAMS);
+    assert!(!temp.data_dir().join("accounts").exists());
+
+    // Distinct managed Codex account and same-label host_default Agy account are allowed.
+    let isolated_codex = client
+        .call::<_, ProviderAddInstanceResult>(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "Work".to_owned(),
+                isolation: HomeIsolation::Managed,
+            }),
+        )
+        .await
+        .instance;
+    let isolated_path = std::path::PathBuf::from(
+        isolated_codex
+            .isolated_home_dir
+            .as_deref()
+            .expect("managed provider must allocate an isolated home"),
+    );
+    assert!(isolated_path.is_dir());
+
+    let _: ProviderAddInstanceResult = client
+        .call(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Agy,
+                label: "Primary".to_owned(),
+                isolation: HomeIsolation::HostDefault,
+            }),
+        )
+        .await;
+
+    // Cannot remove a provider still referenced by a thread.
+    let project_dir = temp.make_dir("repo");
+    let project: ProjectAddResult = client
+        .call(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: project_dir.to_string_lossy().into_owned(),
+                name: None,
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    let thread: ThreadCreateResult = client
+        .call(
+            METHOD_THREAD_CREATE,
+            Some(ThreadCreateParams {
+                workspace_id: project.workspace.id,
+                provider_instance_id: default_codex.id.clone(),
+                model_id: None,
+                permission_mode: Some("auto".to_owned()),
+                title: None,
+            }),
+        )
+        .await;
+    let in_use_err = client
+        .call_err(
+            METHOD_PROVIDER_REMOVE_INSTANCE,
+            Some(ProviderRemoveInstanceParams {
+                instance_id: default_codex.id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(in_use_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+
+    let _: ThreadDeleteResult = client
+        .call(
+            METHOD_THREAD_DELETE,
+            Some(ThreadDeleteParams {
+                thread_id: thread.thread.id,
+            }),
+        )
+        .await;
+
+    // Removing the unreferenced host_default emits ProviderInstanceRemoved and frees the slot.
+    let removed_default: ProviderRemoveInstanceResult = client
+        .call(
+            METHOD_PROVIDER_REMOVE_INSTANCE,
+            Some(ProviderRemoveInstanceParams {
+                instance_id: default_codex.id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(removed_default.instance_id, default_codex.id);
+
+    let mut saw_default_removed = false;
+    while !saw_default_removed {
+        let notif = time::timeout(Duration::from_secs(2), sub.next_notification())
+            .await
+            .expect("expected provider_instance_removed notification");
+        if notif.method == NOTIF_CATALOG_CHANGED
+            && let Some(params) = notif.params
+            && let Ok(CatalogChangedNotification::ProviderInstanceRemoved { instance_id }) =
+                serde_json::from_value(params)
+        {
+            saw_default_removed = instance_id == default_codex.id;
+        }
+    }
+
+    // Re-adding a host_default Codex now succeeds.
+    let _: ProviderAddInstanceResult = client
+        .call(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                label: "Primary".to_owned(),
+                isolation: HomeIsolation::HostDefault,
+            }),
+        )
+        .await;
+
+    // Removing the managed instance deletes its isolated home directory on disk.
+    let removed_iso: ProviderRemoveInstanceResult = client
+        .call(
+            METHOD_PROVIDER_REMOVE_INSTANCE,
+            Some(ProviderRemoveInstanceParams {
+                instance_id: isolated_codex.id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(removed_iso.instance_id, isolated_codex.id);
+    assert!(!isolated_path.exists());
+
+    // Removing an already-deleted instance returns NotFound.
+    let missing = client
+        .call_err(
+            METHOD_PROVIDER_REMOVE_INSTANCE,
+            Some(ProviderRemoveInstanceParams {
+                instance_id: isolated_codex.id,
+            }),
+        )
+        .await;
+    assert_eq!(missing.code, RPC_CODE_NOT_FOUND);
+
+    let listed: ProviderListInstancesResult = client
+        .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
+        .await;
+    assert_eq!(listed.instances.len(), 2);
+
+    drop(sub);
     drop(client);
     server.shutdown().await.unwrap();
 }

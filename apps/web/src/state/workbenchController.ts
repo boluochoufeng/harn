@@ -4,6 +4,7 @@ import {
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_REMOVE_INSTANCE,
   METHOD_PROVIDER_REFRESH_QUOTA,
   METHOD_PROVIDER_SET_SYSTEM_PROMPT,
   METHOD_SYSTEM_HELLO,
@@ -59,6 +60,7 @@ import {
   type ProviderInstance,
   type ProviderInstanceHealth,
   type ProviderInstanceId,
+  type ProviderRemoveInstanceResult,
   type QueueAction,
   type RemoveMode,
   type SystemHelloResult,
@@ -1036,6 +1038,28 @@ export class WorkbenchController {
     return res.instance;
   };
 
+  readonly removeProviderAccount = async (
+    instanceId: ProviderInstanceId,
+  ): Promise<ProviderRemoveInstanceResult> => {
+    const key = `prv:${instanceId}`;
+    if (this.inFlightRemovals.has(key)) {
+      throw new Error("Removal is already in progress for this provider.");
+    }
+    const target = this.catalog.providerInstances.find((i) => i.id === instanceId);
+    this.inFlightRemovals.add(key);
+    this.scheduleEmit();
+    try {
+      const res = await this.transport.call(METHOD_PROVIDER_REMOVE_INSTANCE, {
+        instance_id: instanceId,
+      });
+      this.notify(`Removed provider ${target?.label ?? instanceId}`);
+      return res;
+    } finally {
+      this.inFlightRemovals.delete(key);
+      this.scheduleEmit();
+    }
+  };
+
   readonly probeModel: ProviderHealthStore["probeModel"] = (...args) =>
     this.healthStore.probeModel(...args);
 
@@ -1453,6 +1477,9 @@ export class WorkbenchController {
             const transition = applyCatalogChanged(this.catalog, notif.params);
             this.catalog = transition.state;
             for (const id of transition.removed.threadIds) this.deletedThreadIdsSinceSnapshot.add(id);
+            if (transition.removed.providerInstanceIds.size > 0) {
+              this.healthStore.removeInstances(transition.removed.providerInstanceIds);
+            }
             this.cleanupRemovedSelection(transition.removed);
 
             if (this.booted) {

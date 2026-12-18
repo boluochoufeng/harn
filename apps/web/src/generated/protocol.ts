@@ -23,6 +23,7 @@ export const METHOD_ANNOTATION_DELETE = "annotation.delete";
 export const METHOD_ANNOTATION_SEND_BATCH = "annotation.send_batch";
 export const METHOD_PROVIDER_LIST_INSTANCES = "provider.list_instances";
 export const METHOD_PROVIDER_ADD_INSTANCE = "provider.add_instance";
+export const METHOD_PROVIDER_REMOVE_INSTANCE = "provider.remove_instance";
 export const METHOD_PROVIDER_SET_SYSTEM_PROMPT = "provider.set_system_prompt";
 export const METHOD_PROVIDER_PROBE_HEALTH = "provider.probe_health";
 export const METHOD_PROVIDER_REFRESH_QUOTA = "provider.refresh_quota";
@@ -590,7 +591,11 @@ detached_child_ids: Array<ThreadId>, } | { "kind": "provider_instance_upserted",
 /**
  * Supplies the committed account metadata.
  */
-instance: ProviderInstance, } | { "kind": "provider_system_prompt_updated",
+instance: ProviderInstance, } | { "kind": "provider_instance_removed",
+/**
+ * Identifier of the deleted provider account.
+ */
+instance_id: ProviderInstanceId, } | { "kind": "provider_system_prompt_updated",
 /**
  * Identifies the affected provider account.
  */
@@ -1162,11 +1167,7 @@ summary?: string, };
 /**
  * Credential home directory isolation policy for a newly created provider account instance.
  */
-export type HomeIsolation = { "mode": "managed" } | { "mode": "custom",
-/**
- * Filesystem path to the isolated account home directory.
- */
-path: string, } | { "mode": "host_default" };
+export type HomeIsolation = { "mode": "managed" } | { "mode": "host_default" };
 
 /**
  * HTTP header entry for remote HTTP or SSE MCP servers.
@@ -1796,6 +1797,24 @@ export type ProviderRefreshQuotaResult = {
  * Refreshed quota entries in deterministic instance order.
  */
 quotas: Array<ProviderQuotaEntry>, };
+
+/**
+ * Parameters for `provider.remove_instance`.
+ */
+export type ProviderRemoveInstanceParams = {
+/**
+ * Identifier of the provider account instance to remove.
+ */
+instance_id: ProviderInstanceId, };
+
+/**
+ * Result returned by `provider.remove_instance`.
+ */
+export type ProviderRemoveInstanceResult = {
+/**
+ * Identifier of the removed provider account instance.
+ */
+instance_id: ProviderInstanceId, };
 
 /**
  * Parameters for `provider.set_system_prompt`, returning the updated [`ProviderInstance`].

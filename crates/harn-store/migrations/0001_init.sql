@@ -224,6 +224,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
 ) STRICT;
 
 -- 核心查询索引
+CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_instances_host_default
+    ON provider_instances(driver_kind)
+    WHERE isolated_home_dir IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_instances_driver_label
+    ON provider_instances(driver_kind, label COLLATE NOCASE);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_project_root
     ON workspaces(project_id) WHERE vcs_kind = 'project_folder';
 CREATE INDEX IF NOT EXISTS idx_workspaces_project ON workspaces(project_id, sort_order);

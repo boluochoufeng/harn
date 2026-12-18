@@ -139,50 +139,44 @@ fn rejects_non_directory_and_symlink_account_targets() {
 }
 
 #[test]
-fn custom_home_is_created_and_hardened_outside_the_accounts_root() {
-    let sandbox = TempDir::new("custom");
+fn remove_home_dir_deletes_managed_dir_is_idempotent_and_rejects_symlinks() {
+    let sandbox = TempDir::new("remove-home");
     let homes = AccountHomes::from_data_dir(sandbox.path());
-    let id = instance_id("custom");
-    let path = sandbox.path().join("nested/home");
-    let isolation = HomeIsolation::Custom {
-        path: format!(" {} ", path.display()),
-    };
-    let home = homes.prepare_isolation(&isolation, &id).unwrap();
-    assert_eq!(home, Some(path.canonicalize().unwrap()));
-    assert!(path.is_dir());
-    assert!(!homes.accounts_root().exists());
+    let acct = instance_id("codex-remove");
+
+    // Removing before the accounts root or target exists is a no-op.
+    homes.remove_home_dir(&acct).unwrap();
+
+    let dir = homes.ensure_home_dir(&acct).unwrap();
+    fs::write(dir.join("auth.json"), "{}").unwrap();
+    homes.remove_home_dir(&acct).unwrap();
+    assert!(!dir.exists());
+    homes.remove_home_dir(&acct).unwrap();
+
+    let file_acct = instance_id("file-target");
+    let file_path = homes.accounts_root().join("file-target");
+    fs::write(&file_path, "keep").unwrap();
+    assert!(matches!(
+        homes.remove_home_dir(&file_acct).unwrap_err(),
+        LedgerError::UnsafePath { .. }
+    ));
+    assert!(file_path.exists());
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        homes.prepare_isolation(&isolation, &id).unwrap();
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    }
-}
+        use std::os::unix::fs::symlink;
 
-#[test]
-fn custom_home_rejects_empty_relative_file_and_symlink_paths() {
-    let sandbox = TempDir::new("custom-invalid");
-    let homes = AccountHomes::from_data_dir(sandbox.path());
-    let id = instance_id("custom");
-    let reject = |path: String| {
+        let outside = sandbox.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, "do not delete").unwrap();
+
+        let sym_acct = instance_id("sym-target");
+        symlink(&outside, homes.accounts_root().join("sym-target")).unwrap();
         assert!(matches!(
-            homes.prepare_isolation(&HomeIsolation::Custom { path }, &id),
-            Err(LedgerError::UnsafePath { .. })
+            homes.remove_home_dir(&sym_acct).unwrap_err(),
+            LedgerError::UnsafePath { .. }
         ));
-    };
-    reject(" ".to_owned());
-    reject("relative".to_owned());
-    let file = sandbox.path().join("file");
-    fs::write(&file, "").unwrap();
-    reject(file.display().to_string());
-    #[cfg(unix)]
-    {
-        let link = sandbox.path().join("link");
-        std::os::unix::fs::symlink(sandbox.path(), &link).unwrap();
-        reject(link.display().to_string());
-        reject(format!("{}/", link.display()));
+        assert!(sentinel.exists());
     }
 }

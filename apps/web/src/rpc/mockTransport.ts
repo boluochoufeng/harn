@@ -9,6 +9,7 @@ import {
   METHOD_PROJECT_LIST,
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_REMOVE_INSTANCE,
   METHOD_PROVIDER_SET_SYSTEM_PROMPT,
   METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_PROVIDER_PROBE_HEALTH,
@@ -93,7 +94,11 @@ import {
   type WorkspaceCreatePreflightResult,
 } from "@/generated/protocol";
 import { isDenial } from "@/lib/approval";
-import { driverDisplayName, driverWorkerProtectionNotes } from "@/lib/driver";
+import {
+  driverDisplayName,
+  driverWorkerProtectionNotes,
+  normalizeProviderLabel,
+} from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
 import { detachWorkers, threadDeletionRules, summarizeAutoWorkers, summarizeWorkers } from "@/lib/workerThreads";
 import { collectDescendantWorkspaces, sameWorkspaceIds } from "@/lib/workspaceTree";
@@ -958,16 +963,33 @@ export class MockTransport implements RpcTransport {
 
       case METHOD_PROVIDER_ADD_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
-        if (!p.label.trim()) {
+        const trimmedLabel = p.label.trim();
+        if (!trimmedLabel) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
             message: "provider account label must not be empty",
           });
         }
-        if (p.isolation.mode === "custom" && !isAbsolutePath(p.isolation.path)) {
+        if (
+          p.isolation.mode === "host_default" &&
+          this.providerInstances.some(
+            (i) => i.driver_kind === p.driver_kind && !i.isolated_home_dir,
+          )
+        ) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
-            message: "custom isolated_home_dir must be a non-empty absolute path",
+            message: `a host default login for \`${p.driver_kind}\` already exists`,
+          });
+        }
+        const normalized = normalizeProviderLabel(trimmedLabel);
+        if (
+          this.providerInstances.some(
+            (i) => i.driver_kind === p.driver_kind && normalizeProviderLabel(i.label) === normalized,
+          )
+        ) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_PARAMS,
+            message: `a \`${p.driver_kind}\` provider instance labeled \`${trimmedLabel}\` already exists`,
           });
         }
         const now = Date.now();
@@ -977,11 +999,7 @@ export class MockTransport implements RpcTransport {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-");
         const isolatedHome =
-          p.isolation.mode === "managed"
-            ? `~/.harn/homes/${p.driver_kind}-${slug}`
-            : p.isolation.mode === "custom"
-              ? p.isolation.path.trim()
-              : null;
+          p.isolation.mode === "managed" ? `~/.harn/homes/${p.driver_kind}-${slug}` : null;
 
         const inst: ProviderInstance = {
           id,
@@ -1057,6 +1075,31 @@ export class MockTransport implements RpcTransport {
           params: { kind: "provider_instance_upserted", instance: { ...inst } },
         });
         return { instance: inst } as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_PROVIDER_REMOVE_INSTANCE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_REMOVE_INSTANCE]["params"];
+        const idx = this.providerInstances.findIndex((i) => i.id === p.instance_id);
+        if (idx < 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `provider_instance not found: ${p.instance_id}`,
+          });
+        }
+        if (this.threads.some((t) => t.provider_instance_id === p.instance_id)) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message:
+              "cannot remove provider instance while threads still reference it; delete those threads first",
+          });
+        }
+        this.providerInstances.splice(idx, 1);
+        this.providerHealth.delete(p.instance_id);
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "provider_instance_removed", instance_id: p.instance_id },
+        });
+        return { instance_id: p.instance_id } as RpcMethodMap[M]["result"];
       }
 
       case METHOD_PROVIDER_SET_WORKER_ACCESS: {

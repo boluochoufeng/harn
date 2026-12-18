@@ -1,4 +1,12 @@
-import type { DriverKind, QuotaAvailability, WorkerProtectionNotes } from "@/generated/protocol";
+import type {
+  DriverKind,
+  ProviderInstance,
+  QuotaAvailability,
+  WorkerProtectionNotes,
+} from "@/generated/protocol";
+
+/** Canonical display ordering shared by provider grouping and add-account presets. */
+export const DRIVER_KINDS: readonly DriverKind[] = ["codex", "agy", "qwen", "cursor"];
 
 const DRIVER_NAMES: Record<DriverKind, string> = {
   codex: "Codex",
@@ -9,6 +17,31 @@ const DRIVER_NAMES: Record<DriverKind, string> = {
 
 export function driverDisplayName(kind: DriverKind): string {
   return DRIVER_NAMES[kind];
+}
+
+/** Matches SQLite/Turso `COLLATE NOCASE` and daemon `eq_ignore_ascii_case` after trimming. */
+export function normalizeProviderLabel(raw: string): string {
+  return raw.trim().replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+/** Groups provider accounts by canonical driver order with host-default logins first. */
+export function groupProvidersByDriver(
+  instances: readonly ProviderInstance[],
+): Array<{ driverKind: DriverKind; instances: ProviderInstance[] }> {
+  const byDriver = new Map<DriverKind, ProviderInstance[]>();
+  for (const inst of instances) {
+    const bucket = byDriver.get(inst.driver_kind) ?? [];
+    bucket.push(inst);
+    byDriver.set(inst.driver_kind, bucket);
+  }
+  const groups: Array<{ driverKind: DriverKind; instances: ProviderInstance[] }> = [];
+  for (const driverKind of DRIVER_KINDS) {
+    const bucket = byDriver.get(driverKind);
+    if (!bucket?.length) continue;
+    bucket.sort((a, b) => Number(Boolean(a.isolated_home_dir)) - Number(Boolean(b.isolated_home_dir)));
+    groups.push({ driverKind, instances: bucket });
+  }
+  return groups;
 }
 
 export function usesXdgIsolation(kind: DriverKind): boolean {

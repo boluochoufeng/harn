@@ -97,6 +97,11 @@ pub enum CatalogChangedNotification {
         /// Supplies the committed account metadata.
         instance: ProviderInstance,
     },
+    /// Removes a provider account by ID.
+    ProviderInstanceRemoved {
+        /// Identifier of the deleted provider account.
+        instance_id: ProviderInstanceId,
+    },
     /// Changes system instructions independently of live quota updates.
     ProviderSystemPromptUpdated {
         /// Identifies the affected provider account.

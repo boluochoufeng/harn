@@ -9,15 +9,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
-    EventAppendedNotification, EventPayload, EventSeq, HomeIsolation, NOTIF_EVENT_APPENDED,
+    EventAppendedNotification, EventPayload, EventSeq, NOTIF_EVENT_APPENDED,
     NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, ProbeFreshness, ProjectAddParams,
     ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
-    ProviderRefreshQuotaParams, StreamDelta, StreamSnapshotItem, ThreadAnswerQuestionParams,
-    ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadId,
-    ThreadListParams, ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
-    ThreadStreamDeltaNotification, ThreadStreamSnapshotNotification, TurnId, WorkerCancelParams,
-    WorkerDispatchParams, WorkerStatusParams, WorkerTaskSpec, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateParams, WorkspaceId, WorkspaceListParams, WorkspaceRemoveParams,
+    ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, StreamDelta, StreamSnapshotItem,
+    ThreadAnswerQuestionParams, ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams,
+    ThreadEventsParams, ThreadId, ThreadListParams, ThreadMarkReadParams,
+    ThreadResolveApprovalParams, ThreadSendMessageParams, ThreadStreamDeltaNotification,
+    ThreadStreamSnapshotNotification, TurnId, WorkerCancelParams, WorkerDispatchParams,
+    WorkerStatusParams, WorkerTaskSpec, Workspace, WorkspaceChildPolicy, WorkspaceCreateParams,
+    WorkspaceId, WorkspaceListParams, WorkspaceRemoveParams,
 };
 
 use crate::cli::{
@@ -30,9 +31,9 @@ use crate::format::{
     format_agent_activity_detail, format_approval_action_summary, format_questions_summary,
     format_tool_call_summary, render_json, render_project_added, render_project_list,
     render_project_removed, render_provider_added, render_provider_list, render_provider_probe,
-    render_provider_quota, render_send_result, render_status, render_thread_created,
-    render_thread_deleted, render_thread_events, render_thread_list, render_worker_cancel,
-    render_worker_dispatched, render_worker_status, render_worker_targets,
+    render_provider_quota, render_provider_removed, render_send_result, render_status,
+    render_thread_created, render_thread_deleted, render_thread_events, render_thread_list,
+    render_worker_cancel, render_worker_dispatched, render_worker_status, render_worker_targets,
     render_workspace_created, render_workspace_list, render_workspace_removed,
 };
 
@@ -243,12 +244,6 @@ async fn run_provider(
             label,
             isolation,
         } => {
-            let isolation = match isolation {
-                HomeIsolation::Custom { path } => HomeIsolation::Custom {
-                    path: resolve_local_path(&path)?,
-                },
-                other => other,
-            };
             let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_add_instance(&ProviderAddInstanceParams {
@@ -258,6 +253,13 @@ async fn run_provider(
                 })
                 .await?;
             println!("{}", render_provider_added(format, &res)?);
+        }
+        ProviderCommand::Remove { instance_id } => {
+            let mut client = connect_for_socket(socket).await?;
+            let res = client
+                .provider_remove_instance(&ProviderRemoveInstanceParams { instance_id })
+                .await?;
+            println!("{}", render_provider_removed(format, &res)?);
         }
         ProviderCommand::Probe { instance_id } => {
             let mut client = connect_for_socket(socket).await?;

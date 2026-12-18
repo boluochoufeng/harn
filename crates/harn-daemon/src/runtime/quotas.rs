@@ -74,6 +74,19 @@ impl Quotas {
             .register_account(id, driver);
     }
 
+    /// Removes a deleted provider from in-memory quota tracking under the catalog lock.
+    pub(super) fn unregister(&self, instance_id: &ProviderInstanceId) {
+        self.quota_tracker
+            .lock()
+            .expect("quota tracker mutex poisoned")
+            .remove_account(instance_id);
+    }
+
+    /// Drops accepted-ticket bookkeeping for a removed provider after releasing the projection barrier.
+    pub(super) async fn forget_ticket(&self, instance_id: &ProviderInstanceId) {
+        self.quota_update_lock.lock().await.remove(instance_id);
+    }
+
     /// Checks both live rate limits and cached windows.
     pub(super) fn availability(&self, instance_id: &ProviderInstanceId) -> QuotaAvailability {
         let tracker = self
@@ -165,9 +178,9 @@ impl Quotas {
                 .quota_tracker
                 .lock()
                 .expect("quota tracker mutex poisoned");
-            let prev = tracker
-                .get(instance_id)
-                .and_then(|entry| Some((entry.snapshot()?.clone(), entry.updated_at_ms()?)));
+            // Do not resurrect a provider removed while a probe or refresh was in flight.
+            let existing = tracker.get(instance_id)?;
+            let prev = existing.snapshot().cloned().zip(existing.updated_at_ms());
             if let Some((prev_snap, prev_ts)) = prev
                 && now_ms < prev_ts
             {
@@ -228,12 +241,14 @@ impl Quotas {
     ) {
         let mut accepted_tickets = self.quota_update_lock.lock().await;
         let publication = projections.mutation().await;
-        accepted_tickets.insert(instance_id.clone(), self.allocate_ticket());
         let notification = {
             let mut tracker = self
                 .quota_tracker
                 .lock()
                 .expect("quota tracker mutex poisoned");
+            if tracker.get(instance_id).is_none() {
+                return;
+            }
             let now_ms = now_unix_ms();
             tracker.mark_rate_limited(instance_id.clone(), driver_kind, reset_at_ms, now_ms);
             let entry = tracker
@@ -246,6 +261,7 @@ impl Quotas {
                 quota_availability: entry.availability(now_ms),
             }
         };
+        accepted_tickets.insert(instance_id.clone(), self.allocate_ticket());
         publication.publish_quota_updated(notification);
     }
 }

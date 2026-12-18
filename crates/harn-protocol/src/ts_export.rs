@@ -66,12 +66,13 @@ use crate::project::{
 };
 use crate::provider::{
     HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
-    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_SET_SYSTEM_PROMPT,
-    ProbeFreshness, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderInstance, ProviderInstanceHealth, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry, ProviderQuotaSupport,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, ProviderSetSystemPromptParams,
-    QuotaAvailability, SubscriptionTier,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_REMOVE_INSTANCE,
+    METHOD_PROVIDER_SET_SYSTEM_PROMPT, ProbeFreshness, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    ProviderQuotaEntry, ProviderQuotaSupport, ProviderRefreshQuotaParams,
+    ProviderRefreshQuotaResult, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
+    ProviderSetSystemPromptParams, QuotaAvailability, SubscriptionTier,
 };
 use crate::rpc::{
     JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,
@@ -195,6 +196,10 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
         METHOD_PROVIDER_LIST_INSTANCES,
     ),
     ("METHOD_PROVIDER_ADD_INSTANCE", METHOD_PROVIDER_ADD_INSTANCE),
+    (
+        "METHOD_PROVIDER_REMOVE_INSTANCE",
+        METHOD_PROVIDER_REMOVE_INSTANCE,
+    ),
     (
         "METHOD_PROVIDER_SET_SYSTEM_PROMPT",
         METHOD_PROVIDER_SET_SYSTEM_PROMPT,
@@ -454,6 +459,8 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ProviderSetSystemPromptParams>();
     collector.collect::<ProviderAddInstanceParams>();
     collector.collect::<ProviderAddInstanceResult>();
+    collector.collect::<ProviderRemoveInstanceParams>();
+    collector.collect::<ProviderRemoveInstanceResult>();
     collector.collect::<ProbeFreshness>();
     collector.collect::<ProviderProbeHealthParams>();
     collector.collect::<ProviderQuotaSupport>();

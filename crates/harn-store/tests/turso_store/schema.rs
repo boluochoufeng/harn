@@ -228,6 +228,98 @@ async fn provider_drivers_round_trip() {
 }
 
 #[tokio::test]
+async fn provider_instances_enforce_unique_host_default_and_driver_label() {
+    let temp = TempDbDir::new("provider-unique");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let codex_default = ProviderInstanceId::try_new("prv_codex_default").unwrap();
+    store
+        .create_provider_instance(NewProviderInstance {
+            id: codex_default.clone(),
+            driver_kind: DriverKind::Codex,
+            label: "Primary".to_owned(),
+            isolated_home_dir: None,
+            created_at_ms: 1_000,
+        })
+        .await
+        .unwrap();
+
+    // Second host_default for the same driver is rejected.
+    let dup_default = store
+        .create_provider_instance(NewProviderInstance {
+            id: ProviderInstanceId::try_new("prv_codex_default_2").unwrap(),
+            driver_kind: DriverKind::Codex,
+            label: "Secondary".to_owned(),
+            isolated_home_dir: None,
+            created_at_ms: 1_100,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dup_default,
+        StoreError::ConstraintViolation { .. }
+    ));
+
+    // Case-insensitive duplicate label for the same driver is rejected.
+    let dup_label = store
+        .create_provider_instance(NewProviderInstance {
+            id: ProviderInstanceId::try_new("prv_codex_iso_dup").unwrap(),
+            driver_kind: DriverKind::Codex,
+            label: "primary".to_owned(),
+            isolated_home_dir: Some("/home/harn/accounts/prv_codex_iso_dup".to_owned()),
+            created_at_ms: 1_200,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_label, StoreError::ConstraintViolation { .. }));
+
+    // Multiple isolated accounts with distinct labels on the same driver are allowed.
+    for (id, label) in [("prv_codex_iso_1", "Work"), ("prv_codex_iso_2", "Personal")] {
+        store
+            .create_provider_instance(NewProviderInstance {
+                id: ProviderInstanceId::try_new(id).unwrap(),
+                driver_kind: DriverKind::Codex,
+                label: label.to_owned(),
+                isolated_home_dir: Some(format!("/home/harn/accounts/{id}")),
+                created_at_ms: 1_300,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Same label and host_default on a different driver are allowed.
+    store
+        .create_provider_instance(NewProviderInstance {
+            id: ProviderInstanceId::try_new("prv_agy_default").unwrap(),
+            driver_kind: DriverKind::Agy,
+            label: "Primary".to_owned(),
+            isolated_home_dir: None,
+            created_at_ms: 1_400,
+        })
+        .await
+        .unwrap();
+
+    // Deleting the host_default instance lets a new one be created.
+    store
+        .delete_provider_instance(&codex_default)
+        .await
+        .unwrap();
+    store
+        .create_provider_instance(NewProviderInstance {
+            id: ProviderInstanceId::try_new("prv_codex_default_new").unwrap(),
+            driver_kind: DriverKind::Codex,
+            label: "Primary".to_owned(),
+            isolated_home_dir: None,
+            created_at_ms: 1_500,
+        })
+        .await
+        .unwrap();
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn schema_strict_and_check_constraints_reject_invalid_writes() {
     let temp = TempDbDir::new("strict-check");
     let db_path = temp.db_path();

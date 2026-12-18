@@ -19,6 +19,7 @@ import {
   METHOD_PROJECT_LIST,
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_REMOVE_INSTANCE,
   METHOD_PROVIDER_SET_SYSTEM_PROMPT,
   METHOD_PROVIDER_SET_WORKER_ACCESS,
   METHOD_PROVIDER_LIST_INSTANCES,
@@ -386,6 +387,9 @@ class FakeGate1LiveTransport implements RpcTransport {
       const idx = this.instances.findIndex((i) => i.id === change.instance.id);
       if (idx >= 0) this.instances[idx] = { ...change.instance };
       else this.instances.push({ ...change.instance });
+    } else if (change.kind === "provider_instance_removed") {
+      this.instances = this.instances.filter((i) => i.id !== change.instance_id);
+      delete this.healthOverrides[change.instance_id];
     } else if (change.kind === "provider_system_prompt_updated") {
       const inst = this.instances.find((i) => i.id === change.instance_id);
       if (inst) {
@@ -1159,11 +1163,7 @@ class FakeGate1LiveTransport implements RpcTransport {
         this.providerAddParams.push(p);
         const id = `prv_${this.instances.length + 1}`;
         const isolatedHome =
-          p.isolation.mode === "managed"
-            ? `/tmp/harn-dev/accounts/${id}`
-            : p.isolation.mode === "custom"
-              ? p.isolation.path
-              : null;
+          p.isolation.mode === "managed" ? `/tmp/harn-dev/accounts/${id}` : null;
         const instance: ProviderInstance = {
           id,
           driver_kind: p.driver_kind,
@@ -1182,6 +1182,29 @@ class FakeGate1LiveTransport implements RpcTransport {
           params: { kind: "provider_instance_upserted", instance: { ...instance } },
         });
         return { instance: { ...instance } } as RpcMethodMap[M]["result"];
+      }
+      case METHOD_PROVIDER_REMOVE_INSTANCE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_REMOVE_INSTANCE]["params"];
+        const idx = this.instances.findIndex((i) => i.id === p.instance_id);
+        if (idx < 0) {
+          throw new HarnRpcError({
+            code: RPC_CODE_NOT_FOUND,
+            message: `provider_instance not found: ${p.instance_id}`,
+          });
+        }
+        if (this.threads.some((t) => t.provider_instance_id === p.instance_id)) {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: "cannot remove provider instance while threads still reference it",
+          });
+        }
+        this.instances.splice(idx, 1);
+        delete this.healthOverrides[p.instance_id];
+        this.emit({
+          method: NOTIF_CATALOG_CHANGED,
+          params: { kind: "provider_instance_removed", instance_id: p.instance_id },
+        });
+        return { instance_id: p.instance_id } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_SET_WORKER_ACCESS:
         return { updated_at_ms: now } as RpcMethodMap[M]["result"];
@@ -1783,18 +1806,29 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
   it("shows provider-specific worker protection and applies access before a catalog echo", async () => {
     const { instance } = makeBaseSeed();
-    const transport = new FakeGate1LiveTransport({ instances: [instance] });
+    const second: ProviderInstance = {
+      ...instance,
+      id: "prv_2",
+      label: "Codex · Secondary",
+      isolated_home_dir: "/tmp/harn-dev/accounts/prv_2",
+    };
+    const transport = new FakeGate1LiveTransport({ instances: [instance, second] });
     const call = vi.spyOn(transport, "call");
     render(<App transport={transport} />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
-    const toggle = await screen.findByRole("switch", { name: /Allow as worker/ });
-    expect(screen.getByText("Read-only")).toBeVisible();
-    expect(screen.getByText("Isolated write")).toBeVisible();
-    expect(screen.getByText("Workspace-write sandbox (auto-review on escalation)")).toBeVisible();
-    expect(screen.getByText("Sandboxed read-only (prompts on escalation)")).toBeVisible();
+    expect(screen.queryByRole("switch", { name: /Allow as worker/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Workers" }));
+    const toggle = await screen.findByRole("switch", { name: `Allow as worker for ${instance.label}` });
+    // Driver-level protection notes appear once per driver group, not once per account.
+    expect(screen.getAllByText("Read-only")).toHaveLength(1);
+    expect(screen.getAllByText("Isolated write")).toHaveLength(1);
+    expect(screen.getAllByText("Workspace-write sandbox (auto-review on escalation)")).toHaveLength(1);
+    expect(screen.getAllByText("Sandboxed read-only (prompts on escalation)")).toHaveLength(1);
+    expect(screen.getByText("2 of 2 enabled")).toBeVisible();
     expect(toggle).toBeChecked();
     fireEvent.click(toggle);
     await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(screen.getByText("1 of 2 enabled")).toBeVisible();
     expect(call).toHaveBeenCalledWith(METHOD_PROVIDER_SET_WORKER_ACCESS, {
       provider_instance_id: instance.id, access: "disabled",
     });
@@ -3152,7 +3186,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(card).toHaveTextContent("25%");
   });
 
-  it("opens unified Settings via gear button and Mod+,, manages providers with verified presets/isolation/DirectoryPicker, keeps navigation/focus/clipboard/probe invariants, and renders neutral QuotaHud wording", async () => {
+  it("opens unified Settings via gear button and Mod+,, manages providers with verified presets and isolation, keeps navigation/focus/clipboard/probe invariants, and renders neutral QuotaHud wording", async () => {
     const { project, workspace, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
       projects: [project],
@@ -3286,9 +3320,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         expect(transport.probeInstanceIds[transport.probeInstanceIds.length - 1]).toBe(instance.id);
       });
 
-      // 4. Add provider submits the selected driver and custom home.
+      // 4. Add provider defaults to host_default when a driver has no default login yet (even if an isolated one exists).
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
-      expect(screen.getByText("Managed isolated home")).toBeInTheDocument();
+      expect(screen.getByText("Host default login")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Gemini CLI/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Claude Code/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /OpenCode/i })).not.toBeInTheDocument();
@@ -3299,16 +3333,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.queryByLabelText("ACP command or registry ID")).not.toBeInTheDocument();
       expect(screen.getByText("Host default login")).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole("button", { name: /Advanced · Credential isolation/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Custom home directory/i }));
-      fireEvent.click(screen.getByRole("button", { name: "Browse" }));
-      await waitFor(() => {
-        expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
-      });
-      fireEvent.click(screen.getByRole("button", { name: "Select Code" }));
-      expect((screen.getByLabelText("Custom credential home path") as HTMLInputElement).value).toBe(
-        "/home/demo/Code",
-      );
+      fireEvent.click(screen.getByRole("button", { name: /Account login/i }));
+      expect(screen.queryByRole("button", { name: /Custom home directory/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Browse" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /Separate isolated account/i }));
 
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
       await waitFor(() => {
@@ -3317,12 +3345,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(transport.providerAddParams[0]).toStrictEqual({
         driver_kind: "qwen",
         label: "Qwen Code",
-        isolation: { mode: "custom", path: "/home/demo/Code" },
+        isolation: { mode: "managed" },
       });
 
       // Unauthenticated isolated ACP provider shows all 5 HOME/XDG isolation env vars and copies them
       const expectedAcpEnv =
-        "HOME=/home/demo/Code XDG_CONFIG_HOME=/home/demo/Code/.config XDG_DATA_HOME=/home/demo/Code/.local/share XDG_CACHE_HOME=/home/demo/Code/.cache XDG_STATE_HOME=/home/demo/Code/.local/state";
+        "HOME=/tmp/harn-dev/accounts/prv_2 XDG_CONFIG_HOME=/tmp/harn-dev/accounts/prv_2/.config XDG_DATA_HOME=/tmp/harn-dev/accounts/prv_2/.local/share XDG_CACHE_HOME=/tmp/harn-dev/accounts/prv_2/.cache XDG_STATE_HOME=/tmp/harn-dev/accounts/prv_2/.local/state";
       expect(screen.getByText("Run `qwen auth login` to authenticate.")).toBeInTheDocument();
       expect(screen.getByText(expectedAcpEnv)).toBeInTheDocument();
       const copyAcpEnvBtn = screen.getByRole("button", {
@@ -3394,6 +3422,91 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         value: originalClipboard,
       });
     }
+  });
+
+  it("groups providers by driver, blocks duplicate host default and labels, and removes unused accounts", async () => {
+    const { now, project, workspace, instance } = makeBaseSeed();
+    const codexDefault: ProviderInstance = {
+      ...instance,
+      id: "prv_codex_default",
+      label: "Codex",
+      isolated_home_dir: null,
+    };
+    const codexIsolated: ProviderInstance = {
+      ...instance,
+      id: "prv_codex_iso",
+      label: "Codex Work",
+      isolated_home_dir: "/tmp/harn-dev/accounts/prv_codex_iso",
+    };
+    const thread: Thread = {
+      id: "thr_1",
+      workspace_id: workspace.id,
+      parent_thread_id: null,
+      provider_instance_id: codexDefault.id,
+      model_id: "gpt-5.4",
+      permission_mode: "auto",
+      provider_session_id: null,
+      title: "Active",
+      status: { state: "idle" },
+      role: { kind: "user" },
+      hold_auto_wake: false,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const transport = new FakeGate1LiveTransport({
+      projects: [project],
+      workspaces: [workspace],
+      threads: [thread],
+      instances: [codexIsolated, codexDefault],
+    });
+
+    render(<App transport={transport} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+
+    const codexGroup = await screen.findByRole("region", { name: "Codex" });
+    expect(within(codexGroup).getByText("2 accounts")).toBeInTheDocument();
+    const cards = within(codexGroup).getAllByRole("region");
+    expect(cards.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Provider Codex",
+      "Provider Codex Work",
+    ]);
+
+    // Referenced account cannot be removed.
+    expect(within(codexGroup).getByRole("button", { name: "Remove provider Codex" })).toBeDisabled();
+
+    // Adding from the Codex group defaults to managed and disables host default login.
+    fireEvent.click(within(codexGroup).getByRole("button", { name: "Add Codex account" }));
+    expect(screen.getByText("Separate isolated account")).toBeInTheDocument();
+    expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Codex #2");
+    fireEvent.click(screen.getByRole("button", { name: /Account login/i }));
+    expect(screen.getByRole("button", { name: /Use host default login/i })).toBeDisabled();
+
+    // Duplicate label (case-insensitive) is rejected inline before sending RPC.
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: " codex work " } });
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      'A Codex account named "codex work" already exists.',
+    );
+    expect(transport.providerAddParams).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
+
+    // Removing the unused isolated account removes it after inline confirmation.
+    const groupAgain = await screen.findByRole("region", { name: "Codex" });
+    fireEvent.click(within(groupAgain).getByRole("button", { name: "Remove provider Codex Work" }));
+    expect(
+      within(groupAgain).getByText(/Its isolated account directory on disk will also be deleted/i),
+    ).toBeInTheDocument();
+    fireEvent.click(within(groupAgain).getByRole("button", { name: "Confirm remove Codex Work" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: "Provider Codex Work" })).not.toBeInTheDocument();
+    });
+    expect(within(screen.getByRole("region", { name: "Codex" })).getByText("1 account")).toBeInTheDocument();
   });
 
   it("removes workspaces (clean/dirty worktree, multi-level keep_children vs remove_children, errors/locks) and projects via standard RPC in live mode", async () => {

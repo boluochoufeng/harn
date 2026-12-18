@@ -9,14 +9,15 @@ use harn_protocol::{
     ContextCompactionPhase, DispatchOrigin, EventPayload, Project, ProjectAddResult,
     ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus,
     ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
-    ProviderRefreshQuotaResult, QuestionItem, QuotaAvailability, SubAgentActivityKind,
-    SystemHelloResult, SystemStatusResult, Thread, ThreadCreateResult, ThreadDeleteResult,
-    ThreadEventsResult, ThreadListResult, ThreadSendMessageResult, ThreadStatus, ToolCallEvent,
-    ToolCallInput, ToolCallStatus, ToolResultEvent, WorkerBatchSummary, WorkerCancelReason,
-    WorkerCancelResult, WorkerChangeReport, WorkerDeliveryState, WorkerDispatchResult,
-    WorkerListTargetsResult, WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus,
-    WorkerRunSummary, WorkerRunWorkspace, WorkerStatusResult, WorkerWakeMode, WorkerWriteAccess,
-    Workspace, WorkspaceCreateResult, WorkspaceId, WorkspaceListResult, WorkspaceRemoveResult,
+    ProviderRefreshQuotaResult, ProviderRemoveInstanceResult, QuestionItem, QuotaAvailability,
+    SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread, ThreadCreateResult,
+    ThreadDeleteResult, ThreadEventsResult, ThreadListResult, ThreadSendMessageResult,
+    ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus, ToolResultEvent,
+    WorkerBatchSummary, WorkerCancelReason, WorkerCancelResult, WorkerChangeReport,
+    WorkerDeliveryState, WorkerDispatchResult, WorkerListTargetsResult, WorkerResultSummary,
+    WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace, WorkerStatusResult,
+    WorkerWakeMode, WorkerWriteAccess, Workspace, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceListResult, WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -251,6 +252,16 @@ pub(crate) fn render_provider_added(
     match format {
         OutputFormat::Json => render_json(res),
         OutputFormat::Human => Ok(format_provider_line(&res.instance)),
+    }
+}
+
+pub(crate) fn render_provider_removed(
+    format: OutputFormat,
+    res: &ProviderRemoveInstanceResult,
+) -> Result<String> {
+    match format {
+        OutputFormat::Json => render_json(res),
+        OutputFormat::Human => Ok(format!("provider removed: {}", res.instance_id)),
     }
 }
 

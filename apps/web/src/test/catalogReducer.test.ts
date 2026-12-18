@@ -179,6 +179,7 @@ describe("catalogReducer", () => {
       projectIds: new Set(["prj_stale"]),
       workspaceIds: new Set(["ws_stale"]),
       threadIds: new Set(["thr_stale"]),
+      providerInstanceIds: new Set(),
       preferredProjectId: null,
     });
     expect(next.projects).toEqual([p1]);
@@ -203,6 +204,7 @@ describe("catalogReducer", () => {
       projectIds: new Set(),
       workspaceIds: new Set(),
       threadIds: new Set(),
+      providerInstanceIds: new Set(),
       preferredProjectId: null,
     });
   });
@@ -279,6 +281,14 @@ describe("catalogReducer", () => {
     }).state;
     expect(state.providerInstances.find((i) => i.id === "prv_2")?.label).toBe("Codex Renamed");
 
+    const providerRemoval = applyCatalogChanged(state, {
+      kind: "provider_instance_removed",
+      instance_id: "prv_2",
+    });
+    state = providerRemoval.state;
+    expect(providerRemoval.removed.providerInstanceIds).toEqual(new Set(["prv_2"]));
+    expect(state.providerInstances.map((i) => i.id)).toEqual(["prv_1"]);
+
     // 5. provider_system_prompt_updated
     state = applyCatalogChanged(state, {
       kind: "provider_system_prompt_updated",
@@ -317,6 +327,7 @@ describe("catalogReducer", () => {
       projectIds: new Set(),
       workspaceIds: new Set(["ws_1"]),
       threadIds: new Set(["thr_1"]),
+      providerInstanceIds: new Set(),
       preferredProjectId: "prj_1",
     });
     expect(state.workspaces.map((w) => w.id)).toEqual(["ws_2", "ws_3"]);
@@ -337,6 +348,7 @@ describe("catalogReducer", () => {
       projectIds: new Set(["prj_2"]),
       workspaceIds: new Set(["ws_3", "ws_missing"]),
       threadIds: new Set(["thr_3"]),
+      providerInstanceIds: new Set(),
       preferredProjectId: null,
     });
     expect(state.projects.map((p) => p.id)).toEqual(["prj_1"]);

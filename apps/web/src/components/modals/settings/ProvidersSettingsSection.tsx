@@ -8,9 +8,20 @@ import {
   Plus,
   RefreshCw,
   Terminal,
+  Trash2,
 } from "lucide-react";
-import type { ProviderHealthStatus, ProviderInstance, ProviderInstanceId } from "@/generated/protocol";
-import { driverDisplayName, driverWorkerProtectionNotes, isQuotaAvailabilityRateLimited, usesXdgIsolation } from "@/lib/driver";
+import type {
+  DriverKind,
+  ProviderHealthStatus,
+  ProviderInstance,
+  ProviderInstanceId,
+} from "@/generated/protocol";
+import {
+  driverDisplayName,
+  groupProvidersByDriver,
+  isQuotaAvailabilityRateLimited,
+  usesXdgIsolation,
+} from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
 import { useWorkbench } from "@/state/workbenchStore";
 import { ModelQuotaGroups } from "@/components/ui/ModelQuotaGroups";
@@ -62,47 +73,6 @@ function buildXdgIsolatedEnvPrefix(isolatedHomeDir: string): string {
 
 function hasIndependentQuota(health: ProviderHealthStatus | undefined) {
   return health?.state === "healthy" && health.quota_support === "independent";
-}
-
-function WorkerAccessSwitch({ inst }: { inst: ProviderInstance }) {
-  const notes = driverWorkerProtectionNotes(inst.driver_kind);
-  const { setProviderWorkerAccess } = useWorkbench();
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function toggle() {
-    setSaving(true);
-    setError(null);
-    try {
-      await setProviderWorkerAccess(inst.id, inst.allow_as_worker ? "disabled" : "enabled");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not update worker access");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <div className="flex items-center justify-between gap-3 border-t border-[var(--harn-border)] pt-3">
-      <div>
-        <div className="text-[13px] font-medium">Allow as worker</div>
-        <div className="text-[12px] text-[var(--harn-fg-muted)]"><span>Read-only</span> · <span>{notes.read_only}</span></div>
-        <div className="text-[12px] text-[var(--harn-fg-muted)]"><span>Isolated write</span> · <span>{notes.read_write}</span></div>
-        {error && <div role="alert" className="text-[12px] text-[var(--harn-error)]">{error}</div>}
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-label={`Allow as worker for ${inst.label}`}
-        aria-checked={inst.allow_as_worker}
-        disabled={saving}
-        onClick={toggle}
-        className="flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full bg-[var(--harn-fg-muted)] p-0.5 transition-colors aria-checked:bg-[var(--harn-running)] disabled:opacity-50"
-      >
-        <span className={`size-4 rounded-full bg-white shadow-sm transition-transform ${inst.allow_as_worker ? "translate-x-4" : ""}`} />
-      </button>
-    </div>
-  );
 }
 
 function ProviderInstructions({ instance }: { instance: ProviderInstance }) {
@@ -179,6 +149,10 @@ export function ProvidersSettingsSection({
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [recentAddedId, setRecentAddedId] = useState<ProviderInstanceId | null>(null);
+  const [addDriverKind, setAddDriverKind] = useState<DriverKind | undefined>(undefined);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<ProviderInstanceId | null>(null);
+  const [removingId, setRemovingId] = useState<ProviderInstanceId | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -254,15 +228,48 @@ export function ProvidersSettingsSection({
     }
   };
 
+  const openAddView = (driverKind?: DriverKind) => {
+    setAddDriverKind(driverKind);
+    onSetAdding(true);
+  };
+
+  const handleConfirmRemove = async (inst: ProviderInstance) => {
+    if (removingId !== null) return;
+    setRemovingId(inst.id);
+    setRemoveError(null);
+    try {
+      await wb.removeProviderAccount(inst.id);
+      setConfirmRemoveId((current) => (current === inst.id ? null : current));
+    } catch (err) {
+      setRemoveError(err instanceof Error ? err.message : "Failed to remove provider");
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
   if (adding) {
     return (
       <AddProviderView
-        onBack={() => onSetAdding(false)}
+        initialDriverKind={addDriverKind}
+        onBack={() => {
+          setAddDriverKind(undefined);
+          onSetAdding(false);
+        }}
         onAdded={(created: ProviderInstance) => {
           setRecentAddedId(created.id);
+          setAddDriverKind(undefined);
           onSetAdding(false);
         }}
       />
+    );
+  }
+
+  const providerGroups = groupProvidersByDriver(wb.providerInstances);
+  const threadCountsByProvider = new Map<ProviderInstanceId, number>();
+  for (const thread of wb.threads) {
+    threadCountsByProvider.set(
+      thread.provider_instance_id,
+      (threadCountsByProvider.get(thread.provider_instance_id) ?? 0) + 1,
     );
   }
 
@@ -294,7 +301,7 @@ export function ProvidersSettingsSection({
           )}
           <button
             type="button"
-            onClick={() => onSetAdding(true)}
+            onClick={() => openAddView()}
             className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] px-3 text-[12.5px] font-medium"
             style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
           >
@@ -329,7 +336,7 @@ export function ProvidersSettingsSection({
           </div>
           <button
             type="button"
-            onClick={() => onSetAdding(true)}
+            onClick={() => openAddView()}
             className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-[12.5px] font-medium"
             style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
           >
@@ -338,8 +345,69 @@ export function ProvidersSettingsSection({
           </button>
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
-          {wb.providerInstances.map((inst) => {
+        <div className="flex flex-col gap-4">
+          {providerGroups.map(({ driverKind, instances }) => {
+            const driverName = driverDisplayName(driverKind);
+            return (
+              <section
+                key={driverKind}
+                aria-label={driverName}
+                className="overflow-hidden rounded-[10px]"
+                style={{
+                  background: "var(--harn-elevated)",
+                  border: "1px solid var(--harn-border)",
+                }}
+              >
+                <div
+                  className="flex items-center justify-between gap-3 px-4 py-2.5"
+                  style={{ borderBottom: "1px solid var(--harn-border)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <div
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px]"
+                      style={{
+                        background: "var(--harn-canvas)",
+                        border: "1px solid var(--harn-border)",
+                        color: "var(--harn-fg-2)",
+                      }}
+                      aria-hidden="true"
+                    >
+                      {driverKind === "codex" ? <Terminal size={13} /> : <Cpu size={13} />}
+                    </div>
+                    <h4
+                      className="truncate text-[13.5px] font-semibold"
+                      style={{ color: "var(--harn-fg)" }}
+                    >
+                      {driverName}
+                    </h4>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[11px]"
+                      style={{
+                        background: "var(--harn-canvas)",
+                        border: "1px solid var(--harn-border-subtle)",
+                        color: "var(--harn-fg-muted)",
+                      }}
+                    >
+                      {instances.length === 1 ? "1 account" : `${instances.length} accounts`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openAddView(driverKind)}
+                    aria-label={`Add ${driverName} account`}
+                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium hover:bg-[var(--harn-hover)]"
+                    style={{
+                      border: "1px solid var(--harn-border-subtle)",
+                      color: "var(--harn-fg-2)",
+                    }}
+                  >
+                    <Plus size={12} />
+                    <span>Add account</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-col">
+                  {instances.map((inst, index) => {
             const health = wb.providerHealthById[inst.id]?.health;
             const bucketsWithWindows = (inst.quota_snapshot?.buckets ?? []).filter(
               (b) => Boolean(b.primary || b.secondary),
@@ -409,62 +477,52 @@ export function ProvidersSettingsSection({
             const refreshing = quota === "loading";
             const cliVersion = health?.state === "healthy" ? health.cli_version : null;
 
+            const threadCount = threadCountsByProvider.get(inst.id) ?? 0;
+            const isConfirmingRemove = confirmRemoveId === inst.id;
+            const isRemoving = removingId === inst.id;
+
             return (
               <section
                 key={inst.id}
                 aria-label={`Provider ${inst.label}`}
-                className="flex flex-col gap-3 rounded-[10px] p-4"
+                className="flex flex-col gap-3 px-4 py-3.5"
                 style={{
-                  background: "var(--harn-elevated)",
-                  border: `1px solid ${isHighlighted ? "var(--harn-fg)" : "var(--harn-border)"}`,
+                  borderTop: index > 0 ? "1px solid var(--harn-border)" : undefined,
+                  boxShadow: isHighlighted ? "inset 2px 0 0 var(--harn-fg)" : undefined,
                 }}
               >
-                {/* Card Header */}
+                {/* Account Header */}
                 <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <div
-                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px]"
-                      style={{
-                        background: "var(--harn-canvas)",
-                        border: "1px solid var(--harn-border)",
-                        color: "var(--harn-fg-2)",
-                      }}
-                      aria-hidden="true"
-                    >
-                      {inst.driver_kind === "codex" ? <Terminal size={14} /> : <Cpu size={14} />}
-                    </div>
-
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className="truncate text-[13px] font-semibold"
+                        style={{ color: "var(--harn-fg)" }}
+                      >
+                        {inst.label}
+                      </span>
+                      <span
+                        className="rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium"
+                        style={{
+                          background: "var(--harn-canvas)",
+                          border: "1px solid var(--harn-border-subtle)",
+                          color: "var(--harn-fg-muted)",
+                        }}
+                      >
+                        {inst.isolated_home_dir ? "Isolated" : "Default login"}
+                      </span>
+                      {plan && (
                         <span
-                          className="truncate text-[13.5px] font-semibold"
-                          style={{ color: "var(--harn-fg)" }}
-                        >
-                          {inst.label}
-                        </span>
-                        <span
-                          className="harn-mono rounded-[4px] px-1.5 py-0.5 text-[10.5px]"
+                          title={tier?.id}
+                          className="rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium capitalize"
                           style={{
                             background: "var(--harn-canvas)",
-                            border: "1px solid var(--harn-border-subtle)",
-                            color: "var(--harn-fg-muted)",
+                            color: "var(--harn-fg-2)",
                           }}
                         >
-                          {driverDisplayName(inst.driver_kind)}
+                          {plan}
                         </span>
-                        {plan && (
-                          <span
-                            title={tier?.id}
-                            className="rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium capitalize"
-                            style={{
-                              background: "var(--harn-canvas)",
-                              color: "var(--harn-fg-2)",
-                            }}
-                          >
-                            {plan}
-                          </span>
-                        )}
-                      </div>
+                      )}
                     </div>
                   </div>
 
@@ -482,7 +540,7 @@ export function ProvidersSettingsSection({
 
                     <button
                       type="button"
-                      disabled={isProbeBusy}
+                      disabled={isProbeBusy || isRemoving}
                       onClick={() => void handleProbeOne(inst.id)}
                       aria-label={`Probe health for ${inst.label}`}
                       title="Re-probe health & models"
@@ -491,8 +549,82 @@ export function ProvidersSettingsSection({
                     >
                       <RefreshCw size={12} className={isProbing ? "animate-spin" : ""} />
                     </button>
+
+                    <button
+                      type="button"
+                      disabled={threadCount > 0 || isRemoving}
+                      onClick={() => {
+                        setRemoveError(null);
+                        setConfirmRemoveId((current) => (current === inst.id ? null : inst.id));
+                      }}
+                      aria-label={`Remove provider ${inst.label}`}
+                      title={
+                        threadCount > 0
+                          ? `Delete ${threadCount} thread(s) using this account first`
+                          : `Remove ${inst.label}`
+                      }
+                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] hover:bg-[var(--harn-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                      style={{ color: "var(--harn-fg-muted)" }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
                   </div>
                 </div>
+
+                {isConfirmingRemove && (
+                  <div
+                    className="flex flex-col gap-2 rounded-[8px] px-3 py-2.5 text-[12px]"
+                    style={{
+                      background: "var(--harn-error-bg)",
+                      border: "1px solid var(--harn-error-bd)",
+                      color: "var(--harn-error-fg)",
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {inst.isolated_home_dir
+                          ? `Remove "${inst.label}"? Its isolated account directory on disk will also be deleted.`
+                          : `Remove "${inst.label}"? Your host CLI login files will not be touched.`}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isRemoving}
+                          onClick={() => {
+                            setConfirmRemoveId(null);
+                            setRemoveError(null);
+                          }}
+                          className="h-6 cursor-pointer rounded-[5px] px-2 text-[11.5px] font-medium hover:bg-[var(--harn-hover)] disabled:opacity-50"
+                          style={{
+                            background: "var(--harn-canvas)",
+                            border: "1px solid var(--harn-border-strong)",
+                            color: "var(--harn-fg)",
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isRemoving || threadCount > 0}
+                          onClick={() => void handleConfirmRemove(inst)}
+                          aria-label={`Confirm remove ${inst.label}`}
+                          className="h-6 cursor-pointer rounded-[5px] px-2 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
+                          style={{
+                            background: "var(--harn-error)",
+                            color: "#fff",
+                          }}
+                        >
+                          {isRemoving ? "Removing..." : "Remove"}
+                        </button>
+                      </div>
+                    </div>
+                    {removeError && (
+                      <div role="alert" className="text-[11.5px]">
+                        {removeError}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Actionable Auth / Unavailable Callout */}
                 {isUnauth && (
@@ -636,8 +768,6 @@ export function ProvidersSettingsSection({
                   <ModelQuotaGroups groups={inst.quota_snapshot.model_groups} />
                 )}
 
-                <WorkerAccessSwitch inst={inst} />
-
                 {((health?.state === "healthy" && health.supports_system_prompt_append != null) ||
                   Boolean(inst.system_prompt_append)) && (
                   <ProviderInstructions instance={inst} />
@@ -756,6 +886,10 @@ export function ProvidersSettingsSection({
                       <span>Host default login</span>
                     )}
                   </div>
+                </div>
+              </section>
+            );
+                  })}
                 </div>
               </section>
             );

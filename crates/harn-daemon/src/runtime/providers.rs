@@ -5,16 +5,15 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use harn_agent::{DriverInstanceProfile, DriverProbeSpec};
-use harn_ledger::LedgerError;
 use harn_protocol::{
     CatalogChangedNotification, HomeIsolation, ProbeFreshness, ProviderAddInstanceParams,
     ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
     ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
     ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderSetSystemPromptParams, QuotaSnapshot, RpcErrorKind,
-    RpcErrorObject,
+    ProviderRefreshQuotaResult, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
+    ProviderSetSystemPromptParams, QuotaSnapshot, RpcErrorKind, RpcErrorObject,
 };
-use harn_store::{NewProviderInstance, ProviderInstanceRecord};
+use harn_store::{NewProviderInstance, ProviderInstanceRecord, StoreError};
 
 use super::DaemonRuntime;
 use super::health_cache::ProbeCacheKey;
@@ -56,39 +55,67 @@ impl DaemonRuntime {
         let isolation = params.isolation;
 
         self.run_owned(move |runtime| async move {
-            let instance_id = next_provider_instance_id();
+            let catalog = runtime.lock_catalog_mutation().await;
+            let existing = runtime
+                .store
+                .list_provider_instances()
+                .await
+                .map_err(|err| map_store_error(&err))?;
+            if isolation == HomeIsolation::HostDefault
+                && existing
+                    .iter()
+                    .any(|inst| inst.driver_kind == driver_kind && inst.isolated_home_dir.is_none())
+            {
+                return Err(RpcErrorObject::invalid_params(format!(
+                    "a host default login for `{driver_kind}` already exists"
+                )));
+            }
+            if existing.iter().any(|inst| {
+                inst.driver_kind == driver_kind && inst.label.eq_ignore_ascii_case(&label)
+            }) {
+                return Err(RpcErrorObject::invalid_params(format!(
+                    "a `{driver_kind}` provider instance labeled `{label}` already exists"
+                )));
+            }
 
+            let instance_id = next_provider_instance_id();
             let isolated_home_dir = runtime
                 .account_homes
                 .prepare_isolation(&isolation, &instance_id)
-                .map_err(|err| match (&isolation, &err) {
-                    (HomeIsolation::Managed, _) => RpcErrorObject::internal_error(format!(
+                .map_err(|err| match &isolation {
+                    HomeIsolation::Managed => RpcErrorObject::internal_error(format!(
                         "failed to allocate isolated account home: {err}"
                     )),
-                    (
-                        HomeIsolation::Custom { .. },
-                        LedgerError::Io {
-                            operation: "set isolated directory permissions",
-                            ..
-                        },
-                    ) => RpcErrorObject::internal_error(err.to_string()),
                     _ => RpcErrorObject::invalid_params(err.to_string()),
                 })?
                 .map(|dir| path_to_utf8(&dir, "isolated_home_dir"))
                 .transpose()?;
 
-            let catalog = runtime.lock_catalog_mutation().await;
-            let record = runtime
+            let record = match runtime
                 .store
                 .create_provider_instance(NewProviderInstance {
                     id: instance_id.clone(),
                     driver_kind,
                     label,
-                    isolated_home_dir,
+                    isolated_home_dir: isolated_home_dir.clone(),
                     created_at_ms: now_unix_ms(),
                 })
                 .await
-                .map_err(|err| map_create_error(&err, "provider_instance"))?;
+            {
+                Ok(record) => record,
+                Err(err) => {
+                    if isolated_home_dir.is_some()
+                        && let Err(clean_err) = runtime.account_homes.remove_home_dir(&instance_id)
+                    {
+                        tracing::warn!(
+                            instance_id = %instance_id,
+                            error = %clean_err,
+                            "failed to remove isolated account home after create failure"
+                        );
+                    }
+                    return Err(map_create_error(&err, "provider_instance"));
+                }
+            };
 
             runtime.quotas.register(instance_id, driver_kind);
 
@@ -98,6 +125,54 @@ impl DaemonRuntime {
                 instance: instance.clone(),
             });
             Ok(ProviderAddInstanceResult { instance })
+        })
+        .await
+    }
+
+    pub(crate) async fn provider_remove_instance(
+        self: &Arc<Self>,
+        params: ProviderRemoveInstanceParams,
+    ) -> Result<ProviderRemoveInstanceResult, RpcErrorObject> {
+        let instance_id = params.instance_id;
+        self.run_owned(move |runtime| async move {
+            let catalog = runtime.lock_catalog_mutation().await;
+            let record = runtime.provider_record(&instance_id).await?;
+            runtime
+                .store
+                .delete_provider_instance(&instance_id)
+                .await
+                .map_err(|err| match err {
+                    StoreError::ConstraintViolation { .. } => RpcErrorObject::from_kind(
+                        RpcErrorKind::InvalidStateTransition,
+                        "cannot remove provider instance while threads still reference it; delete those threads first",
+                    ),
+                    other => map_store_error(&other),
+                })?;
+            runtime.health_cache.invalidate_instance(&instance_id);
+            runtime.quotas.unregister(&instance_id);
+            catalog.publish_catalog_changed(CatalogChangedNotification::ProviderInstanceRemoved {
+                instance_id: instance_id.clone(),
+            });
+            drop(catalog);
+            runtime.quotas.forget_ticket(&instance_id).await;
+
+            if let Some(ref home_dir) = record.isolated_home_dir
+                && runtime
+                    .account_homes
+                    .resolve_home_dir(&instance_id)
+                    .ok()
+                    .is_some_and(|expected| expected.to_str() == Some(home_dir.as_str()))
+                && let Err(err) = runtime.account_homes.remove_home_dir(&instance_id)
+            {
+                tracing::warn!(
+                    instance_id = %instance_id,
+                    home_dir,
+                    error = %err,
+                    "failed to remove managed isolated account home after deleting provider instance"
+                );
+            }
+
+            Ok(ProviderRemoveInstanceResult { instance_id })
         })
         .await
     }

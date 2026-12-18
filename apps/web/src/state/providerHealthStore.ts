@@ -37,6 +37,26 @@ export class ProviderHealthStore {
     this.applyHealthInstances([], this.healthProbeSeq, { pruneToIds: survivingIds });
   }
 
+  /** Drops removed accounts and fences out older in-flight probes for those IDs. */
+  removeInstances(removedIds: ReadonlySet<ProviderInstanceId>): void {
+    if (removedIds.size === 0) return;
+    const seq = ++this.healthProbeSeq;
+    let changed = false;
+    let next = this.providerHealthById;
+    for (const id of removedIds) {
+      this.lastHealthUpdateSeqById[id] = seq;
+      if (id in next) {
+        if (next === this.providerHealthById) next = { ...next };
+        delete next[id];
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.providerHealthById = next;
+      this.host.onStateChange();
+    }
+  }
+
   probeOnBoot(
     bootProviders: readonly ProviderInstance[],
     sessionTransport: RpcTransport,

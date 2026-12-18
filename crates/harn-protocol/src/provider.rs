@@ -14,6 +14,9 @@ pub const METHOD_PROVIDER_LIST_INSTANCES: &str = "provider.list_instances";
 /// JSON-RPC method name for creating a new provider account instance.
 pub const METHOD_PROVIDER_ADD_INSTANCE: &str = "provider.add_instance";
 
+/// JSON-RPC method name for removing an unused provider account instance.
+pub const METHOD_PROVIDER_REMOVE_INSTANCE: &str = "provider.remove_instance";
+
 /// Replaces the optional system instructions for future provider sessions.
 pub const METHOD_PROVIDER_SET_SYSTEM_PROMPT: &str = "provider.set_system_prompt";
 
@@ -31,11 +34,6 @@ pub enum HomeIsolation {
     /// Allocate a private `0700` directory under `<data_dir>/accounts/<instance_id>`.
     #[default]
     Managed,
-    /// Use a caller-specified isolated credential directory path.
-    Custom {
-        /// Filesystem path to the isolated account home directory.
-        path: String,
-    },
     /// Inherit the host user's default provider configuration directory (for example, `~/.codex`).
     HostDefault,
 }
@@ -124,6 +122,20 @@ pub struct ProviderAddInstanceParams {
 pub struct ProviderAddInstanceResult {
     /// Newly created provider account instance.
     pub instance: ProviderInstance,
+}
+
+/// Parameters for `provider.remove_instance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRemoveInstanceParams {
+    /// Identifier of the provider account instance to remove.
+    pub instance_id: ProviderInstanceId,
+}
+
+/// Result returned by `provider.remove_instance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRemoveInstanceResult {
+    /// Identifier of the removed provider account instance.
+    pub instance_id: ProviderInstanceId,
 }
 
 /// Parameters for `provider.set_system_prompt`, returning the updated [`ProviderInstance`].

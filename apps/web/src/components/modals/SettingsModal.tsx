@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, Cpu, SlidersHorizontal, X } from "lucide-react";
+import { Activity, Bot, Cpu, SlidersHorizontal, X } from "lucide-react";
 import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
 import { useWorkbench, type SettingsTab } from "@/state/workbenchStore";
 import {
@@ -7,6 +7,7 @@ import {
   GeneralSettingsSection,
 } from "./settings/GeneralAndDaemonSections";
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
+import { WorkersSettingsSection } from "./settings/WorkersSettingsSection";
 
 const NAV_ITEMS: readonly {
   id: SettingsTab;
@@ -14,6 +15,7 @@ const NAV_ITEMS: readonly {
   icon: typeof Cpu;
 }[] = [
   { id: "providers", label: "Providers", icon: Cpu },
+  { id: "workers", label: "Workers", icon: Bot },
   { id: "general", label: "General", icon: SlidersHorizontal },
   { id: "daemon", label: "Daemon", icon: Activity },
 ];
@@ -208,6 +210,9 @@ export function SettingsModal({
                 onSetAdding={setAddingProvider}
               />
             </div>
+            {activeTab === "workers" && (
+              <WorkersSettingsSection onOpenProviders={() => setActiveTab("providers")} />
+            )}
             {activeTab === "general" && <GeneralSettingsSection />}
             {activeTab === "daemon" && <DaemonSettingsSection />}
           </div>

@@ -26,6 +26,7 @@ import type {
   METHOD_PROJECT_LIST,
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
+  METHOD_PROVIDER_REMOVE_INSTANCE,
   METHOD_PROVIDER_SET_SYSTEM_PROMPT,
   METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_PROVIDER_PROBE_HEALTH,
@@ -75,6 +76,8 @@ import type {
   ProjectRemoveResult,
   ProviderAddInstanceParams,
   ProviderAddInstanceResult,
+  ProviderRemoveInstanceParams,
+  ProviderRemoveInstanceResult,
   ProviderInstance,
   ProviderSetWorkerAccessParams,
   ProviderSetWorkerAccessResult,
@@ -182,6 +185,10 @@ export interface RpcMethodMap {
   [METHOD_PROVIDER_ADD_INSTANCE]: {
     params: ProviderAddInstanceParams;
     result: ProviderAddInstanceResult;
+  };
+  [METHOD_PROVIDER_REMOVE_INSTANCE]: {
+    params: ProviderRemoveInstanceParams;
+    result: ProviderRemoveInstanceResult;
   };
   [METHOD_PROVIDER_SET_WORKER_ACCESS]: {
     params: ProviderSetWorkerAccessParams;
