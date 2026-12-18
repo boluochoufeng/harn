@@ -11,17 +11,17 @@ use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
     DriverKind, FocusCounts, HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROJECT_LIST,
     METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE, METHOD_SYSTEM_STATUS,
-    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_THREAD_LIST,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_THREAD_LIST, METHOD_THREAD_QUEUE,
     METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_LIST,
     METHOD_WORKSPACE_REMOVE, ProjectAddParams, ProjectAddResult, ProjectListParams,
     ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, RPC_CODE_DIRTY_WORKSPACE, RPC_CODE_INVALID_PARAMS,
-    RPC_CODE_NOT_FOUND, RemoveMode, RequestId, RpcErrorKind, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams,
-    WorkspaceCreateResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
-    WorkspaceRemoveResult,
+    ProviderAddInstanceResult, QueueAction, QueuedMessage, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_INVALID_PARAMS, RPC_CODE_NOT_FOUND, RemoveMode, RequestId, RpcErrorKind, RpcResponse,
+    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadQueue,
+    ThreadQueueParams, ThreadSendMessageParams, ThreadSendMessageResult, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use harn_vcs::WorkspaceVcs;
 use tokio::time;
@@ -905,6 +905,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
         .await
         .thread;
 
+    let thread_id = thread.id.clone();
     let send_task = tokio::spawn(async move {
         let err = client1
             .call_err(
@@ -925,6 +926,18 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
         .await
         .expect("start_session should enter");
 
+    let turn_id = server
+        .store()
+        .get_thread(&thread_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .active_turn_id()
+        .expect("launching thread should have an active turn")
+        .clone();
+    let mut probe = RpcClient::connect(server.socket_path()).await;
+
     let ws_id = ws.id.clone();
     let remove_task = tokio::spawn(async move {
         let res: WorkspaceRemoveResult = client2
@@ -940,9 +953,59 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
         (client2, res)
     });
 
-    // Give `workspace.remove` time to mark `removing_workspaces` and wait on `launch_done`,
-    // then release `start_session`.
-    time::sleep(Duration::from_millis(40)).await;
+    // Wait until `workspace.remove` finishes preflight checks, marks `removing_workspaces`, and
+    // sets `cancel_requested` (in the same lock scope as registering `launch_done`) before
+    // releasing `start_session`.
+    let mut revision = 0;
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            match probe
+                .call_raw(
+                    METHOD_THREAD_QUEUE,
+                    Some(ThreadQueueParams {
+                        thread_id: thread_id.clone(),
+                        revision,
+                        action: QueueAction::Enqueue {
+                            turn_id: turn_id.clone(),
+                            message: QueuedMessage {
+                                text: "probe".to_owned(),
+                                context: None,
+                                reasoning_effort: None,
+                            },
+                        },
+                    }),
+                )
+                .await
+            {
+                RpcResponse::Err { error, .. } => {
+                    assert_eq!(
+                        error.kind(),
+                        Some(&RpcErrorKind::InvalidStateTransition),
+                        "unexpected queue probe error: {error:?}"
+                    );
+                    break;
+                }
+                RpcResponse::Ok { result, .. } => {
+                    let queued: ThreadQueue = serde_json::from_value(result).unwrap();
+                    let cleared: ThreadQueue = probe
+                        .call(
+                            METHOD_THREAD_QUEUE,
+                            Some(ThreadQueueParams {
+                                thread_id: thread_id.clone(),
+                                revision: queued.revision,
+                                action: QueueAction::Remove { index: 0 },
+                            }),
+                        )
+                        .await;
+                    revision = cleared.revision;
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("teardown should mark launching thread as cancelling");
+    drop(probe);
     start_gate.notify_one();
 
     let (client1, send_err) = send_task.await.unwrap();
