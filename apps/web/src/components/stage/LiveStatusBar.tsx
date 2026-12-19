@@ -175,7 +175,7 @@ export const LiveStatusBar = memo(function LiveStatusBar({
               color: isDecision ? "var(--harn-decision-fg)" : "var(--harn-fg)",
             }}
           >
-            <span>{isDecision ? "Review approval" : "Jump to latest"}</span>
+            <span>{isDecision && liveState.decisionKind === "approval" ? "Review approval" : "Jump to latest"}</span>
             <ArrowDown size={11} />
           </button>
         )}

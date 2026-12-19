@@ -1,16 +1,19 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { InlineDecisionCard } from "@/components/stage/InlineDecisionCard";
 import { LiveStatusBar } from "@/components/stage/LiveStatusBar";
+import { QuestionDock } from "@/components/stage/question";
+import { resetStoredQuestionSessionsForTest } from "@/components/stage/question/questionDraft";
 
-const answerQuestion = vi.fn();
+const answerQuestion = vi.fn().mockResolvedValue({ ok: true });
+const cancelTurn = vi.fn().mockResolvedValue(undefined);
 vi.mock("@/state/workbenchStore", () => ({
-  useWorkbench: () => ({ answerQuestion }),
+  useWorkbench: () => ({ answerQuestion, cancelTurn }),
 }));
 
 afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
+  resetStoredQuestionSessionsForTest();
 });
 
 it.each(["writing", "updating", "thinking", "running_tool"] as const)(
@@ -42,16 +45,16 @@ it.each(["writing", "updating", "thinking", "running_tool"] as const)(
 );
 
 it.each([true, false])("submits options with allow_multiple=%s", async (multiple) => {
-  render(<InlineDecisionCard threadId="thread" decision={{
-    kind: "question", seq: 1, approvalId: "approval", toolCallId: null,
+  render(<QuestionDock threadId="thread" decision={{
+    kind: "question", seq: 1, approvalId: `approval_${multiple}`, toolCallId: null,
     questions: [{
       id: "options", question: "Choose", allow_multiple: multiple, allow_other: false,
       is_secret: false, options: ["One", "Two", "Three"].map((label) => ({ label })),
     }],
   }} />);
   for (const label of ["One", "Two", "One", "Three"]) fireEvent.click(screen.getByText(label));
-  await act(async () => { fireEvent.click(screen.getByText("Submit answer")); });
-  expect(answerQuestion).toHaveBeenCalledWith("thread", "approval", {
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Submit" })); });
+  expect(answerQuestion).toHaveBeenCalledWith("thread", `approval_${multiple}`, {
     options: multiple ? ["Two", "Three"] : ["Three"],
   });
 });

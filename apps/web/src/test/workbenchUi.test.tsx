@@ -20,11 +20,15 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     // Scheme A: no redundant Focus Bar navigation bar
     expect(screen.queryByRole("navigation", { name: "Focus Bar" })).not.toBeInTheDocument();
 
-    // Clicking Allow once advances FIFO queue to the blocking clarification question
+    // Clicking Allow once advances FIFO queue to the bottom-docked blocking clarification question
     fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     await waitFor(() => {
-      expect(screen.getByText(/Agent clarification required/i)).toBeInTheDocument();
+      const dock = screen.getByRole("region", { name: "Blocking clarification question" });
+      expect(within(dock).getByText("Clarification needed")).toBeInTheDocument();
     });
+    expect(
+      screen.queryByPlaceholderText("Resolve the pending decision above to continue..."),
+    ).not.toBeInTheDocument();
 
     // Bottom-left Quota HUD opens upward popover and links straight to Settings -> Providers
     fireEvent.click(screen.getByRole("button", { name: /Codex · Work/i }));
@@ -49,9 +53,15 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     fireEvent.click(screen.getByRole("button", { name: "New thread tab" }));
     expectWorkspaceBrief("feat/auth");
 
-    // Return to active thread tab, test cross-driver model pick -> Hand Off modal
+    // Return to active thread tab, answer the docked clarification question, then test cross-driver model pick -> Hand Off modal
     fireEvent.click(screen.getByTitle(/OAuth PKCE \(right-click/i));
-    fireEvent.click(screen.getByRole("button", { name: /gpt-5\.4/i }));
+    const dock = screen.getByRole("region", { name: "Blocking clarification question" });
+    fireEvent.click(within(dock).getByRole("button", { name: /Lazy on lookup/i }));
+    fireEvent.click(within(dock).getByRole("button", { name: "Submit" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: "Blocking clarification question" })).not.toBeInTheDocument();
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /gpt-5\.4/i }));
     fireEvent.click(screen.getByRole("button", { name: /Gemini 2\.5 Pro/i }));
     expect(screen.getByRole("dialog", { name: /Tab Hand Off/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close modal" }));

@@ -107,9 +107,7 @@ function findMatches(projection: ProjectedTimeline, override: ProjectedTurn | nu
     }
     turn.items.forEach(visit);
     const decision = turn.activeDecision;
-    if (decision?.kind === "question") {
-      add(decision.seq, decision.questions.map((q) => q.question).join("\n"));
-    } else if (decision) {
+    if (decision?.kind === "approval") {
       const action = decision.action;
       switch (action.kind) {
         case "command_execution":

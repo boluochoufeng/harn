@@ -19,6 +19,7 @@ import {
 } from "@/state/timelineProjection";
 import { useLiveTurnPresence, useThreadEvents, useThreadLiveStream, useWorkbench } from "@/state/workbenchStore";
 import { Composer, type MentionableFile } from "./Composer";
+import { QuestionDock } from "./question";
 import { NewThreadCanvas } from "./NewThreadCanvas";
 import type { StageDiffJumpInput } from "./ReportedEdits";
 import { StageHeader } from "./StageHeader";
@@ -421,6 +422,13 @@ export function WorkspaceStage() {
     !isSelectedUnauth &&
     (wb.composerDraft.trim().length > 0 || wb.composerChips.length > 0);
 
+  const dockedQuestion =
+    activeThread &&
+    !showNewThreadBrief &&
+    projection.activeDecision?.kind === "question"
+      ? projection.activeDecision
+      : null;
+
   return (
     <main
       className="harn-stage-container relative flex min-w-0 flex-1 flex-col overflow-hidden"
@@ -480,22 +488,31 @@ export function WorkspaceStage() {
         ) : null}
       </ReadingViewport>
 
-      <Composer
-        textareaRef={textareaRef}
-        draft={wb.composerDraft}
-        setDraft={wb.setComposerDraft}
-        activeThread={activeThread}
-        {...composerConfig}
-        isEnvReadOnly={isEnvReadOnly}
-        canSend={canSend}
-        ctxUsed={ctxUsed}
-        ctxWin={ctxWin}
-        mentionableFiles={mentionableFiles}
-        userPromptHistory={userPromptHistory}
-        onSend={handleSend}
-        onJumpToDiff={handleJumpToDiff}
-        onNewDraftFromSelection={handleNewDraftFromContextRing}
-      />
+      {dockedQuestion && activeThread ? (
+        <QuestionDock
+          key={dockedQuestion.approvalId}
+          threadId={activeThread.id}
+          decision={dockedQuestion}
+          readOnly={isEnvReadOnly}
+        />
+      ) : (
+        <Composer
+          textareaRef={textareaRef}
+          draft={wb.composerDraft}
+          setDraft={wb.setComposerDraft}
+          activeThread={activeThread}
+          {...composerConfig}
+          isEnvReadOnly={isEnvReadOnly}
+          canSend={canSend}
+          ctxUsed={ctxUsed}
+          ctxWin={ctxWin}
+          mentionableFiles={mentionableFiles}
+          userPromptHistory={userPromptHistory}
+          onSend={handleSend}
+          onJumpToDiff={handleJumpToDiff}
+          onNewDraftFromSelection={handleNewDraftFromContextRing}
+        />
+      )}
     </main>
   );
 }
@@ -631,7 +648,7 @@ function ReadingViewport({
             onClick={handleJumpToLatest}
             className="pointer-events-auto inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-[background-color,transform] duration-100 active:scale-95"
             style={
-              projection.activeDecision
+              projection.activeDecision?.kind === "approval"
                 ? {
                     background: "var(--harn-canvas)",
                     border: "1px solid var(--harn-decision-bd)",
@@ -646,7 +663,9 @@ function ReadingViewport({
                   }
             }
           >
-            <span>{projection.activeDecision ? "Review approval" : "Jump to latest"}</span>
+            <span>
+              {projection.activeDecision?.kind === "approval" ? "Review approval" : "Jump to latest"}
+            </span>
             <ArrowDown size={12} />
           </button>
         </div>

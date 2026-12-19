@@ -24,7 +24,7 @@ function WorkbenchShell() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 right-4 z-50 rounded-[8px] px-3 py-2 text-[13px] font-medium"
+          className="pointer-events-none fixed top-[56px] right-4 z-50 max-w-[min(360px,calc(100vw-32px))] rounded-[8px] px-3 py-2 text-[12.5px] font-medium"
           style={{
             background: "var(--harn-ink-bg)",
             color: "var(--harn-ink-fg)",

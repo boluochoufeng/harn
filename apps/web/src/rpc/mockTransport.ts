@@ -2046,6 +2046,72 @@ export class MockTransport implements RpcTransport {
       });
     });
 
+    // Trigger a multi-question clarification flow when user asks to clarify
+    if (lower.includes("clarify") || lower.includes("多题")) {
+      const approvalId = this.genId("q_multi");
+      const item: QueuedDecision = {
+        kind: "question",
+        approvalId,
+        toolCallId: null,
+        questions: [
+          {
+            id: "deploy_mode",
+            header: "Deploy mode",
+            question: "How should we roll out the updated `question_dock` handler?",
+            options: [
+              {
+                label: "Canary rollout",
+                description: "Deploy to 10% traffic first and monitor error rates.",
+              },
+              {
+                label: "Full rollout",
+                description: "Switch all instances immediately after checks pass.",
+              },
+            ],
+            allow_other: true,
+            allow_multiple: false,
+            is_secret: false,
+          },
+          {
+            id: "checks",
+            header: "Verification",
+            question: "Which checks should run before switching traffic?",
+            options: [
+              {
+                label: "Typecheck",
+                description: "Verify strict TypeScript bindings across `apps/web`.",
+              },
+              {
+                label: "Unit tests",
+                description: "Run Vitest suites for stage projection and controls.",
+              },
+              {
+                label: "Smoke E2E",
+                description: "Exercise approval and multi-question paths in a browser.",
+              },
+            ],
+            allow_other: true,
+            allow_multiple: true,
+            is_secret: false,
+          },
+          {
+            id: "token",
+            header: "API token",
+            question: "Enter the optional staging verification token",
+            options: [],
+            allow_other: true,
+            allow_multiple: false,
+            is_secret: true,
+          },
+        ],
+      };
+      step(d * 3, () => {
+        this.pendingDecisions.set(thread.id, [item]);
+        this.exposeDecisionItem(thread, turnId, item);
+      });
+      return;
+    }
+
     // Trigger an approval flow if user asks to run/test/migrate
     if (lower.includes("test") || lower.includes("run") || lower.includes("审批")) {
       const approvalId = this.genId("apr");

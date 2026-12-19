@@ -31,6 +31,7 @@ import type {
 import { isDenial } from "@/lib/approval";
 import { truncateCodePoints } from "@/lib/format";
 import { summarizeToolStep } from "@/lib/toolSummary";
+import { summarizeQuestionAnswers } from "@/lib/questionFormat";
 import type { LiveThreadStream } from "./threadStreamStore";
 
 export type ToolStepStatus =
@@ -247,6 +248,7 @@ export type LiveActivityKind =
 export interface ActiveTurnLiveState {
   plan?: ProjectedTurn["plan"];
   kind: LiveActivityKind;
+  decisionKind?: "approval" | "question";
   /** Concise evidence-based verb + subject phrase (no fake progress). */
   label: string;
   /** Optional secondary subject (command or concurrent tool count). */
@@ -1048,9 +1050,7 @@ function applyTurnEvents(
 
       case "question_answered": {
         const payload = ev.payload;
-        const summary = Object.values(payload.answers)
-          .map((vals) => (vals ?? []).join(", "))
-          .join(" / ");
+        const req = state.requestedQuestions.get(payload.approval_id);
         const railIndex = ensureWorkRailIndex(ev.seq);
         const rail = state.bodyItems[railIndex] as Extract<TimelineItem, { kind: "work_rail" }>;
         rail.steps.push({
@@ -1059,7 +1059,7 @@ function applyTurnEvents(
           seq: ev.seq,
           outcome: "answered",
           label: "Answered",
-          detail: summary || "submitted",
+          detail: summarizeQuestionAnswers(req?.questions, payload.answers),
         });
         break;
       }
@@ -1328,6 +1328,7 @@ function deriveActiveTurnLive(
     const isQuestion = activeDecision?.kind === "question";
     return {
       kind: "needs_decision",
+      decisionKind: activeDecision?.kind,
       label: isQuestion ? "Clarification needed" : "Approval needed",
       detail: "Review",
       startedAtMs: fallbackStart,

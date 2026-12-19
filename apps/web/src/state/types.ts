@@ -197,6 +197,8 @@ export interface PendingTurnJump {
   nonce: number;
 }
 
+export type AnswerQuestionResult = { ok: true } | { ok: false; error: string };
+
 export interface WorkbenchContextValue {
   booted: boolean;
   transportMode: RpcTransport["mode"];
@@ -355,7 +357,7 @@ export interface WorkbenchContextValue {
     threadId: ThreadId,
     approvalId: ApprovalId,
     answers: Record<string, string[]>,
-  ) => Promise<void>;
+  ) => Promise<AnswerQuestionResult>;
   createThread: (params: {
     workspaceId: WorkspaceId;
     providerInstanceId: ProviderInstanceId;

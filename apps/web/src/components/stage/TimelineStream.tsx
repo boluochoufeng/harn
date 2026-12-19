@@ -609,7 +609,7 @@ const TurnArticle = memo(function TurnArticle({
         </div>
       )}
 
-      {activeThreadId && turn.activeDecision && !isEnvReadOnly && (
+      {activeThreadId && turn.activeDecision?.kind === "approval" && !isEnvReadOnly && (
         <div data-trace-seq={turn.activeDecision.seq}>
           <InlineDecisionCard threadId={activeThreadId} decision={turn.activeDecision} />
         </div>
@@ -884,7 +884,12 @@ export function TimelineStream({
 
   const hasAnyContent =
     projection.preambleItems.length > 0 || projection.turns.length > 0 || pendingSend !== null;
-  const decisionRenderedInsideTurn = projection.activeDecision && projection.turns.some((t) => t.activeDecision !== null);
+  const decisionRenderedInsideTurn =
+    projection.activeDecision?.kind === "approval" &&
+    projection.turns.some((t) => t.activeDecision?.kind === "approval");
+  const hideDockedQuestionStatus =
+    effectiveLiveState?.kind === "needs_decision" &&
+    effectiveLiveState.decisionKind === "question";
 
   return (
     <div
@@ -956,18 +961,18 @@ export function TimelineStream({
         </article>
       )}
 
-      {/* Fallback when an active decision belongs to an event outside projected turns */}
-      {activeThread && projection.activeDecision && !decisionRenderedInsideTurn && !isEnvReadOnly && (
+      {/* Fallback when an active approval belongs to an event outside projected turns */}
+      {activeThread && projection.activeDecision?.kind === "approval" && !decisionRenderedInsideTurn && !isEnvReadOnly && (
         <InlineDecisionCard threadId={activeThread.id} decision={projection.activeDecision} />
       )}
 
-      {effectiveLiveState ? (
+      {effectiveLiveState && !hideDockedQuestionStatus ? (
         <LiveStatusBar
           liveState={effectiveLiveState}
           isDetached={isDetached}
           onJumpToLatest={onJumpToLatest}
         />
-      ) : activeThread && (activeThread.status.state === "idle" || activeThread.status.state === "error") && (
+      ) : !hideDockedQuestionStatus && activeThread && (activeThread.status.state === "idle" || activeThread.status.state === "error") && (
         <WorkerStatusBar thread={activeThread} readOnly={isEnvReadOnly} />
       )}
 

@@ -119,6 +119,7 @@ import {
 } from "./threadStreamStore";
 import type {
   ActiveModal,
+  AnswerQuestionResult,
   PromptAttachmentDraft,
   ConnectionState,
   CreateDiffAnnotationInput,
@@ -813,7 +814,7 @@ export class WorkbenchController {
     threadId: ThreadId,
     approvalId: ApprovalId,
     answers: Record<string, string[]>,
-  ): Promise<void> => {
+  ): Promise<AnswerQuestionResult> => {
     try {
       await this.transport.call(METHOD_THREAD_ANSWER_QUESTION, {
         thread_id: threadId,
@@ -821,8 +822,10 @@ export class WorkbenchController {
         answers,
       });
       this.notify("Clarification submitted: thread resuming");
+      return { ok: true };
     } catch (err) {
-      this.notify(err instanceof HarnRpcError ? err.message : "Failed to submit answer");
+      const error = err instanceof HarnRpcError ? err.message : "Failed to submit answer";
+      return { ok: false, error };
     }
   };
 
