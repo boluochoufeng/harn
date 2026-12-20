@@ -1,6 +1,6 @@
 # Harn GPUI 桌面端开发计划
 
-> 2026-12-20 · Track D 实施中 · 已完成 **D0.1 窗口与布局**；**D0.2** 与 **D0.3** 已通过自动化测试与 macOS Release 采样，待人工真机复核
+> 2026-12-20 · Track D 实施中 · 已完成 **D0.1 窗口与布局**、**D0.2 输入与选区**、**D0.3 流式阅读**（macOS），下一步 **D0.4 Diff 与负载**
 >
 > [总路线图](harn-roadmap-and-agents-guide.md#track-d) · [多客户端架构与状态归属](harn-client-architecture.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -33,11 +33,11 @@
 
 ### 真实窗口与输入、渲染验证
 
-`apps/desktop`（`harn-desktop`）已接入 Workspace，使用 `gpui-kit` 1.0.0（`gpui` / `gpui_platform` 0.3.0）与 macOS Metal 预编译着色器完成 D0.1 原生窗口与三栏工作台骨架；[CI](../../.github/workflows/ci.yml) 在 macOS 构建全量 Workspace，Linux 暂排除 `harn-desktop`。D0.2 已完成组合输入守卫与 12 项 headless GPUI 测试；D0.3 已切换为 `MessageScroller` 虚拟列表、共享 `TextViewDefaults`（`TextViewMotion` 保持关闭）、按需懒加载 `TextViewState`、可展开 `WorkRail` 工具输出及环境变量驱动的确定性回放/1,000-Turn 压力样本，通过 5 项 headless GPUI 集成测试与 macOS 27.3 `arm64` Release 采样（1380×880，`HARN_DESKTOP_REPLAY_MS=28`，44 事件：`baseline` 峰值 RSS 108.1 MB；`replay` 114.9 MB / `apply_p50=7µs` / `p95=17µs` / `max=70µs` / 实例化 `5` 个视图；`stress-1000` 117.5 MB / `apply_p50=19µs` / `p95=34µs` / `max=115µs` / 实例化 `5` 个视图）。人工真机拼音候选确认、触控板滚动与输入并行帧耗时直方图、大 Diff 负载（D0.4）与 Linux 实机运行结论待后续补齐。
+`apps/desktop`（`harn-desktop`）已接入 Workspace，使用 `gpui-kit` 1.0.0（`gpui` / `gpui_platform` 0.3.0）与 macOS Metal 预编译着色器完成 D0.1（`de16262`）原生窗口与三栏工作台骨架；[CI](../../.github/workflows/ci.yml) 在 macOS 构建全量 Workspace，Linux 暂排除 `harn-desktop`。D0.2（`a14b284`）已完成组合输入守卫与 12 项 headless GPUI 测试；D0.3（`5fd52d1`）已切换为 `MessageScroller` 虚拟列表、共享 `TextViewDefaults`（`TextViewMotion` 保持关闭）、按需懒加载 `TextViewState`、可展开 `WorkRail` 工具输出及环境变量驱动的确定性回放/1,000-Turn 压力样本，并通过 5 项 headless GPUI 集成测试与 macOS 27.3 `arm64` Release 采样（1380×880，`HARN_DESKTOP_REPLAY_MS=28`，44 事件：`baseline` 峰值 RSS 108.1 MB；`replay` 114.9 MB / `apply_p50=7µs` / `p95=17µs` / `max=70µs` / 实例化 `5` 个视图；`stress-1000` 117.5 MB / `apply_p50=19µs` / `p95=34µs` / `max=115µs` / 实例化 `5` 个视图）。macOS 人工初步体验未发现功能问题；微动效体验（`TextViewMotion` 流式渐显、`WorkRail` 运行态图标旋转与折叠/展开过渡、`Jump to latest` 平滑滚动）记为遗留项后续统一打磨。大 Diff 负载（D0.4）与 Linux 实机运行记录（D0.5）待后续完成。
 
 - [x] **D0.1 窗口与布局。** 将可运行的 `harn-desktop` 加入 [Workspace](../../Cargo.toml)，初始化 GPUI Kit、字体和主题。用本地样例显示左侧工作区树、中间阅读区和输入框、右侧可调宽 Diff。验收窗口缩放、面板收起、键盘焦点返回和退出。此步无需启动 daemon 或安装 Agent。
-- [ ] **D0.2 输入与选区。** 使用真实中文输入法，覆盖候选确认、组合期间的快捷键、换行、长粘贴、撤销以及中英文与 emoji 混排。用本地发送计数验证选词不发送、`Shift+Enter` 只换行、确认提交只发送一次。
-- [ ] **D0.3 流式阅读。** 按固定顺序回放分片的中文段落、表格、未闭合代码块和工具输出。检查跟随底部、主动上滚、跨段复制、展开步骤和恢复跟随。回放结束时对照一次性渲染的完整文本，复制内容应一致。
+- [x] **D0.2 输入与选区。** 使用真实中文输入法，覆盖候选确认、组合期间的快捷键、换行、长粘贴、撤销以及中英文与 emoji 混排。用本地发送计数验证选词不发送、`Shift+Enter` 只换行、确认提交只发送一次。
+- [x] **D0.3 流式阅读。** 按固定顺序回放分片的中文段落、表格、未闭合代码块和工具输出。检查跟随底部、主动上滚、跨段复制、展开步骤和恢复跟随。回放结束时对照一次性渲染的完整文本，复制内容应一致。
 - [ ] **D0.4 Diff 与负载。** 生成包含新增、删除、上下文和长行的结构化 Diff。快速滚动、拖选跨屏范围、调整面板宽度。检查回收后的行仍对应正确的文件、侧别与行号，输入焦点不被后台刷新抢占。
 - [ ] **D0.5 平台记录。** 先在 macOS 跑通，再记录 Linux 图形会话、输入法与构建依赖。同步检查 [CI](../../.github/workflows/ci.yml) 的 Linux 和 macOS 构建。无显示环境可验证编译与纯逻辑，实机交互单列结果。
 
@@ -126,5 +126,5 @@ cargo run -p harn-desktop
 
 | 阶段 | 状态 | 证据与缺口 |
 | --- | --- | --- |
-| D0 | 进行中（D0.1 已完成；D0.2 守卫收紧与全仓/无头实测已通过，待真实拼音输入法人工确认） | macOS arm64（预编译 Metal 着色器）：D0.1 已验证原生三栏布局、Dark/Light 主题、字体渲染、31 项图标资产与正常退出。D0.2 已落地纯逻辑 `ComposerInputGuard`、**严格白名单**组合态快捷键拦截（仅放行 `Mod+Q`/`Mod+W` 与无修饰/带 `Shift` 的 `Escape`，其余漏出键位包括 macOS Emacs/行编辑/缩进组合键全部拦截）、根视图消费 `submit_on_enter` 冒泡的 `InputEnter`（防止 macOS 回流 `NSTextInputContext` 二次派发或尾随 `\n`）、原生 `Edit` 菜单、动态 placeholder、`tracing::debug!` 日志（按纯日志 + 自动化测试方向保持 UI 洁净）；已通过 `cargo fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps`、`cargo test --offline --workspace`（522 passed, 0 failed, 3 ignored；含 `harn-desktop` 30/30：`composer_input` 5 项、`workbench::ime_tests` 12 项覆盖组合态全编辑键拦截与 `Escape` 取消、选区上 IME 提交/取消与撤销恢复、中英/ZWJ Emoji 整簇前删/后删/方向键步进/鼠标双击拖拽三击/`bounds_for_range`、`Shift+Enter` 替换选区与最小窗口 `820×540` 换行、60 行与 200 行长粘贴限高及单步撤销、折叠回焦与失焦解锁连发门闩及 5 轮计数）、`cargo build --offline -p harn-desktop`、`harn-daemon`/`harn-cli` 零 GPUI 依赖检查，以及 `./target/debug/harn-desktop` 3 秒有界启动冒烟（无报错/无 panic，满 3s 由 `SIGALRM` 终止，`EXIT_CODE=142`）。缺口：真实 macOS 简体拼音候选框与人工键盘交互终验、D0.3 流式回放、D0.4 50,000 行 Diff 负载、D0.5 Linux 构建与运行记录。 |
+| D0 | 进行中（D0.1–D0.3 在 macOS 已完成；下一步 D0.4、D0.5） | macOS arm64（预编译 Metal 着色器）：D0.1（`de16262`）已验证原生三栏布局、Dark/Light 主题、字体渲染、31 项图标资产与正常退出。D0.2（`a14b284`）已落地纯逻辑 `ComposerInputGuard`、**严格白名单**组合态快捷键拦截（仅放行 `Mod+Q`/`Mod+W` 与无修饰/带 `Shift` 的 `Escape`）、根视图消费 `submit_on_enter` 冒泡的 `InputEnter`、原生 `Edit` 菜单、动态 placeholder、`tracing::debug!` 日志，通过 5 项 `composer_input` 单测、12 项 headless `ime_tests` 与 3s debug 启动冒烟（`EXIT_CODE=142` via `SIGALRM`）。D0.3（`5fd52d1`）已切换 `MessageScroller` 虚拟列表、共享 `TextViewDefaults`（`TextViewMotion` 关闭）、按需懒加载 `TextViewState`、可展开 `WorkRail` 工具输出、环境变量驱动的确定性回放与 1,000-Turn 压力样本，并清理桌面代码中阶段编号命名；已通过 `cargo fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps`、`cargo test --offline --workspace`（`535 passed, 0 failed, 3 ignored`，其中 `harn-desktop` `43/43` 含 5 项 `streaming_tests`）、`harn-daemon`/`harn-cli` 未检出 GPUI/Metal/wgpu 依赖，以及 macOS `27.3` `arm64` Release 采样（1380×880，`HARN_DESKTOP_REPLAY_MS=28`，44 事件：`baseline` 108.1 MB；`replay` 114.9 MB / `apply_p50=7µs` / `p95=17µs` / `max=70µs` / 实例化 5 个视图；`stress-1000` 117.5 MB / `apply_p50=19µs` / `p95=34µs` / `max=115µs` / 实例化 5 个视图；纯命名清理后未重跑 Release 采样）。macOS 人工初步体验未发现功能问题。**遗留项与缺口**：① 动效体验——流式新字渐显（`TextViewMotion` 当前默认关闭）、`WorkRail` 运行态图标旋转与折叠/展开过渡、`Jump to latest` 平滑滚动等微动效待后续统一打磨；② 实机观测补充——滚动叠加输入并行 GPU 帧耗时直方图、长历史快速滚动穿越数百 Turn 后的内存增长趋势；③ 后续子任务——D0.4 50,000 行 Diff 与虚拟化负载、D0.5 Linux 构建与运行记录。 |
 | D1–D6 | 待实施 | 各阶段开始时分行记录提交、平台、测试命令、观察结果和剩余问题。 |

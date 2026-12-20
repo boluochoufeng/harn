@@ -1,11 +1,11 @@
 # Harn Phase 0 垂直切片实施计划
 
 > **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md) · [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md) · [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) · [harn-protocol-and-schema.md](harn-protocol-and-schema.md)（v0 初始参考草图） · 根工程校验与 Rust 品味见 [AGENTS.md](../../AGENTS.md)
-> **版本**：v1.15（2026-12-20 · 同步 Web `QuestionDock`、`Workers` 设置页与多实例 Side Panes）
+> **版本**：v1.16（2026-12-20 · 同步 Track D D0.1–D0.3 原生桌面进度）
 >
-> **当前进展**：已交付 Spike 1–4、Slice 0、A1–A2.4（PGID）、Web B1–B4.1、对话 UX Phase 1/2/3A、领域重构 Tier 1/2、W1、Agy A5、工作区与线程生命周期、W2（隔离开发与 `harn worker` CLI）。Checkpoint 和 Linux cgroups v2 延后。
+> **当前进展**：已交付 Spike 1–4、Slice 0、A1–A2.4（PGID）、Web B1–B4.1、对话 UX Phase 1/2/3A、领域重构 Tier 1/2、W1、Agy A5、工作区与线程生命周期、W2（隔离开发与 `harn worker` CLI）；Track D 已完成 D0.1（`de16262`）、D0.2（`a14b284`）与 D0.3（`5fd52d1`，macOS 自动化与人工初步体验通过；微动效打磨记为遗留项）。Checkpoint 和 Linux cgroups v2 延后。
 >
-> **下一步**：客户端按[多客户端架构](harn-client-architecture.md)从 [D0](#track-d) 开始验证原生交互。
+> **下一步**：继续推进 [Track D](#track-d) 的 **D0.4 大 Diff 与虚拟化负载** 与 **D0.5 平台记录**，实施细节、验证证据与遗留项见 [harn-gpui-plan.md](harn-gpui-plan.md)。
 
 
 ---
@@ -110,11 +110,11 @@ B1–B4.1 已由 React Web 交付，保留现有功能与协议回归。B4.2 和
 
 ### Track D
 
-**GPUI 原生桌面与共享 Rust 客户端（规划中）**。从 [D0 原生窗口验证](harn-gpui-plan.md#d0) 开始，D1 起随实际 RPC 用例引入 `harn-client`。各端职责见[多客户端架构](harn-client-architecture.md)。子任务、联调步骤与验收记录统一维护在 [GPUI 桌面端开发计划](harn-gpui-plan.md)。
+**GPUI 原生桌面与共享 Rust 客户端（D0 实施中）**。从 [D0 原生窗口验证](harn-gpui-plan.md#d0) 开始，D1 起随实际 RPC 用例引入 `harn-client`。各端职责见[多客户端架构](harn-client-architecture.md)。子任务、联调步骤与验收记录统一维护在 [GPUI 桌面端开发计划](harn-gpui-plan.md)。
 
 | 切片 | 交付 | 如何验收 |
 | --- | --- | --- |
-| D0 · 技术验证 | 在 `apps/desktop` 建立 GPUI + GPUI Kit 原型。先在 macOS 验证，再记录 Linux 图形环境差异。 | 真实窗口中中文选词回车不发送，流式 Markdown 更新时上滚和选区稳定，跨段复制可用，大型 Diff 可滚动并选择行范围。记录样本规模、平台与未通过项。 |
+| D0 · 技术验证 | 进行中：D0.1–D0.3 已完成（macOS，微动效打磨记为遗留项），待实施 D0.4 大 Diff 负载与 D0.5 平台记录。在 `apps/desktop` 建立 GPUI + GPUI Kit 原型，先在 macOS 验证，再记录 Linux 图形环境差异。 | 真实窗口中中文选词回车不发送，流式 Markdown 更新时上滚和选区稳定，跨段复制可用，大型 Diff 可滚动并选择行范围。记录样本规模、平台与未通过项。 |
 | D1 · 连接 | 新增 `harn-client`，从 CLI 提取 Unix Socket、握手、类型化请求和错误处理。桌面端显示连接状态。 | 使用隔离数据目录启动 `harnd`，关闭 WebSocket 仍可读取状态。协议不匹配、连接断开可见，I/O 不阻塞窗口。 |
 | D2 · 工作台 | 侧栏、工作区、线程标签、Catalog 订阅、并发请求分发。CLI 切换到共享库并移除重复实现。 | 并发响应按 ID 分发，订阅响应前的推送不丢失。跨端增删同步，CLI 的 `--json`、`--follow` 与退出行为通过回归。 |
 | D3 · 会话 | 历史分页、流式增量、Markdown、工具轨迹与断线重同步。 | 重连恢复进行中的回合，已持久化消息和实时文本不重复。切换线程后阅读位置稳定。 |
