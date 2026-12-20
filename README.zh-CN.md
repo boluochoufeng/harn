@@ -165,9 +165,6 @@ npm run build
 
 ## 许可证
 
-本项目采用以下任一许可证（由你任选其一）：
+Harn 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。除第 2 条列明的 Anthropic 等排除对象外，其他人可按类似 MIT 的条款使用、修改和再分发 Harn。再分发和衍生作品必须保留该排除条款。
 
-- Apache License, Version 2.0（[LICENSE-APACHE](LICENSE-APACHE)）
-- MIT License（[LICENSE-MIT](LICENSE-MIT)）
-
-除非你明确声明其他条款，否则有意提交并合入本仓库的任何贡献均默认按上述双许可授权，不附带额外条款或条件。
+除非你明确另作声明，否则你为合入 Harn 而提交的贡献均按 MITNC-1.0 授权，不附带额外条款或条件。

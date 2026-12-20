@@ -165,11 +165,6 @@ See [docs/README.md](docs/README.md) for architecture, UX specs, roadmap status,
 
 ## License
 
-Licensed under either of:
+Harn is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). It grants MIT-style permissions to use, modify, and redistribute Harn, subject to the exclusion of Anthropic and other parties defined in Section 2. Redistributions and derivative works must retain that exclusion.
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository shall be dual-licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, contributions you submit for inclusion in Harn are licensed under MITNC-1.0 without additional terms or conditions.

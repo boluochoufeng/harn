@@ -3,7 +3,7 @@
 > **项目名称**：**Harn**（CLI：`harn`｜常驻守护进程：`harnd`｜数据目录：`~/.harn/`）
 > **版本**：v1.3（2026-12-20 · 多客户端架构、GPUI 桌面路线与 Web 现状对齐）
 > **关联文档**：[多客户端架构与状态归属](harn-client-architecture.md) · [垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
-> **开源与隐私宪章**：MIT / Apache-2.0 开源 · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
+> **许可与隐私宪章**：[MIT + NO CLAUDE（MITNC-1.0）](../../LICENSE) · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
 
 ---
 

@@ -2,7 +2,7 @@
 name = "harn-protocol"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 framing = ["dep:tokio"]
