@@ -5290,8 +5290,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const composerA = screen.getByPlaceholderText(/Ask Codex/i);
     fireEvent.change(composerA, { target: { value: "Unsent draft in Thread A" } });
 
-    // 1. Expand Thread A's Captured patch and jump to deleted line 11 on renamed old_guard.rs.
-    fireEvent.click(screen.getByText("Reported edits"));
+    // 1. Expand Thread A's inline diff and jump to deleted line 11 on renamed old_guard.rs.
+    fireEvent.click(screen.getByTitle("src/old_guard.rs → src/new_guard.rs"));
     fireEvent.click(
       screen.getByRole("button", { name: "Jump to src/old_guard.rs old line 11" }),
     );
@@ -5853,7 +5853,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       target: { value: "Draft kept in Origin A" },
     });
 
-    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByTitle("src/auth.rs"));
     fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
     await waitFor(() => {
       expect(container.querySelectorAll('[data-diff-target-line="true"]')).toHaveLength(1);
@@ -5893,7 +5893,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const scrollA2 = container.querySelector<HTMLElement>(".harn-scroll.harn-stage-gutter")!;
     scrollA2.scrollTop = 310;
     fireEvent.scroll(scrollA2);
-    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByTitle("src/auth.rs"));
     fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Back to Origin A/i })).toBeInTheDocument();
@@ -5958,7 +5958,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     //    `annotation.list`), refuses to flash stale cached highlight while pending, and surfaces `file_missing`.
     fireEvent.click(screen.getByRole("button", { name: /Back to Origin A/i }));
     await screen.findByText("Origin A edit");
-    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByTitle("src/auth.rs"));
 
     let releaseFreshDiff!: () => void;
     transport.setWorkspaceDiff(workspace.id, "working_tree", {
@@ -6189,7 +6189,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await screen.findByText("Edge Thread A edit");
 
     // 1a. After reviewing A, starting a new thread draft clears A's origin; View message in B sets origin to new thread.
-    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByTitle("src/auth.rs"));
     fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
     await screen.findByRole("button", { name: /Back to Thread A/i });
 
@@ -6235,7 +6235,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       workspace.id,
       new HarnRpcError({ code: RPC_CODE_INTERNAL_ERROR, message: "git diff exploded" }),
     );
-    fireEvent.click(screen.getByText("Reported edits"));
+    fireEvent.click(screen.getByTitle("src/auth.rs"));
     fireEvent.click(screen.getByRole("button", { name: "Jump to src/auth.rs old line 2" }));
     await screen.findByText("git diff exploded");
     expect(screen.queryByText(/Locating src\/auth\.rs/i)).toBeNull();

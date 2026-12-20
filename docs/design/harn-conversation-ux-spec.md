@@ -102,15 +102,20 @@ Review these changes       Run project tests       Trace a symbol…
   2. **按词渐显与选区保护（`markdownWordFade.tsx`、`index.css`）**：在 `prefers-reduced-motion: no-preference` 下，通过 `rehypeWordFade` 与 `WordGroup` 对最近 `WORD_FADE_MS = 300`（上限 `1500` 字符，跳过 `a`/`code`/`pre`/`kbd`/`svg`/`math` 子树）的新增词元施加 `300ms ease-out` 颜色渐显（`@starting-style { color: transparent }`），对行内链接/代码与新块级元素施加 `300ms` 透明度渐显；用户划词命中渐显区间时通过共享 `selectionchange` 监听按值稳定的 `hold` 区间固定该组 DOM 边界，避免渐显结束收拢节点打断选区；
   3. **门控、生命周期与即时回落（`useMarkdownReveal.ts`、`timelineProjection.ts`、`TimelineStream.tsx`）**：在 `activeTurnLive?.kind === "writing" || "updating"` 且 `!turn.settled` 的最新活跃助手回复且非检索命中时启用 `pace`（覆盖 `final` 与 `commentary`；思考、工具运行、审批待决与已落定内容均即时展示）。`TimelineStream` 仅对在当前已加载视口内新到达的回复启用 `revealFromStart`，切换线程/初始加载/快照直接明文展示；`useMarkdownReveal` 维护容量 `64` 的 `drawn` 缓存以支持同内容/同 `snapshotGen` 挂载恢复且不重播，并在流式结束时平稳排空余量；检索命中（`flush`）、`prefers-reduced-motion`、页面恢复可见、非前缀替换及 `snapshotGen` 变更（非流式且 `snapshotGen === 0` 的持久化消息除外）立即全量 flush；
   4. **工具输出与追底协同（`WorkRail.tsx`、`index.css`、`useStageScroll.ts`）**：`WorkRail` 全部操作日志与文本保持即时输出，无延迟队列；仅在 `prefers-reduced-motion: no-preference` 下为主工具流式 1–4 行尾流（非待批、未展开、非检索命中）施加 `110ms` 高度过渡（`.harn-live-tail`）及思考预览 `100ms` 淡入（`.harn-reasoning-preview`）；`useStageScroll.ts` 保持无弹簧直接对齐底部，主动上滚立即脱离。
-- **本轮改动条（`Reported edits`）**：移除旧版挂在对话流最底部的全局 `N files changed` 卡片；仅在本轮工具确认改文件时，在页脚上方渲染单行汇总条：
+- **本轮改动卡片（`Edited N file(s)`）**：移除旧版挂在对话流最底部的全局 `N files changed` 卡片，以及会造成双份列表与语义错位的底部 `Captured patch` 大抽屉；仅在本轮工具确认改文件时，在页脚上方渲染紧凑纵向手风琴卡片（顶栏箭头直接控制整张文件清单展开/收起，超过 5 个文件折叠为 `Show N more files`）：
 
 ```text
-› Reported edits   M src/auth.rs +12 −4    A tests/auth.rs +26   Review ↗
+┌─────────────────────────────────────────────────────────────────────────┐
+│ ⌄ Edited 2 files  +38 −4                                     Review ↗  │
+├─────────────────────────────────────────────────────────────────────────┤
+│ › M  auth.rs  src                                            +12 −4  ↗ │
+│ › A  auth.rs  tests                                             +26  ↗ │
+└─────────────────────────────────────────────────────────────────────────┘
   View work · 261k in · 5.8k out                              Copy   Hand Off
 ```
 
-  - 点击 `›` 展开只读 **`Captured patch`**（该次工具捕获的原始 hunk，即便其他线程随后改了工作区也不串账）；可解析出可靠 `@@` 坐标的新增/删除行与 hunk 标题支持点击和键盘操作直达右侧 Diff 对应 `Old`/`New` 行区间，缺少可靠坐标时保持原文与文件级跳转；
-  - 点击 **`Review ↗`** 打开右侧 Diff 面板并按本轮涉及路径过滤（附显式 `Show all N` 切回全局 Diff，不影响全工作区统计与批注校验）；点击单个文件直达该文件并 `600ms` 边框高亮提示。
+  - 点击单个文件行就在**该行正下方**就地展开/收起本轮记录的只读 diff 快照（即便其他线程随后改了工作区也不串账）；可解析出可靠 `@@` 坐标的新增/删除行与 hunk 标题支持点击和键盘直达右侧 Diff 对应 `Old`/`New` 行区间，无可靠坐标时按 `+`/`−` 着色展示原文且不伪造行号按钮，空 diff 显示 `No textual diff reported.`；
+  - 点击顶栏 **`Review ↗`** 打开右侧 Diff 面板并按本轮涉及路径过滤（附显式 `Show all N` 切回全局 Diff，不影响全工作区统计与批注校验）；点击行尾独立 **`↗`** 按钮直接跳转该文件并 `600ms` 边框高亮提示（重命名/移动文件在主副文案中区分同目录改名、跨目录移动与移动并改名，`title` 保留完整 `old → new` 路径）。
 - **划词微菜单与页脚**：选中回复/代码/日志浮现 `Quote` / `New tab`（同 worktree 新草稿 + 来源回链）/ `Copy`；非阻塞追问旁提供 `Use in next reply`；`24px` 页脚不再使用把耗时与 token 强行合进弹窗的 `Timing & usage` 按钮及 `Input delta / Output delta` 内部术语——左侧在有 `WorkRail` 时提供 `View work`（耗时已在上方 `Worked for ...` 直出），无 `WorkRail` 时直出耗时（如 `2m 37s`）；有本轮 token 上报时独立平铺轻量用量（如 `261k in · 5.8k out`，或紧凑总量悬停看 `In / Out` 明细）；右侧 hover/focus 显现 `Copy`、`Hand Off`、`...`（*⏳ 当前仅 `Copy` 与 `Hand Off`，暂无 `...` 溢出按钮*）。
 
 ---

@@ -1983,7 +1983,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     expect(screen.getByText("crates")).toBeInTheDocument();
     expect(screen.getByText("cargo test --workspace")).toBeInTheDocument();
     expect(screen.getByText("exit 101")).toBeInTheDocument();
-    expect(screen.queryByText("Reported edits")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Turn edits" })).toBeNull();
     expect(screen.getByText("Run quick smoke check")).toBeInTheDocument();
     expect(screen.getByText("Edit")).toBeInTheDocument();
     expect(screen.getByText("auth.rs")).toBeInTheDocument();
@@ -2841,11 +2841,10 @@ describe("Phase 2 conversation traces", () => {
       } },
     });
     const { container } = render(<App transport={transport} />);
-    fireEvent.click(await screen.findByText("Reported edits"));
-    expect(screen.getByText("Captured patch")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /M a\.rs/ }));
     expect(screen.getByText(/\+captured/)).toBeInTheDocument();
     expect(screen.queryByText(/proposal.rs/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /M a.rs/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Open a.rs in Diff" }));
     await screen.findByText("Show all 2");
     expect(container.querySelectorAll("[data-file-status]")).toHaveLength(1);
     expect(container.querySelector("[data-file-status]")).toHaveTextContent("a.rs");
@@ -3029,7 +3028,8 @@ describe("Phase 2 conversation traces", () => {
     Element.prototype.scrollIntoView = scrollSpy;
     try {
       const { container } = render(<App transport={transport} />);
-      fireEvent.click(await screen.findByText("Reported edits"));
+      fireEvent.click(await screen.findByTitle("pkg/b/mod.rs"));
+      fireEvent.click(screen.getByTitle("pkg/a/mod.rs"));
 
       // Coordinate-less patch on pkg/b/mod.rs preserves raw text without fabricating line buttons.
       expect(screen.getByText("+fragment without hunk header")).toBeInTheDocument();
