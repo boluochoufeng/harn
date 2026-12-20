@@ -1,6 +1,6 @@
 # Harn 跨 Agent 异步 Worker 派发架构设计（Worker Dispatch）
 
-> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15；现状与 PR 2 对齐：2026-12-17；`W2` 终稿定稿：2026-12-17；`W2` 落地同步：2026-12-18） · **代码基线**：`9b44df8`（`W1` Slice 1 已合入 `4a05db4`..`089eec3`，叠加 PR 1 工作区生命周期 `5b70bd3`、PR 2 空闲线程删除 `87ab4e3` 与 `W2` `5461f54` / `9b44df8`；精确字段以 [harn-protocol](../../crates/harn-protocol/src/) 为准）
+> **日期**：2026-12-13（领域建模与契约终审修订：2026-12-15；现状与 PR 2 对齐：2026-12-17；`W2` 终稿定稿：2026-12-17；`W2` 落地同步：2026-12-18；Web 独立 `Workers` 设置页对齐：2026-12-20） · **代码基线**：`W1` Slice 1（`4a05db4`..`089eec3`）、PR 1 工作区生命周期（`5b70bd3`）、PR 2 空闲线程删除（`87ab4e3`）、`W2`（`5461f54` / `9b44df8`）及后续 Web 设置页拆分已合入（精确字段以 [harn-protocol](../../crates/harn-protocol/src/) 为准）
 > **关联文档**：[全产品领域重构计划（前置 R1–R4）](harn-domain-refactor-plan.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [系统架构](harn-architecture.md) · [协议与 Schema 基线](harn-protocol-and-schema.md) · [工程规范](../../AGENTS.md)
 
 ---
@@ -427,10 +427,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
    - **Diff 刷新修正**：`NOTIF_EVENT_APPENDED` 收到 `turn_completed` 且匹配当前活跃工作区即触发静默 Diff 刷新（不再只依赖 `ThreadStatus::Ready`）。
 2. **对话舞台与导航体验**
    - **独立 Worker Batch 卡片（放在 `WorkRail` 外部！）**：[TimelineStream.tsx](../../apps/web/src/components/stage/TimelineStream.tsx) 在回合完成后会自动折叠 `WorkRail`，因此 `WorkerDispatched` 对应的 Worker Batch 卡片**必须渲染在 `WorkRail` 外部**（与 `HandoffCard` 同级），按 `batch_id` 实时合并 `workerBatches`（历史 batch 按需经 `worker.status` 加载），逐行展示目标实例、brief 摘要、实时状态（运行中 / `Needs approval → Open worker` / 完成 / 失败 / `EmptyAfterDenial`），`W2` 增加分支/change 标签与 `N files (+A / -D)`（`is_truncated` 标出截断/部分统计，`Unavailable` 显示 `Changes unavailable`；`Completed` 下即使 `summary` 为 `empty` 或 `empty_after_denial` 也渲染 `changes`），点击直达对应子线程与精确 `child_turn_id`（`worker_thread_id != null` 时可用）；手工分组标题为 `Manual workers`。
-   - **时间线事件样式**：`WorkerBrief` 渲染为子线程顶部简洁任务标头（附返回父线程链接）；`WorkerWake` 渲染为父线程可折叠分隔条（`UncertainDelivery` 显式重试提示位于 `WorkerBatchCard` 与 `WorkerStatusBar`）。
-   - **单槽 Live Status 条**：父线程 `Idle` 或 `Error` 且存在活跃/挂起 `Auto` run 时显示 `Waiting for workers (m/n)` + **`Wake now`** + **`Stop all`**；`Queue next` 项显示 `After workers` 标签。
-   - **线程栏 1 层分组与快捷键**：`Worker` 子线程紧贴父线程下方缩进展示并同步更新数字快捷键映射；子线程 `NeedsDecision` 仅由子线程计入 `FocusCounts` 冒泡至 `Mod+J`/`Mod+K`。
-   - **设置页**：每个 Provider 实例展示 `Allow as worker` 开关（经 `WorkerAccess`）与带标签的 `Read-only` / `Isolated write` 两条诚实说明（`WorkerProtectionNotes`）。
+   - **时间线事件样式**：`WorkerBrief` 渲染为子线程顶部简洁任务标头（附返回父线程链接、`Read-only`/`Isolated write` 徽章、隔离分支标签与 `paths` 胶囊）；`WorkerWake` 渲染为父线程可折叠分隔条（展开项同步展示隔离分支标签与 `WorkerChanges` 变更摘要；`UncertainDelivery` 显式重试提示位于 `WorkerBatchCard` 与 `WorkerStatusBar`）。
+   - **单槽 Live Status 条（`WorkerStatusBar`）**：父线程 `Idle` 或 `Error` 且存在活跃/挂起 `Auto` run 或待重试投递时，分别展示 `Waiting for workers (m/n)`（含 `Stop all`，当有待唤醒结果或需重试时显示 `Wake now` / `Retry wake`）、`Worker wake needs retry`（`Retry wake`）或 `Workers ready (n)`（`Wake now`，挂起态标 `held`）；`Queue next` 项显示 `After workers` 标签。
+   - **线程栏 1 层分组与快捷键**：同工作区（`inherit`）`Worker` 子线程在顶部横向标签栏紧贴父线程右侧以缩进图标（`CornerDownRight`）展示并同步更新数字快捷键映射；`W2` 隔离工作区（`new_child`）子线程归属各自子工作区标签栏；子线程 `NeedsDecision` 仅由子线程计入 `FocusCounts` 冒泡至 `Mod+J`/`Mod+K`。
+   - **设置页（`Settings → Workers`）**：独立的 [WorkersSettingsSection.tsx](../../apps/web/src/components/modals/settings/WorkersSettingsSection.tsx) 按驱动分组展示启用计数与带标签的 `Read-only` / `Isolated write` 两条诚实说明（`WorkerProtectionNotes`），每条账号行提供 `Allow as worker` 开关（经 `WorkerAccess`）。
 
 ---
 
@@ -444,7 +444,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 | **`W1.2`** | `harn-agent` | `SessionStartSpec.worker_bridge`、Codex bridge overlay + 脱敏、Codex `PendingServerRequestKind::McpElicitation`（`mcp_tool_call`）、ACP `stdio` bridge 注入 | Codex 配置脱敏/编码单测、`mcp_tool_call` elicitation 回放/mock 集成测试（批准/拒绝/非 `mcp_tool_call` 回 `-32601`）、ACP stdio bridge 注入测试；CI 全绿 |
 | **`W1.3`** | `harn-daemon`（调度器与编排核心） | `runtime/workers/policy.rs`、`runtime/turn/scheduler.rs`（`TurnInput` + 派生 `TurnOwnership` + `schedule_next_turn_locked`）、`workers.rs`、`ProjectionHub` 单屏障组合锁序 + `projection.snapshot_end`、`ActiveTurnPhase::Launching` 原子注册、`workspace.rs` 删除围栏与结算顺序、无条件启动恢复接线 | `FakeAgentDriver` 全套确定性集成测试：并行快慢 + 审批冒泡 + `wake_now` 部分唤醒与延迟 sibling 再唤醒 + 同线程 Re-review + `stop_all`（含暂停空闲队列）+ `Queue next` 顺序 + `Manual` 不阻塞父线程 + 拒审空输出 + 删子/删父清理 + Turso 重启恢复与不确定投递不重放 |
 | **`W1.4`** | `harn-daemon`（安全鉴权与 MCP 桥接） | `WorkerBridgeAuth` 预分配代次（`PendingStartup` → `Active` → `revoke`）、`ConnectionPhase::WorkerBridge` 静态白名单与准入复验、`harnd mcp-worker-bridge` 子命令（4 工具 + `server/discover` `-32601`） | token 防重放/启动期握手/代次失效/越权 RPC 拒绝/深度 1 不注入集成测试 + `mcp-worker-bridge` stdio 端到端测试 + 真机 Codex/Agy 跨模型派发与二轮复审实测 |
-| **`W1.5`** | `apps/web` | `catalogReducer` `workerBatches` + `projection.snapshot_end` 原子收口、`turn_completed` Diff 静默刷新、独立于 `WorkRail` 的 Worker Batch 卡片、`WorkerBrief`/`WorkerWake` 时间线样式、`Waiting for workers` 控制条、线程栏 1 层分组与快捷键、设置页 `Allow as worker` + `protection_note` | Vitest（`catalogReducer`、`timelineProjection`、`liveMode`、`conversationUx`）全绿 + 浏览器连真实 `harnd` 全流程验收 |
+| **`W1.5`** | `apps/web` | `catalogReducer` `workerBatches` + `projection.snapshot_end` 原子收口、`turn_completed` Diff 静默刷新、独立于 `WorkRail` 的 Worker Batch 卡片、`WorkerBrief`/`WorkerWake` 时间线样式、`Waiting for workers` 控制条、线程栏 1 层分组与快捷键、设置页 `Allow as worker` + 写保护说明（后续演进为独立 `Workers` 设置页与 `WorkerProtectionNotes` 双说明） | Vitest（`catalogReducer`、`timelineProjection`、`liveMode`、`conversationUx`）全绿 + 浏览器连真实 `harnd` 全流程验收 |
 
 ### Slice 2（`W2`）：隔离并行开发（`new_child` Worktree）与 `harn worker` CLI（已完成）
 
@@ -470,7 +470,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 
 | Slice | 范围 | 核心交付 | 验收门禁 |
 | :--- | :--- | :--- | :--- |
-| **`W2.1`** ✅ | `harn-protocol` + `harn-vcs` + `harn-store` + `harn-daemon` + `mcp_bridge` + `apps/web` + 本文档 | 协议类型（单次 `protocol.ts` 同步）、`delete_local_branch_at_oid` 与 `create_new_worktree_new_branch` 部分失败清理、`0001_init.sql` 原地加列 + `delete_workspaces` 回读受影响批次 + 幂等/复用/跨工作区运行检查、`worker_dispatch_with_origin` 两段式幂等与混合批次隔离派发、`KeepChildren` 拒绝保护、`DispatchOrder::publish_workspace`、`TurnStream` 锁前 diff 摘要与两阶段字节预算、`mcp_bridge` `FlatTask` 校验、Web（`ProvidersSettingsSection` 双说明、`WorkerBatchCard` 分支与 diff 展示、`catalogReducer` 清理两类链接与 `parent_thread_id`、`mockTransport` 同步） | `HARN_UPDATE_TS=1 cargo test -p harn-protocol`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`、`(cd apps/web && npm run typecheck && npm test && npm run build)` 全绿 |
+| **`W2.1`** ✅ | `harn-protocol` + `harn-vcs` + `harn-store` + `harn-daemon` + `mcp_bridge` + `apps/web` + 本文档 | 协议类型（单次 `protocol.ts` 同步）、`delete_local_branch_at_oid` 与 `create_new_worktree_new_branch` 部分失败清理、`0001_init.sql` 原地加列 + `delete_workspaces` 回读受影响批次 + 幂等/复用/跨工作区运行检查、`worker_dispatch_with_origin` 两段式幂等与混合批次隔离派发、`KeepChildren` 拒绝保护、`DispatchOrder::publish_workspace`、`TurnStream` 锁前 diff 摘要与两阶段字节预算、`mcp_bridge` `FlatTask` 校验、Web（`WorkerBatchCard`/`WorkerBrief`/`WorkerWake` 分支与 diff 展示、独立 `WorkersSettingsSection` 双说明与开关、`catalogReducer` 清理两类链接与 `parent_thread_id`、`mockTransport` 同步） | `HARN_UPDATE_TS=1 cargo test -p harn-protocol`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo doc --workspace --no-deps`、`cargo test --workspace`、`(cd apps/web && npm run typecheck && npm test && npm run build)` 全绿 |
 | **`W2.2`** ✅ | `harn-cli` + 集成测试 + `harn-roadmap-and-agents-guide.md` | `harn worker list \| dispatch \| status \| cancel`（含 `--json` 与 `WorkerTaskSpec[]` `--tasks-file <path\|->`）、CLI 互斥/参数与端到端集成测试、路线图状态更新 | 上述 Rust 全仓门禁全绿 |
 
 ---

@@ -1,7 +1,7 @@
 # Harn 架构设计文档（Architecture Design Document）
 
 > **项目名称**：**Harn**（CLI：`harn`｜常驻守护进程：`harnd`｜数据目录：`~/.harn/`）
-> **版本**：v1.3（2026-12-18 · 代码基线 `9b44df8` · 多客户端架构与 GPUI 桌面路线）
+> **版本**：v1.3（2026-12-20 · 多客户端架构、GPUI 桌面路线与 Web 现状对齐）
 > **关联文档**：[多客户端架构与状态归属](harn-client-architecture.md) · [垂直切片路线图](harn-roadmap-and-agents-guide.md) · [全产品领域重构计划](harn-domain-refactor-plan.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [对话 UX 规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 > **开源与隐私宪章**：MIT / Apache-2.0 开源 · 纯 BYO 订阅 · **架构级零默认出站遥测** · 零商业云绑定
 
@@ -57,7 +57,7 @@ flowchart TB
 
     subgraph DAEMON["Authoritative Rust Meta-Harness Daemon (harnd)"]
         direction TB
-        TOP["Execution Topologies (Single / 1:N / 1-Level Async Workers W1 / Planned: Tab Hand Off | V1: Human-Steered DAG)"]
+        TOP["Execution Topologies (Single / 1:N / 1-Level Async Workers W1/W2 / Planned: Tab Hand Off | V1: Human-Steered DAG)"]
 
         subgraph PILLARS["Four Orthogonal Pillars"]
             P1["1. Compute Units (harn-agent): First-Class DriverKind (Native Codex + Shared ACP v1 for Agy/Qwen/Cursor)"]
@@ -168,7 +168,7 @@ erDiagram
     }
 ```
 
-*（注：上图为精简核心 ER；完整 14 张 `STRICT` 表与 13 条索引——含 `thread_queues`、`worker_batches`、`worker_runs`、`event_seq_state`、`checkpoints`、`schema_migrations`——以 [0001_init.sql](../../crates/harn-store/migrations/0001_init.sql) 为准。）*
+*（注：上图为精简核心 ER；完整 14 张 `STRICT` 表与 15 条索引——含 `thread_queues`、`worker_batches`、`worker_runs`、`event_seq_state`、`checkpoints`、`schema_migrations`——以 [0001_init.sql](../../crates/harn-store/migrations/0001_init.sql) 为准。）*
 
 **关键数据不变量与 Turso 工程约束**：
 1. **App ID 为主，Provider Session ID 为外键**：`threads.id` 是系统内唯一主键，`provider_session_id` 仅是作用域引用；未来若启用“同线程原地切换 Agent”，只需替换 `provider_instance_id` / `provider_session_id` 并写入一条 `handoff_in` 事件，无需改动表结构。
@@ -213,7 +213,7 @@ erDiagram
 
 ### 4.3 执行环境、VCS 抽象与进程树清理（`harn-vcs` + 规划中的 `harn-sandbox`）
 - **`WorkspaceVcs` Trait 抽象**：
-  - 核心方法：`create_workspace`、`create_child_workspace(repo_root, ChildWorktreeSpec)`、`preflight_worktree_create`、`ensure_workspace_root`、`list_worktrees`、`current_branch`、`detect_default_base_ref`、`inspect_dirty`、`diff`、`snapshot_facts`、`remove_workspace`（Checkpoint 回滚按需延后）。
+  - 核心方法：`create_workspace`、`create_child_workspace(repo_root, ChildWorktreeSpec)`、`preflight_worktree_create`、`ensure_workspace_root`、`list_worktrees`、`current_branch`、`detect_default_base_ref`、`inspect_dirty`、`diff`、`snapshot_facts`、`remove_workspace`、`delete_local_branch_at_oid`（Checkpoint 回滚按需延后）。
   - **已落地实现 `GitVcs`**：`workspace.create` 始终创建独立 linked worktree（`NewWorktree` 或 `ExistingBranchWorktree`），不建 worktree 的轻任务直接使用 `project.add` 原子创建的 `project_folder` 根工作区；支持基于父 Worktree 派生子 Worktree、daemon 生成自动分支名 `harn-<WorkspaceId 末10位>`（撞名有界重试）、开窗按需只读 `workspace.preflight_create`（不轮询、不落盘能力标志）、锁定 worktree / 子模块与脏目录检查，以及结构化 `WorkingTree` / `AgainstBase` Diff 与懒加载 summary diff。
   - **V1 可选实现 `JjVcs`（`jj-lib` `0.47.1`）**：仅对已启用 `.jj` 或用户显式开启的仓库激活（避免在普通 Git 仓库静默制造 detached HEAD 惊吓与 Hook 兼容坑），解锁 `jj op log` 原子撤销与无冲突卡死的多 Worktree 合并/Stacked Diff；同步在 macOS APFS / Linux Btrfs 启用 `reflink-copy`（`0.1.33`）只读依赖克隆（显式避开高并发写的 `cargo target/`）。
 - **进程组回收（已落地）与 Linux `cgroups v2` 内存封顶（按需延后）**：
@@ -264,7 +264,7 @@ sequenceDiagram
 - **左侧空间侧栏（Spatial Sidebar）**：按 `Environment → Project → Workspace`（支持 `parent_workspace_id` 树形缩进）固定排布，保住空间肌肉记忆；左下角常驻多账号配额 HUD 与 Settings 入口。
 - **主工作区（Workspace Stage）**：
   - 顶部 `1:N` Thread 标签栏（支持多 Agent 与 1 层子 Worker 缩排、标签右键 / Thread actions / `Mod+K` 中的空闲线程删除 `Delete thread...`、Diff 面板开关与后续 Hand Off 入口）；右侧边缘 `TurnTickRail` 提供 Turn 跳转；
-  - 双视图协同：**结构化 Chat 流**（左对齐 Turn 文档流、`WorkRail` 轨迹、内联审批/追问、`Queue next` 持久化排队、`Mod+F` 会话内检索）+ **右侧 Changes / Diff 审阅面板**（`Working tree` / `Against base`、双侧行级/范围批注与批量发回任意 Thread，含双向精确跳转）+ 后续接入的附属 Shell 与反代预览面板。
+  - 双视图协同：**结构化 Chat 流**（Turn 文档流、`WorkRail` 轨迹、内联审批与底部追问坞 `QuestionDock`、`Edited N file(s)` 本轮改动卡、`Queue next` 持久化排队、`Mod+F` 会话内检索）+ **右侧多实例 Side Panes / Inspector 面板**（`Changes / Diff` 审阅的 `Working tree` / `Against base`、双侧行级/范围批注与批量发回任意 Thread 含双向精确跳转，以及 `LauncherPane` 与后续接真的附属 Shell / 反代预览面板）。
 
 ---
 
@@ -309,12 +309,12 @@ harn/
 ## 6. 分阶段演进路线图与验收标准
 
 ### Phase 0 — MVP（跑通日常高频自用与多 Agent 协作闭环）
-- **已完成交付（基线 `9b44df8`）**：
+- **已完成交付（截至 2026-12-20）**：
   1. `harn-protocol`（强类型 `EventPayload`、`StreamDelta`/`StreamSnapshotItem`、`QuotaAvailability`、`ts-rs` 自动导出）+ `harn-store`（嵌入式 Turso 独立写线程、`WAL + NORMAL`、group-commit 与热查询缓存）+ `harnd`（Unix Socket + 可选回环 WS 并发 RPC、Catalog 快照/增量同步、`StreamHub` 实时流与持久化里程碑解耦、commit-first 原子回合收敛）+ `harn --json` CLI。
   2. `harn-agent` 四个一等 `DriverKind`（原生 **Codex** 四档显式权限 + 共享 ACP v1 **Antigravity / Qwen Code / Cursor Agent**，含 Agy ACP `A5` `AcpDialect` / drift 诊断 / `elicitation.form` / 中断后重启）、`harn-ledger` 多账号隔离与配额/限流追踪、共享 Unix PGID 进程组回收。
   3. `GitVcs` 与工作区/线程生命周期（`5b70bd3` / `87ab4e3`：`project_folder` 根工作区、linked worktree 创建与 `workspace.preflight_create`、移除快照校验 `-32013`、锁定 worktree 与子模块检查、独立 `thread.delete` / `harn thread rm|delete|remove` / `DeleteThreadModal` 与跨端清理）以及双侧行级/范围批注持久化、重锚定与批量发送。
   4. 跨 Agent 异步 Worker 派发 Slice 1（`W1`，同工作区并行评审与多轮复审，`harnd mcp-worker-bridge`、单事务派发与唤醒仲裁、Web Worker 卡片/线程分组/控制条）与 Slice 2（`W2`，`5461f54` / `9b44df8`：混合批次与幂等派发、`new_child` 隔离 worktree 开发、有界终端变更摘要与 `harn worker list|dispatch|status|cancel` CLI）。
-  5. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、`ReadingViewport` 实时流叠加隔离与自适应单时钟 Markdown 揭示（`350ms` 窗口 / `60ms` 基线步进，约 `17Hz`）、可折叠 `WorkRail`、`TurnTickRail`、`Queue next` 持久化排队、`Ctrl+F` 检索、Diff 审阅与双向跳转），并完成全栈领域重构 Tier 1/2 与 Rust 模块/测试结构收口。
+  5. `apps/web` 工作台（纯 TS 外部 Store、空间侧栏、`Mod+J/K` 注意力跳转、`1:N` 对话舞台、`ReadingViewport` 实时流叠加隔离与自适应单时钟 Markdown 揭示（`350ms` 窗口 / `60ms` 基线步进，约 `17Hz`）、可折叠 `WorkRail`、`Edited N file(s)` 本轮改动卡、`TurnTickRail`、底部停靠 `QuestionDock` 追问坞、`Queue next` 持久化排队、`Mod+F` 检索、独立 `Settings → Workers` 页、多实例右侧 Side Panes / `LauncherPane` 与 Diff 审阅双向跳转），并完成全栈领域重构 Tier 1/2 与 Rust 模块/测试结构收口。
 - **下一阶段**：
   - 客户端从 [D0 原生交互验证](harn-roadmap-and-agents-guide.md#track-d) 开始。D1–D6 逐步交付共享通信、工作台、会话、审阅与桌面打包。
 - **后续 Phase 0 收口**：

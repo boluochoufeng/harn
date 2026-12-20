@@ -1,6 +1,6 @@
 # Harn GPUI 桌面端开发计划
 
-> 2026-12-18 · 代码基线 `9b44df8` · Track D 规划中 · 下一步 **D0.1 打开原生窗口**
+> 2026-12-20 · Track D 规划中 · 下一步 **D0.1 打开原生窗口**
 >
 > [总路线图](harn-roadmap-and-agents-guide.md#track-d) · [多客户端架构与状态归属](harn-client-architecture.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -94,10 +94,10 @@ cargo run -p harn-desktop
 ### 从发送到完成一次真实任务
 
 - [ ] **D4.1 Composer。** 读取已配置实例及其模型、权限与思考强度选项。接入创建线程、首轮发送、后续发送、取消与按线程保存的草稿。发送后先显示待确认状态。若响应前断线，核对服务端历史再决定是否恢复草稿，不能自动重复提交。
-- [ ] **D4.2 人工决策与队列。** 接入内联审批、结构化追问、敏感回答遮蔽与 Queue next。队列编辑、暂停和恢复以服务端结果为准。另一端处理过的审批应及时从本地移除。
-- [ ] **D4.3 Worker。** 按 [W1 已交付范围](harn-worker-dispatch-design.md) 展示父子线程、运行进度与交付结果，接入派发、取消、提前唤醒和全部停止。由 `harnd` 仲裁队列、Worker 交付和父线程唤醒。
+- [ ] **D4.2 人工决策与队列。** 接入内联审批、结构化追问（Web 现采用底部停靠的 `QuestionDock`，含 `required` / `QuestionConstraint` 校验与折叠态）、敏感回答遮蔽与 Queue next。队列编辑、暂停和恢复以服务端结果为准。另一端处理过的审批应及时从本地移除。
+- [ ] **D4.3 Worker。** 按 [W1 已交付范围](harn-worker-dispatch-design.md) 展示父子线程、运行进度与交付结果，接入取消、提前唤醒和全部停止（当前 Web 尚无手工派发 UI，派发经 `mcp-worker-bridge` 或 CLI 触发；桌面端是否新增手工派发入口在 D4.3 评估）。由 `harnd` 仲裁队列、Worker 交付和父线程唤醒。
 
-**验收**先用可控事件覆盖审批冲突、暂停队列、失联发送及 Worker 终态，再用一个已配置的真实 Agent 跑通发送、流式输出和结束。记录驱动与实际覆盖的分支。参考 [实时交互](../../apps/web/src/test/liveInteraction.test.tsx) 和 [队列回归](../../apps/web/src/test/threadQueue.test.tsx)。
+**验收**先用可控事件覆盖审批冲突、暂停队列、失联发送及 Worker 终态，再用一个已配置的真实 Agent 跑通发送、流式输出和结束。记录驱动与实际覆盖的分支。参考 [结构化问答](../../apps/web/src/test/questionDock.test.tsx)、[实时交互](../../apps/web/src/test/liveInteraction.test.tsx) 和 [队列回归](../../apps/web/src/test/threadQueue.test.tsx)。
 
 ## D5
 
@@ -112,7 +112,7 @@ cargo run -p harn-desktop
 
 ### 从安装到日常使用
 
-- [ ] **D6.1 首次使用。** 在新数据目录从桌面添加项目、配置 Provider、探测可用性、刷新额度并发起首轮任务。无 Agent、无项目、权限不足和连接失败分别给出可操作的提示。
+- [ ] **D6.1 首次使用。** 在新数据目录从桌面添加项目、配置 Provider（含实例系统指令与 `Workers` 派发权限开关 / 写保护说明）、探测可用性、刷新额度并发起首轮任务。无 Agent、无项目、权限不足和连接失败分别给出可操作的提示。
 - [ ] **D6.2 进程与窗口。** 验证连接已有 `harnd` 和首次启动本机 daemon 两条路径。已有实例不可被重复拉起或随窗口退出。版本冲突明确报错。补齐原生菜单、设置、焦点恢复和打开外部编辑器。
 - [ ] **D6.3 构建与分发。** 先验证 macOS 应用包，再按 Linux 实测环境记录构建与运行依赖。用安装产物从图形环境启动，检查字体、图标、Agent 可执行文件发现与 Socket 路径。记录实际签名及分发状态。
 

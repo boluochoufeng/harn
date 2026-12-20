@@ -1,6 +1,6 @@
 # Harn 全产品领域抽象与重构计划（Domain Refactor Plan）
 
-> **更新日期**：2026-12-15（**历史重构快照**；2026-12-17 仅修复断链与错误符号名） · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` `8b69d8b`）全部完成，随后完成 `d0bed2d`..`add78d6` 加固。后续 `W1`、`36fbc8a`、`5b70bd3`、`87ab4e3` 已合入，文中行数/字段数/变体数均为当时里程碑快照，不再持续同步，实时状态以 `HEAD` 为准。
+> **更新日期**：2026-12-15（**历史重构快照**；2026-12-20 同步进度状态与行号锚点） · **进度**：Tier 1（`R1` `a0466ee`/`6abe9e7`、`R2` `94ed6c5`、`R3` `9bf70d0`、`R3.5` `ab2a09f`、`R4` `2ebffc1`）与 Tier 2（`T2.1` `307a7b8`、`T2.2` `1c1a638`、`T2.3` `5c39c69`、`T2.4` `8b69d8b`）全部完成，随后完成 `d0bed2d`..`add78d6` 加固。后续 `W1`、`36fbc8a`、`5b70bd3`、`87ab4e3`、`W2`（`5461f54`/`9b44df8`）均已合入，文中行数/字段数/变体数均为当时里程碑快照，不再持续同步，实时状态以当前代码为准。
 > **前置定位**：Worker Dispatch（Slice 1 / Slice 2）实施前的轻量地基重构
 > **关联文档**：[系统架构](harn-architecture.md) · [跨 Agent Worker 派发设计](harn-worker-dispatch-design.md) · [Spike 4 实测报告](../spikes/spike4-worker-dispatch.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程规范](../../AGENTS.md)
 
@@ -89,13 +89,13 @@
 
 ### 批次 R4 ✅ · `Workspace` 领域模块收口（已完成）
 - **`harn-protocol`**：在 [domain.rs](../../crates/harn-protocol/src/domain.rs) 新增 `VcsKind::is_managed_worktree()`，清零 `harn-daemon` 中散落的 `== VcsKind::GitWorktree` 判断。
-- **`harn-vcs`**：在 [vcs.rs](../../crates/harn-vcs/src/vcs.rs#L248-L251) 与 [git.rs](../../crates/harn-vcs/src/git.rs#L210-L226) 新增 `WorkspaceVcs::ensure_workspace_root`，彻底消除 daemon 层直接探测 `.git` 目录布局的越界耦合。
+- **`harn-vcs`**：在 [vcs.rs](../../crates/harn-vcs/src/vcs.rs#L250-L253) 与 [git.rs](../../crates/harn-vcs/src/git.rs#L213-L229) 新增 `WorkspaceVcs::ensure_workspace_root`，彻底消除 daemon 层直接探测 `.git` 目录布局的越界耦合。
 - **`harn-daemon/src/workspace/`（替代已删除的 `workspace_lifecycle.rs`）**：
   - [workspace/paths.rs](../../crates/harn-daemon/src/workspace/paths.rs)（`WorktreePaths`）：私有封装 `worktrees_dir`、路径安全分段校验与 branch slug 化，复用 [config.rs](../../crates/harn-daemon/src/config.rs#L225-L253) 的 `0o700` 目录创建/加固，并在 `workspace.remove`、失败创建与 DB 回滚路径补齐空项目目录回收；
   - [workspace/removal.rs](../../crates/harn-daemon/src/workspace/removal.rs)（`WorkspaceRemovalPlan`）：纯值对象 + Kahn 叶子优先拓扑排序（含防环兜底），分离 RPC 响应顺序与叶子优先删除顺序，修复 `project.remove` 删除多级子 worktree 时的顺序 Bug，同时保留 `project.remove` 的单条 `delete_project` 原子级联删除；
   - [workspace/guards.rs](../../crates/harn-daemon/src/workspace/guards.rs)（`WorkspaceGuards`）：私有收口原 `DaemonRuntime` 裸挂的 `project_locks`、`removing_workspaces`、`annotation_locks`（`DaemonRuntime` 从 16 字段收口至 13 字段），`RemovingWorkspacesGuard<'a>` 借用 `&'a ProjectLockGuard` 守住并发不变量，并通过 `lock_annotations_if_active` 补齐 [annotations.rs](../../crates/harn-daemon/src/annotations.rs)（原 `diff_annotations.rs`）中 `annotation.update`、`annotation.delete` 与 `annotation.list(Live)` 的删除态守卫；
   - [workspace/fs.rs](../../crates/harn-daemon/src/workspace/fs.rs)（`WorkspaceFs`）：从原 `diff_annotations.rs` 迁出共享 `diff` 管道与受限文本读取 `read_text_lines_contained`；
-  - [workspace.rs](../../crates/harn-daemon/src/workspace.rs)：汇总 `project.*` / `workspace.*` / `workspace.diff` 编排与 `Workspaces` 聚合体，抽出支持 `base_ref_override` 的 `provision_child_worktree` 与 `ChildWorktreeProvisionRequest`（含单元测试覆盖），供 Worker Dispatch Slice 2 复用。
+  - [workspace.rs](../../crates/harn-daemon/src/workspace.rs)：汇总 `project.*` / `workspace.*` / `workspace.diff` 编排与 `Workspaces` 聚合体，当时抽出支持 `base_ref_override` 的 `provision_child_worktree` 与 `ChildWorktreeProvisionRequest`（注：已在 `W2.1` 重构为共享纯磁盘创建 helper 并移除旧符号）。
 
 ---
 
@@ -111,14 +111,14 @@
 1. **T2.1 ✅ · 批注模块收口（已完成）**：
    - 删除 `diff_annotations.rs`，拆为 [annotations.rs](../../crates/harn-daemon/src/annotations.rs)（659 行）+ [annotations/anchor.rs](../../crates/harn-daemon/src/annotations/anchor.rs)（`ReconcileCache<'a>` 直接持 `&dyn WorkspaceVcs` 脱离 `DaemonRuntime`）+ [annotations/batch_prompt.rs](../../crates/harn-daemon/src/annotations/batch_prompt.rs)（158 行）；
    - 引入 `LineRange` / `RepoRelativePath` / `AnchorTarget` 与具名 `OldSideCandidate`，全库清零 `#[expect(clippy::too_many_arguments)]` 与 5 元组，并删除只写不读的 `AnnotationAnchor.scope`；
-   - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L44-L133) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [turso_store/writer/annotation.rs](../../crates/harn-store/src/turso_store/writer/annotation.rs) 事务内兜底校验。
+   - 在 [annotation.rs](../../crates/harn-protocol/src/annotation.rs#L105-L133) 沉淀 `AnnotationStatus::validate_transition` 与 `AnnotationTransitionError`（Rust-only，零线协议改动），泛化 [StoreError::InvalidStateTransition](../../crates/harn-store/src/error.rs#L17-L26) 并在 [turso_store/writer/annotation.rs](../../crates/harn-store/src/turso_store/writer/annotation.rs) 事务内兜底校验。
 2. **T2.2 ✅ · 协议 DTO 强类型化 & 配额可用性 SSOT（已完成）**：
    - `ModelInfo` 三个松散 effort 字段收口为 `ReasoningEffortCatalog::{RequiresModelProbe, Unsupported, Supported { options, default }}`，同步删除冗余布尔 `supports_per_model_effort_probe`；
    - `Thread.{model_id, permission_mode}` 去掉 `""` 哨兵改 `Option<String>`（同步 `0001_init.sql` 不可为空串的 `CHECK` 约束、`harn-store`、`SessionStartSpec`、`harn-cli` 与 `apps/web`），ACP 在 agent 未声明任何权限模式时对显式 `permission_mode: Some(...)` fail-closed 拒绝；
    - `PromptAttachment` 收敛为带 `kind` tag 的枚举（`dom` / `diff_note` / `file` / `quote` / `paste`），前端直接消费 `PromptAttachment` 并退役 `ComposerChip` 镜像层；
    - 将 `QuotaAvailability`（含 `earliest_reset_at_ms`）提升至 `harn-protocol` 并随快照/事件下发，`Quotas::mark_rate_limited` 实时记录限流状态并广播 `BroadcastMessage::QuotaUpdated`（`quota.updated`），退役 `apps/web/src/lib/quota.ts`。
 3. **T2.3 ✅ · Rust 底层硬化与卫生收口（已完成）**：
-   - 账号隔离归位与安全硬化：将 `IsolatedLaunchSpec` / `LaunchEnvVar` 迁入 [crates/harn-agent/src/isolation.rs](../../crates/harn-agent/src/isolation.rs) 并由 ACP 与 Codex 共用，彻底切断 `harn-agent -> harn-ledger` 依赖；将 `runtime.rs` 的 `prepare_custom_account_home` 合并为 [AccountHomes::prepare_isolation](../../crates/harn-ledger/src/isolation.rs#L159-L187)（去除尾随 `/` 防绕过 `O_NOFOLLOW`），Unix 下改用 `rustix` `O_DIRECTORY | O_NOFOLLOW` + `fchmod` 零 `unsafe` 修复 symlink `chmod` TOCTOU；
+   - 账号隔离归位与安全硬化：将 `IsolatedLaunchSpec` / `LaunchEnvVar` 迁入 [crates/harn-agent/src/isolation.rs](../../crates/harn-agent/src/isolation.rs) 并由 ACP 与 Codex 共用，彻底切断 `harn-agent -> harn-ledger` 依赖；将 `runtime.rs` 的 `prepare_custom_account_home` 合并为 [AccountHomes::prepare_isolation](../../crates/harn-ledger/src/isolation.rs#L215-L236)（去除尾随 `/` 防绕过 `O_NOFOLLOW`），Unix 下改用 `rustix` `O_DIRECTORY | O_NOFOLLOW` + `fchmod` 零 `unsafe` 修复 symlink `chmod` TOCTOU；
    - 有界 `AcpSession` 背压：在 [crates/harn-agent/src/acp/session.rs](../../crates/harn-agent/src/acp/session.rs) 与 [turn.rs](../../crates/harn-agent/src/acp/turn.rs) 对齐 `CodexSession` 的有界通道（`256`）+ `VecDeque` 缓冲上限（`1024`）+ `biased;` `select!`，并统一 `DriverError::TurnAlreadyActive`；
    - 纯函数 `ThreadQueue` 与嵌套 `harn-cli`：在 [crates/harn-daemon/src/runtime/queue.rs](../../crates/harn-daemon/src/runtime/queue.rs) 抽出 `apply_queue_action` / `QueueMutationOutcome` 并修复 4 个校验/幂等/错误码 Bug；在 [crates/harn-cli/src/cli.rs](../../crates/harn-cli/src/cli.rs) 与 [main.rs](../../crates/harn-cli/src/main.rs) 将扁平 21-variant `Command` 嵌套为 `Command::Run(RunCommand { format, socket, action })`，静态清零 `main.rs` 4 处 `unreachable!()`。
    - *已评估跳过*：`ProjectSharedConfig`（无配置写入 RPC 前不值得跨 crate 升格）与 `KeyedAsyncLocks<K>`（仅 3 处且 prune 语义不同，收益不足以抵消抽象间接）。
@@ -157,7 +157,7 @@
 
 ## 5. 执行顺序与验收门禁
 
-**实施进度**：Tier 1（`R1`–`R4` ✅）与 Tier 2（`T2.1`–`T2.4` ✅）全部 9 个批次及 [Worker Dispatch Slice 1](harn-worker-dispatch-design.md#8-垂直切片5-pr-实施计划与验收)（`W1` ✅）均已完成，后续进入 `Worker Dispatch Slice 2`（`W2`）。
+**实施进度**：Tier 1（`R1`–`R4` ✅）与 Tier 2（`T2.1`–`T2.4` ✅）全部 9 个批次，以及 [Worker Dispatch Slice 1 / Slice 2](harn-worker-dispatch-design.md#8-垂直切片5-pr-实施计划与验收)（`W1` ✅ / `W2` ✅）均已完成。
 
 每完成一个批次，必须全量通过 [AGENTS.md](../../AGENTS.md) 校验门禁（若修改 `harn-protocol` 先运行 `HARN_UPDATE_TS=1 cargo test -p harn-protocol`）：
 

@@ -2,7 +2,7 @@
 
 > **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-roadmap-and-agents-guide.md](harn-roadmap-and-agents-guide.md)
 > **版本与定位**：v1.1（**开局参考草图 / Starting Baseline** · 2026-12-03；经 [Spike 1](../spikes/spike1-codex-app-server.md)、[Spike 2](../spikes/spike2-acp-agents.md)、[Spike 3](../spikes/spike3-turso-storage.md) 实测校准）
-> **真相源边界（2026-12-17 校准，对齐 `87ab4e3`）**：本文档为开局参考草图，**仅保留高稳定性架构不变量**，不再手工同步全文字段表与 DDL。现行唯一真相源（SSOT）为：[0001_init.sql](../../crates/harn-store/migrations/0001_init.sql)（已演进至 14 张 `STRICT` 表 + 13 条索引）、[crates/harn-protocol/src/](../../crates/harn-protocol/src/)（`ts-rs` 导出 [protocol.ts](../../apps/web/src/generated/protocol.ts)，已增可选回环 WS、13 个 RPC、8 个通知、`-32012`/`-32013` 错误码）与 [store.rs](../../crates/harn-store/src/store.rs)（`delete_thread` 已直接替换为 `delete_idle_thread`）。驱动模型已收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`。
+> **真相源边界（2026-12-20 校准）**：本文档为开局参考草图，**仅保留高稳定性架构不变量**，不再手工同步全文字段表与 DDL。现行唯一真相源（SSOT）为：[0001_init.sql](../../crates/harn-store/migrations/0001_init.sql)（已演进至 14 张 `STRICT` 表 + 15 条索引）、[crates/harn-protocol/src/](../../crates/harn-protocol/src/)（`ts-rs` 导出 [protocol.ts](../../apps/web/src/generated/protocol.ts)，已增可选回环 WS、13 个 RPC、8 个通知、`-32012`/`-32013` 错误码）与 [store.rs](../../crates/harn-store/src/store.rs)（`delete_thread` 已直接替换为 `delete_idle_thread`）。驱动模型已收敛为一等 `DriverKind::{Codex, Agy, Qwen, Cursor}`。
 
 ---
 

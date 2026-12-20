@@ -23,13 +23,13 @@
 - Review changes in one shared Diff view (`Working tree` and `Against base`), leave line or range comments on either side, and batch-send review notes straight to **any** agent thread — with two-way jumps between conversation items and exact diff lines.
 
 ### Parallelize tasks cleanly with Git worktrees
-- Organize repositories into Git worktrees — including child worktrees branched from an existing worktree — with preflight checks for dirty trees and branches already in use.
+- Organize repositories into Git worktrees — including child worktrees branched from an existing worktree — with preflight checks for branches in use on creation and dirty trees on safe removal.
 - Jump straight to threads waiting for your approval, finished, or errored via `Ctrl+J` / `Cmd+J` (and `Ctrl+[` / `Cmd+[` to return) or Search & Jump (`Ctrl+K` / `Cmd+K`), while keeping the spatial sidebar stable.
 
 ### Stay in control of permissions and execution
-- Choose each agent's permission mode explicitly (for example, Codex's `Use Codex's own settings`, `Ask for approval`, `Approve for me`, or `Full access`, or the modes advertised by Antigravity, Qwen Code, and Cursor Agent), and pick model / reasoning effort per thread.
-- Configure multiple isolated accounts per agent (`Host default` or Harn-managed isolated homes), view per-account quota and rate-limit status where reported, and append per-account system instructions where supported (such as Antigravity).
-- Handle inline approval prompts and clarifying questions — including auto-review outcomes and expandable reasons when reported by the agent.
+- Choose each agent's permission mode explicitly (for example, Codex's `Read-only`, `Workspace write`, `Approve for me`, or `Full access`, or the modes advertised by Antigravity, Qwen Code, and Cursor Agent), and pick model / reasoning effort per thread.
+- Configure multiple isolated accounts per agent (`Host default` or Harn-managed isolated homes), view per-account quota and rate-limit status where reported, control per-account worker dispatch access (`Settings → Workers`, with per-driver read-only / isolated-write notes), and append per-account system instructions where supported (such as Antigravity).
+- Handle inline approval prompts and structured clarifying questions (docked at the bottom with step/all views and validation) — including auto-review outcomes and expandable reasons when reported by the agent.
 - Follow live streaming responses alongside collapsible execution details (reasoning summaries, shell commands, web searches, MCP/dynamic tools, sub-agent activity, context compaction, and per-turn plans), queue follow-up instructions (`Queue next`) while a turn is running, monitor per-thread token/context usage where reported, and search across the thread with `Ctrl+F` / `Cmd+F`.
 
 ### Local-first and scriptable
@@ -71,7 +71,7 @@ Open `http://127.0.0.1:5173/` in your browser.
 ### 2. Your first two minutes in Harn
 
 1. **Add your agents**: Open **Settings** (gear icon or `Ctrl+,` / `Cmd+,`) and add the local coding agents you use (**Codex**, **Antigravity**, **Qwen Code**, or **Cursor Agent**).
-2. **Add a repository**: Click `+` in the sidebar to add a local Git repository, and optionally create a Git worktree for your task.
+2. **Add a project**: Click `+` in the sidebar to add a local Git repository or folder, and optionally create a Git worktree for your task.
 3. **Run agents together**: Open one or more threads in the same worktree (using the same or different agents), pick model / reasoning effort / permission mode, and send prompts — or queue follow-ups while a turn runs.
 4. **Review & hand feedback across threads**: Click **Diff** (or press `Ctrl+Shift+D` / `Cmd+Shift+D`) to open the **Changes** panel, leave line comments on specific hunks, and batch-send them to whichever agent thread should address them.
 
