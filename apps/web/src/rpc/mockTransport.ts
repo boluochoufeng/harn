@@ -2046,6 +2046,72 @@ export class MockTransport implements RpcTransport {
       });
     });
 
+    // Trigger a mixed required/optional constrained ACP-style form
+    if (lower.includes("form") || lower.includes("表单")) {
+      const approvalId = this.genId("q_form");
+      const item: QueuedDecision = {
+        kind: "question",
+        approvalId,
+        toolCallId: null,
+        message: "Configure staging migration parameters before running checks.",
+        questions: [
+          {
+            id: "password",
+            header: "Password",
+            question: "Enter the staging migration password",
+            options: [],
+            allow_other: true,
+            allow_multiple: false,
+            is_secret: true,
+            required: true,
+            constraint: { kind: "text", min_length: 2, max_length: 8 },
+          },
+          {
+            id: "count",
+            header: "Retry count",
+            question: "How many times should transient failures retry?",
+            options: [],
+            allow_other: true,
+            allow_multiple: false,
+            is_secret: false,
+            required: true,
+            constraint: { kind: "integer", min: 1, max: 3 },
+          },
+          {
+            id: "ratio",
+            header: "Sample ratio",
+            question: "Fraction of traffic to mirror during dry run",
+            options: [],
+            allow_other: true,
+            allow_multiple: false,
+            is_secret: false,
+            required: false,
+            constraint: { kind: "number", min: 0.5, max: 1.5 },
+          },
+          {
+            id: "tags",
+            header: "Tags",
+            question: "Select labels to attach to this migration run",
+            options: [
+              { label: "red" },
+              { label: "blue" },
+              { label: "green" },
+            ],
+            allow_other: false,
+            allow_multiple: true,
+            is_secret: false,
+            required: false,
+            constraint: { kind: "selection", min_items: 2, max_items: 2 },
+          },
+        ],
+      };
+      step(d * 3, () => {
+        this.pendingDecisions.set(thread.id, [item]);
+        this.exposeDecisionItem(thread, turnId, item);
+      });
+      return;
+    }
+
     // Trigger a multi-question clarification flow when user asks to clarify
     if (lower.includes("clarify") || lower.includes("多题")) {
       const approvalId = this.genId("q_multi");
@@ -2194,6 +2260,7 @@ export class MockTransport implements RpcTransport {
         payload: {
           approval_id: item.approvalId,
           tool_call_id: item.toolCallId ?? undefined,
+          message: item.message,
           is_blocking: true,
           questions: item.questions,
         },

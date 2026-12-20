@@ -153,6 +153,7 @@ export type TimelineItem =
       kind: "non_blocking_question";
       seq: EventSeq;
       approvalId: ApprovalId;
+      message?: string;
       questions: QuestionItem[];
     }
   | {
@@ -186,6 +187,7 @@ export type ActiveDecision =
       kind: "question";
       approvalId: ApprovalId;
       toolCallId: string | null;
+      message?: string;
       questions: QuestionItem[];
       seq: EventSeq;
     };
@@ -335,7 +337,13 @@ interface TurnReducerState {
   >;
   requestedQuestions: Map<
     ApprovalId,
-    { seq: EventSeq; toolCallId: string | null; isBlocking: boolean; questions: QuestionItem[] }
+    {
+      seq: EventSeq;
+      toolCallId: string | null;
+      message?: string;
+      isBlocking: boolean;
+      questions: QuestionItem[];
+    }
   >;
 }
 
@@ -1034,6 +1042,7 @@ function applyTurnEvents(
         state.requestedQuestions.set(payload.approval_id, {
           seq: ev.seq,
           toolCallId: payload.tool_call_id ?? null,
+          message: payload.message ?? undefined,
           isBlocking: payload.is_blocking,
           questions: payload.questions,
         });
@@ -1042,6 +1051,7 @@ function applyTurnEvents(
             kind: "non_blocking_question",
             seq: ev.seq,
             approvalId: payload.approval_id,
+            message: payload.message ?? undefined,
             questions: payload.questions,
           });
         }
@@ -1253,6 +1263,7 @@ function snapshotTurnFromState(
           kind: "question",
           approvalId: status.approval_id,
           toolCallId: reqQuestion.toolCallId,
+          message: reqQuestion.message,
           questions: reqQuestion.questions,
           seq: reqQuestion.seq,
         };
@@ -1674,6 +1685,7 @@ export function projectThreadTimelineIncremental(
               kind: "question",
               approvalId: ev.payload.approval_id,
               toolCallId: ev.payload.tool_call_id ?? null,
+              message: ev.payload.message ?? undefined,
               questions: ev.payload.questions,
               seq: ev.seq,
             };

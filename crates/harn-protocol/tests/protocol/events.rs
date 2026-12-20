@@ -7,12 +7,12 @@ use harn_protocol::{
     ApprovalOption, ApprovalOptionKind, ApprovalRequestedEvent, ApprovalResolution,
     ApprovalResolvedEvent, AssistantMessageEvent, AssistantMessagePhase, CommandAction,
     ContextCompactionPhase, ErrorEvent, EventAppendedNotification, EventKind, EventPayload,
-    EventSeq, FileChangeEntry, FileChangeKind, HandoffInEvent, PlanStep, PlanStepStatus,
-    PlanUpdatedEvent, PromptContext, QuestionAnsweredEvent, QuestionAskedEvent, QuestionItem,
-    ReasoningEvent, SubAgentActivityKind, ThreadEvent, ThreadId, ToolAutoReview, ToolCallEvent,
-    ToolCallInput, ToolCallKind, ToolCallStatus, ToolResultEvent, TurnCancelledEvent,
-    TurnCompletedEvent, TurnId, TurnStartedEvent, UsageReport, UsageReportedEvent, UsageScope,
-    UserMessageEvent, WorkspaceId,
+    EventSeq, FileChangeEntry, FileChangeKind, FiniteF64, HandoffInEvent, NonFiniteF64Error,
+    PlanStep, PlanStepStatus, PlanUpdatedEvent, PromptContext, QuestionAnsweredEvent,
+    QuestionAskedEvent, QuestionConstraint, QuestionItem, ReasoningEvent, SubAgentActivityKind,
+    ThreadEvent, ThreadId, ToolAutoReview, ToolCallEvent, ToolCallInput, ToolCallKind,
+    ToolCallStatus, ToolResultEvent, TurnCancelledEvent, TurnCompletedEvent, TurnId,
+    TurnStartedEvent, UsageReport, UsageReportedEvent, UsageScope, UserMessageEvent, WorkspaceId,
 };
 use serde_json::{Value, json};
 
@@ -185,6 +185,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
             EventPayload::QuestionAsked(QuestionAskedEvent {
                 approval_id: approval_id.clone(),
                 tool_call_id: Some("tc_q".to_owned()),
+                message: Some("Configure prompt".to_owned()),
                 is_blocking: true,
                 questions: vec![QuestionItem {
                     id: "q1".to_owned(),
@@ -194,6 +195,11 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
                     allow_other: true,
                     allow_multiple: false,
                     is_secret: false,
+                    required: Some(true),
+                    constraint: Some(QuestionConstraint::Text {
+                        min_length: Some(1),
+                        max_length: Some(16),
+                    }),
                 }],
             }),
         ),
@@ -348,4 +354,96 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
             .unwrap()
             .contains("duration_ms")
     );
+}
+
+#[test]
+fn finite_f64_and_question_constraints_round_trip_and_reject_non_finite() {
+    assert!(FiniteF64::try_new(f64::NAN).is_none());
+    assert!(FiniteF64::try_new(f64::INFINITY).is_none());
+    assert!(FiniteF64::try_new(f64::NEG_INFINITY).is_none());
+    let err: Box<dyn std::error::Error + Send + Sync> =
+        FiniteF64::try_from(f64::NAN).unwrap_err().into();
+    assert_eq!(err.to_string(), NonFiniteF64Error.to_string());
+    assert_eq!(FiniteF64::try_from(f64::NAN), Err(NonFiniteF64Error));
+    let neg_zero = FiniteF64::try_new(-0.0).unwrap();
+    let pos_zero = FiniteF64::try_new(0.0).unwrap();
+    assert_eq!(neg_zero, pos_zero);
+    assert_eq!(neg_zero.value().to_bits(), 0.0_f64.to_bits());
+    assert!(serde_json::from_str::<FiniteF64>("1e500").is_err());
+
+    let event = EventPayload::QuestionAsked(QuestionAskedEvent {
+        approval_id: ApprovalId::try_new("apr_meta").unwrap(),
+        tool_call_id: None,
+        message: Some("Configure deployment".to_owned()),
+        is_blocking: true,
+        questions: vec![
+            QuestionItem {
+                id: "pass".to_owned(),
+                header: Some("Password".to_owned()),
+                question: "Enter password".to_owned(),
+                options: vec![],
+                allow_other: true,
+                allow_multiple: false,
+                is_secret: true,
+                required: Some(true),
+                constraint: Some(QuestionConstraint::Text {
+                    min_length: Some(2),
+                    max_length: Some(8),
+                }),
+            },
+            QuestionItem {
+                id: "count".to_owned(),
+                header: Some("Count".to_owned()),
+                question: "Retries".to_owned(),
+                options: vec![],
+                allow_other: true,
+                allow_multiple: false,
+                is_secret: false,
+                required: Some(true),
+                constraint: Some(QuestionConstraint::Integer {
+                    min: Some(1),
+                    max: Some(3),
+                }),
+            },
+            QuestionItem {
+                id: "ratio".to_owned(),
+                header: Some("Ratio".to_owned()),
+                question: "Sample ratio".to_owned(),
+                options: vec![],
+                allow_other: true,
+                allow_multiple: false,
+                is_secret: false,
+                required: Some(false),
+                constraint: Some(QuestionConstraint::Number {
+                    min: FiniteF64::try_new(0.5),
+                    max: FiniteF64::try_new(1.5),
+                }),
+            },
+            QuestionItem {
+                id: "tags".to_owned(),
+                header: Some("Tags".to_owned()),
+                question: "Pick tags".to_owned(),
+                options: vec![],
+                allow_other: false,
+                allow_multiple: true,
+                is_secret: false,
+                required: Some(false),
+                constraint: Some(QuestionConstraint::Selection {
+                    min_items: Some(2),
+                    max_items: Some(2),
+                }),
+            },
+        ],
+    });
+    assert_json_round_trip(&event);
+
+    let legacy = EventPayload::from_kind_and_json(
+        EventKind::QuestionAsked,
+        r#"{"approval_id":"apr_old","is_blocking":true,"questions":[{"id":"q","question":"Why?"}]}"#,
+    )
+    .unwrap();
+    let serialized = serde_json::to_string(&legacy).unwrap();
+    assert!(!serialized.contains("message"));
+    assert!(!serialized.contains("required"));
+    assert!(!serialized.contains("constraint"));
 }

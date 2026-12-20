@@ -151,6 +151,7 @@ const EXPECTED_TYPES: &[&str] = &[
     "ProviderRefreshQuotaResult",
     "QuestionAnsweredEvent",
     "QuestionAskedEvent",
+    "QuestionConstraint",
     "QuestionItem",
     "QuestionOption",
     "QuotaAvailability",

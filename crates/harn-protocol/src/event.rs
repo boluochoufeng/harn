@@ -172,6 +172,10 @@ pub struct QuestionAskedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tool_call_id: Option<String>,
+    /// Optional form-level explanation shared across all questions in this prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message: Option<String>,
     /// Whether turn execution is blocked awaiting answers.
     pub is_blocking: bool,
     /// Ordered structured questions presented to the user.

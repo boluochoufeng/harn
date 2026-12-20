@@ -325,6 +325,7 @@ fn thread_dtos_round_trip() {
             payload: EventPayload::QuestionAsked(QuestionAskedEvent {
                 approval_id,
                 tool_call_id: None,
+                message: None,
                 is_blocking: true,
                 questions: vec![QuestionItem {
                     id: "q1".to_owned(),
@@ -337,6 +338,8 @@ fn thread_dtos_round_trip() {
                     allow_other: false,
                     allow_multiple: false,
                     is_secret: false,
+                    required: None,
+                    constraint: None,
                 }],
             }),
             created_at_ms: 1_400,

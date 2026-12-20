@@ -23,6 +23,7 @@ export type QueuedDecision =
       kind: "question";
       approvalId: ApprovalId;
       toolCallId: string | null;
+      message?: string;
       questions: QuestionItem[];
     };
 

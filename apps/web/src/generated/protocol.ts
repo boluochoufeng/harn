@@ -1877,6 +1877,10 @@ approval_id: ApprovalId,
  */
 tool_call_id?: string,
 /**
+ * Optional form-level explanation shared across all questions in this prompt.
+ */
+message?: string,
+/**
  * Whether turn execution is blocked awaiting answers.
  */
 is_blocking: boolean,
@@ -1884,6 +1888,43 @@ is_blocking: boolean,
  * Ordered structured questions presented to the user.
  */
 questions: Array<QuestionItem>, };
+
+/**
+ * Input-type and bounds hint advertised by a provider for a [`QuestionItem`].
+ */
+export type QuestionConstraint = { "kind": "text",
+/**
+ * Minimum allowed character count, inclusive.
+ */
+min_length?: number,
+/**
+ * Maximum allowed character count, inclusive.
+ */
+max_length?: number, } | { "kind": "integer",
+/**
+ * Minimum allowed integer value, inclusive.
+ */
+min?: number,
+/**
+ * Maximum allowed integer value, inclusive.
+ */
+max?: number, } | { "kind": "number",
+/**
+ * Minimum allowed finite numeric value, inclusive.
+ */
+min?: number,
+/**
+ * Maximum allowed finite numeric value, inclusive.
+ */
+max?: number, } | { "kind": "selection",
+/**
+ * Minimum number of selected options, inclusive.
+ */
+min_items?: number,
+/**
+ * Maximum number of selected options, inclusive.
+ */
+max_items?: number, };
 
 /**
  * Single structured question presented to the user during a turn.
@@ -1916,7 +1957,15 @@ allow_multiple: boolean,
 /**
  * Whether the user's answer should be masked as secret input.
  */
-is_secret: boolean, };
+is_secret: boolean,
+/**
+ * Explicit provider requirement (`Some(true)` required, `Some(false)` optional, `None` unspecified).
+ */
+required?: boolean,
+/**
+ * Optional input type and range constraint advertised by the provider.
+ */
+constraint?: QuestionConstraint, };
 
 /**
  * Selectable option within a structured user question prompt.

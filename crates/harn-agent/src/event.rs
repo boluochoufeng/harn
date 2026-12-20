@@ -211,6 +211,8 @@ pub enum DriverEvent {
         approval_id: ApprovalId,
         /// Associated tool call identifier, if reported.
         tool_call_id: Option<String>,
+        /// Optional form-level explanation shared across all questions in this prompt.
+        message: Option<String>,
         /// Whether the turn is blocked waiting for answers.
         is_blocking: bool,
         /// Structured questions to present to the user.

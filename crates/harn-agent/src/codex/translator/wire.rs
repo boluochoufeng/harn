@@ -613,6 +613,8 @@ impl RawQuestionItem {
             allow_other: self.is_other,
             allow_multiple: false,
             is_secret: self.is_secret,
+            required: None,
+            constraint: None,
         }
     }
 }

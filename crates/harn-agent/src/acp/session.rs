@@ -385,7 +385,7 @@ impl SessionActor {
                     Err(reason) => {
                         let _ = reply.send(Err(DriverError::InvalidApproval {
                             approval_id: id.to_string(),
-                            reason: reason.to_owned(),
+                            reason,
                         }));
                         return Ok(());
                     }

@@ -10,8 +10,8 @@ use crate::agent::{
     AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
     AuthStatus, CommandAction, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind,
     HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption,
-    PlanStep, PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits,
-    QuotaSnapshot, QuotaWindow, ReasoningEffortCatalog, ReasoningEffortOption,
+    PlanStep, PlanStepStatus, QuestionConstraint, QuestionItem, QuestionOption, QuotaBucket,
+    QuotaCredits, QuotaSnapshot, QuotaWindow, ReasoningEffortCatalog, ReasoningEffortOption,
     SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport,
     UsageScope,
 };
@@ -363,6 +363,7 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<QuotaAvailability>();
     collector.collect::<ModelInfo>();
     collector.collect::<AuthStatus>();
+    collector.collect::<QuestionConstraint>();
     collector.collect::<QuestionOption>();
     collector.collect::<QuestionItem>();
 

@@ -55,7 +55,10 @@ function findMatches(projection: ProjectedTimeline, override: ProjectedTurn | nu
         add(item.seq, [item.code, item.message, item.additionalDetails].join("\n"));
         break;
       case "non_blocking_question":
-        add(item.seq, item.questions.map((q) => q.question).join("\n"));
+        add(
+          item.seq,
+          [item.message, ...item.questions.map((q) => q.question)].filter(Boolean).join("\n"),
+        );
         break;
       case "work_rail":
         for (const step of item.steps) {

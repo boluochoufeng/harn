@@ -1394,9 +1394,10 @@ async fn form_validates_and_redacts_before_sending_typed_content() {
         .send_turn(TurnRequest::new(turn_id(1), schema.to_string()))
         .await
         .unwrap();
-    let (id, items) = loop {
+    let (id, message, items) = loop {
         if let DriverEvent::QuestionAsked {
             approval_id,
+            message,
             questions,
             tool_call_id,
             is_blocking,
@@ -1405,13 +1406,46 @@ async fn form_validates_and_redacts_before_sending_typed_content() {
         {
             assert!(is_blocking);
             assert_eq!(tool_call_id.as_deref(), Some("tool"));
-            break (approval_id, questions);
+            break (approval_id, message, questions);
         }
     };
+    assert_eq!(message.as_deref(), Some("Configure"));
     assert_eq!(items[0].header.as_deref(), Some("Choice"));
-    assert_eq!(items[0].question, "Configure — Pick");
+    assert_eq!(items[0].question, "Pick");
+    assert_eq!(items[0].required, Some(false));
+    assert_eq!(items[0].constraint, None);
     assert_eq!(items[0].options[0].label, "Same (a)");
     assert_eq!(items[0].options[0].description.as_deref(), Some("first"));
+    assert_eq!(items[1].required, Some(true));
+    assert_eq!(
+        items[1].constraint,
+        Some(harn_protocol::QuestionConstraint::Integer {
+            min: Some(1),
+            max: Some(3),
+        })
+    );
+    assert_eq!(
+        items[6].constraint,
+        Some(harn_protocol::QuestionConstraint::Number {
+            min: harn_protocol::FiniteF64::try_new(0.5),
+            max: harn_protocol::FiniteF64::try_new(1.5),
+        })
+    );
+    assert_eq!(items[7].required, Some(true));
+    assert_eq!(
+        items[7].constraint,
+        Some(harn_protocol::QuestionConstraint::Text {
+            min_length: Some(2),
+            max_length: Some(4),
+        })
+    );
+    assert_eq!(
+        items[8].constraint,
+        Some(harn_protocol::QuestionConstraint::Selection {
+            min_items: Some(2),
+            max_items: Some(2),
+        })
+    );
     assert_eq!(items[3].options[1].label, "No");
     assert_eq!(
         items
@@ -1452,9 +1486,17 @@ async fn form_validates_and_redacts_before_sending_typed_content() {
             values.into_iter().map(str::to_owned).collect(),
         );
         let error = session.answer_question(&id, invalid).await.unwrap_err();
+        let err_text = error.to_string();
         assert!(matches!(error, DriverError::InvalidApproval { .. }));
         assert!(
-            !error.to_string().contains("private-value") && !error.to_string().contains("隐私")
+            err_text
+                .to_ascii_lowercase()
+                .contains(&field.to_ascii_lowercase()),
+            "expected error {err_text:?} to mention field {field:?}"
+        );
+        assert!(
+            !err_text.contains("private-value") && !err_text.contains("隐私"),
+            "error leaked submitted secret: {err_text:?}"
         );
     }
     session.answer_question(&id, answers).await.unwrap();
@@ -1519,6 +1561,8 @@ async fn form_scopes_unsupported_schemas_confirmations_and_cancellation() {
                     assert_ne!(prompt, "unsupported");
                     assert_eq!(questions[0].header.as_deref(), Some("Check"));
                     assert_eq!(questions[0].id, "__elicitation_confirm__");
+                    assert_eq!(questions[0].required, Some(true));
+                    assert_eq!(questions[0].constraint, None);
                     assert_eq!(questions[0].options[0].label, "Accept");
                     match prompt {
                         "cancel" => session.cancel_turn(&id).await.unwrap(),

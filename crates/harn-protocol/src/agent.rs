@@ -577,6 +577,137 @@ pub enum AuthStatus {
     Unknown,
 }
 
+/// Finite IEEE 754 floating-point bound that supports [`Eq`], [`Ord`], and [`std::hash::Hash`].
+///
+/// Rejects `NaN` and infinities at construction and deserialization, and normalizes `-0.0` to `0.0`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    /// Constructs a [`FiniteF64`] when `value` is finite, normalizing `-0.0` to `0.0`.
+    #[must_use]
+    pub const fn try_new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let normalized = if value.to_bits() == (-0.0_f64).to_bits() {
+            0.0
+        } else {
+            value
+        };
+        Some(Self(normalized))
+    }
+
+    /// Returns the wrapped finite floating-point value.
+    #[must_use]
+    pub const fn value(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl PartialOrd for FiniteF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FiniteF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for FiniteF64 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl fmt::Display for FiniteF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Error returned when constructing [`FiniteF64`] from `NaN` or infinity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("numeric bound must be finite")]
+pub struct NonFiniteF64Error;
+
+impl TryFrom<f64> for FiniteF64 {
+    type Error = NonFiniteF64Error;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::try_new(value).ok_or(NonFiniteF64Error)
+    }
+}
+
+impl From<FiniteF64> for f64 {
+    fn from(value: FiniteF64) -> Self {
+        value.0
+    }
+}
+
+/// Input-type and bounds hint advertised by a provider for a [`QuestionItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QuestionConstraint {
+    /// Free-text string length bounds measured in Unicode scalar values.
+    Text {
+        /// Minimum allowed character count, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        min_length: Option<u32>,
+        /// Maximum allowed character count, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        max_length: Option<u32>,
+    },
+    /// Signed integer input with optional inclusive bounds.
+    Integer {
+        /// Minimum allowed integer value, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        min: Option<i64>,
+        /// Maximum allowed integer value, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        max: Option<i64>,
+    },
+    /// Finite floating-point numeric input with optional inclusive bounds.
+    Number {
+        /// Minimum allowed finite numeric value, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<f64>", optional)]
+        min: Option<FiniteF64>,
+        /// Maximum allowed finite numeric value, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<f64>", optional)]
+        max: Option<FiniteF64>,
+    },
+    /// Selection count bounds for multi-select (`allow_multiple`) questions.
+    Selection {
+        /// Minimum number of selected options, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        min_items: Option<u64>,
+        /// Maximum number of selected options, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        max_items: Option<u64>,
+    },
+}
+
 /// Selectable option within a structured user question prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct QuestionOption {
@@ -609,6 +740,14 @@ pub struct QuestionItem {
     /// Whether the user's answer should be masked as secret input.
     #[serde(default)]
     pub is_secret: bool,
+    /// Explicit provider requirement (`Some(true)` required, `Some(false)` optional, `None` unspecified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub required: Option<bool>,
+    /// Optional input type and range constraint advertised by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub constraint: Option<QuestionConstraint>,
 }
 
 /// Progress reported by a provider for a single plan step.

@@ -645,12 +645,20 @@ impl HumanFollow {
                 } else {
                     "[question]"
                 };
-                writeln!(
-                    stdout,
-                    "{label} approval_id={} {}",
-                    q.approval_id,
-                    format_questions_summary(&q.questions)
-                )?;
+                match q.message.as_deref().map(str::trim) {
+                    Some(msg) if !msg.is_empty() => writeln!(
+                        stdout,
+                        "{label} approval_id={} {msg} — {}",
+                        q.approval_id,
+                        format_questions_summary(&q.questions)
+                    )?,
+                    _ => writeln!(
+                        stdout,
+                        "{label} approval_id={} {}",
+                        q.approval_id,
+                        format_questions_summary(&q.questions)
+                    )?,
+                }
             }
             EventPayload::Error(err) => {
                 self.finish_line(stdout)?;
@@ -707,6 +715,7 @@ mod tests {
         let blocking_q = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
             approval_id: ApprovalId::try_new("apr_q1").unwrap(),
             tool_call_id: None,
+            message: None,
             is_blocking: true,
             questions: vec![QuestionItem {
                 id: "q1".to_owned(),
@@ -716,6 +725,8 @@ mod tests {
                 allow_other: false,
                 allow_multiple: false,
                 is_secret: false,
+                required: None,
+                constraint: None,
             }],
         }));
         assert_eq!(follow_stop_outcome(&blocking_q), FollowStop::Done);
@@ -723,6 +734,7 @@ mod tests {
         let non_blocking_q = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
             approval_id: ApprovalId::try_new("apr_q2").unwrap(),
             tool_call_id: None,
+            message: None,
             is_blocking: false,
             questions: vec![],
         }));
@@ -875,6 +887,7 @@ mod tests {
         let q_ev = sample_notif(EventPayload::QuestionAsked(QuestionAskedEvent {
             approval_id: ApprovalId::try_new("apr_q").unwrap(),
             tool_call_id: None,
+            message: None,
             is_blocking: true,
             questions: vec![QuestionItem {
                 id: "env".to_owned(),
@@ -893,6 +906,8 @@ mod tests {
                 allow_other: false,
                 allow_multiple: false,
                 is_secret: false,
+                required: None,
+                constraint: None,
             }],
         }));
         output.render_event(&mut buf, &q_ev).unwrap();

@@ -370,6 +370,7 @@ impl DaemonRuntime {
             DriverEvent::QuestionAsked {
                 approval_id,
                 tool_call_id,
+                message,
                 is_blocking,
                 questions,
                 ..
@@ -382,6 +383,7 @@ impl DaemonRuntime {
                 let payload = EventPayload::QuestionAsked(QuestionAskedEvent {
                     approval_id: approval_id.clone(),
                     tool_call_id,
+                    message,
                     is_blocking,
                     questions,
                 });

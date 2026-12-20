@@ -457,6 +457,7 @@ impl CodexTranslator {
             turn_id,
             approval_id,
             tool_call_id: parsed.item_id,
+            message: None,
             is_blocking: parsed.is_blocking,
             questions: parsed
                 .questions

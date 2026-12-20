@@ -3,6 +3,7 @@ import { Check } from "lucide-react";
 import { InlineCodeText } from "@/components/ui/InlineCodeText";
 import type { QuestionItem } from "@/generated/protocol";
 import {
+  unicodeCharCount,
   usesCompactOptionLayout,
   type QuestionAnswerDraft,
 } from "./questionDraft";
@@ -56,11 +57,15 @@ export interface QuestionOptionListProps {
   question: QuestionItem;
   draft: QuestionAnswerDraft;
   promptId?: string;
+  metaText?: string | null;
+  error?: string | null;
+  errorId?: string;
   disabled: boolean;
   showShortcutHints: boolean;
   onSelectPreset: (label: string) => void;
   onToggleOther: () => void;
   onChangeOtherText: (text: string) => void;
+  onInputBlur?: () => void;
   onInputEnter?: () => void;
   onInputModEnter?: () => void;
 }
@@ -69,11 +74,15 @@ export function QuestionOptionList({
   question,
   draft,
   promptId,
+  metaText,
+  error,
+  errorId,
   disabled,
   showShortcutHints,
   onSelectPreset,
   onToggleOther,
   onChangeOtherText,
+  onInputBlur,
   onInputEnter,
   onInputModEnter,
 }: QuestionOptionListProps) {
@@ -102,24 +111,75 @@ export function QuestionOptionList({
   };
 
   if (options.length === 0) {
+    const constraint = question.constraint;
+    const inputMode =
+      constraint?.kind === "integer"
+        ? "numeric"
+        : constraint?.kind === "number"
+          ? "decimal"
+          : undefined;
+    const maxLen = constraint?.kind === "text" ? constraint.max_length : undefined;
+    const minLen = constraint?.kind === "text" ? constraint.min_length : undefined;
+    const charCount = maxLen != null ? unicodeCharCount(draft.otherText, question.is_secret) : 0;
+    const countOutOfRange =
+      maxLen != null &&
+      ((charCount > maxLen) || (charCount > 0 && minLen != null && charCount < minLen));
+    const placeholder = question.is_secret
+      ? "Enter secret value..."
+      : constraint?.kind === "integer"
+        ? "Enter whole number..."
+        : constraint?.kind === "number"
+          ? "Enter number..."
+          : "Enter your answer...";
+
     return (
-      <input
-        type={question.is_secret ? "password" : "text"}
-        autoComplete="off"
-        spellCheck={false}
-        disabled={disabled}
-        aria-labelledby={promptId}
-        value={draft.otherText}
-        onChange={(e) => onChangeOtherText(e.target.value)}
-        onKeyDown={handleInputKeyDown}
-        placeholder={question.is_secret ? "Enter secret value..." : "Enter your answer..."}
-        className="h-9 w-full rounded-[8px] px-3 text-[13px] outline-none transition-[border-color] duration-150 focus:border-[var(--harn-decision-bd)] disabled:opacity-55"
-        style={{
-          background: "var(--harn-canvas)",
-          border: "1px solid var(--harn-border-strong)",
-          color: "var(--harn-fg)",
-        }}
-      />
+      <div className="flex flex-col gap-1.5">
+        {metaText && (
+          <div className="text-[12px]" style={{ color: "var(--harn-fg-muted)" }}>
+            {metaText}
+          </div>
+        )}
+        <input
+          type={question.is_secret ? "password" : "text"}
+          inputMode={inputMode}
+          autoComplete="off"
+          spellCheck={false}
+          disabled={disabled}
+          aria-labelledby={promptId}
+          aria-invalid={Boolean(error)}
+          aria-describedby={error && errorId ? errorId : undefined}
+          value={draft.otherText}
+          onChange={(e) => onChangeOtherText(e.target.value)}
+          onBlur={onInputBlur}
+          onKeyDown={handleInputKeyDown}
+          placeholder={placeholder}
+          className="h-9 w-full rounded-[8px] px-3 text-[13px] outline-none transition-[border-color] duration-150 focus:border-[var(--harn-decision-bd)] disabled:opacity-55"
+          style={{
+            background: "var(--harn-canvas)",
+            border: `1px solid ${error ? "var(--harn-error-bd)" : "var(--harn-border-strong)"}`,
+            color: "var(--harn-fg)",
+          }}
+        />
+        {(error || maxLen != null) && (
+          <div className="flex items-start justify-between gap-2 text-[12px]">
+            {error ? (
+              <div id={errorId} role="alert" style={{ color: "var(--harn-error-fg)" }}>
+                {error}
+              </div>
+            ) : (
+              <span />
+            )}
+            {maxLen != null && (
+              <span
+                className="harn-mono shrink-0 text-[11px] tabular-nums"
+                style={{ color: countOutOfRange ? "var(--harn-error-fg)" : "var(--harn-fg-muted)" }}
+              >
+                {charCount} / {maxLen}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
     );
   }
 
@@ -127,10 +187,15 @@ export function QuestionOptionList({
   const otherShortcutIndex = options.length;
 
   return (
-    <div role="group" aria-labelledby={promptId} className="flex flex-col gap-1.5">
-      {question.allow_multiple && (
+    <div
+      role="group"
+      aria-labelledby={promptId}
+      aria-describedby={error && errorId ? errorId : undefined}
+      className="flex flex-col gap-1.5"
+    >
+      {metaText && (
         <div className="text-[12px]" style={{ color: "var(--harn-fg-muted)" }}>
-          Select all that apply
+          {metaText}
         </div>
       )}
 
@@ -276,9 +341,12 @@ export function QuestionOptionList({
                     spellCheck={false}
                     disabled={disabled}
                     aria-label="Other answer"
+                    aria-invalid={Boolean(error)}
+                    aria-describedby={error && errorId ? errorId : undefined}
                     value={draft.otherText}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => onChangeOtherText(e.target.value)}
+                    onBlur={onInputBlur}
                     onKeyDown={handleInputKeyDown}
                     placeholder={
                       question.is_secret ? "Enter secret value..." : "Type a custom answer..."
@@ -286,7 +354,7 @@ export function QuestionOptionList({
                     className="h-8 w-full rounded-[7px] px-2.5 text-[13px] outline-none transition-[border-color] duration-150 focus:border-[var(--harn-decision-bd)] disabled:opacity-55"
                     style={{
                       background: "var(--harn-canvas)",
-                      border: "1px solid var(--harn-border-strong)",
+                      border: `1px solid ${error ? "var(--harn-error-bd)" : "var(--harn-border-strong)"}`,
                       color: "var(--harn-fg)",
                     }}
                   />
@@ -294,6 +362,17 @@ export function QuestionOptionList({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {error && (
+        <div
+          id={errorId}
+          role="alert"
+          className="text-[12px]"
+          style={{ color: "var(--harn-error-fg)" }}
+        >
+          {error}
         </div>
       )}
     </div>

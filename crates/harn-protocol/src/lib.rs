@@ -23,11 +23,11 @@ mod workspace;
 pub use agent::{
     AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
     AuthStatus, CommandAction, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind,
-    HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool, PermissionModeOption,
-    PlanStep, PlanStepStatus, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits,
-    QuotaSnapshot, QuotaWindow, ReasoningEffortCatalog, ReasoningEffortOption,
-    SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport,
-    UsageScope,
+    FiniteF64, HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool,
+    NonFiniteF64Error, PermissionModeOption, PlanStep, PlanStepStatus, QuestionConstraint,
+    QuestionItem, QuestionOption, QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow,
+    ReasoningEffortCatalog, ReasoningEffortOption, SubAgentActivityKind, ToolAutoReview,
+    ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport, UsageScope,
 };
 pub use annotation::{
     AnnotationAnchorChange, AnnotationAnchorSnapshot, AnnotationCreateParams,

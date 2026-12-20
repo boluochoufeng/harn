@@ -225,4 +225,5 @@ const _: () = {
     assert_error_bounds::<ParseKindError>();
     assert_error_bounds::<InvalidIdReason>();
     assert_error_bounds::<ProtocolError>();
+    assert_error_bounds::<crate::agent::NonFiniteF64Error>();
 };

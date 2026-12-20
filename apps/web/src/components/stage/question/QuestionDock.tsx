@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -25,9 +26,15 @@ import { useWorkbench } from "@/state/workbenchStore";
 import { QueueBand } from "../QueueBand";
 import {
   buildAnswerPayload,
+  canSubmitQuestions,
   clearStoredQuestionSession,
   countAnsweredQuestions,
+  countInvalidQuestions,
+  countMissingRequiredQuestions,
+  firstInvalidIndex,
+  firstMissingRequiredIndex,
   firstUnansweredIndex,
+  formatQuestionMeta,
   getQuestionDraft,
   isQuestionAnswered,
   loadStoredQuestionSession,
@@ -35,6 +42,7 @@ import {
   selectPresetOption,
   setOtherText,
   toggleOtherOption,
+  validateQuestionDraft,
   type QuestionDraftMap,
   type QuestionViewMode,
 } from "./questionDraft";
@@ -105,6 +113,8 @@ function QuestionDockInner({
   );
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [touchedIds, setTouchedIds] = useState<Record<string, boolean>>({});
+  const [showRequiredErrors, setShowRequiredErrors] = useState(false);
 
   const clearAutoAdvance = useCallback(() => {
     if (autoAdvanceTimerRef.current !== null) {
@@ -165,7 +175,22 @@ function QuestionDockInner({
   const answeredCount = countAnsweredQuestions(questions, drafts);
   const allAnswered = questions.length > 0 && answeredCount === questions.length;
   const unansweredCount = Math.max(0, questions.length - answeredCount);
+  const invalidCount = countInvalidQuestions(questions, drafts);
+  const missingRequiredCount = countMissingRequiredQuestions(questions, drafts);
+  const canSubmit = canSubmitQuestions(questions, drafts);
   const hasActiveQueue = Boolean(wb.activeQueue && wb.activeQueue.items.length > 0);
+
+  const visibleFieldError = (question: QuestionItem): string | null => {
+    const result = validateQuestionDraft(question, drafts[question.id]);
+    if (result.state === "invalid") return result.error;
+    if (
+      result.state === "missing_required" &&
+      (touchedIds[question.id] || showRequiredErrors)
+    ) {
+      return result.error;
+    }
+    return null;
+  };
 
   useLayoutEffect(() => {
     const target = pendingFocusTargetRef.current;
@@ -257,8 +282,26 @@ function QuestionDockInner({
 
   const handleSubmit = useCallback(async () => {
     if (submittingRef.current || readOnly) return;
+    if (!canSubmitQuestions(questions, drafts)) {
+      if (countInvalidQuestions(questions, drafts) > 0) {
+        const target = firstInvalidIndex(questions, drafts);
+        if (target >= 0) {
+          captureFocusIntent("dock");
+          setViewMode("step");
+          goToIndex(target);
+        }
+      } else if (countMissingRequiredQuestions(questions, drafts) > 0) {
+        setShowRequiredErrors(true);
+        const target = firstMissingRequiredIndex(questions, drafts);
+        if (target >= 0) {
+          captureFocusIntent("dock");
+          setViewMode("step");
+          goToIndex(target);
+        }
+      }
+      return;
+    }
     const payload = buildAnswerPayload(questions, drafts);
-    if (Object.keys(payload).length === 0) return;
 
     clearAutoAdvance();
     submittingRef.current = true;
@@ -276,7 +319,18 @@ function QuestionDockInner({
       submittingRef.current = false;
       if (mountedRef.current) setSubmitting(false);
     }
-  }, [readOnly, questions, drafts, clearAutoAdvance, wb, threadId, approvalId, sessionKey]);
+  }, [
+    readOnly,
+    questions,
+    drafts,
+    clearAutoAdvance,
+    captureFocusIntent,
+    goToIndex,
+    wb,
+    threadId,
+    approvalId,
+    sessionKey,
+  ]);
 
   const handleInputEnter = useCallback(
     (idx: number) => {
@@ -289,10 +343,10 @@ function QuestionDockInner({
   );
 
   const handleInputModEnter = useCallback(() => {
-    if (answeredCount > 0 && !readOnly && !submittingRef.current) {
+    if (!readOnly && !submittingRef.current) {
       void handleSubmit();
     }
-  }, [answeredCount, readOnly, handleSubmit]);
+  }, [readOnly, handleSubmit]);
 
   const handleDockKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event) || submitting || collapsed) return;
@@ -300,7 +354,7 @@ function QuestionDockInner({
 
     if (mod && event.key === "Enter") {
       event.preventDefault();
-      if (!event.repeat && answeredCount > 0 && !readOnly) {
+      if (!event.repeat && !readOnly) {
         void handleSubmit();
       }
       return;
@@ -392,9 +446,10 @@ function QuestionDockInner({
     </button>
   );
 
+  const allOptional = questions.length > 0 && questions.every((q) => q.required === false);
   const submitLabel = submitting
     ? "Submitting…"
-    : allAnswered || !isMulti
+    : allAnswered || !isMulti || (allOptional && answeredCount === 0)
       ? "Submit"
       : `Submit (${answeredCount}/${questions.length})`;
 
@@ -462,7 +517,10 @@ function QuestionDockInner({
                   <span
                     className="harn-mono truncate text-[12px] tabular-nums"
                     style={{
-                      color: allAnswered ? "var(--harn-ready-fg)" : "var(--harn-fg-muted)",
+                      color:
+                        allAnswered && invalidCount === 0
+                          ? "var(--harn-ready-fg)"
+                          : "var(--harn-fg-muted)",
                     }}
                   >
                     {answeredCount}/{questions.length} answered
@@ -531,7 +589,10 @@ function QuestionDockInner({
                       <span
                         className="truncate"
                         style={{
-                          color: allAnswered ? "var(--harn-ready-fg)" : "var(--harn-fg-muted)",
+                          color:
+                            allAnswered && invalidCount === 0
+                              ? "var(--harn-ready-fg)"
+                              : "var(--harn-fg-muted)",
                         }}
                       >
                         {answeredCount} of {questions.length} answered
@@ -581,6 +642,15 @@ function QuestionDockInner({
                 </div>
               </div>
 
+              {decision.message && decision.message.trim().length > 0 && (
+                <p
+                  className="m-0 px-3.5 pb-2 text-[12.5px] leading-[18px]"
+                  style={{ color: "var(--harn-fg-2)" }}
+                >
+                  <InlineCodeText text={decision.message} compact />
+                </p>
+              )}
+
               {isMulti && viewMode === "step" && (
                 <div
                   role="tablist"
@@ -590,6 +660,9 @@ function QuestionDockInner({
                 >
                   {questions.map((q, idx) => {
                     const active = idx === safeIndex;
+                    const validation = validateQuestionDraft(q, drafts[q.id]);
+                    const hasError = Boolean(visibleFieldError(q));
+                    const isInvalid = validation.state === "invalid";
                     const answered = isQuestionAnswered(q, drafts[q.id]);
                     const label = q.header?.trim() || `Q${idx + 1}`;
                     return (
@@ -604,12 +677,28 @@ function QuestionDockInner({
                         onClick={() => goToIndex(idx)}
                         className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-2 py-1.5 text-[12.5px] transition-[color,border-color,background-color] duration-150 hover:bg-[var(--harn-hover)]"
                         style={{
-                          borderColor: active ? "var(--harn-decision)" : "transparent",
-                          color: active ? "var(--harn-fg)" : "var(--harn-fg-2)",
+                          borderColor: active
+                            ? hasError
+                              ? "var(--harn-error)"
+                              : "var(--harn-decision)"
+                            : "transparent",
+                          color: hasError
+                            ? "var(--harn-error-fg)"
+                            : active
+                              ? "var(--harn-fg)"
+                              : "var(--harn-fg-2)",
                           fontWeight: active ? 500 : 400,
                         }}
                       >
-                        {answered ? (
+                        {hasError ? (
+                          <AlertCircle
+                            size={11}
+                            strokeWidth={2.5}
+                            className="shrink-0"
+                            style={{ color: "var(--harn-error-fg)" }}
+                            aria-label={isInvalid ? "Invalid" : "Required"}
+                          />
+                        ) : answered ? (
                           <Check
                             size={11}
                             strokeWidth={2.6}
@@ -627,6 +716,18 @@ function QuestionDockInner({
                           </span>
                         )}
                         <span className="max-w-[160px] truncate">{label}</span>
+                        {q.required === true && !answered && !hasError && (
+                          <>
+                            <span
+                              className="shrink-0 text-[11px]"
+                              style={{ color: "var(--harn-decision-fg)" }}
+                              aria-hidden="true"
+                            >
+                              *
+                            </span>
+                            <span className="sr-only"> (required)</span>
+                          </>
+                        )}
                       </button>
                     );
                   })}
@@ -653,6 +754,9 @@ function QuestionDockInner({
                     question={currentQuestion}
                     draft={getQuestionDraft(drafts, currentQuestion.id)}
                     promptId={stepPromptId}
+                    metaText={formatQuestionMeta(currentQuestion)}
+                    error={visibleFieldError(currentQuestion)}
+                    errorId={`${baseId}-err-${safeIndex}`}
                     disabled={submitting || readOnly}
                     showShortcutHints={true}
                     onSelectPreset={(label) =>
@@ -660,6 +764,11 @@ function QuestionDockInner({
                     }
                     onToggleOther={() => handleToggleOther(currentQuestion)}
                     onChangeOtherText={(text) => handleChangeOtherText(currentQuestion, text)}
+                    onInputBlur={() =>
+                      setTouchedIds((prev) =>
+                        prev[currentQuestion.id] ? prev : { ...prev, [currentQuestion.id]: true },
+                      )
+                    }
                     onInputEnter={() => handleInputEnter(safeIndex)}
                     onInputModEnter={handleInputModEnter}
                   />
@@ -672,6 +781,9 @@ function QuestionDockInner({
                   style={{ borderColor: "var(--harn-border)" }}
                 >
                   {questions.map((q, idx) => {
+                    const validation = validateQuestionDraft(q, drafts[q.id]);
+                    const hasError = Boolean(visibleFieldError(q));
+                    const isInvalid = validation.state === "invalid";
                     const answered = isQuestionAnswered(q, drafts[q.id]);
                     const itemPromptId = `${baseId}-all-prompt-${idx}`;
                     return (
@@ -690,19 +802,26 @@ function QuestionDockInner({
                           {q.header && (
                             <span
                               className="font-semibold"
-                              style={{ color: "var(--harn-fg-2)" }}
+                              style={{ color: hasError ? "var(--harn-error-fg)" : "var(--harn-fg-2)" }}
                             >
                               {q.header}
                             </span>
                           )}
-                          {answered && (
+                          {hasError ? (
+                            <AlertCircle
+                              size={12}
+                              strokeWidth={2.5}
+                              style={{ color: "var(--harn-error-fg)" }}
+                              aria-label={isInvalid ? "Invalid" : "Required"}
+                            />
+                          ) : answered ? (
                             <Check
                               size={12}
                               strokeWidth={2.6}
                               style={{ color: "var(--harn-ready-fg)" }}
                               aria-label="Answered"
                             />
-                          )}
+                          ) : null}
                         </div>
                         <div
                           id={itemPromptId}
@@ -715,11 +834,17 @@ function QuestionDockInner({
                           question={q}
                           draft={getQuestionDraft(drafts, q.id)}
                           promptId={itemPromptId}
+                          metaText={formatQuestionMeta(q)}
+                          error={visibleFieldError(q)}
+                          errorId={`${baseId}-all-err-${idx}`}
                           disabled={submitting || readOnly}
                           showShortcutHints={false}
                           onSelectPreset={(label) => handleSelectPreset(q, idx, label)}
                           onToggleOther={() => handleToggleOther(q)}
                           onChangeOtherText={(text) => handleChangeOtherText(q, text)}
+                          onInputBlur={() =>
+                            setTouchedIds((prev) => (prev[q.id] ? prev : { ...prev, [q.id]: true }))
+                          }
                           onInputEnter={() => handleInputEnter(idx)}
                           onInputModEnter={handleInputModEnter}
                         />
@@ -771,7 +896,41 @@ function QuestionDockInner({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2">
-                  {isMulti &&
+                  {invalidCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = firstInvalidIndex(questions, drafts);
+                        if (target >= 0) {
+                          captureFocusIntent("dock");
+                          setViewMode("step");
+                          goToIndex(target);
+                        }
+                      }}
+                      className="cursor-pointer rounded-[6px] px-1.5 py-1 text-[12px] font-medium tabular-nums transition-[background-color] duration-150 hover:bg-[var(--harn-hover)]"
+                      style={{ color: "var(--harn-error-fg)" }}
+                    >
+                      {invalidCount} invalid
+                    </button>
+                  ) : missingRequiredCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRequiredErrors(true);
+                        const target = firstMissingRequiredIndex(questions, drafts);
+                        if (target >= 0) {
+                          captureFocusIntent("dock");
+                          setViewMode("step");
+                          goToIndex(target);
+                        }
+                      }}
+                      className="cursor-pointer rounded-[6px] px-1.5 py-1 text-[12px] font-medium tabular-nums transition-[background-color] duration-150 hover:bg-[var(--harn-hover)]"
+                      style={{ color: "var(--harn-decision-fg)" }}
+                    >
+                      {missingRequiredCount} required
+                    </button>
+                  ) : (
+                    isMulti &&
                     !allAnswered &&
                     (safeIndex === questions.length - 1 || viewMode === "all") && (
                       <button
@@ -789,10 +948,11 @@ function QuestionDockInner({
                       >
                         {unansweredCount} unanswered
                       </button>
-                    )}
+                    )
+                  )}
 
                   {showStepNextPrimary ? (
-                    allAnswered ? (
+                    allAnswered && canSubmit ? (
                       <>
                         <button
                           type="button"
@@ -809,7 +969,7 @@ function QuestionDockInner({
                         </button>
                         <button
                           type="button"
-                          disabled={submitting || readOnly}
+                          disabled={submitting || !canSubmit || readOnly}
                           onClick={() => void handleSubmit()}
                           className="inline-flex h-[30px] cursor-pointer items-center rounded-[7px] px-3 text-[13px] font-medium transition-[opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                           style={{
@@ -822,10 +982,10 @@ function QuestionDockInner({
                       </>
                     ) : (
                       <>
-                        {answeredCount > 0 && (
+                        {canSubmit && (
                           <button
                             type="button"
-                            disabled={submitting || readOnly}
+                            disabled={submitting || !canSubmit || readOnly}
                             onClick={() => void handleSubmit()}
                             className="inline-flex h-[30px] cursor-pointer items-center rounded-[7px] px-2.5 text-[12.5px] font-medium tabular-nums transition-[background-color,opacity] duration-150 hover:bg-[var(--harn-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                             style={{
@@ -854,7 +1014,7 @@ function QuestionDockInner({
                   ) : (
                     <button
                       type="button"
-                      disabled={submitting || answeredCount === 0 || readOnly}
+                      disabled={submitting || !canSubmit || readOnly}
                       onClick={() => void handleSubmit()}
                       className="inline-flex h-[30px] cursor-pointer items-center rounded-[7px] px-3 text-[13px] font-medium tabular-nums transition-[opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                       style={{

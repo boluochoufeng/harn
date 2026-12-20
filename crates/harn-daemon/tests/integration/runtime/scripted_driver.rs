@@ -525,6 +525,7 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                 approval_id: ApprovalId::try_new("apr_optional")
                     .expect("script uses a valid approval ID"),
                 tool_call_id: None,
+                message: None,
                 is_blocking: false,
                 questions: vec![QuestionItem {
                     id: "question".into(),
@@ -534,6 +535,8 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
                     allow_other: true,
                     allow_multiple: false,
                     is_secret: false,
+                    required: None,
+                    constraint: None,
                 }],
             }));
             script_echo(&tx, turn_id, &prompt);
@@ -696,6 +699,7 @@ async fn script_approval_and_question(
         turn_id: turn_id.clone(),
         approval_id: q_id.clone(),
         tool_call_id: None,
+        message: None,
         is_blocking: true,
         questions: vec![
             QuestionItem {
@@ -709,6 +713,8 @@ async fn script_approval_and_question(
                 allow_other: true,
                 allow_multiple: false,
                 is_secret: false,
+                required: None,
+                constraint: None,
             },
             QuestionItem {
                 id: "token".into(),
@@ -718,6 +724,8 @@ async fn script_approval_and_question(
                 allow_other: true,
                 allow_multiple: false,
                 is_secret: true,
+                required: None,
+                constraint: None,
             },
         ],
     }));

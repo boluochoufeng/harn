@@ -115,7 +115,9 @@ impl DaemonRuntime {
             // Only the provider receives secret values. Storage and subscribers share this payload.
             let mut answers = params.answers;
             for id in secret_ids {
-                if let Some(values) = answers.get_mut(&id) {
+                if let Some(values) = answers.get_mut(&id)
+                    && !values.is_empty()
+                {
                     *values = vec!["[REDACTED]".to_owned()];
                 }
             }

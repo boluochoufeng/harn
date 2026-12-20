@@ -9,15 +9,15 @@ use harn_protocol::{
     ContextCompactionPhase, DispatchOrigin, EventPayload, Project, ProjectAddResult,
     ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus,
     ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
-    ProviderRefreshQuotaResult, ProviderRemoveInstanceResult, QuestionItem, QuotaAvailability,
-    SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread, ThreadCreateResult,
-    ThreadDeleteResult, ThreadEventsResult, ThreadListResult, ThreadSendMessageResult,
-    ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus, ToolResultEvent,
-    WorkerBatchSummary, WorkerCancelReason, WorkerCancelResult, WorkerChangeReport,
-    WorkerDeliveryState, WorkerDispatchResult, WorkerListTargetsResult, WorkerResultSummary,
-    WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace, WorkerStatusResult,
-    WorkerWakeMode, WorkerWriteAccess, Workspace, WorkspaceCreateResult, WorkspaceId,
-    WorkspaceListResult, WorkspaceRemoveResult,
+    ProviderRefreshQuotaResult, ProviderRemoveInstanceResult, QuestionConstraint, QuestionItem,
+    QuotaAvailability, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
+    ThreadCreateResult, ThreadDeleteResult, ThreadEventsResult, ThreadListResult,
+    ThreadSendMessageResult, ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus,
+    ToolResultEvent, WorkerBatchSummary, WorkerCancelReason, WorkerCancelResult,
+    WorkerChangeReport, WorkerDeliveryState, WorkerDispatchResult, WorkerListTargetsResult,
+    WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace,
+    WorkerStatusResult, WorkerWakeMode, WorkerWriteAccess, Workspace, WorkspaceCreateResult,
+    WorkspaceId, WorkspaceListResult, WorkspaceRemoveResult,
 };
 use serde::Serialize;
 
@@ -773,11 +773,18 @@ pub(crate) fn format_event_detail(payload: &EventPayload) -> String {
             ev.approval_id,
             format_approval_resolution(&ev.resolution)
         ),
-        EventPayload::QuestionAsked(ev) => format!(
-            "approval_id={} {}",
-            ev.approval_id,
-            format_questions_summary(&ev.questions)
-        ),
+        EventPayload::QuestionAsked(ev) => match ev.message.as_deref().map(str::trim) {
+            Some(msg) if !msg.is_empty() => format!(
+                "approval_id={} {msg} — {}",
+                ev.approval_id,
+                format_questions_summary(&ev.questions)
+            ),
+            _ => format!(
+                "approval_id={} {}",
+                ev.approval_id,
+                format_questions_summary(&ev.questions)
+            ),
+        },
         EventPayload::QuestionAnswered(ev) => format!("approval_id={}", ev.approval_id),
         EventPayload::TurnStarted(ev) => format!("turn_id={}", ev.turn_id),
         EventPayload::TurnCompleted(ev) => match ev.duration_ms {
@@ -900,6 +907,44 @@ pub(crate) fn format_questions_summary(questions: &[QuestionItem]) -> String {
         .join("; ")
 }
 
+fn format_constraint_tag(constraint: &QuestionConstraint) -> String {
+    let range = |min: Option<String>, max: Option<String>| match (min, max) {
+        (Some(lo), Some(hi)) => format!(" {lo}..={hi}"),
+        (Some(lo), None) => format!(" >={lo}"),
+        (None, Some(hi)) => format!(" <={hi}"),
+        (None, None) => String::new(),
+    };
+    match constraint {
+        QuestionConstraint::Text {
+            min_length,
+            max_length,
+        } => match (min_length, max_length) {
+            (Some(lo), Some(hi)) => format!("[{lo}..={hi} chars]"),
+            (Some(lo), None) => format!("[>={lo} chars]"),
+            (None, Some(hi)) => format!("[<={hi} chars]"),
+            (None, None) => "[text]".to_owned(),
+        },
+        QuestionConstraint::Integer { min, max } => format!(
+            "[integer{}]",
+            range(min.map(|v| v.to_string()), max.map(|v| v.to_string()))
+        ),
+        QuestionConstraint::Number { min, max } => format!(
+            "[number{}]",
+            range(min.map(|v| v.to_string()), max.map(|v| v.to_string()))
+        ),
+        QuestionConstraint::Selection {
+            min_items,
+            max_items,
+        } => match (min_items, max_items) {
+            (Some(lo), Some(hi)) => format!("[{lo}..={hi} items]"),
+            (Some(lo), None) => format!("[>={lo} items]"),
+            (None, Some(hi)) => format!("[<={hi} items]"),
+            (None, None) => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
 fn format_single_question(item: &QuestionItem) -> String {
     let mut out = format!("{}: {}", item.id, item.question);
     if !item.options.is_empty() {
@@ -911,6 +956,11 @@ fn format_single_question(item: &QuestionItem) -> String {
             .join(" | ");
         let _ = write!(out, " choices=[{choices}]");
     }
+    match item.required {
+        Some(true) => out.push_str(" [required]"),
+        Some(false) => out.push_str(" [optional]"),
+        None => {}
+    }
     if item.allow_multiple {
         out.push_str(" [multiple]");
     }
@@ -919,6 +969,12 @@ fn format_single_question(item: &QuestionItem) -> String {
     }
     if item.allow_other {
         out.push_str(" [free-text]");
+    }
+    if let Some(constraint) = &item.constraint {
+        let tag = format_constraint_tag(constraint);
+        if !tag.is_empty() {
+            let _ = write!(out, " {tag}");
+        }
     }
     out
 }
@@ -1536,6 +1592,11 @@ mod tests {
                 allow_other: false,
                 allow_multiple: true,
                 is_secret: false,
+                required: Some(false),
+                constraint: Some(QuestionConstraint::Selection {
+                    min_items: Some(1),
+                    max_items: Some(2),
+                }),
             },
             QuestionItem {
                 id: "api_key".to_owned(),
@@ -1545,12 +1606,102 @@ mod tests {
                 allow_other: true,
                 allow_multiple: false,
                 is_secret: true,
+                required: Some(true),
+                constraint: Some(QuestionConstraint::Text {
+                    min_length: Some(2),
+                    max_length: Some(8),
+                }),
             },
         ];
 
         assert_eq!(
             format_questions_summary(&questions),
-            "env: Target environment? choices=[staging | prod] [multiple]; api_key: Enter token [secret] [free-text]"
+            "env: Target environment? choices=[staging | prod] [optional] [multiple] [1..=2 items]; api_key: Enter token [required] [secret] [free-text] [2..=8 chars]"
+        );
+
+        let extra = vec![
+            QuestionItem {
+                id: "retries".to_owned(),
+                header: None,
+                question: "Retry count?".to_owned(),
+                options: Vec::new(),
+                allow_other: true,
+                allow_multiple: false,
+                is_secret: false,
+                required: Some(true),
+                constraint: Some(QuestionConstraint::Integer {
+                    min: Some(1),
+                    max: Some(3),
+                }),
+            },
+            QuestionItem {
+                id: "ratio".to_owned(),
+                header: None,
+                question: "Sample ratio?".to_owned(),
+                options: Vec::new(),
+                allow_other: true,
+                allow_multiple: false,
+                is_secret: false,
+                required: Some(false),
+                constraint: Some(QuestionConstraint::Number {
+                    min: harn_protocol::FiniteF64::try_new(0.5),
+                    max: None,
+                }),
+            },
+            QuestionItem {
+                id: "note".to_owned(),
+                header: None,
+                question: "Note".to_owned(),
+                options: Vec::new(),
+                allow_other: true,
+                allow_multiple: false,
+                is_secret: false,
+                required: None,
+                constraint: Some(QuestionConstraint::Text {
+                    min_length: None,
+                    max_length: None,
+                }),
+            },
+            QuestionItem {
+                id: "tags".to_owned(),
+                header: None,
+                question: "Tags".to_owned(),
+                options: Vec::new(),
+                allow_other: false,
+                allow_multiple: true,
+                is_secret: false,
+                required: None,
+                constraint: Some(QuestionConstraint::Selection {
+                    min_items: None,
+                    max_items: None,
+                }),
+            },
+        ];
+        assert_eq!(
+            format_questions_summary(&extra),
+            "retries: Retry count? [required] [free-text] [integer 1..=3]; ratio: Sample ratio? [optional] [free-text] [number >=0.5]; note: Note [free-text] [text]; tags: Tags [multiple]"
+        );
+
+        let thr_id = harn_protocol::ThreadId::try_new("thr_q").unwrap();
+        let events = ThreadEventsResult {
+            events: vec![harn_protocol::ThreadEvent {
+                seq: harn_protocol::EventSeq::new(1),
+                thread_id: thr_id,
+                turn_id: None,
+                payload: EventPayload::QuestionAsked(harn_protocol::QuestionAskedEvent {
+                    approval_id: harn_protocol::ApprovalId::try_new("apr_q").unwrap(),
+                    tool_call_id: None,
+                    message: Some("Configure staging".to_owned()),
+                    is_blocking: true,
+                    questions: extra,
+                }),
+                created_at_ms: 1_000,
+            }],
+        };
+        let rendered = render_thread_events(OutputFormat::Human, &events).unwrap();
+        assert!(
+            rendered.contains("approval_id=apr_q Configure staging — retries: Retry count?"),
+            "unexpected rendered output: {rendered}"
         );
     }
 

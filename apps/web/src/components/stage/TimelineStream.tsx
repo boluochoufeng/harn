@@ -455,6 +455,14 @@ const TurnArticle = memo(function TurnArticle({
                     color: "var(--harn-fg-2)",
                   }}
                 >
+                  {item.message && item.message.trim().length > 0 && (
+                    <p
+                      className="m-0 text-[12.5px] leading-[18px]"
+                      style={{ color: "var(--harn-fg-2)" }}
+                    >
+                      <InlineCodeText text={item.message} compact />
+                    </p>
+                  )}
                   {item.questions.map((q) => (
                     <div key={q.id} className="flex flex-wrap items-start justify-between gap-2">
                       <span className="min-w-0 flex-1 leading-[20px]">{q.question}</span>

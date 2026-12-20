@@ -590,6 +590,7 @@ impl Turn {
         &mut self,
         pending: PendingElicitation,
         tool_call_id: Option<String>,
+        message: Option<String>,
         questions: Vec<harn_protocol::QuestionItem>,
     ) {
         self.flush_text();
@@ -599,6 +600,7 @@ impl Turn {
             turn_id: self.id.clone(),
             approval_id,
             tool_call_id,
+            message,
             is_blocking: true,
             questions,
         });
