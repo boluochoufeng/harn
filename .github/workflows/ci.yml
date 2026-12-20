@@ -30,12 +30,14 @@ jobs:
             os: ubuntu-latest
             components: clippy, rustfmt
             install_libclang: true
-            run_fmt_and_doc: true
+            run_fmt: true
+            cargo_scope: --workspace --exclude harn-desktop
           - label: macOS
             os: macos-latest
             components: clippy
             install_libclang: false
-            run_fmt_and_doc: false
+            run_fmt: false
+            cargo_scope: --workspace
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -46,7 +48,7 @@ jobs:
           components: ${{ matrix.components }}
 
       - name: Check formatting
-        if: matrix.run_fmt_and_doc
+        if: matrix.run_fmt
         run: cargo fmt --check
 
       - name: Install libclang build dependencies
@@ -59,16 +61,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy ${{ matrix.cargo_scope }} --all-targets --locked -- -D warnings
 
       - name: Build documentation
-        if: matrix.run_fmt_and_doc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc ${{ matrix.cargo_scope }} --no-deps --locked
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test ${{ matrix.cargo_scope }} --locked
 
   web:
     name: Web

@@ -1,6 +1,6 @@
 # Harn GPUI 桌面端开发计划
 
-> 2026-12-20 · Track D 规划中 · 下一步 **D0.1 打开原生窗口**
+> 2026-12-20 · Track D 实施中 · 已完成 **D0.1 窗口与布局**，下一步 **D0.2 输入与选区**
 >
 > [总路线图](harn-roadmap-and-agents-guide.md#track-d) · [多客户端架构与状态归属](harn-client-architecture.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -33,9 +33,9 @@
 
 ### 真实窗口与输入、渲染验证
 
-当前 `apps/desktop` 仅有占位文件。仓库外的 macOS arm64 实验使用 `gpui` / `gpui_platform` 0.3.0、`gpui-kit` 1.0.0 和 `runtime_shaders`，完成最小视图编译链接与空数据目录下的握手、订阅。这个组合可作为首次构建的起点。尚无真实窗口、输入法、性能或 Linux 运行结论。
+`apps/desktop`（`harn-desktop`）已接入 Workspace，使用 `gpui-kit` 1.0.0（`gpui` / `gpui_platform` 0.3.0）与 macOS Metal 预编译着色器完成 D0.1 原生窗口与三栏工作台骨架；[CI](../../.github/workflows/ci.yml) 在 macOS 构建全量 Workspace，Linux 暂排除 `harn-desktop`。中文输入法（D0.2）、流式阅读（D0.3）、大 Diff 负载（D0.4）与 Linux 实机运行结论待后续子任务补齐。
 
-- [ ] **D0.1 窗口与布局。** 将可运行的 `harn-desktop` 加入 [Workspace](../../Cargo.toml)，初始化 GPUI Kit、字体和主题。用本地样例显示左侧工作区树、中间阅读区和输入框、右侧可调宽 Diff。验收窗口缩放、面板收起、键盘焦点返回和退出。此步无需启动 daemon 或安装 Agent。
+- [x] **D0.1 窗口与布局。** 将可运行的 `harn-desktop` 加入 [Workspace](../../Cargo.toml)，初始化 GPUI Kit、字体和主题。用本地样例显示左侧工作区树、中间阅读区和输入框、右侧可调宽 Diff。验收窗口缩放、面板收起、键盘焦点返回和退出。此步无需启动 daemon 或安装 Agent。
 - [ ] **D0.2 输入与选区。** 使用真实中文输入法，覆盖候选确认、组合期间的快捷键、换行、长粘贴、撤销以及中英文与 emoji 混排。用本地发送计数验证选词不发送、`Shift+Enter` 只换行、确认提交只发送一次。
 - [ ] **D0.3 流式阅读。** 按固定顺序回放分片的中文段落、表格、未闭合代码块和工具输出。检查跟随底部、主动上滚、跨段复制、展开步骤和恢复跟随。回放结束时对照一次性渲染的完整文本，复制内容应一致。
 - [ ] **D0.4 Diff 与负载。** 生成包含新增、删除、上下文和长行的结构化 Diff。快速滚动、拖选跨屏范围、调整面板宽度。检查回收后的行仍对应正确的文件、侧别与行号，输入焦点不被后台刷新抢占。
@@ -126,5 +126,5 @@ cargo run -p harn-desktop
 
 | 阶段 | 状态 | 证据与缺口 |
 | --- | --- | --- |
-| D0 | 待实施 | 仓库外最小实验见上文。下一步从 D0.1 开始。 |
+| D0 | 进行中（D0.1 已完成） | macOS arm64（预编译 Metal 着色器）：通过 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`、`cargo test --workspace`（含 `harn-desktop` 13 项单测与全部 31 项图标资产校验），`cargo tree -p harn-daemon -p harn-cli` 确认零 GPUI 依赖；实机运行 `./target/debug/harn-desktop` 验证原生三栏布局、Dark/Light 主题、字体渲染、交互图标与正常退出。缺口：D0.2 中文 IME 实测、D0.3 流式回放、D0.4 50,000 行 Diff 负载、D0.5 Linux 构建与运行记录。 |
 | D1–D6 | 待实施 | 各阶段开始时分行记录提交、平台、测试命令、观察结果和剩余问题。 |

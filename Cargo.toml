@@ -8,6 +8,7 @@ members = [
     "crates/harn-vcs",
     "crates/harn-daemon",
     "crates/harn-cli",
+    "apps/desktop",
 ]
 
 [workspace.package]

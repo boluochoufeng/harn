@@ -1,0 +1,72 @@
+//! Desktop keyboard shortcuts, GPUI actions, and native application menus.
+
+use gpui_kit::{App, KeyBinding, Menu, MenuItem, actions};
+
+actions!(
+    harn_desktop,
+    [
+        Quit,
+        CloseWindow,
+        ToggleSidebar,
+        ToggleDiff,
+        FocusComposer,
+        ToggleTheme,
+    ]
+);
+
+/// Registers desktop keyboard shortcuts and native menus on the GPUI application.
+pub(crate) fn configure_app_bindings(cx: &mut App) {
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-q", Quit, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-q", Quit, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-d", ToggleDiff, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-l", FocusComposer, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-l", FocusComposer, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
+    ]);
+
+    cx.on_action(|_: &Quit, cx| {
+        cx.quit();
+    });
+
+    cx.set_menus(vec![
+        Menu {
+            name: "Harn".into(),
+            items: vec![
+                MenuItem::action("Close Window", CloseWindow),
+                MenuItem::separator(),
+                MenuItem::action("Quit Harn", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Diff Panel", ToggleDiff),
+                MenuItem::separator(),
+                MenuItem::action("Focus Composer", FocusComposer),
+                MenuItem::action("Toggle Theme", ToggleTheme),
+            ],
+            disabled: false,
+        },
+    ]);
+}
