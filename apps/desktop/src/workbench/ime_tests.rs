@@ -1,4 +1,4 @@
-//! Headless GPUI integration tests covering D0.2 IME composition guards, Enter/Shift+Enter/repeat
+//! Headless GPUI integration tests covering IME composition guards, Enter/Shift+Enter/repeat
 //! handling, atomic Undo/Redo, long CRLF paste clamping, and mixed CJK/emoji selection.
 
 use gpui_kit::base::Root;
@@ -558,7 +558,7 @@ fn switching_workspace_and_thread_updates_composer_placeholder(cx: &mut TestAppC
     let (view, mut cx) = open_workbench(cx);
     assert_eq!(
         composer_placeholder(&view, &cx),
-        "Ask Codex in feat/gpui-d0..."
+        "Ask Codex in feat/workbench-layout..."
     );
 
     cx.update(|window, cx| {
@@ -573,13 +573,13 @@ fn switching_workspace_and_thread_updates_composer_placeholder(cx: &mut TestAppC
 
     cx.update(|window, cx| {
         view.update(cx, |wb, cx| {
-            wb.select_workspace("ws-gpui-d0", window, cx);
+            wb.select_workspace("ws-layout-focus", window, cx);
             wb.select_thread("th-review", window, cx);
         });
     });
     assert_eq!(
         composer_placeholder(&view, &cx),
-        "Ask Agy in feat/gpui-d0..."
+        "Ask Agy in feat/workbench-layout..."
     );
 }
 

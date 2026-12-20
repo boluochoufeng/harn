@@ -1,6 +1,6 @@
 # Harn GPUI 桌面端开发计划
 
-> 2026-12-20 · Track D 实施中 · 已完成 **D0.1 窗口与布局**，下一步 **D0.2 输入与选区**
+> 2026-12-20 · Track D 实施中 · 已完成 **D0.1 窗口与布局**；**D0.2** 与 **D0.3** 已通过自动化测试与 macOS Release 采样，待人工真机复核
 >
 > [总路线图](harn-roadmap-and-agents-guide.md#track-d) · [多客户端架构与状态归属](harn-client-architecture.md) · [对话交互规格](harn-conversation-ux-spec.md) · [工程校验](../../AGENTS.md)
 
@@ -33,7 +33,7 @@
 
 ### 真实窗口与输入、渲染验证
 
-`apps/desktop`（`harn-desktop`）已接入 Workspace，使用 `gpui-kit` 1.0.0（`gpui` / `gpui_platform` 0.3.0）与 macOS Metal 预编译着色器完成 D0.1 原生窗口与三栏工作台骨架；[CI](../../.github/workflows/ci.yml) 在 macOS 构建全量 Workspace，Linux 暂排除 `harn-desktop`。中文输入法（D0.2）、流式阅读（D0.3）、大 Diff 负载（D0.4）与 Linux 实机运行结论待后续子任务补齐。
+`apps/desktop`（`harn-desktop`）已接入 Workspace，使用 `gpui-kit` 1.0.0（`gpui` / `gpui_platform` 0.3.0）与 macOS Metal 预编译着色器完成 D0.1 原生窗口与三栏工作台骨架；[CI](../../.github/workflows/ci.yml) 在 macOS 构建全量 Workspace，Linux 暂排除 `harn-desktop`。D0.2 已完成组合输入守卫与 12 项 headless GPUI 测试；D0.3 已切换为 `MessageScroller` 虚拟列表、共享 `TextViewDefaults`（`TextViewMotion` 保持关闭）、按需懒加载 `TextViewState`、可展开 `WorkRail` 工具输出及环境变量驱动的确定性回放/1,000-Turn 压力样本，通过 5 项 headless GPUI 集成测试与 macOS 27.3 `arm64` Release 采样（1380×880，`HARN_DESKTOP_REPLAY_MS=28`，44 事件：`baseline` 峰值 RSS 108.1 MB；`replay` 114.9 MB / `apply_p50=7µs` / `p95=17µs` / `max=70µs` / 实例化 `5` 个视图；`stress-1000` 117.5 MB / `apply_p50=19µs` / `p95=34µs` / `max=115µs` / 实例化 `5` 个视图）。人工真机拼音候选确认、触控板滚动与输入并行帧耗时直方图、大 Diff 负载（D0.4）与 Linux 实机运行结论待后续补齐。
 
 - [x] **D0.1 窗口与布局。** 将可运行的 `harn-desktop` 加入 [Workspace](../../Cargo.toml)，初始化 GPUI Kit、字体和主题。用本地样例显示左侧工作区树、中间阅读区和输入框、右侧可调宽 Diff。验收窗口缩放、面板收起、键盘焦点返回和退出。此步无需启动 daemon 或安装 Agent。
 - [ ] **D0.2 输入与选区。** 使用真实中文输入法，覆盖候选确认、组合期间的快捷键、换行、长粘贴、撤销以及中英文与 emoji 混排。用本地发送计数验证选词不发送、`Shift+Enter` 只换行、确认提交只发送一次。

@@ -1,16 +1,16 @@
-//! Deterministic D0.1 baseline workspaces, threads, and diff fixtures.
+//! Deterministic baseline workspaces, threads, and diff fixtures.
 
 use super::{
     SampleCatalog, SampleDiffFile, SampleDiffRow, SampleDiffRowKind, SampleFileStatus,
-    SampleStepKind, SampleThread, SampleTurn, SampleTurnEdit, SampleWorkStep, SampleWorkspace,
-    SampleWorkspaceKind,
+    SampleStepKind, SampleStepStatus, SampleThread, SampleTurn, SampleTurnEdit, SampleTurnStatus,
+    SampleWorkStep, SampleWorkspace, SampleWorkspaceKind,
 };
 use crate::theme::ThreadBadgeState;
 
-/// Builds the deterministic D0.1 local fixture dataset covering all 5 semantic states,
+/// Builds the deterministic local baseline fixture dataset covering all 5 semantic states,
 /// parent-child worktree hierarchy, bilingual Markdown, and structured Diff cards.
 #[must_use]
-pub(super) fn build_d0_baseline() -> SampleCatalog {
+pub(super) fn build_baseline() -> SampleCatalog {
     SampleCatalog {
         environment_name: "Local".to_owned(),
         project_name: "harn".to_owned(),
@@ -31,9 +31,9 @@ fn baseline_workspaces() -> Vec<SampleWorkspace> {
             state: ThreadBadgeState::Idle,
         },
         SampleWorkspace {
-            id: "ws-gpui-d0".to_owned(),
+            id: "ws-layout-focus".to_owned(),
             title: "重构分栏与焦点状态".to_owned(),
-            branch: "feat/gpui-d0".to_owned(),
+            branch: "feat/workbench-layout".to_owned(),
             kind: SampleWorkspaceKind::GitWorktree,
             parent_id: Some("ws-main".to_owned()),
             state: ThreadBadgeState::Running,
@@ -43,7 +43,7 @@ fn baseline_workspaces() -> Vec<SampleWorkspace> {
             title: "修复 IME 候选回车".to_owned(),
             branch: "fix/ime-enter".to_owned(),
             kind: SampleWorkspaceKind::GitWorktree,
-            parent_id: Some("ws-gpui-d0".to_owned()),
+            parent_id: Some("ws-layout-focus".to_owned()),
             state: ThreadBadgeState::NeedsDecision,
         },
         SampleWorkspace {
@@ -69,29 +69,42 @@ fn baseline_threads() -> Vec<SampleThread> {
     vec![
         SampleThread {
             id: "th-window".to_owned(),
-            workspace_id: "ws-gpui-d0".to_owned(),
+            workspace_id: "ws-layout-focus".to_owned(),
             title: "收口三栏焦点状态机".to_owned(),
             driver_label: "Codex".to_owned(),
             state: ThreadBadgeState::Running,
             turns: vec![SampleTurn {
                 id: "turn-1".to_owned(),
+                status: SampleTurnStatus::Completed,
                 prompt: "把三栏折叠和焦点回退抽成独立状态机，收起侧栏或 Diff 时如果焦点在被收起的面板里，自动回到输入框。".to_owned(),
                 work_summary: Some("Worked for 12s".to_owned()),
                 work_steps: vec![
                     SampleWorkStep {
+                        id: "step-read-workbench".to_owned(),
                         kind: SampleStepKind::Read,
+                        status: SampleStepStatus::Completed,
                         summary: "apps/desktop/src/workbench.rs".to_owned(),
                         detail: "184 lines".to_owned(),
+                        output: None,
                     },
                     SampleWorkStep {
+                        id: "step-edit-layout".to_owned(),
                         kind: SampleStepKind::Edit,
+                        status: SampleStepStatus::Completed,
                         summary: "apps/desktop/src/layout.rs".to_owned(),
                         detail: "+8 -0".to_owned(),
+                        output: None,
                     },
                     SampleWorkStep {
+                        id: "step-test-desktop".to_owned(),
                         kind: SampleStepKind::Shell,
+                        status: SampleStepStatus::Completed,
                         summary: "cargo test -p harn-desktop".to_owned(),
                         detail: "exit 0 · 0.8s".to_owned(),
+                        output: Some(
+                            "running 18 tests\ntest layout::tests::toggle_diff_returns_focus ... ok\ntest result: ok. 18 passed; 0 failed"
+                                .to_owned(),
+                        ),
                     },
                 ],
                 response_markdown: concat!(
@@ -138,18 +151,22 @@ fn baseline_threads() -> Vec<SampleThread> {
         },
         SampleThread {
             id: "th-review".to_owned(),
-            workspace_id: "ws-gpui-d0".to_owned(),
+            workspace_id: "ws-layout-focus".to_owned(),
             title: "审阅主题色板".to_owned(),
             driver_label: "Agy".to_owned(),
             state: ThreadBadgeState::Ready,
             turns: vec![SampleTurn {
                 id: "turn-r1".to_owned(),
+                status: SampleTurnStatus::Completed,
                 prompt: "核对暗色与亮色色板和 tokens.css 的差异。".to_owned(),
                 work_summary: Some("Worked for 4s".to_owned()),
                 work_steps: vec![SampleWorkStep {
+                    id: "step-read-tokens".to_owned(),
                     kind: SampleStepKind::Read,
+                    status: SampleStepStatus::Completed,
                     summary: "apps/web/src/styles/tokens.css".to_owned(),
                     detail: "155 lines".to_owned(),
+                    output: None,
                 }],
                 response_markdown: concat!(
                     "对比完成，基础表面色与五态语义色已与 `tokens.css` 保持一致：\n\n",
@@ -169,6 +186,7 @@ fn baseline_threads() -> Vec<SampleThread> {
             state: ThreadBadgeState::NeedsDecision,
             turns: vec![SampleTurn {
                 id: "turn-ime-1".to_owned(),
+                status: SampleTurnStatus::Completed,
                 prompt: "检查组合输入期间按回车是否会误触发提交。".to_owned(),
                 work_summary: None,
                 work_steps: Vec::new(),
@@ -186,6 +204,7 @@ fn baseline_threads() -> Vec<SampleThread> {
             state: ThreadBadgeState::Idle,
             turns: vec![SampleTurn {
                 id: "turn-main-1".to_owned(),
+                status: SampleTurnStatus::Completed,
                 prompt: "检查主分支当前状态。".to_owned(),
                 work_summary: None,
                 work_steps: Vec::new(),
@@ -202,6 +221,7 @@ fn baseline_threads() -> Vec<SampleThread> {
             state: ThreadBadgeState::Ready,
             turns: vec![SampleTurn {
                 id: "turn-docs-1".to_owned(),
+                status: SampleTurnStatus::Completed,
                 prompt: "检查各设计文档的相对链接是否全部有效。".to_owned(),
                 work_summary: None,
                 work_steps: Vec::new(),
@@ -218,6 +238,7 @@ fn baseline_threads() -> Vec<SampleThread> {
             state: ThreadBadgeState::Error,
             turns: vec![SampleTurn {
                 id: "turn-stress-1".to_owned(),
+                status: SampleTurnStatus::Completed,
                 prompt: "定位大文件 Diff 滚动掉帧原因。".to_owned(),
                 work_summary: None,
                 work_steps: Vec::new(),

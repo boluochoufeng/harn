@@ -396,6 +396,18 @@ pub(crate) fn apply_harn_theme(appearance: HarnAppearance, cx: &mut App) {
         theme.colors.scrollbar_thumb = palette.scrollbar_thumb;
         theme.colors.scrollbar_thumb_hover = palette.scrollbar_thumb_hover;
     });
+
+    // Install after `Theme::update` because GPUI Kit resets `TextViewDefaults` during theme
+    // changes; keeping a single shared highlighter `Arc` avoids per-frame reflow/re-highlighting.
+    gpui_kit::base::TextViewDefaults::new()
+        .with_style(crate::markdown::harn_text_view_style(palette, appearance))
+        .with_inherit_text_color(true)
+        .with_code_block_highlighter(move |block| {
+            let lang = block.lang();
+            let code = block.code();
+            crate::markdown::highlight_code_4hue(lang.as_deref(), code.as_ref(), palette)
+        })
+        .install(cx);
 }
 
 #[cfg(test)]

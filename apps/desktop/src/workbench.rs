@@ -8,17 +8,21 @@ mod diff;
 mod ime_tests;
 mod sidebar;
 mod stage;
+#[cfg(test)]
+mod streaming_tests;
 mod turn;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::TextViewState;
 use gpui_kit::component::input::{Enter as InputEnter, InputEvent, TextareaState};
+use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyDownEvent, KeyUpEvent, ParentElement as _, Render, Styled as _, Subscription,
-    Window, div, px,
+    Task, Window, div, px,
 };
 
 pub(crate) use bindings::configure_app_bindings;
@@ -28,13 +32,63 @@ use crate::composer_input::{
     ComposerInputGuard, CompositionShortcutAction, CompositionState, ShortcutModifiers,
     ShortcutPlatform, SubmitDecision, SubmitTrigger, classify_shortcut_during_composition,
 };
-
 use crate::layout::{
     MAX_DIFF_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX,
     MIN_STAGE_WIDTH_PX, PaneId, WorkbenchLayout,
 };
-use crate::sample::{SampleCatalog, SampleTurn};
+use crate::sample::{
+    SampleCatalog, SampleStepKind, SampleStepStatus, SampleTurn, SampleTurnStatus, SampleWorkStep,
+};
+use crate::streaming_replay::{
+    ReplayEvent, ReplayScenario, ReplayStepKind, StreamingReplayCursor, StreamingReplayScript,
+    replay_interval_from_env,
+};
 use crate::theme::{HarnAppearance, HarnFonts, HarnPalette, apply_harn_theme};
+
+/// Estimated height per unmeasured turn row (including inter-row spacing) for scrollbar sizing.
+const STAGE_ROW_ESTIMATE_HEIGHT_PX: f32 = 220.0;
+
+/// Historical turn count for the small control replay scenario.
+const SMALL_CONTROL_HISTORY_TURNS: usize = 6;
+
+/// Controls whether a replay scenario advances automatically on a timer or manually in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayDriver {
+    /// Tests step events explicitly via [`WorkbenchView::step_replay`] or
+    /// [`WorkbenchView::apply_replay_event`].
+    #[cfg(test)]
+    Manual,
+    /// Advances replay events asynchronously at the configured interval.
+    Auto { interval: Duration },
+}
+
+#[derive(Default)]
+struct ReplayTimingStats {
+    started_at: Option<Instant>,
+    event_durations_us: Vec<u64>,
+}
+
+impl ReplayTimingStats {
+    fn record(&mut self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.event_durations_us.push(micros);
+    }
+
+    fn summary(&self) -> (u64, u64, u64, u64) {
+        let total_ms = self.started_at.map_or(0, |start| {
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        if self.event_durations_us.is_empty() {
+            return (total_ms, 0, 0, 0);
+        }
+        let mut sorted = self.event_durations_us.clone();
+        sorted.sort_unstable();
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[(sorted.len().saturating_sub(1)) * 95 / 100];
+        let max = *sorted.last().unwrap_or(&0);
+        (total_ms, p50, p95, max)
+    }
+}
 
 /// Top-level native workbench view mounted inside GPUI Kit's `Root`.
 pub(crate) struct WorkbenchView {
@@ -46,12 +100,20 @@ pub(crate) struct WorkbenchView {
     active_thread_id: String,
     project_collapsed: bool,
     expanded_work_turns: HashSet<String>,
+    expanded_work_steps: HashSet<(String, String)>,
     collapsed_edits_turns: HashSet<String>,
     collapsed_diff_files: HashSet<String>,
     selected_diff_row: Option<(String, usize)>,
     copied_turn_id: Option<String>,
     input_guard: ComposerInputGuard,
-    turn_views: Vec<(String, Entity<TextViewState>)>,
+    turn_views: HashMap<String, Entity<TextViewState>>,
+    stage_scroller: Entity<MessageScrollerState>,
+    streaming_turn_id: Option<String>,
+    last_streaming_source_len: Option<usize>,
+    streaming_text_subscription: Option<Subscription>,
+    replay_cursor: Option<StreamingReplayCursor>,
+    replay_timing: ReplayTimingStats,
+    replay_task: Option<Task<()>>,
     composer: Entity<TextareaState>,
     root_focus: FocusHandle,
     sidebar_focus: FocusHandle,
@@ -61,18 +123,53 @@ pub(crate) struct WorkbenchView {
 }
 
 impl WorkbenchView {
-    /// Creates a new local-fixture workbench view and places initial keyboard focus in the
-    /// bottom composer.
+    /// Creates a new workbench view configured from `HARN_DESKTOP_*` environment variables and
+    /// places initial keyboard focus in the bottom composer.
     #[must_use]
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let catalog = SampleCatalog::d0_baseline();
-        let active_workspace_id = "ws-gpui-d0".to_owned();
+        let scenario = ReplayScenario::from_env();
+        let driver = ReplayDriver::Auto {
+            interval: replay_interval_from_env(),
+        };
+        Self::new_with_scenario(scenario, driver, window, cx)
+    }
+
+    /// Creates a workbench view for an explicit [`ReplayScenario`] and [`ReplayDriver`].
+    #[must_use]
+    pub(crate) fn new_with_scenario(
+        scenario: ReplayScenario,
+        driver: ReplayDriver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (catalog, history_turns, replay_cursor) = match scenario {
+            ReplayScenario::Baseline => (SampleCatalog::baseline(), 0, None),
+            ReplayScenario::ReplaySmall => (
+                SampleCatalog::with_history(SMALL_CONTROL_HISTORY_TURNS),
+                SMALL_CONTROL_HISTORY_TURNS,
+                Some(StreamingReplayCursor::new(StreamingReplayScript::standard())),
+            ),
+            ReplayScenario::Stress { history_turns } => (
+                SampleCatalog::with_history(history_turns),
+                history_turns,
+                Some(StreamingReplayCursor::new(StreamingReplayScript::standard())),
+            ),
+        };
+        let active_workspace_id = "ws-layout-focus".to_owned();
         let active_thread_id = "th-window".to_owned();
+        let initial_turn_count = catalog
+            .thread(&active_thread_id)
+            .map_or(0, |thread| thread.turns.len());
 
         let root_focus = cx.focus_handle();
         let sidebar_focus = cx.focus_handle();
         let stage_focus = cx.focus_handle();
         let diff_focus = cx.focus_handle();
+
+        let stage_scroller = cx.new(|cx| {
+            MessageScrollerState::new(initial_turn_count, cx)
+                .with_uniform_item_height(px(STAGE_ROW_ESTIMATE_HEIGHT_PX))
+        });
 
         let initial_placeholder =
             format_composer_placeholder(&catalog, &active_workspace_id, &active_thread_id);
@@ -114,8 +211,21 @@ impl WorkbenchView {
             }
         });
 
+        let scroller_observer = cx.observe(&stage_scroller, |_this, scroller, cx| {
+            let state = scroller.read(cx);
+            let top = state.logical_scroll_top();
+            tracing::debug!(
+                following_tail = state.is_following_tail(),
+                scrolled_up = state.is_scrolled_up(),
+                top_item = top.item_ix,
+                top_offset_px = f32::from(top.offset_in_item),
+                "stage scroller state changed"
+            );
+        });
+
         let subscriptions = vec![
             ime_interceptor,
+            scroller_observer,
             cx.subscribe_in(
                 &composer,
                 window,
@@ -148,7 +258,7 @@ impl WorkbenchView {
                 this.layout.set_focused_pane(PaneId::Sidebar);
                 cx.notify();
             }),
-            cx.on_focus(&stage_focus, window, |this, _, cx| {
+            cx.on_focus_in(&stage_focus, window, |this, _, cx| {
                 this.layout.set_focused_pane(PaneId::Stage);
                 cx.notify();
             }),
@@ -157,8 +267,6 @@ impl WorkbenchView {
                 cx.notify();
             }),
         ];
-
-        let turn_views = build_turn_views(&catalog, &active_thread_id, cx);
 
         let mut view = Self {
             appearance: HarnAppearance::Dark,
@@ -169,12 +277,20 @@ impl WorkbenchView {
             active_thread_id,
             project_collapsed: false,
             expanded_work_turns: HashSet::new(),
+            expanded_work_steps: HashSet::new(),
             collapsed_edits_turns: HashSet::new(),
             collapsed_diff_files: HashSet::new(),
             selected_diff_row: None,
             copied_turn_id: None,
             input_guard: ComposerInputGuard::new(),
-            turn_views,
+            turn_views: HashMap::new(),
+            stage_scroller,
+            streaming_turn_id: None,
+            last_streaming_source_len: None,
+            streaming_text_subscription: None,
+            replay_cursor,
+            replay_timing: ReplayTimingStats::default(),
+            replay_task: None,
             composer,
             root_focus,
             sidebar_focus,
@@ -183,7 +299,301 @@ impl WorkbenchView {
             _subscriptions: subscriptions,
         };
         view.focus_composer(window, cx);
+
+        if let Some(cursor) = view.replay_cursor.as_ref() {
+            let total_events = cursor.total_events();
+            match driver {
+                #[cfg(test)]
+                ReplayDriver::Manual => {
+                    tracing::info!(
+                        ?scenario,
+                        history_turns,
+                        total_events,
+                        mode = "manual",
+                        "initialized streaming replay scenario"
+                    );
+                }
+                ReplayDriver::Auto { interval } => {
+                    tracing::info!(
+                        ?scenario,
+                        history_turns,
+                        total_events,
+                        interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+                        mode = "auto",
+                        "starting streaming replay scenario"
+                    );
+                    view.replay_timing.started_at = Some(Instant::now());
+                    view.start_replay_timer(interval, cx);
+                }
+            }
+        }
+
         view
+    }
+
+    fn start_replay_timer(&mut self, interval: Duration, cx: &mut Context<Self>) {
+        self.replay_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                let keep_going = this
+                    .update(cx, |view, cx| view.step_replay(cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Applies one ordered [`ReplayEvent`] to the active thread and streaming `TextViewState`.
+    pub(crate) fn apply_replay_event(&mut self, event: &ReplayEvent, cx: &mut Context<Self>) {
+        match event {
+            ReplayEvent::StartTurn {
+                turn_id,
+                prompt,
+                work_summary,
+            } => {
+                self.stop_streaming_observer();
+                if let Some(thread) = self.catalog.thread_mut(&self.active_thread_id) {
+                    thread.turns.push(SampleTurn {
+                        id: turn_id.clone(),
+                        status: SampleTurnStatus::Streaming,
+                        prompt: prompt.clone(),
+                        work_summary: Some(work_summary.clone()),
+                        work_steps: Vec::new(),
+                        response_markdown: String::new(),
+                        edited_files: Vec::new(),
+                        usage_label: None,
+                    });
+                }
+                let state = cx.new(|cx| TextViewState::markdown("", cx));
+                let target_turn_id = turn_id.clone();
+                let subscription = cx.observe(&state, move |this, observed, cx| {
+                    let source_len = observed.read(cx).rendered_text().source().len();
+                    if this.last_streaming_source_len == Some(source_len) {
+                        return;
+                    }
+                    this.last_streaming_source_len = Some(source_len);
+                    let started = Instant::now();
+                    if let Some(row_idx) = this.turn_index(&target_turn_id) {
+                        this.stage_scroller
+                            .update(cx, |scroller, cx| scroller.remeasure_items(row_idx..row_idx + 1, cx));
+                        tracing::debug!(
+                            turn_id = %target_turn_id,
+                            row_idx,
+                            source_len,
+                            elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            "remeasured active streaming turn"
+                        );
+                    }
+                });
+                self.turn_views.insert(turn_id.clone(), state);
+                self.streaming_turn_id = Some(turn_id.clone());
+                self.last_streaming_source_len = Some(0);
+                self.streaming_text_subscription = Some(subscription);
+                self.stage_scroller.update(cx, |scroller, cx| {
+                    scroller.append(1, cx);
+                });
+                cx.notify();
+            }
+            ReplayEvent::AddWorkStep {
+                step_id,
+                kind,
+                summary,
+                detail,
+            } => {
+                let Some(turn_id) = self.streaming_turn_id.clone() else {
+                    return;
+                };
+                if let Some(turn) = self.turn_mut(&turn_id) {
+                    turn.work_steps.push(SampleWorkStep {
+                        id: step_id.clone(),
+                        kind: map_replay_step_kind(*kind),
+                        status: SampleStepStatus::Running,
+                        summary: summary.clone(),
+                        detail: detail.clone(),
+                        output: None,
+                    });
+                }
+                if self.expanded_work_turns.contains(&turn_id) {
+                    self.remeasure_turn(&turn_id, cx);
+                }
+                cx.notify();
+            }
+            ReplayEvent::AppendToolOutput { step_id, chunk } => {
+                let Some(turn_id) = self.streaming_turn_id.clone() else {
+                    return;
+                };
+                if let Some(turn) = self.turn_mut(&turn_id)
+                    && let Some(step) = turn.work_steps.iter_mut().find(|step| step.id == *step_id)
+                {
+                    step.output.get_or_insert_with(String::new).push_str(chunk);
+                }
+                if self.expanded_work_turns.contains(&turn_id)
+                    && self
+                        .expanded_work_steps
+                        .contains(&(turn_id.clone(), step_id.clone()))
+                {
+                    self.remeasure_turn(&turn_id, cx);
+                }
+                cx.notify();
+            }
+            ReplayEvent::CompleteWorkStep { step_id, detail } => {
+                let Some(turn_id) = self.streaming_turn_id.clone() else {
+                    return;
+                };
+                if let Some(turn) = self.turn_mut(&turn_id)
+                    && let Some(step) = turn.work_steps.iter_mut().find(|step| step.id == *step_id)
+                {
+                    step.status = SampleStepStatus::Completed;
+                    step.detail.clone_from(detail);
+                }
+                cx.notify();
+            }
+            ReplayEvent::UpdateWorkSummary(summary) => {
+                let Some(turn_id) = self.streaming_turn_id.clone() else {
+                    return;
+                };
+                if let Some(turn) = self.turn_mut(&turn_id) {
+                    turn.work_summary = Some(summary.clone());
+                }
+                cx.notify();
+            }
+            ReplayEvent::AppendMarkdown(chunk) => {
+                let Some(turn_id) = self.streaming_turn_id.clone() else {
+                    return;
+                };
+                if let Some(turn) = self.turn_mut(&turn_id) {
+                    turn.response_markdown.push_str(chunk);
+                }
+                if let Some(view_state) = self.turn_views.get(&turn_id).cloned() {
+                    view_state.update(cx, |state, cx| {
+                        state.push_str(chunk, cx);
+                    });
+                }
+            }
+            ReplayEvent::FinishTurn {
+                work_summary,
+                usage_label,
+            } => {
+                let Some(turn_id) = self.streaming_turn_id.clone() else {
+                    return;
+                };
+                if let Some(turn) = self.turn_mut(&turn_id) {
+                    turn.status = SampleTurnStatus::Completed;
+                    turn.work_summary = Some(work_summary.clone());
+                    turn.usage_label = Some(usage_label.clone());
+                }
+                self.stop_streaming_observer();
+                self.remeasure_turn(&turn_id, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Advances the active replay cursor by one event and returns whether more events remain.
+    pub(crate) fn step_replay(&mut self, cx: &mut Context<Self>) -> bool {
+        let next_event = self
+            .replay_cursor
+            .as_mut()
+            .and_then(|cursor| cursor.next_event().cloned());
+        let Some(event) = next_event else {
+            self.replay_task = None;
+            return false;
+        };
+
+        let started = Instant::now();
+        self.apply_replay_event(&event, cx);
+        self.replay_timing.record(started.elapsed());
+
+        let (applied, total, finished) = self.replay_cursor.as_ref().map_or((0, 0, true), |c| {
+            (c.applied_count(), c.total_events(), c.is_finished())
+        });
+        if finished {
+            let (total_ms, p50_us, p95_us, max_us) = self.replay_timing.summary();
+            let following_tail = self.stage_scroller.read(cx).is_following_tail();
+            tracing::info!(
+                applied_events = applied,
+                total_events = total,
+                elapsed_ms = total_ms,
+                apply_p50_us = p50_us,
+                apply_p95_us = p95_us,
+                apply_max_us = max_us,
+                materialized_turn_views = self.turn_views.len(),
+                following_tail,
+                "finished streaming replay scenario"
+            );
+            self.replay_task = None;
+        }
+        !finished
+    }
+
+    /// Returns the virtualized reading stage scroller entity.
+    #[cfg(test)]
+    pub(crate) fn stage_scroller(&self) -> &Entity<MessageScrollerState> {
+        &self.stage_scroller
+    }
+
+    /// Returns the materialized `TextViewState` for `turn_id`, if it has been created.
+    #[cfg(test)]
+    pub(crate) fn turn_view_for(&self, turn_id: &str) -> Option<Entity<TextViewState>> {
+        self.turn_views.get(turn_id).cloned()
+    }
+
+    /// Returns how many `TextViewState` entities have been lazily instantiated.
+    #[cfg(test)]
+    pub(crate) fn materialized_turn_view_count(&self) -> usize {
+        self.turn_views.len()
+    }
+
+    fn stop_streaming_observer(&mut self) {
+        self.streaming_turn_id = None;
+        self.last_streaming_source_len = None;
+        self.streaming_text_subscription = None;
+    }
+
+    fn cancel_replay(&mut self) {
+        self.replay_task = None;
+        self.replay_cursor = None;
+        self.stop_streaming_observer();
+    }
+
+    fn ensure_turn_view(
+        &mut self,
+        turn_id: &str,
+        response_markdown: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        if let Some(existing) = self.turn_views.get(turn_id) {
+            return existing.clone();
+        }
+        let state = cx.new(|cx| TextViewState::markdown(response_markdown, cx));
+        self.turn_views.insert(turn_id.to_owned(), state.clone());
+        state
+    }
+
+    fn turn_index(&self, turn_id: &str) -> Option<usize> {
+        self.catalog
+            .thread(&self.active_thread_id)?
+            .turns
+            .iter()
+            .position(|turn| turn.id == turn_id)
+    }
+
+    fn turn_mut(&mut self, turn_id: &str) -> Option<&mut SampleTurn> {
+        self.catalog
+            .thread_mut(&self.active_thread_id)?
+            .turns
+            .iter_mut()
+            .find(|turn| turn.id == turn_id)
+    }
+
+    fn remeasure_turn(&self, turn_id: &str, cx: &mut Context<Self>) {
+        if let Some(row_idx) = self.turn_index(turn_id) {
+            self.stage_scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row_idx..row_idx + 1, cx)
+            });
+        }
     }
 
     fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -226,10 +636,33 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    fn toggle_turn_work(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_turn_work(&mut self, turn_id: &str, cx: &mut Context<Self>) {
         if !self.expanded_work_turns.remove(turn_id) {
             self.expanded_work_turns.insert(turn_id.to_owned());
         }
+        self.remeasure_turn(turn_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_work_step(
+        &mut self,
+        turn_id: &str,
+        step_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (turn_id.to_owned(), step_id.to_owned());
+        if !self.expanded_work_steps.remove(&key) {
+            self.expanded_work_steps.insert(key);
+        }
+        self.remeasure_turn(turn_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_turn_edits(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_edits_turns.remove(turn_id) {
+            self.collapsed_edits_turns.insert(turn_id.to_owned());
+        }
+        self.remeasure_turn(turn_id, cx);
         cx.notify();
     }
 
@@ -257,6 +690,17 @@ impl WorkbenchView {
         });
     }
 
+    fn reset_stage_for_active_thread(&mut self, cx: &mut Context<Self>) {
+        self.cancel_replay();
+        self.turn_views.clear();
+        let turn_count = self
+            .catalog
+            .thread(&self.active_thread_id)
+            .map_or(0, |thread| thread.turns.len());
+        self.stage_scroller
+            .update(cx, |scroller, cx| scroller.reset(turn_count, cx));
+    }
+
     fn select_workspace(
         &mut self,
         workspace_id: &str,
@@ -269,7 +713,7 @@ impl WorkbenchView {
         self.active_workspace_id = workspace_id.to_owned();
         if let Some(first_thread) = self.catalog.threads_for_workspace(workspace_id).first() {
             self.active_thread_id = first_thread.id.clone();
-            self.turn_views = build_turn_views(&self.catalog, &self.active_thread_id, cx);
+            self.reset_stage_for_active_thread(cx);
         }
         self.sync_composer_placeholder(window, cx);
         cx.notify();
@@ -280,7 +724,7 @@ impl WorkbenchView {
             return;
         }
         self.active_thread_id = thread_id.to_owned();
-        self.turn_views = build_turn_views(&self.catalog, &self.active_thread_id, cx);
+        self.reset_stage_for_active_thread(cx);
         self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
@@ -324,6 +768,7 @@ impl WorkbenchView {
         if let Some(thread) = self.catalog.thread_mut(&self.active_thread_id) {
             thread.turns.push(SampleTurn {
                 id: turn_id.clone(),
+                status: SampleTurnStatus::Completed,
                 prompt: trimmed.to_owned(),
                 work_summary: None,
                 work_steps: Vec::new(),
@@ -333,7 +778,11 @@ impl WorkbenchView {
             });
         }
         let view_state = cx.new(|cx| TextViewState::markdown(&response_markdown, cx));
-        self.turn_views.push((turn_id, view_state));
+        self.turn_views.insert(turn_id, view_state);
+        self.stage_scroller.update(cx, |scroller, cx| {
+            scroller.append(1, cx);
+            scroller.scroll_to_end(cx);
+        });
 
         self.composer.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -479,22 +928,10 @@ fn format_composer_placeholder(
     format!("Ask {driver} in {branch}...")
 }
 
-fn build_turn_views(
-    catalog: &SampleCatalog,
-    thread_id: &str,
-    cx: &mut Context<WorkbenchView>,
-) -> Vec<(String, Entity<TextViewState>)> {
-    catalog
-        .thread(thread_id)
-        .map(|thread| {
-            thread
-                .turns
-                .iter()
-                .map(|turn| {
-                    let state = cx.new(|cx| TextViewState::markdown(&turn.response_markdown, cx));
-                    (turn.id.clone(), state)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+const fn map_replay_step_kind(kind: ReplayStepKind) -> SampleStepKind {
+    match kind {
+        ReplayStepKind::Read => SampleStepKind::Read,
+        ReplayStepKind::Edit => SampleStepKind::Edit,
+        ReplayStepKind::Shell => SampleStepKind::Shell,
+    }
 }

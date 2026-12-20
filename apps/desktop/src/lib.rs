@@ -5,6 +5,7 @@ mod composer_input;
 mod layout;
 mod markdown;
 mod sample;
+mod streaming_replay;
 mod theme;
 mod workbench;
 
@@ -14,6 +15,11 @@ pub use composer_input::{
     classify_shortcut_during_composition,
 };
 pub use layout::{PaneId, PanelVisibility, WorkbenchLayout};
+pub use streaming_replay::{
+    DEFAULT_REPLAY_INTERVAL_MS, DEFAULT_STRESS_HISTORY_TURNS, REPLAY_INTERVAL_ENV_VAR, ReplayEvent,
+    ReplayScenario, ReplayStepKind, SCENARIO_ENV_VAR, STRESS_TURNS_ENV_VAR, StreamingReplayCursor,
+    StreamingReplayScript, parse_replay_interval, replay_interval_from_env,
+};
 pub use theme::{HarnAppearance, HarnFonts, HarnPalette, ThreadBadgeState};
 
 use gpui_kit::{

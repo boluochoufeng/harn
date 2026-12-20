@@ -1,6 +1,7 @@
-//! Local fixture catalog models and queries for D0 window, reading stage, and Diff verification.
+//! Local fixture catalog models and queries for window, reading stage, and diff verification.
 
 mod baseline;
+mod stress;
 
 use crate::theme::ThreadBadgeState;
 
@@ -44,15 +45,39 @@ pub(crate) enum SampleStepKind {
     Shell,
 }
 
+/// Execution status of a single tool step in the collapsible work rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SampleStepStatus {
+    /// Step is currently running and may still receive streamed output chunks.
+    Running,
+    /// Step has finished executing.
+    Completed,
+}
+
+/// Lifecycle status of a conversation turn in the reading stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SampleTurnStatus {
+    /// Turn is actively receiving streamed chunks.
+    Streaming,
+    /// Turn has completed and shows its completed footer.
+    Completed,
+}
+
 /// A single execution step inside a turn's collapsible work rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SampleWorkStep {
+    /// Stable step identifier unique within its owning turn.
+    pub(crate) id: String,
     /// Step category used for icon and semantic styling.
     pub(crate) kind: SampleStepKind,
+    /// Execution status controlling icon and live state styling.
+    pub(crate) status: SampleStepStatus,
     /// Short human-readable summary of the action.
     pub(crate) summary: String,
     /// Duration or completion detail.
     pub(crate) detail: String,
+    /// Optional expandable monospace output produced by the step.
+    pub(crate) output: Option<String>,
 }
 
 /// A file edit summary rendered inside a turn's `Edited N files` accordion card.
@@ -77,6 +102,8 @@ pub(crate) struct SampleTurnEdit {
 pub(crate) struct SampleTurn {
     /// Stable turn identifier.
     pub(crate) id: String,
+    /// Lifecycle status controlling footer visibility and live streaming behavior.
+    pub(crate) status: SampleTurnStatus,
     /// User prompt text.
     pub(crate) prompt: String,
     /// Collapsed work-rail summary line (for example, `"Worked for 12s"`).
@@ -144,7 +171,7 @@ pub(crate) enum SampleFileStatus {
     /// Deleted file.
     #[expect(
         dead_code,
-        reason = "D0.1 baseline fixtures cover Added/Modified; Deleted is exercised by D0.4 diff fixtures"
+        reason = "baseline fixtures cover Added/Modified; Deleted is exercised by structured diff fixtures"
     )]
     Deleted,
 }
@@ -176,7 +203,7 @@ pub(crate) struct SampleDiffFile {
     pub(crate) rows: Vec<SampleDiffRow>,
 }
 
-/// Self-contained local catalog for D0 without requiring `harnd` or live agents.
+/// Self-contained local fixture catalog used without requiring `harnd` or live agents.
 #[derive(Debug, Clone)]
 pub(crate) struct SampleCatalog {
     /// Environment heading shown in the spatial sidebar.
@@ -192,10 +219,17 @@ pub(crate) struct SampleCatalog {
 }
 
 impl SampleCatalog {
-    /// Builds the deterministic D0.1 local fixture dataset.
+    /// Builds the deterministic local baseline fixture dataset.
     #[must_use]
-    pub(crate) fn d0_baseline() -> Self {
-        baseline::build_d0_baseline()
+    pub(crate) fn baseline() -> Self {
+        baseline::build_baseline()
+    }
+
+    /// Builds a fixture catalog whose active thread (`th-window`) holds `history_turns`
+    /// deterministic bilingual historical turns for control or stress runs.
+    #[must_use]
+    pub(crate) fn with_history(history_turns: usize) -> Self {
+        stress::build_history_catalog(history_turns)
     }
 
     /// Returns all threads belonging to `workspace_id`.
@@ -263,7 +297,7 @@ mod tests {
 
     #[test]
     fn baseline_covers_all_five_semantic_states_and_valid_parents() {
-        let catalog = SampleCatalog::d0_baseline();
+        let catalog = SampleCatalog::baseline();
         let workspace_ids: HashSet<&str> =
             catalog.workspaces.iter().map(|ws| ws.id.as_str()).collect();
 
@@ -282,7 +316,7 @@ mod tests {
         }
 
         assert_eq!(catalog.workspace_depth("ws-main"), 0);
-        assert_eq!(catalog.workspace_depth("ws-gpui-d0"), 1);
+        assert_eq!(catalog.workspace_depth("ws-layout-focus"), 1);
         assert_eq!(catalog.workspace_depth("ws-ime-check"), 2);
 
         let states: HashSet<ThreadBadgeState> =
@@ -292,7 +326,7 @@ mod tests {
 
     #[test]
     fn diff_totals_match_file_rows() {
-        let catalog = SampleCatalog::d0_baseline();
+        let catalog = SampleCatalog::baseline();
         let (add, del) = catalog.total_diff_stats();
         assert_eq!(add, 9);
         assert_eq!(del, 1);

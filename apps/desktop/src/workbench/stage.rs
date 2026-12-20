@@ -1,14 +1,14 @@
 //! Center conversation stage header and scrollable reading shell.
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::base::{ElementExt as _, StyledExt as _};
+use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::{Icon, IconName, IconNamed, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, WindowControlArea, div,
-    px,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    WindowControlArea, div, px,
 };
 
 use super::WorkbenchView;
@@ -32,15 +32,38 @@ impl WorkbenchView {
             .cloned()
             .collect();
         let active_thread = self.catalog.thread(&self.active_thread_id).cloned();
-        let turns = active_thread
-            .as_ref()
-            .map(|thread| thread.turns.clone())
-            .unwrap_or_default();
-        let turn_elements: Vec<AnyElement> = turns
-            .into_iter()
-            .enumerate()
-            .map(|(index, turn)| self.render_turn(index, turn, palette, cx))
-            .collect();
+        let weak_workbench = cx.entity().downgrade();
+        let list_style = StyleRefinement::default()
+            .pt(px(24.))
+            .pb(px(24.))
+            .pl(px(28.))
+            .pr(px(28.));
+
+        let scroller = MessageScroller::new(
+            "stage-reading-scroll",
+            self.stage_scroller.clone(),
+            move |index, _window, cx| {
+                let Some(workbench) = weak_workbench.upgrade() else {
+                    return div().into_any_element();
+                };
+                workbench.update(cx, |this, cx| {
+                    this.render_stage_turn_row(index, palette, cx)
+                })
+            },
+        )
+        .with_list_style(list_style)
+        .with_bottom_fade(palette.canvas)
+        .with_jump_button_label("Jump to latest")
+        .with_jump_button_renderer(move |button| {
+            button
+                .label("Jump to latest")
+                .px_3()
+                .h(px(30.))
+                .bg(palette.elevated)
+                .border_color(palette.border_strong)
+                .text_color(palette.fg)
+        })
+        .size_full();
 
         v_flex()
             .id("harn-stage")
@@ -49,30 +72,57 @@ impl WorkbenchView {
             .bg(palette.canvas)
             .child(self.render_stage_header(threads, palette, cx))
             .child(
-                v_flex()
-                    .id("stage-reading-scroll")
+                div()
+                    .id("stage-reading-container")
                     .track_focus(&self.stage_focus)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            window.focus(&this.stage_focus, cx);
+                            // Preserve focus on descendant `TextView`s so Mod+A and selection stay
+                            // anchored to the clicked turn while empty-space clicks focus the stage.
+                            if !this.stage_focus.contains_focused(window, cx) {
+                                window.focus(&this.stage_focus, cx);
+                            }
                         }),
                     )
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px(px(28.))
-                    .py(px(24.))
-                    .items_center()
+                    .w_full()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(760.))
-                            .gap(px(36.))
-                            .children(turn_elements),
+                        div()
+                            .size_full()
+                            .child(scroller)
+                            .contain_text_selection("stage-reading-selection"),
                     ),
             )
             .child(self.render_composer_dock(active_thread.as_ref(), palette, cx))
+    }
+
+    fn render_stage_turn_row(
+        &mut self,
+        index: usize,
+        palette: HarnPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(turn) = self
+            .catalog
+            .thread(&self.active_thread_id)
+            .and_then(|thread| thread.turns.get(index))
+            .cloned()
+        else {
+            return div().into_any_element();
+        };
+        let text_view = self.ensure_turn_view(&turn.id, &turn.response_markdown, cx);
+        v_flex()
+            .w_full()
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .child(self.render_turn(turn, text_view, palette, cx)),
+            )
+            .into_any_element()
     }
 
     fn render_stage_header(

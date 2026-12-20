@@ -28,6 +28,36 @@ pub(crate) fn harn_text_view_style(
         .with_dark(appearance == HarnAppearance::Dark)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineCommentSyntax {
+    DoubleSlash,
+    Hash,
+    DoubleDash,
+}
+
+impl LineCommentSyntax {
+    fn for_lang(lang: &str) -> Option<Self> {
+        match lang.to_ascii_lowercase().as_str() {
+            "rs" | "rust" | "ts" | "tsx" | "js" | "jsx" | "json" => Some(Self::DoubleSlash),
+            "sh" | "bash" | "zsh" | "toml" => Some(Self::Hash),
+            "sql" => Some(Self::DoubleDash),
+            _ => None,
+        }
+    }
+
+    fn starts_at(self, bytes: &[u8], index: usize) -> bool {
+        match self {
+            Self::DoubleSlash => {
+                index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'/'
+            }
+            Self::Hash => bytes[index] == b'#',
+            Self::DoubleDash => {
+                index + 1 < bytes.len() && bytes[index] == b'-' && bytes[index + 1] == b'-'
+            }
+        }
+    }
+}
+
 /// Computes Harn's muted 4-hue syntax highlight runs (`kw`, `type`, `fn`, `str`, `comment`) for a
 /// fenced code block.
 #[must_use]
@@ -36,25 +66,9 @@ pub(crate) fn highlight_code_4hue(
     code: &str,
     palette: HarnPalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let is_code_like = matches!(
-        lang.map(str::to_ascii_lowercase).as_deref(),
-        Some(
-            "rs" | "rust"
-                | "ts"
-                | "tsx"
-                | "js"
-                | "jsx"
-                | "json"
-                | "toml"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "sql"
-        )
-    );
-    if !is_code_like {
+    let Some(comment_syntax) = lang.and_then(LineCommentSyntax::for_lang) else {
         return Vec::new();
-    }
+    };
 
     let bytes = code.as_bytes();
     let len = bytes.len();
@@ -62,8 +76,8 @@ pub(crate) fn highlight_code_4hue(
     let mut i = 0;
 
     while i < len {
-        // Line comment (`//` or `#` for shell/toml).
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        // Line comment (`//`, `#`, or `--` depending on the fenced language).
+        if comment_syntax.starts_at(bytes, i) {
             let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -235,5 +249,52 @@ mod tests {
             runs.iter()
                 .any(|(_, style)| style.color == Some(palette.syn_comment))
         );
+    }
+
+    #[test]
+    fn highlights_shell_and_toml_hash_comments_and_ignores_rust_hash_attributes() {
+        let palette = HarnPalette::dark();
+        let shell = "# run desktop tests\ncargo test --offline # inline";
+        let shell_runs = highlight_code_4hue(Some("sh"), shell, palette);
+        let shell_comments: Vec<&str> = shell_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &shell[range.clone()])
+            .collect();
+        assert_eq!(shell_comments, vec!["# run desktop tests", "# inline"]);
+
+        let toml = "[package]\nname = \"harn\" # crate name";
+        let toml_runs = highlight_code_4hue(Some("toml"), toml, palette);
+        let toml_comments: Vec<&str> = toml_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &toml[range.clone()])
+            .collect();
+        assert_eq!(toml_comments, vec!["# crate name"]);
+
+        let rust = "#[cfg(test)]\nmod tests {} // ok";
+        let rust_runs = highlight_code_4hue(Some("rust"), rust, palette);
+        let rust_comments: Vec<&str> = rust_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &rust[range.clone()])
+            .collect();
+        assert_eq!(rust_comments, vec!["// ok"]);
+    }
+
+    #[test]
+    fn highlights_sql_double_dash_comments_and_skips_unknown_languages() {
+        let palette = HarnPalette::dark();
+        let sql = "-- query active threads\nselect count(*) from threads;";
+        let sql_runs = highlight_code_4hue(Some("sql"), sql, palette);
+        let sql_comments: Vec<&str> = sql_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &sql[range.clone()])
+            .collect();
+        assert_eq!(sql_comments, vec!["-- query active threads"]);
+
+        assert!(highlight_code_4hue(Some("plaintext"), "// not highlighted", palette).is_empty());
+        assert!(highlight_code_4hue(None, "fn main() {}", palette).is_empty());
     }
 }

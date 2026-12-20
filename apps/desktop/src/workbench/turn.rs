@@ -1,31 +1,32 @@
 //! Conversation turn presentation: user prompt bubble, WorkRail, Markdown, ReportedEdits, and footer.
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::{StyledExt as _, TextView};
+use gpui_kit::base::{StyledExt as _, TextView, TextViewState};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use super::WorkbenchView;
-use crate::markdown::{harn_text_view_style, highlight_code_4hue};
-use crate::sample::{SampleFileStatus, SampleStepKind, SampleTurn, SampleTurnEdit, SampleWorkStep};
+use crate::sample::{
+    SampleFileStatus, SampleStepKind, SampleStepStatus, SampleTurn, SampleTurnEdit,
+    SampleTurnStatus, SampleWorkStep,
+};
 use crate::theme::HarnPalette;
 
 impl WorkbenchView {
     pub(super) fn render_turn(
         &self,
-        index: usize,
         turn: SampleTurn,
+        text_view: Entity<TextViewState>,
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let turn_id = turn.id;
         let has_work = turn.work_summary.is_some();
-        let text_view = self.turn_views.get(index).map(|(_, state)| state.clone());
-        let text_style = harn_text_view_style(palette, self.appearance);
+        let is_completed = turn.status == SampleTurnStatus::Completed;
 
         v_flex()
             .id(SharedString::from(format!("turn-{turn_id}")))
@@ -50,35 +51,27 @@ impl WorkbenchView {
             .when_some(turn.work_summary, |el, summary| {
                 el.child(self.render_work_rail(&turn_id, summary, turn.work_steps, palette, cx))
             })
-            .when_some(text_view, |el, view_state| {
-                el.child(
-                    div()
-                        .w_full()
-                        .text_size(px(14.))
-                        .line_height(px(23.))
-                        .text_color(palette.fg)
-                        .child(
-                            TextView::new(&view_state)
-                                .style(text_style)
-                                .code_block_highlighter(move |block| {
-                                    let lang = block.lang();
-                                    let code = block.code();
-                                    highlight_code_4hue(lang.as_deref(), code.as_ref(), palette)
-                                }),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(14.))
+                    .line_height(px(23.))
+                    .text_color(palette.fg)
+                    .child(TextView::new(&text_view).selectable(true)),
+            )
             .when(!turn.edited_files.is_empty(), |el| {
                 el.child(self.render_reported_edits(&turn_id, turn.edited_files, palette, cx))
             })
-            .child(self.render_turn_footer(
-                &turn_id,
-                has_work,
-                turn.usage_label,
-                turn.response_markdown,
-                palette,
-                cx,
-            ))
+            .when(is_completed, |el| {
+                el.child(self.render_turn_footer(
+                    &turn_id,
+                    has_work,
+                    turn.usage_label,
+                    turn.response_markdown,
+                    palette,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -131,39 +124,107 @@ impl WorkbenchView {
                         .border_l_1()
                         .border_color(palette.border_strong)
                         .children(steps.into_iter().map(|step| {
+                            let step_id = step.id;
+                            let step_key = (turn_id.to_owned(), step_id.clone());
+                            let has_output = step.output.is_some();
+                            let output_expanded =
+                                has_output && self.expanded_work_steps.contains(&step_key);
                             let (step_icon, step_icon_color) = match step.kind {
                                 SampleStepKind::Read => (LucideIcon::FileText, palette.fg_2),
                                 SampleStepKind::Edit => (LucideIcon::FilePenLine, palette.syn_fn),
                                 SampleStepKind::Shell => (LucideIcon::Terminal, palette.fg_2),
                             };
-                            h_flex()
-                                .gap(px(8.))
-                                .text_size(px(12.))
+                            let (status_icon, status_color) = match step.status {
+                                SampleStepStatus::Running => {
+                                    (LucideIcon::LoaderCircle, palette.running_fg)
+                                }
+                                SampleStepStatus::Completed => {
+                                    (LucideIcon::CircleCheck, palette.ready)
+                                }
+                            };
+                            let toggle_turn_id = turn_id.to_owned();
+                            let toggle_step_id = step_id.clone();
+
+                            v_flex()
+                                .gap(px(4.))
                                 .child(
-                                    Icon::new(step_icon)
-                                        .size(px(12.5))
-                                        .text_color(step_icon_color),
+                                    h_flex()
+                                        .id(SharedString::from(format!(
+                                            "work-step-{turn_id}-{step_id}"
+                                        )))
+                                        .gap(px(8.))
+                                        .px(px(4.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .text_size(px(12.))
+                                        .when(has_output, |row| {
+                                            row.cursor_pointer()
+                                                .hover(|style| style.bg(palette.hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_work_step(
+                                                        &toggle_turn_id,
+                                                        &toggle_step_id,
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .child(
+                                            Icon::new(step_icon)
+                                                .size(px(12.5))
+                                                .text_color(step_icon_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(self.fonts.mono.clone())
+                                                .text_color(palette.fg_2)
+                                                .child(step.summary),
+                                        )
+                                        .when(has_output, |row| {
+                                            row.child(
+                                                Icon::new(if output_expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(px(11.))
+                                                .text_color(palette.fg_muted),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family(self.fonts.mono.clone())
+                                                .text_size(px(11.5))
+                                                .text_color(palette.fg_muted)
+                                                .child(step.detail),
+                                        )
+                                        .child(
+                                            Icon::new(status_icon)
+                                                .size(px(12.))
+                                                .text_color(status_color),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(self.fonts.mono.clone())
-                                        .text_color(palette.fg_2)
-                                        .child(step.summary),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(self.fonts.mono.clone())
-                                        .text_size(px(11.5))
-                                        .text_color(palette.fg_muted)
-                                        .child(step.detail),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::CircleCheck)
-                                        .size(px(12.))
-                                        .text_color(palette.ready),
+                                .when_some(
+                                    step.output.filter(|_| output_expanded),
+                                    |container, output| {
+                                        container.child(
+                                            div()
+                                                .ml(px(20.))
+                                                .px(px(10.))
+                                                .py(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(palette.code_bg)
+                                                .border_1()
+                                                .border_color(palette.border_subtle)
+                                                .font_family(self.fonts.mono.clone())
+                                                .text_size(px(11.5))
+                                                .line_height(px(17.))
+                                                .text_color(palette.fg_2)
+                                                .child(output),
+                                        )
+                                    },
                                 )
                         })),
                 )
@@ -210,10 +271,7 @@ impl WorkbenchView {
                             .gap(px(6.))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.collapsed_edits_turns.remove(&toggle_id) {
-                                    this.collapsed_edits_turns.insert(toggle_id.clone());
-                                }
-                                cx.notify();
+                                this.toggle_turn_edits(&toggle_id, cx);
                             }))
                             .child(
                                 Icon::new(if edits_open {
