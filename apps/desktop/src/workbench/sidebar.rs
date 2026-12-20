@@ -243,7 +243,7 @@ impl WorkbenchView {
             .hover(|style| style.bg(palette.hover))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.sidebar_focus, cx);
-                this.select_workspace(&ws_id, cx);
+                this.select_workspace(&ws_id, window, cx);
             }))
             .when(visual_depth > 0, |el| {
                 // L-shaped child worktree connector matching `.harn-child-branch::before`.

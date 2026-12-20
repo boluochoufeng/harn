@@ -1,12 +1,18 @@
 //! Native GPUI desktop workbench for Harn.
 
 mod assets;
+mod composer_input;
 mod layout;
 mod markdown;
 mod sample;
 mod theme;
 mod workbench;
 
+pub use composer_input::{
+    ComposerInputGuard, CompositionShortcutAction, CompositionState, ShortcutModifiers,
+    ShortcutPlatform, SubmissionStats, SubmitDecision, SubmitTrigger,
+    classify_shortcut_during_composition,
+};
 pub use layout::{PaneId, PanelVisibility, WorkbenchLayout};
 pub use theme::{HarnAppearance, HarnFonts, HarnPalette, ThreadBadgeState};
 

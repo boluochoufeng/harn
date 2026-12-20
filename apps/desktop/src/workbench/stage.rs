@@ -250,7 +250,7 @@ impl WorkbenchView {
             .hover(|style| style.bg(palette.hover))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.stage_focus, cx);
-                this.select_thread(&thread_id, cx);
+                this.select_thread(&thread_id, window, cx);
             }))
             .child(render_status_glyph(thread.state, palette))
             .child(

@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 
 use super::WorkbenchView;
+use crate::composer_input::SubmitTrigger;
 use crate::layout::PaneId;
 use crate::sample::SampleThread;
 use crate::theme::HarnPalette;
@@ -24,6 +25,8 @@ impl WorkbenchView {
     ) -> impl IntoElement {
         let composer_focused = self.layout.focused_pane() == PaneId::Composer;
         let has_draft = !self.composer.read(cx).value().trim().is_empty();
+        let is_composing = self.composer.read(cx).is_composing();
+        let can_send = has_draft && !is_composing;
         let model_label = match active_thread.map(|thread| thread.driver_label.as_str()) {
             Some("Agy") => "Gemini 4 Neon",
             Some("Qwen") => "Qwen3 Coder",
@@ -80,14 +83,16 @@ impl WorkbenchView {
                                             .justify_center()
                                             .rounded_full()
                                             .bg(palette.ink_bg)
-                                            .when(!has_draft, |el| el.opacity(0.35))
-                                            .when(has_draft, |el| {
+                                            .when(!can_send, |el| el.opacity(0.35))
+                                            .when(can_send, |el| {
                                                 el.cursor_pointer().hover(|s| s.opacity(0.9))
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                let draft =
-                                                    this.composer.read(cx).value().to_string();
-                                                this.submit_local_draft(draft, window, cx);
+                                                this.handle_composer_submit(
+                                                    SubmitTrigger::SendButton,
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 Icon::new(IconName::ArrowUp)
