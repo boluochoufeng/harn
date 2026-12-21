@@ -1322,7 +1322,7 @@ export class WorkbenchController {
         if (!helloPromise) {
           helloPromise = sessionTransport.call(METHOD_SYSTEM_HELLO, {
             protocol_version: PROTOCOL_VERSION,
-            client_kind: "desktop",
+            client_kind: "web",
           });
           this.helloPromiseByTransport.set(sessionTransport, helloPromise);
         }

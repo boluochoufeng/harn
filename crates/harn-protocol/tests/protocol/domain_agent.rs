@@ -254,7 +254,6 @@ fn system_handshake_and_status_dtos_round_trip() {
     assert_eq!(METHOD_SYSTEM_STATUS, "system.status");
 
     let hello_params = SystemHelloParams {
-        bootstrap_token: None,
         protocol_version: PROTOCOL_VERSION,
         client_kind: ClientKind::Desktop,
     };
@@ -269,13 +268,42 @@ fn system_handshake_and_status_dtos_round_trip() {
     );
 
     let cli_params = SystemHelloParams {
-        bootstrap_token: None,
         protocol_version: PROTOCOL_VERSION,
         client_kind: ClientKind::Cli,
     };
     assert_eq!(
         serde_json::to_value(&cli_params).unwrap(),
         json!({"protocol_version": 1, "client_kind": "cli"})
+    );
+
+    let web_params = SystemHelloParams {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::Web,
+    };
+    let web_val = serde_json::to_value(&web_params).unwrap();
+    assert_eq!(
+        web_val,
+        json!({"protocol_version": 1, "client_kind": "web"})
+    );
+    assert_eq!(
+        serde_json::from_value::<SystemHelloParams>(web_val).unwrap(),
+        web_params
+    );
+
+    assert!(
+        serde_json::from_value::<SystemHelloParams>(json!({
+            "protocol_version": 1,
+            "client_kind": "worker_bridge"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<SystemHelloParams>(json!({
+            "protocol_version": 1,
+            "client_kind": "cli",
+            "bootstrap_token": "secret"
+        }))
+        .is_err()
     );
 
     let hello_result = SystemHelloResult {

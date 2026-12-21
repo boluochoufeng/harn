@@ -24,27 +24,34 @@ fn spec(driver: &ScriptedFakeDriver, parent: &Thread) -> WorkerBridgeSpec {
         .expect("root agents receive worker tools")
 }
 
-fn hello(token: &str) -> SystemHelloParams {
-    SystemHelloParams {
-        protocol_version: PROTOCOL_VERSION,
-        client_kind: ClientKind::WorkerBridge,
-        bootstrap_token: Some(token.to_owned()),
-    }
+const METHOD_WORKER_BRIDGE_HELLO: &str = "internal.worker_bridge_hello";
+
+fn bridge_hello(token: &str) -> Value {
+    json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "bootstrap_token": token,
+    })
 }
 
 async fn connect(server: &DaemonServer, token: &str) -> RpcClient {
     let mut client = RpcClient::open(server.socket_path()).await;
-    let _: SystemHelloResult = client.call(METHOD_SYSTEM_HELLO, Some(hello(token))).await;
+    let result: Value = client
+        .call(METHOD_WORKER_BRIDGE_HELLO, Some(bridge_hello(token)))
+        .await;
+    assert_eq!(result, json!({}));
     client
 }
 
-async fn rejected(server: &DaemonServer, params: SystemHelloParams) {
+async fn rejected(server: &DaemonServer, method: &str, params: Value) {
     let mut client = RpcClient::open(server.socket_path()).await;
-    let error = client.call_err(METHOD_SYSTEM_HELLO, Some(&params)).await;
+    let token = params
+        .get("bootstrap_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let error = client.call_err(method, Some(&params)).await;
     assert_eq!(error.code, RPC_CODE_INVALID_PARAMS);
-    if let Some(token) = params.bootstrap_token
-        && !token.is_empty()
-    {
+    if let Some(token) = token {
         assert!(!error.message.contains(&token));
     }
     assert!(client.next_notification_or_eof().await.is_none());
@@ -80,42 +87,68 @@ async fn pending_hello_is_unix_only_and_cannot_dispatch_until_installation() {
             let (mut ws, _) = connect_async(format!("ws://{}/ws", server.ws_local_addr().unwrap()))
                 .await
                 .unwrap();
-            let frame =
-                RpcRequest::new(1_i64.into(), METHOD_SYSTEM_HELLO, Some(json!(hello(token))));
+            let frame = RpcRequest::new(
+                1_i64.into(),
+                METHOD_WORKER_BRIDGE_HELLO,
+                Some(bridge_hello(token)),
+            );
             ws.send(Message::Text(encode_frame(&frame.into()).unwrap().into()))
                 .await
                 .unwrap();
             let response = ws.next().await.unwrap().unwrap().into_text().unwrap();
             assert!(
-                matches!(decode_frame(&response).unwrap(),RpcFrame::Response(RpcResponse::Err{error,..}) if error.code == RPC_CODE_INVALID_PARAMS)
+                matches!(decode_frame(&response).unwrap(), RpcFrame::Response(RpcResponse::Err { error, .. }) if error.code == RPC_CODE_INVALID_REQUEST)
             );
             rejected(
                 &server,
-                SystemHelloParams {
-                    client_kind: ClientKind::Cli,
-                    ..hello(token)
-                },
+                METHOD_SYSTEM_HELLO,
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "client_kind": "cli",
+                    "bootstrap_token": token,
+                }),
             )
             .await;
             rejected(
                 &server,
-                SystemHelloParams {
-                    protocol_version: PROTOCOL_VERSION + 1,
-                    ..hello(token)
-                },
+                METHOD_SYSTEM_HELLO,
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "client_kind": "worker_bridge",
+                    "bootstrap_token": token,
+                }),
             )
             .await;
-            rejected(&server, hello("")).await;
             rejected(
                 &server,
-                SystemHelloParams {
-                    bootstrap_token: None,
-                    ..hello(token)
-                },
+                METHOD_WORKER_BRIDGE_HELLO,
+                json!({
+                    "protocol_version": PROTOCOL_VERSION + 1,
+                    "bootstrap_token": token,
+                }),
+            )
+            .await;
+            rejected(&server, METHOD_WORKER_BRIDGE_HELLO, bridge_hello("")).await;
+            rejected(
+                &server,
+                METHOD_WORKER_BRIDGE_HELLO,
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                }),
+            )
+            .await;
+            rejected(
+                &server,
+                METHOD_WORKER_BRIDGE_HELLO,
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "bootstrap_token": token,
+                    "extra": true,
+                }),
             )
             .await;
             let mut bridge = connect(&server, token).await;
-            rejected(&server, hello(token)).await;
+            rejected(&server, METHOD_WORKER_BRIDGE_HELLO, bridge_hello(token)).await;
             bridge
                 .call_err(METHOD_WORKER_LIST_TARGETS, None::<()>)
                 .await;
@@ -195,7 +228,7 @@ async fn failed_start_revokes_unredeemed_pending_token() {
             token
         }
     );
-    rejected(&server, hello(&token)).await;
+    rejected(&server, METHOD_WORKER_BRIDGE_HELLO, bridge_hello(&token)).await;
     server.shutdown().await.unwrap();
 }
 
@@ -293,6 +326,7 @@ async fn bridge_allowlist_parent_binding_manual_isolation_and_stop_all() {
     let mut bridge = connect(&server, &spec(&driver, &parent).bootstrap_token).await;
     for method in [
         METHOD_SYSTEM_HELLO,
+        METHOD_WORKER_BRIDGE_HELLO,
         METHOD_SYSTEM_SUBSCRIBE_EVENTS,
         METHOD_THREAD_RESOLVE_APPROVAL,
         METHOD_THREAD_SEND_MESSAGE,
@@ -307,6 +341,13 @@ async fn bridge_allowlist_parent_binding_manual_isolation_and_stop_all() {
             "{method}"
         );
     }
+    assert_eq!(
+        client
+            .call_err(METHOD_WORKER_BRIDGE_HELLO, Some(bridge_hello("ignored")))
+            .await
+            .code,
+        RPC_CODE_INVALID_REQUEST
+    );
     let manual = request(&parent, WorkerWakeMode::Manual, &["wait_cancel"]);
     assert_eq!(
         bridge
@@ -667,7 +708,7 @@ async fn delete_revokes_unused_tokens_and_connected_bridges() {
                 .call_err(METHOD_WORKER_LIST_TARGETS, None::<()>)
                 .await;
         } else {
-            rejected(&server, hello(&token)).await;
+            rejected(&server, METHOD_WORKER_BRIDGE_HELLO, bridge_hello(&token)).await;
         }
         server.shutdown().await.unwrap();
         assert_eq!(

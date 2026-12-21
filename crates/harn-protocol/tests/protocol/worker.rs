@@ -1,8 +1,8 @@
 //! Exercises worker identity, tagged states and canonical event storage.
 
 use harn_protocol::{
-    ClientKind, EventPayload, SystemHelloParams, ThreadRole, WorkerBatchChangedNotification,
-    WorkerBatchId, WorkerDispatchParams, WorkerRunId, WorkerTaskTarget,
+    EventPayload, ThreadRole, WorkerBatchChangedNotification, WorkerBatchId, WorkerDispatchParams,
+    WorkerRunId, WorkerTaskTarget,
 };
 use serde_json::json;
 
@@ -29,12 +29,6 @@ fn worker_roles_and_targets_reject_invalid_states() {
         }))
         .is_err()
     );
-    let hello: SystemHelloParams = serde_json::from_value(json!({
-        "client_kind":"worker_bridge","bootstrap_token":"token","protocol_version":1
-    }))
-    .unwrap();
-    assert_eq!(hello.client_kind, ClientKind::WorkerBridge);
-    assert_json_round_trip(&hello);
     let dispatch: WorkerDispatchParams = serde_json::from_value(json!({
         "parent_thread_id":"parent","wake_mode":"auto","tasks":[
             {"target":{"target":"new_thread","workspace":{"mode":"inherit"},"provider_instance_id":"account"},"brief":"review"},

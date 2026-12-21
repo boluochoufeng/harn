@@ -3,6 +3,7 @@
 mod dispatch;
 mod ws;
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use harn_protocol::{
     WorkspaceId, decode_frame,
 };
 use harn_store::Store;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinError, JoinSet};
@@ -31,6 +33,28 @@ const REPLAY_BATCH_SIZE: usize = 256;
 /// Maximum concurrent in-flight JSON-RPC requests accepted on a single client connection before
 /// pausing frame reads for backpressure.
 const MAX_IN_FLIGHT_REQUESTS_PER_CONN: usize = 64;
+
+/// Internal first-frame handshake method spoken only by `harnd mcp-worker-bridge` over Unix sockets.
+pub(crate) const METHOD_WORKER_BRIDGE_HELLO: &str = "internal.worker_bridge_hello";
+
+/// Parameters for [`METHOD_WORKER_BRIDGE_HELLO`]; redacts the bearer token in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerBridgeHelloParams {
+    /// Wire protocol version spoken by the bridge (must match [`harn_protocol::PROTOCOL_VERSION`]).
+    pub(crate) protocol_version: u32,
+    /// One-shot session launch credential redeemed during handshake.
+    pub(crate) bootstrap_token: String,
+}
+
+impl fmt::Debug for WorkerBridgeHelloParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerBridgeHelloParams")
+            .field("protocol_version", &self.protocol_version)
+            .field("bootstrap_token", &"[REDACTED]")
+            .finish()
+    }
+}
 
 /// Limits bridge authentication to the local daemon socket.
 #[derive(Clone, Copy, PartialEq, Eq)]

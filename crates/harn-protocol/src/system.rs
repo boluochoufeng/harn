@@ -20,25 +20,22 @@ pub const METHOD_SYSTEM_SUBSCRIBE_EVENTS: &str = "system.subscribe_events";
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClientKind {
-    /// Tauri desktop application.
+    /// Native desktop application.
     Desktop,
     /// `harn` command-line interface.
     Cli,
-    /// Connects a worker tool bridge for one agent session.
-    WorkerBridge,
+    /// Browser-based web workbench.
+    Web,
 }
 
 /// Parameters for `system.hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct SystemHelloParams {
     /// Wire protocol version spoken by the client (must match [`crate::PROTOCOL_VERSION`]).
     pub protocol_version: u32,
     /// Client kind initiating the connection.
     pub client_kind: ClientKind,
-    /// Authenticates a worker bridge on its first frame.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub bootstrap_token: Option<String>,
 }
 
 /// Result returned by `harnd` for `system.hello`.
