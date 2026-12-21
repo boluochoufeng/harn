@@ -729,6 +729,8 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
             "alt-backspace",
             "cmd-left",
         ]);
+    } else {
+        chords.extend(["ctrl-y", "ctrl-h", "ctrl-backspace", "ctrl-delete"]);
     }
 
     for spec in chords {
