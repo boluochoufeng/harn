@@ -11,6 +11,15 @@ const MIN_STRESS_HISTORY_TURNS: usize = 1;
 /// Maximum allowed historical turn count parsed from `HARN_DESKTOP_STRESS_TURNS`.
 const MAX_STRESS_HISTORY_TURNS: usize = 5_000;
 
+/// Default hunk line count for the stress Diff fixture.
+pub const DEFAULT_STRESS_DIFF_LINES: usize = 50_000;
+
+/// Minimum allowed hunk line count parsed from `HARN_DESKTOP_DIFF_LINES`.
+const MIN_STRESS_DIFF_LINES: usize = 1;
+
+/// Maximum allowed hunk line count parsed from `HARN_DESKTOP_DIFF_LINES`.
+const MAX_STRESS_DIFF_LINES: usize = 200_000;
+
 /// Default interval in milliseconds between replayed streaming events.
 pub const DEFAULT_REPLAY_INTERVAL_MS: u64 = 28;
 
@@ -20,14 +29,142 @@ const MIN_REPLAY_INTERVAL_MS: u64 = 5;
 /// Maximum allowed interval in milliseconds parsed from `HARN_DESKTOP_REPLAY_MS`.
 const MAX_REPLAY_INTERVAL_MS: u64 = 1_000;
 
+/// Minimum allowed interval in milliseconds parsed from `HARN_DESKTOP_DIFF_REFRESH_MS`.
+const MIN_DIFF_REFRESH_INTERVAL_MS: u64 = 100;
+
+/// Maximum allowed interval in milliseconds parsed from `HARN_DESKTOP_DIFF_REFRESH_MS`.
+const MAX_DIFF_REFRESH_INTERVAL_MS: u64 = 10_000;
+
+/// Number of timed background Diff refreshes emitted when `HARN_DESKTOP_DIFF_REFRESH_MS` is set.
+pub const DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT: usize = 5;
+
 /// Environment variable selecting the startup fixture scenario without adding demo UI controls.
 pub const SCENARIO_ENV_VAR: &str = "HARN_DESKTOP_SCENARIO";
 
 /// Environment variable overriding the historical turn count for `stress` runs.
 pub const STRESS_TURNS_ENV_VAR: &str = "HARN_DESKTOP_STRESS_TURNS";
 
+/// Environment variable overriding the target hunk line count for structured Diff fixtures.
+pub const DIFF_LINES_ENV_VAR: &str = "HARN_DESKTOP_DIFF_LINES";
+
+/// Environment variable enabling periodic background Diff refreshes in milliseconds.
+pub const DIFF_REFRESH_INTERVAL_ENV_VAR: &str = "HARN_DESKTOP_DIFF_REFRESH_MS";
+
 /// Environment variable overriding the per-event replay timer interval in milliseconds.
 pub const REPLAY_INTERVAL_ENV_VAR: &str = "HARN_DESKTOP_REPLAY_MS";
+
+/// Structured Diff fixture profile loaded alongside the reading stage scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiffFixtureProfile {
+    /// Lightweight baseline Diff covering added, modified, and deleted files.
+    Baseline,
+    /// Small control Diff (~120 lines) covering all four statuses, CJK/tabs, and long lines.
+    SmallControl,
+    /// Deterministic multi-file, multi-hunk stress Diff with an exact target line count.
+    Stress {
+        /// Exact total number of hunk content lines generated across all files.
+        target_lines: usize,
+    },
+}
+
+/// Complete startup scenario combining conversation replay, Diff load profile, and optional
+/// background Diff refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkbenchScenario {
+    /// Conversation history and streaming replay configuration.
+    pub replay: ReplayScenario,
+    /// Structured Diff dataset loaded into the inspector panel.
+    pub diff: DiffFixtureProfile,
+    /// Optional interval for bounded background Diff refresh cycles.
+    pub diff_refresh_interval: Option<Duration>,
+}
+
+impl WorkbenchScenario {
+    /// Returns the clean baseline workbench scenario with no background timers.
+    #[must_use]
+    pub const fn baseline() -> Self {
+        Self {
+            replay: ReplayScenario::Baseline,
+            diff: DiffFixtureProfile::Baseline,
+            diff_refresh_interval: None,
+        }
+    }
+
+    /// Reads the full startup workbench scenario from process environment variables.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let scenario = std::env::var(SCENARIO_ENV_VAR).ok();
+        let turns = std::env::var(STRESS_TURNS_ENV_VAR).ok();
+        let diff_lines = std::env::var(DIFF_LINES_ENV_VAR).ok();
+        let diff_refresh_ms = std::env::var(DIFF_REFRESH_INTERVAL_ENV_VAR).ok();
+        Self::parse(
+            scenario.as_deref(),
+            turns.as_deref(),
+            diff_lines.as_deref(),
+            diff_refresh_ms.as_deref(),
+        )
+    }
+
+    /// Parses a [`WorkbenchScenario`] from raw optional environment variable strings.
+    #[must_use]
+    pub fn parse(
+        scenario_raw: Option<&str>,
+        turns_raw: Option<&str>,
+        diff_lines_raw: Option<&str>,
+        diff_refresh_ms_raw: Option<&str>,
+    ) -> Self {
+        let trimmed = scenario_raw.map(str::trim);
+        let parsed_diff_lines = diff_lines_raw
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map(|count| count.clamp(MIN_STRESS_DIFF_LINES, MAX_STRESS_DIFF_LINES));
+        let diff_refresh_interval = diff_refresh_ms_raw
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|ms| {
+                Duration::from_millis(
+                    ms.clamp(MIN_DIFF_REFRESH_INTERVAL_MS, MAX_DIFF_REFRESH_INTERVAL_MS),
+                )
+            });
+
+        let (replay, default_diff) = match trimmed {
+            Some(value)
+                if value.eq_ignore_ascii_case("replay") || value.eq_ignore_ascii_case("small") =>
+            {
+                (
+                    ReplayScenario::ReplaySmall,
+                    DiffFixtureProfile::SmallControl,
+                )
+            }
+            Some(value) if value.eq_ignore_ascii_case("diff-small") => {
+                (ReplayScenario::Baseline, DiffFixtureProfile::SmallControl)
+            }
+            Some(value) if value.eq_ignore_ascii_case("diff-stress") => (
+                ReplayScenario::Baseline,
+                DiffFixtureProfile::Stress {
+                    target_lines: DEFAULT_STRESS_DIFF_LINES,
+                },
+            ),
+            Some(value) if value.eq_ignore_ascii_case("stress") => (
+                ReplayScenario::parse(Some("stress"), turns_raw),
+                DiffFixtureProfile::Stress {
+                    target_lines: DEFAULT_STRESS_DIFF_LINES,
+                },
+            ),
+            _ => (ReplayScenario::Baseline, DiffFixtureProfile::Baseline),
+        };
+
+        let diff = match parsed_diff_lines {
+            Some(target_lines) => DiffFixtureProfile::Stress { target_lines },
+            None => default_diff,
+        };
+
+        Self {
+            replay,
+            diff,
+            diff_refresh_interval,
+        }
+    }
+}
 
 /// Startup scenario controlling which fixture dataset and replay run the desktop opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,8 +487,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DEFAULT_REPLAY_INTERVAL_MS, DEFAULT_STRESS_HISTORY_TURNS, ReplayEvent, ReplayScenario,
-        StreamingReplayCursor, StreamingReplayScript, parse_replay_interval,
+        DEFAULT_REPLAY_INTERVAL_MS, DEFAULT_STRESS_DIFF_LINES, DEFAULT_STRESS_HISTORY_TURNS,
+        DiffFixtureProfile, ReplayEvent, ReplayScenario, StreamingReplayCursor,
+        StreamingReplayScript, WorkbenchScenario, parse_replay_interval,
     };
 
     #[test]
@@ -388,6 +526,58 @@ mod tests {
         assert_eq!(
             ReplayScenario::parse(Some("stress"), Some("24")),
             ReplayScenario::Stress { history_turns: 24 }
+        );
+    }
+
+    #[test]
+    fn workbench_scenario_parsing_covers_diff_profiles_and_clamps_values() {
+        assert_eq!(
+            WorkbenchScenario::parse(None, None, None, None),
+            WorkbenchScenario::baseline()
+        );
+        assert_eq!(
+            WorkbenchScenario::parse(Some("replay"), None, None, None),
+            WorkbenchScenario {
+                replay: ReplayScenario::ReplaySmall,
+                diff: DiffFixtureProfile::SmallControl,
+                diff_refresh_interval: None,
+            }
+        );
+        assert_eq!(
+            WorkbenchScenario::parse(Some("diff-small"), None, None, None),
+            WorkbenchScenario {
+                replay: ReplayScenario::Baseline,
+                diff: DiffFixtureProfile::SmallControl,
+                diff_refresh_interval: None,
+            }
+        );
+        assert_eq!(
+            WorkbenchScenario::parse(Some("diff-stress"), None, None, Some("50")),
+            WorkbenchScenario {
+                replay: ReplayScenario::Baseline,
+                diff: DiffFixtureProfile::Stress {
+                    target_lines: DEFAULT_STRESS_DIFF_LINES,
+                },
+                diff_refresh_interval: Some(Duration::from_millis(100)),
+            }
+        );
+        assert_eq!(
+            WorkbenchScenario::parse(Some("stress"), Some("500"), Some("999999"), Some("25000")),
+            WorkbenchScenario {
+                replay: ReplayScenario::Stress { history_turns: 500 },
+                diff: DiffFixtureProfile::Stress {
+                    target_lines: 200_000,
+                },
+                diff_refresh_interval: Some(Duration::from_millis(10_000)),
+            }
+        );
+        assert_eq!(
+            WorkbenchScenario::parse(Some("baseline"), None, Some("0"), Some("not-a-number")),
+            WorkbenchScenario {
+                replay: ReplayScenario::Baseline,
+                diff: DiffFixtureProfile::Stress { target_lines: 1 },
+                diff_refresh_interval: None,
+            }
         );
     }
 

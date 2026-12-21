@@ -10,9 +10,9 @@ use gpui_kit::{
 };
 
 use super::WorkbenchView;
+use crate::diff_model::DiffFileKind;
 use crate::sample::{
-    SampleFileStatus, SampleStepKind, SampleStepStatus, SampleTurn, SampleTurnEdit,
-    SampleTurnStatus, SampleWorkStep,
+    SampleStepKind, SampleStepStatus, SampleTurn, SampleTurnEdit, SampleTurnStatus, SampleWorkStep,
 };
 use crate::theme::HarnPalette;
 
@@ -340,9 +340,9 @@ impl WorkbenchView {
                 card.child(v_flex().children(edited_files.into_iter().enumerate().map(
                     |(row_idx, file)| {
                         let badge_fg = match file.status {
-                            SampleFileStatus::Added => palette.diff_add_fg,
-                            SampleFileStatus::Modified => palette.running_fg,
-                            SampleFileStatus::Deleted => palette.diff_del_fg,
+                            DiffFileKind::Added => palette.diff_add_fg,
+                            DiffFileKind::Modified | DiffFileKind::Renamed => palette.running_fg,
+                            DiffFileKind::Deleted => palette.diff_del_fg,
                         };
                         h_flex()
                             .id(SharedString::from(format!("edit-file-{turn_id}-{row_idx}")))
@@ -374,7 +374,7 @@ impl WorkbenchView {
                                             .text_size(px(11.5))
                                             .font_semibold()
                                             .text_color(badge_fg)
-                                            .child(file.badge),
+                                            .child(file.status.short_badge()),
                                     )
                                     .child(
                                         div()

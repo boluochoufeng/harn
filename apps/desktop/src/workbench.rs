@@ -5,6 +5,8 @@ mod chrome;
 mod composer;
 mod diff;
 #[cfg(test)]
+mod diff_tests;
+#[cfg(test)]
 mod ime_tests;
 mod sidebar;
 mod stage;
@@ -13,16 +15,19 @@ mod streaming_tests;
 mod turn;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::TextViewState;
+use gpui_kit::component::diff::{DiffEvent, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::input::{Enter as InputEnter, InputEvent, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, ParentElement as _, Render, Styled as _, Subscription,
-    Task, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, HighlightStyle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, ParentElement as _, Render,
+    Styled as _, Subscription, Task, Window, div, px,
 };
 
 pub(crate) use bindings::configure_app_bindings;
@@ -32,16 +37,18 @@ use crate::composer_input::{
     ComposerInputGuard, CompositionShortcutAction, CompositionState, ShortcutModifiers,
     ShortcutPlatform, SubmitDecision, SubmitTrigger, classify_shortcut_during_composition,
 };
+use crate::diff_model::{DiffDocument, DiffSelectionSnapshot, resolve_selection_snapshot};
 use crate::layout::{
     MAX_DIFF_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX,
     MIN_STAGE_WIDTH_PX, PaneId, WorkbenchLayout,
 };
 use crate::sample::{
     SampleCatalog, SampleStepKind, SampleStepStatus, SampleTurn, SampleTurnStatus, SampleWorkStep,
+    build_refreshed_diff,
 };
 use crate::streaming_replay::{
-    ReplayEvent, ReplayScenario, ReplayStepKind, StreamingReplayCursor, StreamingReplayScript,
-    replay_interval_from_env,
+    DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT, ReplayEvent, ReplayScenario, ReplayStepKind,
+    StreamingReplayCursor, StreamingReplayScript, WorkbenchScenario, replay_interval_from_env,
 };
 use crate::theme::{HarnAppearance, HarnFonts, HarnPalette, apply_harn_theme};
 
@@ -102,8 +109,10 @@ pub(crate) struct WorkbenchView {
     expanded_work_turns: HashSet<String>,
     expanded_work_steps: HashSet<(String, String)>,
     collapsed_edits_turns: HashSet<String>,
-    collapsed_diff_files: HashSet<String>,
-    selected_diff_row: Option<(String, usize)>,
+    diff_state: Entity<DiffState>,
+    diff_file_meta: Rc<HashMap<String, diff::DiffFileMeta>>,
+    diff_selection: Option<DiffSelectionSnapshot>,
+    diff_refresh_task: Option<Task<()>>,
     copied_turn_id: Option<String>,
     input_guard: ComposerInputGuard,
     turn_views: HashMap<String, Entity<TextViewState>>,
@@ -127,14 +136,16 @@ impl WorkbenchView {
     /// places initial keyboard focus in the bottom composer.
     #[must_use]
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let scenario = ReplayScenario::from_env();
+        let scenario = WorkbenchScenario::from_env();
         let driver = ReplayDriver::Auto {
             interval: replay_interval_from_env(),
         };
-        Self::new_with_scenario(scenario, driver, window, cx)
+        Self::new_with_workbench_scenario(scenario, driver, window, cx)
     }
 
-    /// Creates a workbench view for an explicit [`ReplayScenario`] and [`ReplayDriver`].
+    /// Creates a workbench view for an explicit [`ReplayScenario`] using the baseline Diff
+    /// fixture.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_with_scenario(
         scenario: ReplayScenario,
@@ -142,15 +153,35 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (catalog, history_turns, replay_cursor) = match scenario {
-            ReplayScenario::Baseline => (SampleCatalog::baseline(), 0, None),
+        Self::new_with_workbench_scenario(
+            WorkbenchScenario {
+                replay: scenario,
+                diff: crate::streaming_replay::DiffFixtureProfile::Baseline,
+                diff_refresh_interval: None,
+            },
+            driver,
+            window,
+            cx,
+        )
+    }
+
+    /// Creates a workbench view for an explicit [`WorkbenchScenario`] and [`ReplayDriver`].
+    #[must_use]
+    pub(crate) fn new_with_workbench_scenario(
+        scenario: WorkbenchScenario,
+        driver: ReplayDriver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (catalog, history_turns, replay_cursor) = match scenario.replay {
+            ReplayScenario::Baseline => (SampleCatalog::baseline_with_diff(scenario.diff), 0, None),
             ReplayScenario::ReplaySmall => (
-                SampleCatalog::with_history(SMALL_CONTROL_HISTORY_TURNS),
+                SampleCatalog::with_history_and_diff(SMALL_CONTROL_HISTORY_TURNS, scenario.diff),
                 SMALL_CONTROL_HISTORY_TURNS,
                 Some(StreamingReplayCursor::new(StreamingReplayScript::standard())),
             ),
             ReplayScenario::Stress { history_turns } => (
-                SampleCatalog::with_history(history_turns),
+                SampleCatalog::with_history_and_diff(history_turns, scenario.diff),
                 history_turns,
                 Some(StreamingReplayCursor::new(StreamingReplayScript::standard())),
             ),
@@ -160,6 +191,18 @@ impl WorkbenchView {
         let initial_turn_count = catalog
             .thread(&active_thread_id)
             .map_or(0, |thread| thread.turns.len());
+
+        let parsed_diff = parse_diff_with_timing(&catalog.diff);
+        let diff_file_meta = diff::build_diff_file_meta(&catalog.diff);
+        let initial_inline_unit = catalog.diff.inline_diff_unit();
+        let initial_palette = HarnPalette::for_appearance(HarnAppearance::Dark);
+        let diff_state = cx.new(|cx| {
+            DiffState::new(parsed_diff, cx)
+                .with_mode(DiffMode::Unified)
+                .with_context_lines(None)
+                .with_inline_unit(initial_inline_unit)
+                .with_syntax_highlighter(make_diff_syntax_highlighter(initial_palette))
+        });
 
         let root_focus = cx.focus_handle();
         let sidebar_focus = cx.focus_handle();
@@ -223,9 +266,50 @@ impl WorkbenchView {
             );
         });
 
+        let diff_event_sub =
+            cx.subscribe(
+                &diff_state,
+                |this, _state, event: &DiffEvent, cx| match event {
+                    DiffEvent::SelectionStarted(range)
+                    | DiffEvent::SelectionChanged(Some(range))
+                    | DiffEvent::SelectionEnded(range) => {
+                        let snapshot = resolve_selection_snapshot(&this.catalog.diff, range);
+                        tracing::debug!(
+                            path = %range.path(),
+                            anchor_path = snapshot
+                                .as_ref()
+                                .and_then(DiffSelectionSnapshot::anchor_path)
+                                .unwrap_or(""),
+                            revision = this.catalog.diff.revision.value(),
+                            start_side = ?range.side(),
+                            start_line = range.start(),
+                            end_side = ?range.end_side(),
+                            end_line = range.end(),
+                            resolved_lines = snapshot.as_ref().map_or(0, |snap| snap.lines.len()),
+                            "updated diff selection snapshot"
+                        );
+                        this.diff_selection = snapshot;
+                        cx.notify();
+                    }
+                    DiffEvent::SelectionChanged(None) => {
+                        if this.diff_selection.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    DiffEvent::FileCollapsed(path) => {
+                        tracing::debug!(path = %path, "collapsed diff file");
+                    }
+                    DiffEvent::FileExpanded(path) => {
+                        tracing::debug!(path = %path, "expanded diff file");
+                    }
+                    _ => {}
+                },
+            );
+
         let subscriptions = vec![
             ime_interceptor,
             scroller_observer,
+            diff_event_sub,
             cx.subscribe_in(
                 &composer,
                 window,
@@ -262,7 +346,7 @@ impl WorkbenchView {
                 this.layout.set_focused_pane(PaneId::Stage);
                 cx.notify();
             }),
-            cx.on_focus(&diff_focus, window, |this, _, cx| {
+            cx.on_focus_in(&diff_focus, window, |this, _, cx| {
                 this.layout.set_focused_pane(PaneId::Diff);
                 cx.notify();
             }),
@@ -279,8 +363,10 @@ impl WorkbenchView {
             expanded_work_turns: HashSet::new(),
             expanded_work_steps: HashSet::new(),
             collapsed_edits_turns: HashSet::new(),
-            collapsed_diff_files: HashSet::new(),
-            selected_diff_row: None,
+            diff_state,
+            diff_file_meta,
+            diff_selection: None,
+            diff_refresh_task: None,
             copied_turn_id: None,
             input_guard: ComposerInputGuard::new(),
             turn_views: HashMap::new(),
@@ -309,6 +395,8 @@ impl WorkbenchView {
                         ?scenario,
                         history_turns,
                         total_events,
+                        diff_files = view.catalog.diff.files.len(),
+                        diff_lines = view.catalog.diff.total_line_count(),
                         mode = "manual",
                         "initialized streaming replay scenario"
                     );
@@ -318,6 +406,8 @@ impl WorkbenchView {
                         ?scenario,
                         history_turns,
                         total_events,
+                        diff_files = view.catalog.diff.files.len(),
+                        diff_lines = view.catalog.diff.total_line_count(),
                         interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
                         mode = "auto",
                         "starting streaming replay scenario"
@@ -328,16 +418,96 @@ impl WorkbenchView {
             }
         }
 
+        if let (ReplayDriver::Auto { .. }, Some(refresh_interval)) =
+            (driver, scenario.diff_refresh_interval)
+        {
+            view.start_diff_refresh_timer(
+                refresh_interval,
+                DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT,
+                cx,
+            );
+        }
+
         view
+    }
+
+    fn start_diff_refresh_timer(
+        &mut self,
+        interval: Duration,
+        remaining_refreshes: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_refresh_task = Some(cx.spawn(async move |this, cx| {
+            for step in 1..=remaining_refreshes {
+                cx.background_executor().timer(interval).await;
+                let ok = this
+                    .update(cx, |view, cx| {
+                        view.refresh_diff_snapshot(cx);
+                        tracing::info!(
+                            step,
+                            total_steps = remaining_refreshes,
+                            revision = view.catalog.diff.revision.value(),
+                            "completed scheduled background diff refresh"
+                        );
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Replaces the displayed Diff snapshot without stealing keyboard focus and clears any
+    /// selection resolved against the previous revision.
+    pub(crate) fn apply_diff_document(&mut self, next_doc: DiffDocument, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let file_count = next_doc.files.len();
+        let line_count = next_doc.total_line_count();
+        let revision = next_doc.revision.value();
+        let parsed_files = parse_diff_with_timing(&next_doc);
+        let next_inline_unit = next_doc.inline_diff_unit();
+
+        // `DiffState::set_files` resets `selected_lines` without emitting `SelectionChanged(None)`.
+        self.diff_selection = None;
+        self.diff_file_meta = diff::build_diff_file_meta(&next_doc);
+        self.catalog.diff = next_doc;
+        self.diff_state.update(cx, |state, cx| {
+            if next_inline_unit.is_none() {
+                // Downgrade before `set_files` so installing a large snapshot never kicks off a
+                // background word-diff pass for the new files.
+                state.set_inline_unit(None, cx);
+                state.set_files(parsed_files, cx);
+            } else {
+                // Replace files first when upgrading from a large snapshot to a small one so
+                // `set_inline_unit` never starts a word-diff pass on the outgoing large snapshot.
+                state.set_files(parsed_files, cx);
+                state.set_inline_unit(next_inline_unit, cx);
+            }
+        });
+        tracing::info!(
+            revision,
+            file_count,
+            line_count,
+            inline_diff = ?next_inline_unit,
+            elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "applied refreshed diff document"
+        );
+        cx.notify();
+    }
+
+    /// Generates and installs a deterministic refreshed revision of the active Diff snapshot.
+    pub(crate) fn refresh_diff_snapshot(&mut self, cx: &mut Context<Self>) {
+        let next_revision = self.catalog.diff.revision.next();
+        let next_doc = build_refreshed_diff(&self.catalog.diff, next_revision);
+        self.apply_diff_document(next_doc, cx);
     }
 
     fn start_replay_timer(&mut self, interval: Duration, cx: &mut Context<Self>) {
         self.replay_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(interval).await;
-                let keep_going = this
-                    .update(cx, |view, cx| view.step_replay(cx))
-                    .unwrap_or(false);
+                let keep_going = this.update(cx, WorkbenchView::step_replay).unwrap_or(false);
                 if !keep_going {
                     break;
                 }
@@ -546,6 +716,24 @@ impl WorkbenchView {
         self.turn_views.len()
     }
 
+    /// Returns the virtualized Diff viewer state entity.
+    #[cfg(test)]
+    pub(crate) fn diff_state(&self) -> &Entity<DiffState> {
+        &self.diff_state
+    }
+
+    /// Returns the active revisioned Diff domain document.
+    #[cfg(test)]
+    pub(crate) fn diff_document(&self) -> &DiffDocument {
+        &self.catalog.diff
+    }
+
+    /// Returns the latest resolved dual-side Diff selection snapshot, if any.
+    #[cfg(test)]
+    pub(crate) fn diff_selection(&self) -> Option<&DiffSelectionSnapshot> {
+        self.diff_selection.as_ref()
+    }
+
     fn stop_streaming_observer(&mut self) {
         self.streaming_turn_id = None;
         self.last_streaming_source_len = None;
@@ -608,7 +796,8 @@ impl WorkbenchView {
             let _ = self.layout.toggle_diff();
         }
         self.layout.set_focused_pane(PaneId::Diff);
-        window.focus(&self.diff_focus, cx);
+        let focus_handle = self.diff_state.focus_handle(cx);
+        window.focus(&focus_handle, cx);
         cx.notify();
     }
 
@@ -633,6 +822,10 @@ impl WorkbenchView {
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.appearance = self.appearance.toggled();
         apply_harn_theme(self.appearance, cx);
+        let palette = HarnPalette::for_appearance(self.appearance);
+        self.diff_state.update(cx, |state, cx| {
+            state.set_syntax_highlighter(make_diff_syntax_highlighter(palette), cx);
+        });
         cx.notify();
     }
 
@@ -934,4 +1127,42 @@ const fn map_replay_step_kind(kind: ReplayStepKind) -> SampleStepKind {
         ReplayStepKind::Edit => SampleStepKind::Edit,
         ReplayStepKind::Shell => SampleStepKind::Shell,
     }
+}
+
+fn parse_diff_with_timing(doc: &DiffDocument) -> Vec<DiffFile> {
+    let started = Instant::now();
+    let file_count = doc.files.len();
+    let line_count = doc.total_line_count();
+    let revision = doc.revision.value();
+    let inline_diff = doc.inline_diff_unit();
+    match doc.parse_for_viewer() {
+        Ok(files) => {
+            tracing::info!(
+                revision,
+                file_count,
+                line_count,
+                inline_diff = ?inline_diff,
+                parse_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "parsed structured diff snapshot"
+            );
+            files
+        }
+        Err(err) => {
+            tracing::error!(
+                revision,
+                file_count,
+                line_count,
+                patch_line = err.line(),
+                message = %err.message(),
+                "failed to parse structured diff snapshot"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn make_diff_syntax_highlighter(
+    palette: HarnPalette,
+) -> impl Fn(&str, &str) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync + 'static {
+    move |lang, text| crate::markdown::highlight_code_4hue(Some(lang), text, palette)
 }

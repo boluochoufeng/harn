@@ -38,7 +38,9 @@ enum LineCommentSyntax {
 impl LineCommentSyntax {
     fn for_lang(lang: &str) -> Option<Self> {
         match lang.to_ascii_lowercase().as_str() {
-            "rs" | "rust" | "ts" | "tsx" | "js" | "jsx" | "json" => Some(Self::DoubleSlash),
+            "rs" | "rust" | "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" | "json" => {
+                Some(Self::DoubleSlash)
+            }
             "sh" | "bash" | "zsh" | "toml" => Some(Self::Hash),
             "sql" => Some(Self::DoubleDash),
             _ => None,
@@ -296,5 +298,34 @@ mod tests {
 
         assert!(highlight_code_4hue(Some("plaintext"), "// not highlighted", palette).is_empty());
         assert!(highlight_code_4hue(None, "fn main() {}", palette).is_empty());
+    }
+
+    #[test]
+    fn highlights_normalized_typescript_and_javascript_language_names() {
+        let palette = HarnPalette::dark();
+        let ts = "export const label = \"harn\"; // ts comment";
+        let js = "function run() { return \"ok\"; } // js comment";
+
+        for (lang, src, comment) in [
+            ("typescript", ts, "// ts comment"),
+            ("javascript", js, "// js comment"),
+        ] {
+            let runs = highlight_code_4hue(Some(lang), src, palette);
+            assert!(
+                !runs.is_empty(),
+                "expected syntax highlight runs for {lang}"
+            );
+            assert!(
+                runs.iter().any(|(range, style)| {
+                    style.color == Some(palette.syn_comment) && &src[range.clone()] == comment
+                }),
+                "expected comment highlight for {lang}"
+            );
+            assert!(
+                runs.iter()
+                    .any(|(_, style)| style.color == Some(palette.syn_str)),
+                "expected string highlight for {lang}"
+            );
+        }
     }
 }

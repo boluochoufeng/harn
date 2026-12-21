@@ -1,14 +1,15 @@
 //! Deterministic baseline workspaces, threads, and diff fixtures.
 
+use super::diff_fixtures;
 use super::{
-    SampleCatalog, SampleDiffFile, SampleDiffRow, SampleDiffRowKind, SampleFileStatus,
-    SampleStepKind, SampleStepStatus, SampleThread, SampleTurn, SampleTurnEdit, SampleTurnStatus,
-    SampleWorkStep, SampleWorkspace, SampleWorkspaceKind,
+    SampleCatalog, SampleStepKind, SampleStepStatus, SampleThread, SampleTurn, SampleTurnEdit,
+    SampleTurnStatus, SampleWorkStep, SampleWorkspace, SampleWorkspaceKind,
 };
+use crate::diff_model::DiffFileKind;
 use crate::theme::ThreadBadgeState;
 
 /// Builds the deterministic local baseline fixture dataset covering all 5 semantic states,
-/// parent-child worktree hierarchy, bilingual Markdown, and structured Diff cards.
+/// parent-child worktree hierarchy, bilingual Markdown, and structured Diff files.
 #[must_use]
 pub(super) fn build_baseline() -> SampleCatalog {
     SampleCatalog {
@@ -16,7 +17,7 @@ pub(super) fn build_baseline() -> SampleCatalog {
         project_name: "harn".to_owned(),
         workspaces: baseline_workspaces(),
         threads: baseline_threads(),
-        diff_files: baseline_diff_files(),
+        diff: diff_fixtures::build_baseline_diff(),
     }
 }
 
@@ -132,16 +133,14 @@ fn baseline_threads() -> Vec<SampleThread> {
                     SampleTurnEdit {
                         filename: "layout.rs".to_owned(),
                         dir: "apps/desktop/src".to_owned(),
-                        badge: "A".to_owned(),
-                        status: SampleFileStatus::Added,
+                        status: DiffFileKind::Added,
                         additions: 8,
                         deletions: 0,
                     },
                     SampleTurnEdit {
                         filename: "Cargo.toml".to_owned(),
                         dir: String::new(),
-                        badge: "M".to_owned(),
-                        status: SampleFileStatus::Modified,
+                        status: DiffFileKind::Modified,
                         additions: 1,
                         deletions: 1,
                     },
@@ -246,118 +245,6 @@ fn baseline_threads() -> Vec<SampleThread> {
                 edited_files: Vec::new(),
                 usage_label: None,
             }],
-        },
-    ]
-}
-
-fn baseline_diff_files() -> Vec<SampleDiffFile> {
-    vec![
-        SampleDiffFile {
-            path: "apps/desktop/src/layout.rs".to_owned(),
-            status: SampleFileStatus::Added,
-            additions: 8,
-            deletions: 0,
-            rows: vec![
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::HunkHeader,
-                    old_line: None,
-                    new_line: None,
-                    text: "@@ -0,0 +1,8 @@ pub fn toggle_diff(&mut self)".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(1),
-                    text: "pub fn toggle_diff(&mut self) -> Option<PaneId> {".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(2),
-                    text: "    self.diff = self.diff.toggled();".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(3),
-                    text: "    if !self.diff.is_visible() && self.focused_pane == PaneId::Diff {"
-                        .to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(4),
-                    text: "        self.focused_pane = PaneId::Composer;".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(5),
-                    text: "        return Some(PaneId::Composer);".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(6),
-                    text: "    }".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(7),
-                    text: "    None".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(8),
-                    text: "}".to_owned(),
-                },
-            ],
-        },
-        SampleDiffFile {
-            path: "Cargo.toml".to_owned(),
-            status: SampleFileStatus::Modified,
-            additions: 1,
-            deletions: 1,
-            rows: vec![
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::HunkHeader,
-                    old_line: None,
-                    new_line: None,
-                    text: "@@ -7,5 +7,6 @@ members = [".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Context,
-                    old_line: Some(7),
-                    new_line: Some(7),
-                    text: "    \"crates/harn-daemon\",".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Deleted,
-                    old_line: Some(8),
-                    new_line: None,
-                    text: "    \"crates/harn-cli\",".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(8),
-                    text: "    \"crates/harn-cli\",".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Added,
-                    old_line: None,
-                    new_line: Some(9),
-                    text: "    \"apps/desktop\",".to_owned(),
-                },
-                SampleDiffRow {
-                    kind: SampleDiffRowKind::Context,
-                    old_line: Some(9),
-                    new_line: Some(10),
-                    text: "]".to_owned(),
-                },
-            ],
         },
     ]
 }

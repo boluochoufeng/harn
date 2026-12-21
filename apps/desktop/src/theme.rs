@@ -369,6 +369,10 @@ pub(crate) fn apply_harn_theme(appearance: HarnAppearance, cx: &mut App) {
         theme.colors.ring = palette.border_strong;
         theme.colors.caret = palette.fg;
         theme.colors.selection = palette.selection;
+        theme.colors.success = palette.ready;
+        theme.colors.danger = palette.error;
+        theme.colors.warning = palette.decision;
+        theme.colors.list_hover = palette.hover;
         theme.colors.link = palette.running_fg;
         theme.colors.link_hover = palette.running;
         theme.colors.primary = palette.ink_bg;

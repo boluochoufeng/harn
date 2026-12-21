@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    WindowControlArea, div, px,
+    TestSupportExt as _, WindowControlArea, div, px,
 };
 
 use super::WorkbenchView;
@@ -166,6 +166,7 @@ impl WorkbenchView {
                 h_flex()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap(px(6.))
                     .when(sidebar_collapsed, |el| {
                         el.child(
@@ -182,14 +183,26 @@ impl WorkbenchView {
                         )
                         .child(
                             h_flex()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .mr_1()
                                 .gap(px(4.))
                                 .font_family(self.fonts.mono.clone())
                                 .text_size(px(12.))
                                 .text_color(palette.fg_muted)
-                                .child(self.catalog.project_name.clone())
-                                .child("/")
-                                .child(div().text_color(palette.fg_2).child(active_branch)),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(self.catalog.project_name.clone()),
+                                )
+                                .child(div().flex_shrink_0().child("/"))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(palette.fg_2)
+                                        .child(active_branch),
+                                ),
                         )
                     })
                     .children(tab_elements)
@@ -202,6 +215,7 @@ impl WorkbenchView {
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .gap(px(6.))
                     .child(
                         h_flex()
@@ -228,6 +242,7 @@ impl WorkbenchView {
                     .child(
                         h_flex()
                             .id("stage-toggle-diff")
+                            .test_support()
                             .h(px(28.))
                             .px(px(10.))
                             .gap(px(6.))
@@ -271,6 +286,7 @@ impl WorkbenchView {
                     )
                     .child(
                         bordered_icon_button("stage-add-side-pane", IconName::Plus, palette)
+                            .test_support()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_diff_panel(window, cx);
                             })),
@@ -292,6 +308,8 @@ impl WorkbenchView {
         h_flex()
             .id(SharedString::from(format!("tab-{}", thread.id)))
             .h(px(28.))
+            .min_w(px(64.))
+            .overflow_hidden()
             .px(px(10.))
             .gap(px(6.))
             .rounded(px(7.))
@@ -305,6 +323,8 @@ impl WorkbenchView {
             .child(render_status_glyph(thread.state, palette))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(13.))
                     .font_medium()
                     .text_color(if is_active {
@@ -317,12 +337,14 @@ impl WorkbenchView {
             .when(thread_count > 1, |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(palette.fg_muted)
                         .child(thread.driver_label),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(self.fonts.mono.clone())
                         .text_size(px(11.))
                         .text_color(palette.fg_muted)

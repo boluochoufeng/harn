@@ -1,9 +1,14 @@
 //! Local fixture catalog models and queries for window, reading stage, and diff verification.
 
 mod baseline;
+mod diff_fixtures;
 mod stress;
 
+use crate::diff_model::{DiffDocument, DiffFileKind};
+use crate::streaming_replay::DiffFixtureProfile;
 use crate::theme::ThreadBadgeState;
+
+pub(crate) use diff_fixtures::build_refreshed_diff;
 
 /// Maximum parent-chain hops inspected when computing worktree depth (guards against cycles).
 const MAX_WORKSPACE_DEPTH_HOPS: usize = 8;
@@ -87,10 +92,8 @@ pub(crate) struct SampleTurnEdit {
     pub(crate) filename: String,
     /// Parent directory path (for example, `"apps/desktop/src"`), or empty for root files.
     pub(crate) dir: String,
-    /// Short status letter (`"A"`, `"M"`, `"D"`).
-    pub(crate) badge: String,
-    /// File status used for semantic coloring.
-    pub(crate) status: SampleFileStatus,
+    /// File status used for semantic badge text and coloring.
+    pub(crate) status: DiffFileKind,
     /// Added line count.
     pub(crate) additions: usize,
     /// Deleted line count.
@@ -135,74 +138,6 @@ pub(crate) struct SampleThread {
     pub(crate) turns: Vec<SampleTurn>,
 }
 
-/// Classification of a single row in a structured unified Diff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SampleDiffRowKind {
-    /// `@@ -a,b +c,d @@` hunk header row.
-    HunkHeader,
-    /// Unchanged context line present on both sides.
-    Context,
-    /// Newly added line on the new side.
-    Added,
-    /// Removed line on the old side.
-    Deleted,
-}
-
-/// One line inside a sample Diff file card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SampleDiffRow {
-    /// Row kind controlling gutter and tint.
-    pub(crate) kind: SampleDiffRowKind,
-    /// Optional 1-based line number on the old side.
-    pub(crate) old_line: Option<u32>,
-    /// Optional 1-based line number on the new side.
-    pub(crate) new_line: Option<u32>,
-    /// Text content without trailing newline.
-    pub(crate) text: String,
-}
-
-/// Git file status badge for a diff card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SampleFileStatus {
-    /// Newly added file.
-    Added,
-    /// Modified existing file.
-    Modified,
-    /// Deleted file.
-    #[expect(
-        dead_code,
-        reason = "baseline fixtures cover Added/Modified; Deleted is exercised by structured diff fixtures"
-    )]
-    Deleted,
-}
-
-impl SampleFileStatus {
-    /// Returns the short Git status label displayed in the file header pill.
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Modified => "modified",
-            Self::Deleted => "deleted",
-        }
-    }
-}
-
-/// A modified file displayed in the right Diff inspector panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SampleDiffFile {
-    /// Repository-relative file path.
-    pub(crate) path: String,
-    /// Semantic Git status.
-    pub(crate) status: SampleFileStatus,
-    /// Count of added lines in this file.
-    pub(crate) additions: usize,
-    /// Count of deleted lines in this file.
-    pub(crate) deletions: usize,
-    /// Ordered diff rows for this file.
-    pub(crate) rows: Vec<SampleDiffRow>,
-}
-
 /// Self-contained local fixture catalog used without requiring `harnd` or live agents.
 #[derive(Debug, Clone)]
 pub(crate) struct SampleCatalog {
@@ -214,22 +149,44 @@ pub(crate) struct SampleCatalog {
     pub(crate) workspaces: Vec<SampleWorkspace>,
     /// Threads across all sample workspaces.
     pub(crate) threads: Vec<SampleThread>,
-    /// Structured diff files for the active workspace preview.
-    pub(crate) diff_files: Vec<SampleDiffFile>,
+    /// Structured revisioned diff snapshot for the active workspace preview.
+    pub(crate) diff: DiffDocument,
 }
 
 impl SampleCatalog {
     /// Builds the deterministic local baseline fixture dataset.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn baseline() -> Self {
         baseline::build_baseline()
     }
 
     /// Builds a fixture catalog whose active thread (`th-window`) holds `history_turns`
-    /// deterministic bilingual historical turns for control or stress runs.
+    /// deterministic bilingual historical turns paired with the requested [`DiffFixtureProfile`].
     #[must_use]
-    pub(crate) fn with_history(history_turns: usize) -> Self {
-        stress::build_history_catalog(history_turns)
+    pub(crate) fn with_history_and_diff(
+        history_turns: usize,
+        diff_profile: DiffFixtureProfile,
+    ) -> Self {
+        let mut catalog = if history_turns == 0 {
+            let mut base = baseline::build_baseline();
+            if let Some(thread) = base.thread_mut("th-window") {
+                thread.turns.clear();
+            }
+            base
+        } else {
+            stress::build_history_catalog(history_turns)
+        };
+        catalog.diff = build_diff_for_profile(diff_profile);
+        catalog
+    }
+
+    /// Builds a baseline fixture catalog using the requested [`DiffFixtureProfile`].
+    #[must_use]
+    pub(crate) fn baseline_with_diff(diff_profile: DiffFixtureProfile) -> Self {
+        let mut catalog = baseline::build_baseline();
+        catalog.diff = build_diff_for_profile(diff_profile);
+        catalog
     }
 
     /// Returns all threads belonging to `workspace_id`.
@@ -282,9 +239,17 @@ impl SampleCatalog {
     /// Returns total `(additions, deletions)` across all sample diff files.
     #[must_use]
     pub(crate) fn total_diff_stats(&self) -> (usize, usize) {
-        self.diff_files.iter().fold((0, 0), |(add, del), file| {
-            (add + file.additions, del + file.deletions)
-        })
+        self.diff.total_stats()
+    }
+}
+
+fn build_diff_for_profile(profile: DiffFixtureProfile) -> DiffDocument {
+    match profile {
+        DiffFixtureProfile::Baseline => diff_fixtures::build_baseline_diff(),
+        DiffFixtureProfile::SmallControl => diff_fixtures::build_small_control_diff(),
+        DiffFixtureProfile::Stress { target_lines } => {
+            diff_fixtures::build_stress_diff(target_lines)
+        }
     }
 }
 
@@ -328,7 +293,7 @@ mod tests {
     fn diff_totals_match_file_rows() {
         let catalog = SampleCatalog::baseline();
         let (add, del) = catalog.total_diff_stats();
-        assert_eq!(add, 9);
-        assert_eq!(del, 1);
+        assert_eq!(add, 10);
+        assert_eq!(del, 4);
     }
 }

@@ -1,19 +1,49 @@
-//! Right Diff inspector panel mirroring Harn Web's `DiffPaneHeader` and `DiffFileCard`.
+//! Right Diff inspector panel backed by GPUI Kit's virtualized `Diff` component with Harn header
+//! chrome and focus-safe refresh controls.
+
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::base::{ElementExt as _, StyledExt as _};
+use gpui_kit::component::diff::{
+    Diff, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffHoverHighlight, DiffHunkSeparator,
+};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px,
+    AnyElement, Context, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WindowControlArea, div, px,
 };
 
 use super::WorkbenchView;
 use super::chrome::{PANE_HEADER_HEIGHT_PX, icon_action_button};
-use crate::sample::{SampleDiffFile, SampleDiffRow, SampleDiffRowKind, SampleFileStatus};
+use crate::diff_model::DiffDocument;
 use crate::theme::HarnPalette;
+
+/// Per-file stats and truncation metadata preserved from [`DiffDocument`] across patch parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DiffFileMeta {
+    pub(super) additions: usize,
+    pub(super) deletions: usize,
+    pub(super) is_truncated: bool,
+}
+
+/// Builds a lookup table keyed by each file's primary display path (first entry wins on
+/// duplicate paths, matching [`DiffDocument::file_by_display_path`] and `DiffState`).
+pub(super) fn build_diff_file_meta(doc: &DiffDocument) -> Rc<HashMap<String, DiffFileMeta>> {
+    let mut map = HashMap::with_capacity(doc.files.len());
+    for file in &doc.files {
+        map.entry(file.display_path().to_owned())
+            .or_insert(DiffFileMeta {
+                additions: file.additions,
+                deletions: file.deletions,
+                is_truncated: file.is_truncated,
+            });
+    }
+    Rc::new(map)
+}
 
 impl WorkbenchView {
     pub(super) fn render_diff_panel(
@@ -21,11 +51,10 @@ impl WorkbenchView {
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let files = self.catalog.diff_files.clone();
-        let file_cards: Vec<AnyElement> = files
-            .into_iter()
-            .map(|file| self.render_diff_file_card(file, palette, cx))
-            .collect();
+        let mono_font = self.fonts.mono.clone();
+        let header_mono = mono_font.clone();
+        let header_meta = Rc::clone(&self.diff_file_meta);
+        let notice_meta = Rc::clone(&self.diff_file_meta);
 
         v_flex()
             .id("harn-diff-panel")
@@ -33,21 +62,55 @@ impl WorkbenchView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    window.focus(&this.diff_focus, cx);
+                    // Respect child controls (e.g. `collapse-file` and hunk fold buttons) that call
+                    // `window.prevent_default()` to avoid stealing focus; otherwise focus `diff_state`
+                    // and suppress GPUI's default `track_focus` handler on outer `diff_focus`.
+                    if !window.default_prevented() {
+                        let focus_handle = this.diff_state.focus_handle(cx);
+                        if !focus_handle.is_focused(window) {
+                            window.focus(&focus_handle, cx);
+                        }
+                        window.prevent_default();
+                    }
                 }),
             )
             .size_full()
             .bg(palette.drawer)
             .child(self.render_diff_header(palette, cx))
             .child(
-                v_flex()
-                    .id("diff-files-scroll")
+                div()
+                    .id("diff-inspector-viewport")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p_3()
-                    .gap_3()
-                    .children(file_cards),
+                    .w_full()
+                    .child(
+                        Diff::new(&self.diff_state)
+                            .size_full()
+                            .border_0()
+                            .bg(palette.code_bg)
+                            .line_number(true)
+                            .sticky_header(true)
+                            .soft_wrap(false)
+                            .hover_highlight(DiffHoverHighlight::Both)
+                            .hunk_separator(DiffHunkSeparator::Metadata)
+                            .change_indicator(DiffChangeIndicator::Signs)
+                            .render_header(move |file, _window, _cx| {
+                                render_diff_file_header(
+                                    file,
+                                    header_meta.get(file.path().as_str()).copied(),
+                                    palette,
+                                    header_mono.clone(),
+                                )
+                            })
+                            .notice(move |file, _window, _cx| {
+                                render_diff_file_notice(
+                                    file,
+                                    notice_meta.get(file.path().as_str()).copied(),
+                                    palette,
+                                )
+                            }),
+                    )
+                    .contain_text_selection("diff-panel-selection"),
             )
     }
 
@@ -63,9 +126,13 @@ impl WorkbenchView {
             .window_control_area(WindowControlArea::Drag)
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(13.))
                             .font_semibold()
                             .text_color(palette.fg)
@@ -73,6 +140,8 @@ impl WorkbenchView {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .overflow_hidden()
                             .h(px(24.))
                             .px(px(6.))
                             .gap(px(3.))
@@ -82,15 +151,17 @@ impl WorkbenchView {
                             .text_size(px(11.5))
                             .font_medium()
                             .text_color(palette.fg_2)
-                            .child("Working tree")
+                            .child(div().min_w_0().truncate().child("Working tree"))
                             .child(
                                 Icon::new(IconName::ChevronDown)
                                     .size(px(11.))
+                                    .flex_shrink_0()
                                     .text_color(palette.fg_muted),
                             ),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap(px(4.))
                             .font_family(self.fonts.mono.clone())
                             .text_size(px(11.5))
@@ -108,229 +179,197 @@ impl WorkbenchView {
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .gap(px(2.))
-                    .child(icon_action_button(
-                        "diff-refresh-btn",
-                        LucideIcon::RefreshCw,
-                        palette,
-                    ))
+                    .child(
+                        icon_action_button("diff-refresh-btn", LucideIcon::RefreshCw, palette)
+                            .test_support()
+                            // Prevent bubbling into `harn-diff-panel` so refreshing keeps focus in
+                            // whichever pane the user was typing in.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_diff_snapshot(cx);
+                            })),
+                    )
                     .child(
                         icon_action_button("diff-collapse-btn", IconName::PanelRightClose, palette)
+                            .test_support()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_diff(window, cx);
                             })),
                     ),
             )
     }
+}
 
-    fn render_diff_file_card(
-        &self,
-        file: SampleDiffFile,
-        palette: HarnPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let collapsed = self.collapsed_diff_files.contains(&file.path);
-        let toggle_path = file.path.clone();
-        let body_id = SharedString::from(format!("diff-body-{}", file.path));
-        let (status_bg, status_fg) = match file.status {
-            SampleFileStatus::Added => (palette.ready_bg, palette.ready_fg),
-            SampleFileStatus::Modified => (palette.running_bg, palette.running_fg),
-            SampleFileStatus::Deleted => (palette.error_bg, palette.error_fg),
-        };
-        let row_elements: Vec<AnyElement> = if collapsed {
-            Vec::new()
-        } else {
-            file.rows
-                .into_iter()
-                .enumerate()
-                .map(|(row_idx, row)| self.render_diff_row(&file.path, row_idx, row, palette, cx))
-                .collect()
-        };
+fn render_diff_file_header(
+    file: &DiffFile,
+    meta: Option<DiffFileMeta>,
+    palette: HarnPalette,
+    mono_font: SharedString,
+) -> AnyElement {
+    let (label, status_bg, status_fg) = match file.status() {
+        DiffFileStatus::Added => ("added", palette.ready_bg, palette.ready_fg),
+        DiffFileStatus::Deleted => ("deleted", palette.error_bg, palette.error_fg),
+        DiffFileStatus::Renamed => ("renamed", palette.running_bg, palette.running_fg),
+        DiffFileStatus::Copied => ("copied", palette.running_bg, palette.running_fg),
+        DiffFileStatus::Conflicted => ("conflict", palette.decision_bg, palette.decision_fg),
+        _ => ("modified", palette.running_bg, palette.running_fg),
+    };
+    let display_path: SharedString = match (file.original_path(), file.modified_path()) {
+        (Some(old), Some(new)) if old != new => format!("{old} → {new}").into(),
+        _ => file.path().clone(),
+    };
+    let (additions, deletions) = meta.map_or((file.additions(), file.deletions()), |m| {
+        (m.additions, m.deletions)
+    });
+    let show_stats = !file.is_binary() && (additions > 0 || deletions > 0);
 
-        v_flex()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.code_bg)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .id(SharedString::from(format!("diff-head-{}", file.path)))
-                    .h(px(34.))
-                    .px(px(10.))
-                    .justify_between()
-                    .gap_2()
-                    .bg(palette.elevated)
-                    .when(!collapsed, |el| {
-                        el.border_b_1().border_color(palette.border)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.diff_focus, cx);
-                        if !this.collapsed_diff_files.remove(&toggle_path) {
-                            this.collapsed_diff_files.insert(toggle_path.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .h(px(26.))
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(status_bg)
+                        .text_size(px(10.))
+                        .font_medium()
+                        .text_color(status_fg)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono_font.clone())
+                        .text_size(px(12.))
+                        .text_color(palette.fg)
+                        .child(display_path),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(8.))
+                .when(show_stats, |el| {
+                    el.child(
                         h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(6.))
+                            .id("diff-file-stats")
+                            .aria_label(format!("+{additions} -{deletions}"))
+                            .test_support()
+                            .gap(px(4.))
+                            .font_family(mono_font)
+                            .text_size(px(11.5))
                             .child(
-                                Icon::new(if collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .size(px(12.))
-                                .text_color(palette.fg_muted),
+                                div()
+                                    .text_color(palette.diff_add_fg)
+                                    .child(format!("+{additions}")),
                             )
                             .child(
                                 div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(status_bg)
-                                    .text_size(px(10.))
-                                    .font_medium()
-                                    .text_color(status_fg)
-                                    .child(file.status.label()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(self.fonts.mono.clone())
-                                    .text_size(px(12.))
-                                    .text_color(palette.fg)
-                                    .child(file.path),
+                                    .text_color(palette.diff_del_fg)
+                                    .child(format!("-{deletions}")),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .child(
-                                h_flex()
-                                    .gap(px(4.))
-                                    .font_family(self.fonts.mono.clone())
-                                    .text_size(px(11.5))
-                                    .child(
-                                        div()
-                                            .text_color(palette.diff_add_fg)
-                                            .child(format!("+{}", file.additions)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(palette.diff_del_fg)
-                                            .child(format!("-{}", file.deletions)),
-                                    ),
-                            )
-                            .child(
-                                Icon::new(IconName::ExternalLink)
-                                    .size(px(12.))
-                                    .text_color(palette.fg_muted),
-                            ),
-                    ),
-            )
-            .when(!collapsed, |card| {
-                card.child(
-                    v_flex()
-                        .id(body_id)
-                        .w_full()
-                        .overflow_x_scroll()
-                        .py_1()
-                        .children(row_elements),
-                )
-            })
-            .into_any_element()
-    }
+                })
+                .child(
+                    Icon::new(IconName::ExternalLink)
+                        .size(px(12.))
+                        .text_color(palette.fg_muted),
+                ),
+        )
+        .into_any_element()
+}
 
-    fn render_diff_row(
-        &self,
-        file_path: &str,
-        row_idx: usize,
-        row: SampleDiffRow,
-        palette: HarnPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if row.kind == SampleDiffRowKind::HunkHeader {
-            return div()
-                .w_full()
-                .px_3()
-                .py(px(4.))
-                .bg(palette.elevated)
-                .border_y_1()
-                .border_color(palette.border_subtle)
-                .font_family(self.fonts.mono.clone())
-                .text_size(px(11.))
-                .text_color(palette.fg_muted)
-                .whitespace_nowrap()
-                .child(row.text)
-                .into_any_element();
-        }
+fn render_diff_file_notice(
+    file: &DiffFile,
+    meta: Option<DiffFileMeta>,
+    palette: HarnPalette,
+) -> Option<AnyElement> {
+    let is_truncated = meta.is_some_and(|m| m.is_truncated) || file.is_truncated();
+    let message = if file.is_binary() {
+        "Binary file diff is not displayed."
+    } else if is_truncated {
+        "File diff truncated due to size limits."
+    } else if file.status() == DiffFileStatus::Renamed {
+        "Renamed without textual changes."
+    } else if file.status() == DiffFileStatus::Added {
+        "Empty file added."
+    } else if file.status() == DiffFileStatus::Deleted {
+        "Empty file deleted."
+    } else if file.status() == DiffFileStatus::Modified {
+        "No textual changes."
+    } else {
+        return None;
+    };
 
-        let is_selected = self
-            .selected_diff_row
-            .as_ref()
-            .is_some_and(|(sel_path, sel_idx)| sel_path == file_path && *sel_idx == row_idx);
-        let click_path = file_path.to_owned();
-
-        let (base_bg, fg, sign) = match row.kind {
-            SampleDiffRowKind::HunkHeader => unreachable!(),
-            SampleDiffRowKind::Context => (palette.code_bg, palette.fg_2, " "),
-            SampleDiffRowKind::Added => (palette.diff_add_bg, palette.diff_add_fg, "+"),
-            SampleDiffRowKind::Deleted => (palette.diff_del_bg, palette.diff_del_fg, "-"),
-        };
-        let bg = if is_selected {
-            palette.running_bg
-        } else {
-            base_bg
-        };
-        let old_label = row
-            .old_line
-            .map_or_else(String::new, |line| line.to_string());
-        let new_label = row
-            .new_line
-            .map_or_else(String::new, |line| line.to_string());
-
-        h_flex()
-            .id(SharedString::from(format!(
-                "diff-row-{file_path}-{row_idx}"
-            )))
+    Some(
+        div()
+            .id("diff-file-notice")
+            .aria_label(message)
+            .test_support()
             .w_full()
-            .h(px(21.))
-            .px_2()
-            .gap(px(6.))
-            .bg(bg)
-            .cursor_pointer()
-            .hover(|style| style.bg(palette.hover))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.diff_focus, cx);
-                this.selected_diff_row = Some((click_path.clone(), row_idx));
-                cx.notify();
-            }))
-            .font_family(self.fonts.mono.clone())
+            .px_3()
+            .py(px(10.))
             .text_size(px(12.))
-            .child(
-                div()
-                    .w(px(28.))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_color(palette.fg_muted)
-                    .child(old_label),
-            )
-            .child(
-                div()
-                    .w(px(28.))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_color(palette.fg_muted)
-                    .child(new_label),
-            )
-            .child(div().w(px(12.)).flex_shrink_0().text_color(fg).child(sign))
-            .child(div().whitespace_nowrap().text_color(fg).child(row.text))
-            .into_any_element()
+            .text_color(palette.fg_muted)
+            .child(message)
+            .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_diff_file_meta;
+    use crate::diff_model::{DiffDocument, DiffFileData, DiffFileKind, DiffRevision};
+
+    #[test]
+    fn build_diff_file_meta_keeps_first_entry_for_duplicate_paths() {
+        let first = DiffFileData {
+            status: DiffFileKind::Modified,
+            old_path: Some("src/dup.rs".to_owned()),
+            new_path: Some("src/dup.rs".to_owned()),
+            additions: 10,
+            deletions: 2,
+            is_binary: false,
+            is_truncated: true,
+            hunks: Vec::new(),
+        };
+        let second = DiffFileData {
+            status: DiffFileKind::Modified,
+            old_path: Some("src/dup.rs".to_owned()),
+            new_path: Some("src/dup.rs".to_owned()),
+            additions: 99,
+            deletions: 88,
+            is_binary: false,
+            is_truncated: false,
+            hunks: Vec::new(),
+        };
+        let doc = DiffDocument::new(DiffRevision::initial(), vec![first, second]);
+        let meta = build_diff_file_meta(&doc);
+        let entry = meta
+            .get("src/dup.rs")
+            .copied()
+            .expect("duplicate path metadata should be recorded");
+        assert_eq!(entry.additions, 10);
+        assert_eq!(entry.deletions, 2);
+        assert!(entry.is_truncated);
     }
 }
