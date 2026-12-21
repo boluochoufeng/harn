@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/harn-protocol",
+    "crates/harn-client",
     "crates/harn-ledger",
     "crates/harn-agent",
     "crates/harn-store",

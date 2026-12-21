@@ -1,0 +1,19 @@
+[package]
+name = "harn-client"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+harn-protocol = { path = "../harn-protocol", features = ["framing"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+
+[lints]
+workspace = true

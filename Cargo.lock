@@ -3751,6 +3751,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harn-client"
+version = "0.1.0"
+dependencies = [
+ "harn-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "harn-daemon"
 version = "0.1.0"
 dependencies = [
