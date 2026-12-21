@@ -296,7 +296,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 
 1. **枚举与既有 DTO 扩展**
    - `Thread` 新增 `role: ThreadRole`、`hold_auto_wake: bool`；`ProviderInstance` 新增 `allow_as_worker: bool`。
-   - `ClientKind` 新增 `WorkerBridge`；`SystemHelloParams` 新增可选 `bootstrap_token: Option<String>`。
+   - `ClientKind` 为 `Desktop | Cli | Web`；`SystemHelloParams` 仅含 `protocol_version` 与 `client_kind`（`#[serde(deny_unknown_fields)]`）。Worker Bridge 握手下沉为 `harn-daemon` 内部私有的 `internal.worker_bridge_hello`（仅本机 Unix Socket 接受，携带 `protocol_version` 与一次性 `bootstrap_token`，不进入 `harn-protocol` 与 `protocol.ts`）。
    - `EventKind` 与强类型 `EventPayload` 新增 **3 个**规范事件变体（**不再定义 `WorkerCompleted`**，进度与终态统一以 `worker_batches` / `worker.batch_changed` 为单一真相源，消除双真相源与崩溃漏写窗口）：
      - `WorkerDispatched`（父线程）：`batch_id`、`wake_mode`、`runs[]`（含 `run_id`、`worker_thread_id`、`child_turn_id`、`workspace: WorkerRunWorkspace`、`write_access: WorkerWriteAccess`、`provider` 快照、`brief_preview`）
      - `WorkerBrief`（子线程回合起点）：`batch_id`、`run_id`、`parent_thread_id`、`brief`、`paths`、`workspace: WorkerRunWorkspace`、`write_access: WorkerWriteAccess`
@@ -319,7 +319,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_active_child
 [launch.rs](../../crates/harn-daemon/src/runtime/turn/launch.rs) 与 [thread_runtime.rs](../../crates/harn-daemon/src/runtime/thread_runtime.rs) 原本在 `driver.start_session` 返回后才分配 `session_generation`，但 Codex `startup_readiness="connection"` 要求桥接在 `start_session` **期间**就完成 `system.hello` 握手。因此鉴权状态机升级为三阶段：
 
 1. **启动前预分配（`WorkerBridgeAuth::reserve`）**：仅当 `thread.role.can_dispatch_workers(MAX_DISPATCH_DEPTH)` 为真时，在调用 `driver.start_session` **之前**预先分配 `session_generation`，返回 `(token, BridgeLease)` 并在 `WorkerBridgeAuth` 登记 `PendingStartup` 代次与一次性高熵 `bootstrap_token`。
-2. **启动期一次性兑换（`redeem_bootstrap`）**：`harnd mcp-worker-bridge` 仅经 Unix Socket（`TransportKind::Unix`，拒绝 WebSocket）连接 `harnd.sock` 发送 `system.hello { client_kind: WorkerBridge, bootstrap_token }`；`rpc/dispatch.rs` 原子消耗 token，允许 `PendingStartup` 与 `Active` 代次切入 `ConnectionPhase::WorkerBridge(BridgeIdentity)`（同时阻断 `WorkerBridge` 连接上的内联 `subscribe_events`）。
+2. **启动期一次性兑换（`redeem_bootstrap`）**：`harnd mcp-worker-bridge` 仅经 Unix Socket（`TransportKind::Unix`，拒绝 WebSocket）连接 `harnd.sock` 发送内部首帧 `internal.worker_bridge_hello { protocol_version, bootstrap_token }`；`rpc/dispatch.rs` 原子消耗 token，允许 `PendingStartup` 与 `Active` 代次切入 `ConnectionPhase::WorkerBridge(BridgeIdentity)`并返回 `{}`（同时阻断 `WorkerBridge` 连接上的内联 `subscribe_events` 与握手重放）。
 3. **安装激活与撤销（`activate_generation` / `revoke_generation`）**：`install_session` 写入预分配 `generation` 后将该代次切为 `Active`；若 `start_session` 失败、会话被替换或关闭，立即撤销对应代次。
 4. **每次准入复验**：`rpc/dispatch.rs` 对 `ConnectionPhase::WorkerBridge` 在路由层静态限定仅能调用 `worker.{list_targets, dispatch, status, cancel}`（拒绝 `thread.resolve_approval` 等一切其他 RPC）；桥接请求仍携带由 `--thread-id` 填入的 `parent_thread_id` 并经 `identity.bind(...)` 校验匹配，且在每次变更准入时复验：代次仍为 `Active`、父线程处于活跃 `Running { turn_id }` 且未 `cancel_requested`、工作区未处于删除中（其中桥接调用 `worker_cancel` 限定 `AutoOnly`）。
 

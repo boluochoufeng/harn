@@ -257,7 +257,7 @@ stateDiagram-v2
 ### 4.1 传输与帧格式
 - **Unix Socket** 使用 NDJSON，每行一个 UTF-8 JSON-RPC 2.0 帧。CLI 默认连接 `~/.harn/run/harnd.sock`（权限 `0600`）。规划中的 GPUI 客户端复用同一接口，远端 Linux 计划通过 SSH 转发 Unix Socket。
 - **Web** 通过可选的回环 WebSocket 连接，每条文本消息承载一个 JSON-RPC 帧。两种传输均遵守 `MAX_FRAME_BYTES`（16 MiB）。
-- **版本握手** 首帧必须发送 `system.hello`，携带 `protocol_version` 与 `client_kind`。当前 Web 使用 `desktop`，CLI 使用 `cli`，专用的 `worker_bridge` 另需引导令牌。版本不匹配时服务端拒绝连接。
+- **版本握手** 首帧必须发送 `system.hello`，携带 `protocol_version` 与 `client_kind`（`desktop`、`cli`、`web`）。版本不匹配时服务端拒绝连接。`harnd mcp-worker-bridge` 在本机 Unix Socket 上改用 `harn-daemon` 内部私有的 `internal.worker_bridge_hello`（携带 `protocol_version` 与一次性 `bootstrap_token`），不暴露在公共协议与 Web TypeScript 绑定中。
 
 ```json
 // Request

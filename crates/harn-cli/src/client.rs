@@ -86,7 +86,6 @@ impl DaemonClient {
             .call(
                 METHOD_SYSTEM_HELLO,
                 Some(&SystemHelloParams {
-                    bootstrap_token: None,
                     protocol_version: PROTOCOL_VERSION,
                     client_kind: ClientKind::Cli,
                 }),

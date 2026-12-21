@@ -4,27 +4,26 @@ use std::sync::Arc;
 
 use harn_protocol::{
     AnnotationCreateParams, AnnotationDeleteParams, AnnotationListParams,
-    AnnotationSendBatchParams, AnnotationUpdateParams, ClientKind, FsListDirParams,
-    METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
-    METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_FS_LIST_DIR, METHOD_PROJECT_ADD,
-    METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
-    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_PROVIDER_REMOVE_INSTANCE, METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION,
-    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
-    METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
-    METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE,
-    METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams, ProjectListParams,
-    ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
-    ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, ProviderSetSystemPromptParams,
-    RpcErrorData, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse, SystemHelloParams,
-    SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadCancelTurnParams,
-    ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadListParams,
-    ThreadMarkReadParams, ThreadQueueParams, ThreadResolveApprovalParams, ThreadSendMessageParams,
-    WorkspaceCreateParams, WorkspaceCreatePreflightParams, WorkspaceDiffParams,
-    WorkspaceListParams, WorkspaceRemoveParams,
+    AnnotationSendBatchParams, AnnotationUpdateParams, FsListDirParams, METHOD_ANNOTATION_CREATE,
+    METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST, METHOD_ANNOTATION_SEND_BATCH,
+    METHOD_ANNOTATION_UPDATE, METHOD_FS_LIST_DIR, METHOD_PROJECT_ADD, METHOD_PROJECT_LIST,
+    METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_REMOVE_INSTANCE,
+    METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN,
+    METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
+    METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL,
+    METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE,
+    PROTOCOL_VERSION, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
+    ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
+    ProviderRemoveInstanceParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
+    RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
+    ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams,
+    ThreadListParams, ThreadMarkReadParams, ThreadQueueParams, ThreadResolveApprovalParams,
+    ThreadSendMessageParams, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
+    WorkspaceDiffParams, WorkspaceListParams, WorkspaceRemoveParams,
 };
 use harn_protocol::{
     METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
@@ -33,7 +32,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{BridgeIdentity, ConnectionPhase, FrameAction, TransportKind};
+use super::{
+    BridgeIdentity, ConnectionPhase, FrameAction, METHOD_WORKER_BRIDGE_HELLO, TransportKind,
+    WorkerBridgeHelloParams,
+};
 use crate::runtime::{DaemonRuntime, map_store_error};
 use crate::system_probe;
 
@@ -69,6 +71,10 @@ async fn handle_handshake_frame(
         ));
     };
 
+    if kind == TransportKind::Unix && req.method == METHOD_WORKER_BRIDGE_HELLO {
+        return handle_worker_bridge_handshake(req, phase, runtime);
+    }
+
     if req.method != METHOD_SYSTEM_HELLO {
         return FrameAction::RespondAndClose(RpcResponse::err(
             Some(req.id),
@@ -95,40 +101,9 @@ async fn handle_handshake_frame(
         }
     };
 
-    if params.protocol_version != PROTOCOL_VERSION {
-        let mut error = RpcErrorObject::invalid_params(format!(
-            "unsupported protocol_version {}: server requires {PROTOCOL_VERSION}",
-            params.protocol_version
-        ));
-        error.data = Some(RpcErrorData::Raw(json!({
-            "expected_protocol_version": PROTOCOL_VERSION,
-            "actual_protocol_version": params.protocol_version,
-        })));
+    if let Some(error) = check_protocol_version(params.protocol_version) {
         return FrameAction::RespondAndClose(RpcResponse::err(Some(req.id), error));
     }
-
-    let next_phase = if params.client_kind == ClientKind::WorkerBridge {
-        let Some(identity) = params
-            .bootstrap_token
-            .as_deref()
-            .filter(|token| kind == TransportKind::Unix && !token.is_empty())
-            .and_then(|token| runtime.redeem_worker_bridge_token(token))
-        else {
-            return FrameAction::RespondAndClose(RpcResponse::err(
-                Some(req.id),
-                RpcErrorObject::invalid_params("invalid worker bridge credentials or transport"),
-            ));
-        };
-        ConnectionPhase::WorkerBridge(identity)
-    } else {
-        if params.bootstrap_token.is_some() {
-            return FrameAction::RespondAndClose(RpcResponse::err(
-                Some(req.id),
-                RpcErrorObject::invalid_params("unexpected bootstrap token"),
-            ));
-        }
-        ConnectionPhase::Ready
-    };
 
     let latest_event_seq = match runtime.store().latest_event_seq().await {
         Ok(seq) => seq,
@@ -159,9 +134,68 @@ async fn handle_handshake_frame(
         }
     };
 
-    *phase = next_phase;
+    *phase = ConnectionPhase::Ready;
     tracing::debug!(client_kind = ?params.client_kind, "completed system.hello handshake");
     FrameAction::Respond(RpcResponse::ok(req.id, payload))
+}
+
+fn handle_worker_bridge_handshake(
+    req: RpcRequest,
+    phase: &mut ConnectionPhase,
+    runtime: &DaemonRuntime,
+) -> FrameAction {
+    let Some(params_val) = req.params else {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("missing worker bridge handshake params"),
+        ));
+    };
+
+    let params: WorkerBridgeHelloParams = match serde_json::from_value(params_val) {
+        Ok(params) => params,
+        Err(_) => {
+            return FrameAction::RespondAndClose(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::invalid_params("invalid worker bridge handshake params"),
+            ));
+        }
+    };
+
+    if let Some(error) = check_protocol_version(params.protocol_version) {
+        return FrameAction::RespondAndClose(RpcResponse::err(Some(req.id), error));
+    }
+
+    if params.bootstrap_token.is_empty() {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("invalid worker bridge credentials"),
+        ));
+    }
+
+    let Some(identity) = runtime.redeem_worker_bridge_token(&params.bootstrap_token) else {
+        return FrameAction::RespondAndClose(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("invalid worker bridge credentials"),
+        ));
+    };
+
+    *phase = ConnectionPhase::WorkerBridge(identity);
+    tracing::debug!("completed internal worker bridge handshake");
+    FrameAction::Respond(RpcResponse::ok(req.id, json!({})))
+}
+
+fn check_protocol_version(actual_protocol_version: u32) -> Option<RpcErrorObject> {
+    if actual_protocol_version == PROTOCOL_VERSION {
+        return None;
+    }
+    let mut error = RpcErrorObject::invalid_params(format!(
+        "unsupported protocol_version {actual_protocol_version}: server requires {PROTOCOL_VERSION}"
+    ));
+    error.data = Some(RpcErrorData::Raw(json!({
+        "expected_protocol_version": PROTOCOL_VERSION,
+        "actual_protocol_version": actual_protocol_version,
+    })));
+    Some(error)
 }
 
 async fn handle_ready_frame(
@@ -209,6 +243,15 @@ async fn handle_request(
         return FrameAction::Respond(RpcResponse::err(
             Some(req.id),
             RpcErrorObject::invalid_request("system.hello handshake already completed"),
+        ));
+    }
+
+    if req.method == METHOD_WORKER_BRIDGE_HELLO {
+        return FrameAction::Respond(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_request(
+                "worker bridge handshake is only allowed as the first frame",
+            ),
         ));
     }
 

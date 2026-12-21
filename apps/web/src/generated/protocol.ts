@@ -638,7 +638,7 @@ export type CheckpointId = string;
 /**
  * Kind of client connecting to `harnd`.
  */
-export type ClientKind = "desktop" | "cli" | "worker_bridge";
+export type ClientKind = "desktop" | "cli" | "web";
 
 /**
  * Structured action classification reported by the agent for a shell command.
@@ -2417,11 +2417,7 @@ protocol_version: number,
 /**
  * Client kind initiating the connection.
  */
-client_kind: ClientKind,
-/**
- * Authenticates a worker bridge on its first frame.
- */
-bootstrap_token?: string, };
+client_kind: ClientKind, };
 
 /**
  * Result returned by `harnd` for `system.hello`.

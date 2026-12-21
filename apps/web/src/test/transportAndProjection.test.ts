@@ -86,7 +86,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
     const hello = await transport.call(METHOD_SYSTEM_HELLO, {
       protocol_version: PROTOCOL_VERSION,
-      client_kind: "desktop",
+      client_kind: "web",
     });
     expect(hello.harnd_version).toBe("0.1.0");
     expect(hello.latest_event_seq).toBeGreaterThan(0);
@@ -615,7 +615,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     // 7. project.remove safe succeeds for proj_harn once only clean ws_chore_docs remains.
     const helloBeforePurge = await transport.call(METHOD_SYSTEM_HELLO, {
       protocol_version: PROTOCOL_VERSION,
-      client_kind: "desktop",
+      client_kind: "web",
     });
     const projSafeRes = await transport.call(METHOD_PROJECT_REMOVE, {
       project_id: "proj_harn",
@@ -632,7 +632,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     // Purging all workspaces/events must never regress the monotonic latest_event_seq cursor.
     const helloAfterPurge = await transport.call(METHOD_SYSTEM_HELLO, {
       protocol_version: PROTOCOL_VERSION,
-      client_kind: "desktop",
+      client_kind: "web",
     });
     expect(helloAfterPurge.latest_event_seq).toBe(helloBeforePurge.latest_event_seq);
     expect(helloAfterPurge.latest_event_seq).toBeGreaterThan(0);

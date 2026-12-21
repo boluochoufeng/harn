@@ -5,12 +5,11 @@ use std::path::Path;
 
 use harn_agent::{WORKER_BRIDGE_BOOTSTRAP_ENV, WORKER_BRIDGE_SERVER_NAME};
 use harn_protocol::{
-    BoundedLineReader, ClientKind, MAX_FRAME_BYTES, METHOD_SYSTEM_HELLO, METHOD_WORKER_CANCEL,
-    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS, PROTOCOL_VERSION,
-    ProviderInstanceId, RPC_CODE_METHOD_NOT_FOUND, RpcErrorObject, RpcFrame, RpcRequest,
-    RpcResponse, SystemHelloParams, ThreadId, WorkerBatchId, WorkerCancelParams,
-    WorkerDispatchParams, WorkerRunId, WorkerStatusParams, WorkerTaskSpec, WorkerTaskTarget,
-    WorkerWakeMode, WorkerWorkspaceMode, decode_frame,
+    BoundedLineReader, MAX_FRAME_BYTES, METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH,
+    METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS, PROTOCOL_VERSION, ProviderInstanceId,
+    RPC_CODE_METHOD_NOT_FOUND, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse, ThreadId,
+    WorkerBatchId, WorkerCancelParams, WorkerDispatchParams, WorkerRunId, WorkerStatusParams,
+    WorkerTaskSpec, WorkerTaskTarget, WorkerWakeMode, WorkerWorkspaceMode, decode_frame,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +18,7 @@ use tokio::net::UnixStream;
 
 use crate::framing::{map_protocol_error, read_ndjson_line_bounded, write_rpc_frame};
 use crate::ids::next_worker_batch_id;
+use crate::rpc::{METHOD_WORKER_BRIDGE_HELLO, WorkerBridgeHelloParams};
 use crate::runtime::MAX_WORKERS_PER_BATCH;
 
 /// Selects the MCP revision used by clients that omit protocolVersion.
@@ -42,11 +42,10 @@ pub async fn run_worker_bridge(socket: &Path, thread_id: ThreadId) -> io::Result
     let mut daemon = BufReader::new(UnixStream::connect(socket).await?);
     let hello = RpcRequest::new(
         0_i64.into(),
-        METHOD_SYSTEM_HELLO,
-        Some(json!(SystemHelloParams {
+        METHOD_WORKER_BRIDGE_HELLO,
+        Some(json!(WorkerBridgeHelloParams {
             protocol_version: PROTOCOL_VERSION,
-            client_kind: ClientKind::WorkerBridge,
-            bootstrap_token: Some(token),
+            bootstrap_token: token,
         })),
     );
     if let RpcResponse::Err { .. } = exchange(&mut daemon, hello).await? {
