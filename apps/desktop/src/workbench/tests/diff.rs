@@ -875,7 +875,7 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
     // Return focus to Composer and enter a bilingual draft.
     visual_cx.update(|window, cx| {
         view.update(cx, |wb, cx| wb.focus_composer(window, cx));
-        let composer = view.read(cx).conversation.composer().clone();
+        let composer = view.read(cx).fixture().conversation.composer().clone();
         composer.update(cx, |state, cx| {
             state.replace_text_in_range(None, "并发刷新 Diff 与流式回复时保持焦点", window, cx);
         });
@@ -894,14 +894,20 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
         visual_cx.update(|window, cx| {
             let wb = view.read(cx);
             assert!(
-                wb.conversation
+                wb.fixture()
+                    .conversation
                     .composer()
                     .focus_handle(cx)
                     .is_focused(window),
                 "background diff refresh and streaming must not steal composer focus"
             );
             assert_eq!(
-                wb.conversation.composer().read(cx).value().as_ref(),
+                wb.fixture()
+                    .conversation
+                    .composer()
+                    .read(cx)
+                    .value()
+                    .as_ref(),
                 "并发刷新 Diff 与流式回复时保持焦点"
             );
         });
@@ -932,6 +938,7 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
     visual_cx.update(|window, cx| {
         assert!(
             view.read(cx)
+                .fixture()
                 .conversation
                 .composer()
                 .focus_handle(cx)
@@ -956,7 +963,8 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
         let wb = view.read(cx);
         assert_eq!(wb.layout.focused_pane(), PaneId::Composer);
         assert!(
-            wb.conversation
+            wb.fixture()
+                .conversation
                 .composer()
                 .focus_handle(cx)
                 .is_focused(window)
@@ -1123,6 +1131,7 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
     visual_cx.update(|window, cx| {
         assert!(
             view.read(cx)
+                .fixture()
                 .conversation
                 .composer()
                 .focus_handle(cx)
@@ -1136,7 +1145,8 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert!(
-            wb.conversation
+            wb.fixture()
+                .conversation
                 .composer()
                 .focus_handle(cx)
                 .is_focused(window),
@@ -1211,7 +1221,8 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert!(
-            wb.conversation
+            wb.fixture()
+                .conversation
                 .composer()
                 .focus_handle(cx)
                 .is_focused(window)

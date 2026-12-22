@@ -1,4 +1,4 @@
-//! Conversation reading stage and Composer runtime state, IME interception, and turn view
+//! Conversation reading stage and Composer runtime state, and turn view
 //! cache.
 
 use std::collections::{HashMap, HashSet};
@@ -7,14 +7,9 @@ use std::time::Instant;
 use gpui_kit::base::TextViewState;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Subscription, Window, px,
-};
+use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window, px};
 
-use super::input_guard::{
-    ComposerInputGuard, CompositionShortcutAction, CompositionState, ShortcutModifiers,
-    ShortcutPlatform, SubmitDecision, SubmitTrigger, classify_shortcut_during_composition,
-};
+use super::input_guard::{ComposerInputGuard, CompositionState, SubmitDecision, SubmitTrigger};
 use crate::fixtures::{
     ReplayEvent, ReplayStepKind, SampleStepKind, SampleStepStatus, SampleThread, SampleTurn,
     SampleTurnStatus, SampleWorkStep,
@@ -40,7 +35,7 @@ pub(crate) struct ConversationState {
 }
 
 impl ConversationState {
-    /// Initializes the Composer, stage virtual scroller, IME shortcut interceptor, and scroller
+    /// Initializes the Composer, stage virtual scroller, and scroller
     /// telemetry observer, returning the state alongside its active subscriptions.
     pub(crate) fn new<V: 'static>(
         initial_turn_count: usize,
@@ -60,37 +55,6 @@ impl ConversationState {
                 .auto_grow(2, 8)
                 .placeholder(initial_placeholder)
                 .submit_on_enter(true)
-        });
-
-        let composer_for_ime = composer.clone();
-        let ime_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
-            if !composer_for_ime.focus_handle(cx).is_focused(window)
-                || !composer_for_ime.read(cx).is_composing()
-            {
-                return;
-            }
-            let modifiers = ShortcutModifiers {
-                platform: event.keystroke.modifiers.platform,
-                control: event.keystroke.modifiers.control,
-                shift: event.keystroke.modifiers.shift,
-                alt: event.keystroke.modifiers.alt,
-            };
-            if classify_shortcut_during_composition(
-                &event.keystroke.key,
-                modifiers,
-                ShortcutPlatform::current(),
-            ) == CompositionShortcutAction::Suppress
-            {
-                tracing::debug!(
-                    key = %event.keystroke.key,
-                    platform = modifiers.platform,
-                    control = modifiers.control,
-                    shift = modifiers.shift,
-                    alt = modifiers.alt,
-                    "suppressed shortcut during IME composition"
-                );
-                cx.stop_propagation();
-            }
         });
 
         let scroller_observer = cx.observe(&stage_scroller, |_this, scroller, cx| {
@@ -125,7 +89,7 @@ impl ConversationState {
                 streaming_text_subscription: None,
                 stage_focus,
             },
-            vec![ime_interceptor, scroller_observer, input_sub],
+            vec![scroller_observer, input_sub],
         )
     }
 
@@ -157,13 +121,6 @@ impl ConversationState {
     #[must_use]
     pub(crate) const fn stage_focus(&self) -> &FocusHandle {
         &self.stage_focus
-    }
-
-    /// Returns whether the Composer input currently holds an active IME composition.
-    #[must_use]
-    pub(crate) fn is_composer_composing(&self, window: &Window, cx: &App) -> bool {
-        self.composer.focus_handle(cx).is_focused(window)
-            && self.composition_state(cx).is_composing()
     }
 
     /// Returns whether `turn_id`'s work rail is currently expanded.

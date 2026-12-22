@@ -317,6 +317,7 @@ fn work_rail_and_tool_step_expansion_survives_streaming_updates(cx: &mut TestApp
         draw_frame(&mut visual_cx);
         let has_output = visual_cx.update(|_, cx| {
             view.read(cx)
+                .fixture()
                 .catalog
                 .thread("th-window")
                 .and_then(|thread| thread.turns.iter().find(|t| t.id == "replay-turn-stream"))
@@ -347,12 +348,18 @@ fn work_rail_and_tool_step_expansion_survives_streaming_updates(cx: &mut TestApp
 
     visual_cx.update(|_, cx| {
         let wb = view.read(cx);
-        assert!(wb.conversation.is_work_expanded("replay-turn-stream"));
         assert!(
-            wb.conversation
+            wb.fixture()
+                .conversation
+                .is_work_expanded("replay-turn-stream")
+        );
+        assert!(
+            wb.fixture()
+                .conversation
                 .is_work_step_expanded("replay-turn-stream", "replay-step-shell")
         );
         let output = wb
+            .fixture()
             .catalog
             .thread("th-window")
             .and_then(|thread| thread.turns.iter().find(|t| t.id == "replay-turn-stream"))
@@ -477,7 +484,7 @@ fn stress_1000_turns_lazy_views_scroll_and_composer_focus_stability(cx: &mut Tes
 
     // Type draft text in composer while scrolling through history and stepping streaming replay.
     visual_cx.update(|window, cx| {
-        let composer = view.read(cx).conversation.composer().clone();
+        let composer = view.read(cx).fixture().conversation.composer().clone();
         composer.update(cx, |state, cx| {
             state.replace_text_in_range(None, "验证 1000 Turn 流式并发输入稳定性", window, cx);
         });
@@ -501,14 +508,20 @@ fn stress_1000_turns_lazy_views_scroll_and_composer_focus_stability(cx: &mut Tes
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert!(
-            wb.conversation
+            wb.fixture()
+                .conversation
                 .composer()
                 .focus_handle(cx)
                 .is_focused(window),
             "background streaming and scrolling must not steal composer focus"
         );
         assert_eq!(
-            wb.conversation.composer().read(cx).value().as_ref(),
+            wb.fixture()
+                .conversation
+                .composer()
+                .read(cx)
+                .value()
+                .as_ref(),
             "验证 1000 Turn 流式并发输入稳定性"
         );
         let materialized = wb.materialized_turn_view_count();

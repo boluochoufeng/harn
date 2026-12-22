@@ -370,13 +370,31 @@ pub(crate) fn apply_harn_theme(appearance: HarnAppearance, cx: &mut App) {
         theme.colors.caret = palette.fg;
         theme.colors.selection = palette.selection;
         theme.colors.success = palette.ready;
+        theme.colors.overlay = rgba(0x00000066).into();
         theme.colors.danger = palette.error;
+        theme.colors.danger_foreground = palette.canvas;
+        theme.colors.button_danger = rgb(0xb42318).into();
+        theme.colors.button_danger_hover = rgb(0x992015).into();
+        theme.colors.button_danger_active = rgb(0x811b13).into();
+        theme.colors.button_danger_foreground = rgb(0xffffff).into();
+        theme.colors.primary_hover = palette.ink_bg.opacity(0.90);
+        theme.colors.primary_active = palette.ink_bg.opacity(0.82);
         theme.colors.warning = palette.decision;
         theme.colors.list_hover = palette.hover;
         theme.colors.link = palette.running_fg;
         theme.colors.link_hover = palette.running;
         theme.colors.primary = palette.ink_bg;
         theme.colors.primary_foreground = palette.ink_fg;
+        theme.colors.button = palette.elevated;
+        theme.colors.button_hover = palette.elevated_2;
+        theme.colors.button_active = palette.active;
+        theme.colors.button_foreground = palette.fg;
+        theme.colors.button_primary = palette.ink_bg;
+        theme.colors.button_primary_foreground = palette.ink_fg;
+        theme.colors.button_primary_hover = theme.colors.primary_hover;
+        theme.colors.button_primary_active = theme.colors.primary_active;
+        theme.colors.list_active = palette.active;
+        theme.colors.list_active_border = palette.border_strong;
         theme.colors.secondary = palette.elevated;
         theme.colors.secondary_hover = palette.elevated_2;
         theme.colors.secondary_foreground = palette.fg;
@@ -420,6 +438,45 @@ mod tests {
         FALLBACK_MONO_FONT, HarnAppearance, HarnFonts, HarnPalette, SYSTEM_UI_FONT,
         ThreadBadgeState,
     };
+
+    #[gpui_kit::test]
+    fn dialog_controls_have_readable_text_in_both_themes(cx: &mut gpui_kit::TestAppContext) {
+        fn luminance(color: gpui_kit::Rgba) -> f32 {
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for appearance in [HarnAppearance::Dark, HarnAppearance::Light] {
+                super::apply_harn_theme(appearance, cx);
+                let c = &super::Theme::global(cx).colors;
+                for (foreground, background) in [
+                    (c.foreground, c.list_hover),
+                    (c.button_foreground, c.button),
+                    (c.button_primary_foreground, c.button_primary),
+                    (c.button_primary_foreground, c.button_primary_active),
+                    (c.button_danger_foreground, c.button_danger),
+                    (c.button_danger_foreground, c.button_danger_hover),
+                    (c.button_danger_foreground, c.button_danger_active),
+                    (c.danger_foreground, c.danger),
+                ] {
+                    let a = luminance(foreground.to_rgb());
+                    let b = luminance(c.background.to_rgb().blend(background.to_rgb()));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "{appearance:?} {foreground:?} on {background:?} has contrast {ratio}"
+                    );
+                }
+            }
+        });
+    }
 
     #[test]
     fn appearance_toggle_round_trips() {

@@ -9,10 +9,12 @@ use gpui_kit::{AssetSource, Result, SharedString};
 icon_assets!(
     HarnExtraIcons,
     [
+        ArrowLeft,
         ArrowUpRight,
         Brain,
         CircleAlert,
         CircleCheck,
+        CornerDownRight,
         FileDiff,
         FilePenLine,
         FileText,
@@ -85,10 +87,12 @@ mod tests {
         }
 
         let extra_icons = [
+            LucideIcon::ArrowLeft,
             LucideIcon::ArrowUpRight,
             LucideIcon::Brain,
             LucideIcon::CircleAlert,
             LucideIcon::CircleCheck,
+            LucideIcon::CornerDownRight,
             LucideIcon::FileDiff,
             LucideIcon::FilePenLine,
             LucideIcon::FileText,

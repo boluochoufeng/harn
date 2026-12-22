@@ -1,5 +1,13 @@
 //! Binary entrypoint for the native GPUI Harn desktop workbench.
 
-fn main() {
-    harn_desktop::run();
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match harn_desktop::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }

@@ -5,34 +5,20 @@ use std::path::{Path, PathBuf};
 use harn_client::{ClientConfig, ClientError, ClientErrorCategory, ConnectionError, TimeoutStage};
 use harn_protocol::{SystemHelloResult, SystemStatusResult};
 
+use crate::catalog::{CatalogState, DaemonOpId, NavigationState, RemovalLocks, Update};
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Monotonic identifier correlating asynchronous daemon bridge commands and events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub(crate) struct DaemonOpId(u64);
-
-impl DaemonOpId {
-    /// Wraps a raw numeric operation identifier.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the next monotonic operation identifier, saturating at `u64::MAX`.
-    #[must_use]
-    pub(crate) const fn next(self) -> Self {
-        Self(self.0.saturating_add(1))
-    }
-}
+/// Identifies one connection attempt and invalidates late socket events.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionGen(u64);
 
 /// Startup configuration controlling whether the workbench connects to a local `harnd` daemon.
 #[derive(Debug)]
 pub(crate) enum DaemonBootstrap {
-    /// Disables the background bridge and socket I/O completely for offline UI tests.
-    #[cfg(test)]
+    /// Disables the background bridge and socket I/O for offline fixture sessions.
     Disabled,
     /// Spawns the background bridge and immediately initiates a connection using the resolved
     /// configuration (or surfaces the resolution error immediately).
@@ -50,7 +36,7 @@ pub(crate) struct DaemonSnapshot {
     /// Handshake metadata returned by `system.hello`.
     pub(crate) hello: SystemHelloResult,
     /// Runtime counters returned by `system.status`.
-    pub(crate) status: SystemStatusResult,
+    pub(crate) status: Option<SystemStatusResult>,
 }
 
 /// In-flight refresh state while maintaining an established `harnd` connection.
@@ -168,205 +154,212 @@ impl DaemonErrorReport {
 pub(crate) enum DaemonConnectionState {
     /// No active connection and no pending attempt.
     Disconnected,
-    /// Connecting, performing `system.hello`, or fetching the initial `system.status`.
+    /// Connecting, performing `system.hello`.
     Connecting,
-    /// Handshake and at least one status query succeeded.
+    /// Handshake succeeded and global synchronization has started.
     Connected {
         /// Latest snapshot received from `harnd`.
         snapshot: DaemonSnapshot,
         /// Whether a follow-up status refresh is currently running.
         sync: ConnectedSyncState,
     },
-    /// The most recent connect or refresh attempt failed.
+    /// The connection or projection failed.
     Error(DaemonErrorReport),
 }
 
-/// Asynchronous event emitted from the background Tokio bridge back to the GPUI view.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DaemonEvent {
-    /// A connection attempt completed handshake and initial `system.status`.
-    Connected {
-        /// Operation identifier assigned when the connect or reconnect command was issued.
-        op_id: DaemonOpId,
-        /// Fresh handshake and status snapshot.
-        snapshot: DaemonSnapshot,
-    },
-    /// A `system.status` refresh completed over an open connection.
-    StatusUpdated {
-        /// Operation identifier assigned when the refresh command was issued.
-        op_id: DaemonOpId,
-        /// Updated runtime status counters.
-        status: SystemStatusResult,
-    },
-    /// An explicit disconnect completed and closed any active socket.
-    Disconnected {
-        /// Operation identifier assigned when the disconnect command was issued.
-        op_id: DaemonOpId,
-    },
-    /// A connect or refresh operation failed.
-    Failed {
-        /// Operation identifier of the failing command.
-        op_id: DaemonOpId,
-        /// Structured error report ready for UI display.
-        error: DaemonErrorReport,
-    },
+/// Tags every event, including terminal failures, with its owning session.
+pub(super) struct DaemonEvent(pub(super) SessionGen, pub(super) Event);
+
+/// Carries an ordered change from the single socket consumer.
+pub(super) enum Event {
+    /// Installs handshake metadata before the subscription is ready.
+    Connected(DaemonSnapshot),
+    /// Completes an independent diagnostic query.
+    Status(DaemonOpId, Result<SystemStatusResult, DaemonErrorReport>),
+    /// Freezes writes while a replacement snapshot is being staged.
+    Resyncing,
+    /// Commits a coordinated projection.
+    Snapshot(Box<CatalogState>),
+    /// Applies a single incremental push.
+    Update(Update),
+    /// Releases a typed result only after preceding UI updates.
+    RpcCompleted(DaemonOpId, Box<dyn FnOnce() + Send>),
+    /// Confirms an explicit socket close.
+    Disconnected,
+    /// Terminates the session and releases outstanding operations.
+    Failed(DaemonErrorReport),
 }
 
-/// Pure UI state machine tracking the target daemon socket, active operation ID, and latest state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Tracks the connection and the last complete projection visible to the workbench.
 pub(crate) struct DaemonStatusModel {
     target_socket: Option<PathBuf>,
     connection: DaemonConnectionState,
-    latest_op_id: DaemonOpId,
-    active_op_id: Option<DaemonOpId>,
+    /// Rejects events from retired sockets.
+    pub(crate) session: SessionGen,
+    /// Allocates IDs shared by diagnostics and lifecycle calls.
+    pub(super) ops: DaemonOpId,
+    status_request: Option<DaemonOpId>,
+    disconnecting: bool,
+    /// Reports a diagnostic failure without discarding a healthy subscription.
+    pub(crate) status_error: Option<DaemonErrorReport>,
+    /// Retains the last complete catalog during reconnects and lag recovery.
+    pub(crate) catalog: Option<Box<CatalogState>>,
+    /// Tracks selection without loading conversation history.
+    pub(crate) navigation: NavigationState,
+    /// Indicates that the visible catalog belongs to the active subscription.
+    pub(crate) synced: bool,
+    /// Keeps deletion locks until response or connection teardown.
+    pub(crate) locks: RemovalLocks,
 }
 
 impl DaemonStatusModel {
-    /// Creates a disconnected model with no target socket (used when daemon integration is disabled).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn new_disabled() -> Self {
-        Self {
-            target_socket: None,
-            connection: DaemonConnectionState::Disconnected,
-            latest_op_id: DaemonOpId(0),
-            active_op_id: None,
-        }
-    }
-
-    /// Creates a model initialized with `target_socket` and `initial` connection state.
-    #[must_use]
-    pub(crate) fn new_with_target(
+    /// Creates a disconnected model without starting I/O.
+    pub(super) fn new_with_target(
         target_socket: Option<PathBuf>,
-        initial: DaemonConnectionState,
+        connection: DaemonConnectionState,
     ) -> Self {
         Self {
             target_socket,
-            connection: initial,
-            latest_op_id: DaemonOpId(0),
-            active_op_id: None,
+            connection,
+            session: SessionGen::default(),
+            ops: DaemonOpId::default(),
+            status_request: None,
+            disconnecting: false,
+            status_error: None,
+            catalog: None,
+            navigation: NavigationState::default(),
+            synced: false,
+            locks: RemovalLocks::default(),
         }
     }
 
-    /// Returns the configured target Unix socket path, if resolved.
-    #[must_use]
+    /// Returns the resolved socket path for diagnostics.
     pub(crate) fn target_socket(&self) -> Option<&Path> {
         self.target_socket.as_deref()
     }
 
     /// Returns the current connection state.
-    #[must_use]
     pub(crate) const fn connection(&self) -> &DaemonConnectionState {
         &self.connection
     }
 
-    /// Returns `true` while a connect, refresh, or disconnect operation is in flight.
-    #[must_use]
+    /// Reports pending transport or diagnostic activity.
     pub(crate) const fn is_busy(&self) -> bool {
-        self.active_op_id.is_some()
-            || matches!(
-                self.connection,
-                DaemonConnectionState::Connecting
-                    | DaemonConnectionState::Connected {
-                        sync: ConnectedSyncState::Refreshing,
-                        ..
-                    }
-            )
+        self.disconnecting
+            || self.status_request.is_some()
+            || matches!(self.connection, DaemonConnectionState::Connecting)
     }
 
-    /// Returns the most recently allocated operation identifier.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn latest_op_id(&self) -> DaemonOpId {
-        self.latest_op_id
+    fn invalidate(&mut self) {
+        self.session.0 += 1;
+        self.synced = false;
+        self.disconnecting = false;
+        self.status_error = None;
+        self.status_request = None;
+        self.locks = RemovalLocks::default();
     }
 
-    /// Returns the currently executing operation identifier, if any.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn active_op_id(&self) -> Option<DaemonOpId> {
-        self.active_op_id
-    }
-
-    /// Advances the operation counter and transitions into [`DaemonConnectionState::Connecting`].
-    pub(crate) fn begin_connect(&mut self) -> DaemonOpId {
-        let op_id = self.advance_op_id();
+    /// Retires the old session before scheduling a new handshake.
+    pub(super) fn begin_connect(&mut self) -> (SessionGen, DaemonOpId) {
+        self.invalidate();
         self.connection = DaemonConnectionState::Connecting;
-        op_id
+        let op = self.ops.next();
+        self.status_request = Some(op);
+        (self.session, op)
     }
 
-    /// Advances the operation counter and marks either an in-place refresh or a reconnect attempt.
-    pub(crate) fn begin_refresh(&mut self) -> DaemonOpId {
-        let op_id = self.advance_op_id();
-        match &mut self.connection {
-            DaemonConnectionState::Connected { sync, .. } => {
-                *sync = ConnectedSyncState::Refreshing;
-            }
-            DaemonConnectionState::Disconnected
-            | DaemonConnectionState::Connecting
-            | DaemonConnectionState::Error(_) => {
-                self.connection = DaemonConnectionState::Connecting;
-            }
-        }
-        op_id
-    }
-
-    /// Advances the operation counter and transitions immediately into
-    /// [`DaemonConnectionState::Disconnected`].
-    pub(crate) fn begin_disconnect(&mut self) -> DaemonOpId {
-        let op_id = self.advance_op_id();
-        self.connection = DaemonConnectionState::Disconnected;
-        op_id
-    }
-
-    /// Applies an asynchronous [`DaemonEvent`] only when its operation identifier matches the active
-    /// operation identifier, ignoring stale or unsolicited events. Returns `true` when visible
-    /// state changed.
-    pub(crate) fn apply_event(&mut self, event: DaemonEvent) -> bool {
-        let event_op_id = match &event {
-            DaemonEvent::Connected { op_id, .. }
-            | DaemonEvent::StatusUpdated { op_id, .. }
-            | DaemonEvent::Disconnected { op_id }
-            | DaemonEvent::Failed { op_id, .. } => *op_id,
+    /// Keeps the subscription live while requesting new diagnostic counters.
+    pub(super) fn begin_refresh(&mut self) -> Option<DaemonOpId> {
+        let DaemonConnectionState::Connected { sync, .. } = &mut self.connection else {
+            return None;
         };
-        if self.active_op_id != Some(event_op_id) {
+        if self.status_request.is_some() {
+            return None;
+        }
+        *sync = ConnectedSyncState::Refreshing;
+        self.status_request = Some(self.ops.next());
+        self.status_request
+    }
+
+    /// Makes outstanding events stale immediately while waiting for socket close.
+    pub(super) fn begin_disconnect(&mut self) -> SessionGen {
+        self.invalidate();
+        self.disconnecting = true;
+        self.connection = DaemonConnectionState::Disconnected;
+        self.session
+    }
+
+    /// Applies only matching events on the UI thread, in bridge delivery order.
+    pub(super) fn apply_event(&mut self, DaemonEvent(session, event): DaemonEvent) -> bool {
+        if self.session != session {
             return false;
         }
-        self.active_op_id = None;
+        let preferred = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.workspace(self.navigation.active_workspace.as_ref()?))
+            .map(|w| w.project_id.clone());
         match event {
-            DaemonEvent::Connected { snapshot, .. } => {
-                self.target_socket = Some(snapshot.socket_path.clone());
+            Event::Connected(snapshot)
+                if matches!(self.connection, DaemonConnectionState::Connecting) =>
+            {
                 self.connection = DaemonConnectionState::Connected {
                     snapshot,
-                    sync: ConnectedSyncState::Idle,
+                    sync: ConnectedSyncState::Refreshing,
                 };
-                true
             }
-            DaemonEvent::StatusUpdated { status, .. } => match &mut self.connection {
-                DaemonConnectionState::Connected { snapshot, sync } => {
-                    snapshot.status = status;
-                    *sync = ConnectedSyncState::Idle;
-                    true
-                }
-                DaemonConnectionState::Disconnected
-                | DaemonConnectionState::Connecting
-                | DaemonConnectionState::Error(_) => false,
-            },
-            DaemonEvent::Disconnected { .. } => {
-                self.connection = DaemonConnectionState::Disconnected;
-                true
-            }
-            DaemonEvent::Failed { error, .. } => {
+            Event::Disconnected if self.disconnecting => self.disconnecting = false,
+            Event::Failed(error) if !self.disconnecting => {
+                self.invalidate();
                 self.connection = DaemonConnectionState::Error(error);
-                true
             }
+            _ if !matches!(self.connection, DaemonConnectionState::Connected { .. }) => {
+                return false;
+            }
+            Event::Status(id, status) if Some(id) == self.status_request => {
+                self.status_request = None;
+                if let DaemonConnectionState::Connected { snapshot, sync } = &mut self.connection {
+                    *sync = ConnectedSyncState::Idle;
+                    match status {
+                        Ok(result) => {
+                            snapshot.status = Some(result);
+                            self.status_error = None;
+                        }
+                        Err(report) => self.status_error = Some(report),
+                    }
+                }
+            }
+            Event::Snapshot(next) => {
+                let removed = self
+                    .catalog
+                    .as_ref()
+                    .map(|old| old.removed_by(&next))
+                    .unwrap_or_default();
+                self.navigation
+                    .reconcile(&next, &removed, preferred.as_ref());
+                self.catalog = Some(next);
+                self.synced = true;
+            }
+            Event::Resyncing => self.synced = false,
+            Event::Update(update) if self.synced => {
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .expect("a synchronized session owns a complete projection");
+                let membership = matches!(update, Update::Catalog(_));
+                let removed = catalog.apply(update);
+                if membership {
+                    self.navigation
+                        .reconcile(catalog, &removed, preferred.as_ref());
+                }
+            }
+            Event::RpcCompleted(id, deliver) => {
+                self.locks.release(id);
+                deliver();
+            }
+            _ => return false,
         }
-    }
-
-    fn advance_op_id(&mut self) -> DaemonOpId {
-        self.latest_op_id = self.latest_op_id.next();
-        self.active_op_id = Some(self.latest_op_id);
-        self.latest_op_id
+        true
     }
 }
 
@@ -409,7 +402,7 @@ mod tests {
                 host_os: "macos".to_owned(),
                 latest_event_seq: EventSeq::new(7),
             },
-            status: SystemStatusResult {
+            status: Some(SystemStatusResult {
                 focus_counts: FocusCounts {
                     needs_decision: 1,
                     ready: 2,
@@ -418,7 +411,7 @@ mod tests {
                 active_turns,
                 memory_rss_bytes: 12 * MIB + MIB / 2,
                 cgroup_available: false,
-            },
+            }),
         }
     }
 
@@ -431,81 +424,40 @@ mod tests {
         assert_eq!(model.connection(), &DaemonConnectionState::Disconnected);
         assert!(!model.is_busy());
 
-        let op1 = model.begin_connect();
-        assert_eq!(model.connection(), &DaemonConnectionState::Connecting);
-        assert!(model.is_busy());
-        assert_eq!(model.active_op_id(), Some(op1));
-
-        let op2 = model.begin_connect();
-        assert!(op2 > op1);
-        assert_eq!(model.latest_op_id(), op2);
-
-        // Stale event from op1 must be ignored.
-        assert!(!model.apply_event(DaemonEvent::Connected {
-            op_id: op1,
-            snapshot: sample_snapshot(9),
-        }));
-        assert_eq!(model.connection(), &DaemonConnectionState::Connecting);
-        assert!(model.is_busy());
-
-        assert!(model.apply_event(DaemonEvent::Connected {
-            op_id: op2,
-            snapshot: sample_snapshot(1),
-        }));
+        let (old, _) = model.begin_connect();
+        let (session, op) = model.begin_connect();
+        assert!(!model.apply_event(DaemonEvent(old, Event::Connected(sample_snapshot(9)))));
+        assert!(model.apply_event(DaemonEvent(session, Event::Connected(sample_snapshot(1)))));
+        assert!(model.apply_event(DaemonEvent(
+            session,
+            Event::Status(op, Ok(sample_snapshot(2).status.unwrap()))
+        )));
         assert!(!model.is_busy());
+        let refresh = model.begin_refresh().unwrap();
+        assert!(!model.apply_event(DaemonEvent(
+            session,
+            Event::Status(op, Ok(sample_snapshot(4).status.unwrap()))
+        )));
+        assert!(model.apply_event(DaemonEvent(
+            session,
+            Event::Status(refresh, Ok(sample_snapshot(3).status.unwrap()))
+        )));
         assert_eq!(
             model.connection(),
             &DaemonConnectionState::Connected {
-                snapshot: sample_snapshot(1),
-                sync: ConnectedSyncState::Idle,
+                snapshot: sample_snapshot(3),
+                sync: ConnectedSyncState::Idle
             }
         );
-
-        let op3 = model.begin_refresh();
-        assert!(matches!(
-            model.connection(),
-            DaemonConnectionState::Connected {
-                sync: ConnectedSyncState::Refreshing,
-                ..
-            }
-        ));
-        assert!(model.is_busy());
-
-        let mut updated = sample_snapshot(3).status;
-        updated.focus_counts.error = 1;
-        assert!(model.apply_event(DaemonEvent::StatusUpdated {
-            op_id: op3,
-            status: updated.clone(),
-        }));
+        let closing = model.begin_disconnect();
+        assert!(!model.apply_event(DaemonEvent(
+            session,
+            Event::Failed(DaemonErrorReport::configuration("stale", "stale"))
+        )));
+        assert!(!model.apply_event(DaemonEvent(session, Event::Snapshot(Box::default()))));
+        assert!(model.apply_event(DaemonEvent(closing, Event::Disconnected)));
         assert!(!model.is_busy());
-        match model.connection() {
-            DaemonConnectionState::Connected { snapshot, sync } => {
-                assert_eq!(*sync, ConnectedSyncState::Idle);
-                assert_eq!(snapshot.status, updated);
-            }
-            other => panic!("expected connected state, got {other:?}"),
-        }
-
-        let op4 = model.begin_disconnect();
-        assert_eq!(model.connection(), &DaemonConnectionState::Disconnected);
-        assert!(!model.apply_event(DaemonEvent::Failed {
-            op_id: op3,
-            error: DaemonErrorReport::configuration("stale", "stale"),
-        }));
-        assert!(model.apply_event(DaemonEvent::Disconnected { op_id: op4 }));
-        assert!(!model.is_busy());
-        assert_eq!(model.connection(), &DaemonConnectionState::Disconnected);
-
-        // Duplicate completions, zero op_id on an idle model, and out-of-range future op_ids must
-        // all be ignored once `active_op_id` is `None`.
-        for ignored_op in [DaemonOpId::new(0), op4, op4.next()] {
-            assert!(!model.apply_event(DaemonEvent::Connected {
-                op_id: ignored_op,
-                snapshot: sample_snapshot(9),
-            }));
-            assert_eq!(model.connection(), &DaemonConnectionState::Disconnected);
-            assert!(model.active_op_id().is_none());
-        }
+        assert!(!model.apply_event(DaemonEvent(closing, Event::Disconnected)));
     }
 
     #[test]

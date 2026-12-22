@@ -6,6 +6,10 @@ use gpui_kit::{App, KeyBinding, Menu, MenuItem, actions};
 actions!(
     harn_desktop,
     [
+        OpenPalette,
+        NextAttention,
+        JumpBack,
+        NewWorkspace,
         Quit,
         CloseWindow,
         ToggleSidebar,
@@ -19,6 +23,22 @@ actions!(
 /// Registers desktop keyboard shortcuts and native menus on the GPUI application.
 pub(crate) fn configure_app_bindings(cx: &mut App) {
     cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-k", OpenPalette, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-k", OpenPalette, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-j", NextAttention, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-j", NextAttention, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-[", JumpBack, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-[", JumpBack, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-n", NewWorkspace, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-n", NewWorkspace, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-q", Quit, None),
         #[cfg(not(target_os = "macos"))]

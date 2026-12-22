@@ -1,0 +1,330 @@
+//! Renders a shared tab strip and panel controls from lightweight thread metadata.
+
+use super::{WorkbenchContent, WorkbenchView};
+use crate::catalog::Attention;
+use crate::ui::{
+    HarnPalette, PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, ThreadBadgeState,
+    icon_action_button, render_status_glyph,
+};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{Icon, IconName, h_flex};
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    menu::{ContextMenuExt as _, DropdownMenu as _},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WindowControlArea, div, px,
+};
+use harn_protocol::ThreadId;
+
+impl From<Attention> for ThreadBadgeState {
+    fn from(a: Attention) -> Self {
+        match a {
+            Attention::Idle => Self::Idle,
+            Attention::Running => Self::Running,
+            Attention::Ready => Self::Ready,
+            Attention::Error => Self::Error,
+            Attention::NeedsDecision => Self::NeedsDecision,
+        }
+    }
+}
+
+enum TabId {
+    Live(ThreadId),
+    Fixture(String),
+}
+struct Tab {
+    id: TabId,
+    title: String,
+    badge: ThreadBadgeState,
+    nested: bool,
+    selected: bool,
+    provider: String,
+}
+
+impl WorkbenchView {
+    pub(super) fn render_stage_header(
+        &self,
+        palette: HarnPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut tabs = Vec::new();
+        let mut breadcrumb = None;
+        let mut stats = None;
+        match &self.content {
+            WorkbenchContent::Fixture(f) => {
+                stats = Some(f.review.total_stats());
+                if let Some(w) = f.catalog.workspace(&f.active_workspace_id) {
+                    breadcrumb = Some(format!("{} / {}", f.catalog.project_name, w.branch));
+                }
+                for t in f.catalog.threads_for_workspace(&f.active_workspace_id) {
+                    tabs.push(Tab {
+                        id: TabId::Fixture(t.id.clone()),
+                        title: t.title.clone(),
+                        badge: t.state,
+                        nested: false,
+                        selected: f.active_thread_id == t.id,
+                        provider: t.driver_label.clone(),
+                    });
+                }
+            }
+            WorkbenchContent::Live { .. } => {
+                let status = self.daemon.status();
+                let nav = &status.navigation;
+                if let Some(c) = &status.catalog
+                    && let Some(id) = &nav.active_workspace
+                {
+                    if let Some(w) = c.workspace(id)
+                        && let Some(project) = c.projects.iter().find(|p| p.id == w.project_id)
+                    {
+                        breadcrumb = Some(format!("{} / {}", project.name, w.branch_or_change));
+                    }
+                    let workspace_tabs = c.tabs(id);
+                    let mixed_providers = workspace_tabs.windows(2).any(|pair| {
+                        pair[0].0.provider_instance_id != pair[1].0.provider_instance_id
+                    });
+                    for (t, nested) in workspace_tabs {
+                        tabs.push(Tab {
+                            id: TabId::Live(t.id.clone()),
+                            title: if t.title.trim().is_empty() {
+                                "Untitled thread".to_owned()
+                            } else {
+                                t.title.clone()
+                            },
+                            badge: Attention::from(&t.status).into(),
+                            nested,
+                            selected: nav.active_thread() == Some(&t.id),
+                            provider: if mixed_providers {
+                                c.provider_instances
+                                    .iter()
+                                    .find(|p| p.id == t.provider_instance_id)
+                                    .map(|p| p.label.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        let multiple = tabs.len() > 1;
+        let collapsed = !self.layout.sidebar().is_visible();
+        let visible = self.layout.diff().is_visible();
+        let strip = h_flex()
+            .id("thread-tabs")
+            .min_w_0()
+            .flex_1()
+            .gap(px(6.))
+            .overflow_x_scroll()
+            .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
+                let id = match &tab.id {
+                    TabId::Live(id) => id.as_str(),
+                    TabId::Fixture(id) => id,
+                };
+                let label = format!(
+                    "{} · {:?}{}",
+                    tab.title,
+                    tab.badge,
+                    if tab.nested { " · Worker" } else { "" }
+                );
+                let menu = match &tab.id {
+                    TabId::Live(id) => Some(Self::thread_menu(id, cx)),
+                    _ => None,
+                };
+                let row = h_flex()
+                    .id(SharedString::from(format!("tab-{id}")))
+                    .aria_label(label)
+                    .test_support()
+                    .h(px(28.))
+                    .min_w(px(64.))
+                    .max_w(px(240.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(tab.selected, |el| el.bg(palette.active))
+                    .hover(|s| s.bg(palette.hover))
+                    .on_click(cx.listener(move |this, _, window, cx| match &tab.id {
+                        TabId::Live(id) => {
+                            this.daemon.select_thread(id);
+                            this.show_conversation_stage(window, cx);
+                        }
+                        TabId::Fixture(id) => {
+                            window.focus(this.fixture().conversation.stage_focus(), cx);
+                            this.select_thread(id, window, cx);
+                        }
+                    }))
+                    .when(tab.nested, |el| {
+                        el.pl(px(14.)).child(
+                            Icon::new(LucideIcon::CornerDownRight)
+                                .size(px(13.))
+                                .text_color(palette.fg_muted),
+                        )
+                    })
+                    .child(render_status_glyph(tab.badge, palette))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(if tab.selected {
+                                palette.fg
+                            } else {
+                                palette.fg_muted
+                            })
+                            .child(tab.title),
+                    )
+                    .when(multiple && !tab.provider.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("tab-provider-{idx}")))
+                                .aria_label(tab.provider.clone())
+                                .test_support()
+                                .text_size(px(11.))
+                                .truncate()
+                                .text_color(palette.fg_muted)
+                                .child(tab.provider),
+                        )
+                    })
+                    .when(multiple && idx < 9, |el| {
+                        let hint = (idx + 1).to_string();
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("tab-shortcut-{idx}")))
+                                .aria_label(hint.clone())
+                                .test_support()
+                                .text_size(px(11.))
+                                .text_color(palette.fg_muted)
+                                .child(hint),
+                        )
+                    });
+                match menu {
+                    Some(menu) => row.context_menu(menu).into_any_element(),
+                    None => row.into_any_element(),
+                }
+            }));
+        h_flex()
+            .w_full()
+            .h(px(PANE_HEADER_HEIGHT_PX))
+            .flex_shrink_0()
+            .gap_2()
+            .border_b_1()
+            .border_color(palette.border)
+            .pl(px(if collapsed {
+                TRAFFIC_LIGHT_INSET_PX
+            } else {
+                14.
+            }))
+            .pr(px(14.))
+            .window_control_area(WindowControlArea::Drag)
+            .when(collapsed, |el| {
+                el.child(
+                    icon_action_button("stage-open-sidebar", IconName::PanelLeftOpen, palette)
+                        .test_support()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                        ),
+                )
+                .when_some(breadcrumb, |el, text| {
+                    el.child(
+                        div()
+                            .id("stage-breadcrumb")
+                            .aria_label(text.clone())
+                            .test_support()
+                            .text_size(px(12.))
+                            .truncate()
+                            .child(text),
+                    )
+                })
+            })
+            .when(self.daemon.status().navigation.can_return(), |el| {
+                el.child(
+                    icon_action_button("jump-back", LucideIcon::ArrowLeft, palette)
+                        .aria_label("Jump back")
+                        .test_support()
+                        .on_click(cx.listener(|this, _, window, cx| this.jump_back(window, cx))),
+                )
+            })
+            .child(strip)
+            .when_some(self.daemon.status().navigation.active_thread(), |el, id| {
+                el.child(
+                    Button::new("thread-menu")
+                        .compact()
+                        .ghost()
+                        .icon(IconName::Ellipsis)
+                        .accessibility_label("Thread actions")
+                        .dropdown_menu(Self::thread_menu(id, cx)),
+                )
+            })
+            .when(stats.is_some(), |el| {
+                el.child(icon_action_button("stage-new-tab", IconName::Plus, palette))
+                    .child(icon_action_button(
+                        "stage-thread-actions",
+                        IconName::Ellipsis,
+                        palette,
+                    ))
+                    .child(
+                        h_flex()
+                            .id("stage-open-editor")
+                            .gap_1()
+                            .text_size(px(12.))
+                            .child(Icon::new(IconName::ExternalLink).size(px(13.)))
+                            .child("Open"),
+                    )
+            })
+            .child(
+                h_flex()
+                    .id("stage-toggle-diff")
+                    .test_support()
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .px_2()
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .when(visible, |el| el.bg(palette.active))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_diff(window, cx)))
+                    .child(Icon::new(LucideIcon::FileDiff).size(px(13.)))
+                    .child(div().text_size(px(12.)).font_medium().child("Diff"))
+                    .when_some(stats, |el, (add, del)| {
+                        el.child(
+                            h_flex()
+                                .gap_1()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(px(11.5))
+                                .child(
+                                    div()
+                                        .text_color(palette.diff_add_fg)
+                                        .child(format!("+{add}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(palette.diff_del_fg)
+                                        .child(format!("-{del}")),
+                                ),
+                        )
+                    }),
+            )
+            .when(stats.is_some(), |el| {
+                el.child(
+                    icon_action_button("stage-add-side-pane", IconName::Plus, palette)
+                        .test_support()
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_diff_panel(window, cx)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}

@@ -16,7 +16,7 @@ gpui-kit = "1"
 harn-client = { path = "../../crates/harn-client" }
 harn-protocol = { path = "../../crates/harn-protocol" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

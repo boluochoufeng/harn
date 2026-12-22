@@ -161,6 +161,12 @@ pub(super) fn channel() -> (Arc<Shared>, NotificationReceiver) {
 }
 
 impl NotificationReceiver {
+    /// Returns the current FIFO length for draining a finite prefix after an RPC completes.
+    #[must_use]
+    pub fn queued_len(&self) -> usize {
+        self.rx.len()
+    }
+
     /// Receives the next notification or returns `None` after local closure and queue drain.
     ///
     /// # Errors
@@ -197,6 +203,23 @@ mod tests {
     //! Checks notification decoding and nonblocking queue behavior.
 
     use super::*;
+
+    #[tokio::test]
+    async fn queued_length_freezes_a_prefix_without_consuming_it() {
+        let (shared, mut receiver) = channel();
+        let push = || {
+            ServerNotification::ProjectionSnapshotEnd(
+                protocol::ProjectionSnapshotEndNotification {},
+            )
+        };
+        shared.notify(push(), 1).unwrap();
+        let prefix = receiver.queued_len();
+        shared.notify(push(), 1).unwrap();
+        assert_eq!(prefix, 1);
+        assert_eq!(receiver.queued_len(), 2);
+        receiver.recv().await.unwrap().unwrap();
+        assert_eq!(receiver.queued_len(), 1);
+    }
 
     #[test]
     fn closed_queue_releases_byte_permits_without_reporting_overflow() {

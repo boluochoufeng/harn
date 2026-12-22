@@ -1,4 +1,5 @@
 //! Cross-platform headless GPUI tests for daemon status rendering, focus, and bridge teardown.
+mod lifecycle;
 
 use std::fs;
 use std::future::Future;
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, EntityInputHandler as _, Focusable as _, Keystroke,
-    TestAppContext, VisualTestContext, px, size,
+    AnyWindowHandle, AppContext as _, Entity, Keystroke, TestAppContext, VisualTestContext, px,
+    size,
 };
 use harn_client::{ClientConfig, ClientErrorCategory, DaemonClient};
 use harn_protocol::{
@@ -216,6 +217,57 @@ async fn accept_and_verify_desktop_hello(listener: &UnixListener) -> UnixStream 
     stream
 }
 
+async fn push(
+    writer: &mut tokio::net::unix::WriteHalf<'_>,
+    method: &str,
+    params: serde_json::Value,
+) {
+    let frame = RpcFrame::Notification(harn_protocol::RpcNotification::new(method, Some(params)));
+    writer
+        .write_all(encode_ndjson_line(&frame).unwrap().as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn subscribe(
+    reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
+    writer: &mut tokio::net::unix::WriteHalf<'_>,
+) -> RpcRequest {
+    let a = read_request(reader).await.unwrap();
+    let b = read_request(reader).await.unwrap();
+    let (status, sub) = if a.method == METHOD_SYSTEM_STATUS {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(status.method, METHOD_SYSTEM_STATUS);
+    assert_eq!(sub.method, harn_protocol::METHOD_SYSTEM_SUBSCRIBE_EVENTS);
+    assert_eq!(sub.params.unwrap()["after_seq"], json!(42));
+    push(
+        writer,
+        "catalog.snapshot",
+        json!({"projects":[],"workspaces":[],"threads":[],"provider_instances":[]}),
+    )
+    .await;
+    push(writer, "projection.snapshot_end", json!({})).await;
+    write_response(
+        writer,
+        RpcResponse::ok(sub.id, json!({"subscribed":true,"latest_event_seq":42})),
+    )
+    .await;
+    status
+}
+
+fn neutral(wb: &WorkbenchView) -> &gpui_kit::FocusHandle {
+    let super::super::WorkbenchContent::Live {
+        neutral_stage_focus,
+    } = &wb.content
+    else {
+        panic!("daemon workbench must be live")
+    };
+    neutral_stage_focus
+}
+
 fn open_daemon_workbench(
     daemon: DaemonBootstrap,
     cx: &mut TestAppContext,
@@ -291,6 +343,8 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
     let sock_path = sock.path().to_path_buf();
     let accept_count = Arc::new(AtomicUsize::new(0));
     let accept_count_srv = Arc::clone(&accept_count);
+    let (publish, changed) = oneshot::channel();
+    let (resync, replace) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
 
     let server = MockServerHandle::spawn(sock_path.clone(), move |listener| async move {
@@ -299,7 +353,7 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
 
-        let st1 = read_request(&mut reader).await.expect("initial status");
+        let st1 = subscribe(&mut reader, &mut wh).await;
         assert_eq!(st1.method, METHOD_SYSTEM_STATUS);
         write_response(
             &mut wh,
@@ -318,6 +372,15 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         )
         .await;
 
+        if changed.await.is_err() {
+            return;
+        }
+        push(
+            &mut wh,
+            "focus.counts_changed",
+            json!({"needs_decision":3,"ready":5,"error":1}),
+        )
+        .await;
         let st2 = read_request(&mut reader).await.expect("refresh status");
         assert_eq!(st2.method, METHOD_SYSTEM_STATUS);
         write_response(
@@ -337,6 +400,10 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         )
         .await;
 
+        if replace.await.is_err() {
+            return;
+        }
+        push(&mut wh, "catalog.snapshot", live_snapshot()).await;
         let _ = done_rx.await;
     });
 
@@ -346,13 +413,14 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
 
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "connected state", |vcx| {
         vcx.update(|_, cx| {
-            matches!(
-                view.read(cx).daemon_state().connection(),
-                DaemonConnectionState::Connected {
-                    sync: ConnectedSyncState::Idle,
-                    ..
-                }
-            )
+            view.read(cx).daemon_state().synced
+                && matches!(
+                    view.read(cx).daemon_state().connection(),
+                    DaemonConnectionState::Connected {
+                        sync: ConnectedSyncState::Idle,
+                        ..
+                    }
+                )
         })
     });
 
@@ -400,8 +468,12 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
     );
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-focus-counts"),
-        "needs_decision=1 ready=2 error=3"
+        "needs_decision=0 ready=0 error=0"
     );
+    publish.send(()).unwrap();
+    wait_until(&mut visual_cx, WAIT_TIMEOUT, "live focus counts", |vcx| {
+        element_label(vcx, "daemon-row-focus-counts") == "needs_decision=3 ready=5 error=1"
+    });
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-memory-rss"),
         "12.5 MiB"
@@ -421,7 +493,11 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         |vcx| {
             vcx.update(|_, cx| match view.read(cx).daemon_state().connection() {
                 DaemonConnectionState::Connected { snapshot, sync } => {
-                    *sync == ConnectedSyncState::Idle && snapshot.status.active_turns == 5
+                    *sync == ConnectedSyncState::Idle
+                        && snapshot
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| s.active_turns == 5)
                 }
                 _ => false,
             })
@@ -432,6 +508,17 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-active-turns"),
         "5"
+    );
+    assert_eq!(
+        element_label(&mut visual_cx, "daemon-row-focus-counts"),
+        "needs_decision=3 ready=5 error=1"
+    );
+    resync.send(()).unwrap();
+    wait_until(
+        &mut visual_cx,
+        WAIT_TIMEOUT,
+        "status fallback during resync",
+        |vcx| vcx.update(|_, cx| !view.read(cx).daemon_state().synced),
     );
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-focus-counts"),
@@ -474,9 +561,20 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
         "Daemon socket not found"
     );
 
-    // Confirm UI remains responsive while displaying the error.
+    let check_actions = |vcx: &mut VisualTestContext| {
+        assert_eq!(element_label(vcx, "live-diagnostics"), "Daemon Status");
+        assert_eq!(element_label(vcx, "live-reconnect"), "Reconnect");
+        vcx.update(|window, _| {
+            let diagnostics = window.find("live-diagnostics").bounds();
+            let reconnect = window.find("live-reconnect").bounds();
+            assert_eq!(diagnostics.size.height, px(26.));
+            assert_eq!(reconnect.size.height, diagnostics.size.height);
+            assert!(diagnostics.right() < reconnect.left());
+        });
+    };
+    check_actions(&mut visual_cx);
     visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-card", cx);
+        window.click("live-diagnostics", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -502,23 +600,17 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
     );
 
     visual_cx.update(|window, cx| {
-        let composer = view.read(cx).conversation.composer().clone();
-        composer.update(cx, |state, cx| {
-            state.replace_text_in_range(None, "still responsive", window, cx);
-        });
+        assert!(neutral(view.read(cx)).is_focused(window));
         view.update(cx, |wb, cx| {
             wb.toggle_diff(window, cx);
             wb.toggle_theme(cx);
         });
     });
     draw_frame(&mut visual_cx);
+    check_actions(&mut visual_cx);
     visual_cx.update(|_, cx| {
         let wb = view.read(cx);
-        assert_eq!(
-            wb.conversation.composer().read(cx).value().as_ref(),
-            "still responsive"
-        );
-        assert_eq!(wb.layout.diff(), PanelVisibility::Collapsed);
+        assert_eq!(wb.layout.diff(), PanelVisibility::Visible);
         assert_eq!(wb.appearance, HarnAppearance::Light);
     });
 }
@@ -597,9 +689,9 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
 
     let server = MockServerHandle::spawn(sock_path.clone(), move |listener| async move {
         let mut stream = accept_and_verify_desktop_hello(&listener).await;
-        let (rh, _wh) = stream.split();
+        let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-        let st_req = read_request(&mut reader).await.expect("status expected");
+        let st_req = subscribe(&mut reader, &mut wh).await;
         assert_eq!(st_req.method, METHOD_SYSTEM_STATUS);
         let _ = in_flight_tx.send(());
         let _ = release_rx.await;
@@ -624,18 +716,15 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
         .recv_timeout(WAIT_TIMEOUT)
         .expect("server should observe in-flight system.status");
 
+    wait_until(
+        &mut visual_cx,
+        WAIT_TIMEOUT,
+        "catalog independent of status",
+        |vcx| vcx.update(|_, cx| view.read(cx).daemon_state().synced),
+    );
     // Exercise UI interactions while the status RPC is hung on the background Tokio thread.
     visual_cx.update(|window, cx| {
-        assert_eq!(
-            view.read(cx).daemon_state().connection(),
-            &DaemonConnectionState::Connecting
-        );
-        let composer = view.read(cx).conversation.composer().clone();
-        let focus_handle = composer.focus_handle(cx);
-        window.focus(&focus_handle, cx);
-        composer.update(cx, |state, cx| {
-            state.replace_text_in_range(None, "responsive during timeout", window, cx);
-        });
+        assert!(neutral(view.read(cx)).is_focused(window));
         view.update(cx, |wb, cx| {
             wb.toggle_diff(window, cx);
             wb.toggle_theme(cx);
@@ -644,11 +733,7 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
     draw_frame(&mut visual_cx);
     visual_cx.update(|_, cx| {
         let wb = view.read(cx);
-        assert_eq!(
-            wb.conversation.composer().read(cx).value().as_ref(),
-            "responsive during timeout"
-        );
-        assert_eq!(wb.layout.diff(), PanelVisibility::Collapsed);
+        assert_eq!(wb.layout.diff(), PanelVisibility::Visible);
         assert_eq!(wb.appearance, HarnAppearance::Light);
     });
 
@@ -659,8 +744,8 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
         |vcx| {
             vcx.update(|_, cx| {
                 matches!(
-                    view.read(cx).daemon_state().connection(),
-                    DaemonConnectionState::Error(report)
+                    view.read(cx).daemon_state().status_error.as_ref(),
+                    Some(report)
                         if report.category == ClientErrorCategory::Timeout
                 )
             })
@@ -697,7 +782,7 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
             let (rh, mut wh) = stream.split();
             let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
 
-            let st1 = read_request(&mut reader).await.expect("initial status");
+            let st1 = subscribe(&mut reader, &mut wh).await;
             write_response(
                 &mut wh,
                 RpcResponse::ok(
@@ -716,7 +801,7 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
         let mut stream = accept_and_verify_desktop_hello(&listener).await;
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-        let st_retry = read_request(&mut reader).await.expect("retry status");
+        let st_retry = subscribe(&mut reader, &mut wh).await;
         write_response(
             &mut wh,
             RpcResponse::ok(
@@ -744,7 +829,10 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
         vcx.update(|_, cx| {
             matches!(
                 view.read(cx).daemon_state().connection(),
-                DaemonConnectionState::Connected { .. }
+                DaemonConnectionState::Connected {
+                    sync: ConnectedSyncState::Idle,
+                    ..
+                }
             )
         })
     });
@@ -781,7 +869,10 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
     });
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "reconnected state", |vcx| {
         vcx.update(|_, cx| match view.read(cx).daemon_state().connection() {
-            DaemonConnectionState::Connected { snapshot, .. } => snapshot.status.active_turns == 7,
+            DaemonConnectionState::Connected { snapshot, .. } => snapshot
+                .status
+                .as_ref()
+                .is_some_and(|s| s.active_turns == 7),
             _ => false,
         })
     });
@@ -803,29 +894,19 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
     let (done_tx, done_rx) = oneshot::channel();
 
     let server = MockServerHandle::spawn(sock_path.clone(), move |listener| async move {
-        // First connection returns a frame-aligned server JSON-RPC error on `system.status`.
-        {
-            let mut stream = accept_and_verify_desktop_hello(&listener).await;
-            accept_count_srv.fetch_add(1, Ordering::SeqCst);
-            let (rh, mut wh) = stream.split();
-            let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-            let st1 = read_request(&mut reader).await.expect("initial status");
-            write_response(
-                &mut wh,
-                RpcResponse::err(
-                    Some(st1.id),
-                    RpcErrorObject::internal_error("store temporarily unavailable"),
-                ),
-            )
-            .await;
-            let _ = reader.next_line().await;
-        }
-
-        // Second connection succeeds when the user triggers sidebar refresh from Error state.
         let mut stream = accept_and_verify_desktop_hello(&listener).await;
         accept_count_srv.fetch_add(1, Ordering::SeqCst);
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let st1 = subscribe(&mut reader, &mut wh).await;
+        write_response(
+            &mut wh,
+            RpcResponse::err(
+                Some(st1.id),
+                RpcErrorObject::internal_error("store temporarily unavailable"),
+            ),
+        )
+        .await;
         let st2 = read_request(&mut reader).await.expect("recovery status");
         write_response(
             &mut wh,
@@ -851,12 +932,15 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "server RPC error", |vcx| {
-        vcx.update(|_, cx| match view.read(cx).daemon_state().connection() {
-            DaemonConnectionState::Error(report) => {
-                report.category == ClientErrorCategory::Server && report.rpc_code == Some(-32603)
-            }
-            _ => false,
-        })
+        vcx.update(
+            |_, cx| match view.read(cx).daemon_state().status_error.as_ref() {
+                Some(report) => {
+                    report.category == ClientErrorCategory::Server
+                        && report.rpc_code == Some(-32603)
+                }
+                _ => false,
+            },
+        )
     });
 
     visual_cx.update(|window, cx| {
@@ -873,12 +957,11 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
     );
     visual_cx.update(|window, _| {
         assert!(
-            window.find_all("daemon-disconnect-btn").is_empty(),
-            "failed connect must close any open socket and hide Disconnect"
+            !window.find_all("daemon-disconnect-btn").is_empty(),
+            "a diagnostic failure leaves the subscription connected"
         );
     });
 
-    // Clicking sidebar refresh from Error state must recover into Connected (not wedge in Connecting).
     visual_cx.update(|window, cx| {
         window.click("daemon-back-btn", cx);
     });
@@ -893,13 +976,17 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
         |vcx| {
             vcx.update(|_, cx| match view.read(cx).daemon_state().connection() {
                 DaemonConnectionState::Connected { snapshot, sync } => {
-                    *sync == ConnectedSyncState::Idle && snapshot.status.active_turns == 3
+                    *sync == ConnectedSyncState::Idle
+                        && snapshot
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| s.active_turns == 3)
                 }
                 _ => false,
             })
         },
     );
-    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
     assert_eq!(
         element_label(&mut visual_cx, "sidebar-daemon-summary"),
         "macos/aarch64 · 3 active"
@@ -917,29 +1004,18 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     {
         let (view, mut visual_cx, _window) = open_daemon_workbench(DaemonBootstrap::Disabled, cx);
         visual_cx.update(|window, cx| {
-            assert!(
-                view.read(cx)
-                    .conversation
-                    .composer()
-                    .focus_handle(cx)
-                    .is_focused(window)
-            );
+            assert!(neutral(view.read(cx)).is_focused(window));
             window.click("sidebar-daemon-refresh", cx);
         });
         draw_frame(&mut visual_cx);
         visual_cx.update(|window, cx| {
             let wb = view.read(cx);
             assert_eq!(wb.stage_view(), StageView::Conversation);
-            assert!(
-                wb.conversation
-                    .composer()
-                    .focus_handle(cx)
-                    .is_focused(window)
-            );
+            assert!(neutral(wb).is_focused(window));
         });
     }
 
-    // 2. Live connection: sidebar refresh keeps Composer focus; Mod+,/Mod+B/Mod+L/Escape/Disconnect
+    // 2. Live connection: sidebar refresh keeps stage focus; Mod+,/Mod+B/Mod+L/Escape/Disconnect
     // preserve valid center-pane focus at every step.
     let sock = TempSocket::new("kbd");
     let sock_path = sock.path().to_path_buf();
@@ -950,7 +1026,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
 
-        let st1 = read_request(&mut reader).await.expect("initial status");
+        let st1 = subscribe(&mut reader, &mut wh).await;
         write_response(
             &mut wh,
             RpcResponse::ok(
@@ -993,15 +1069,9 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         })
     });
 
-    // Clicking enabled `sidebar-daemon-refresh` must refresh without stealing Composer focus or opening DaemonStatus.
+    // Clicking enabled `sidebar-daemon-refresh` must refresh without stealing stage focus or opening DaemonStatus.
     visual_cx.update(|window, cx| {
-        assert!(
-            view.read(cx)
-                .conversation
-                .composer()
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert!(neutral(view.read(cx)).is_focused(window));
         window.click("sidebar-daemon-refresh", cx);
     });
     wait_until(
@@ -1011,7 +1081,11 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         |vcx| {
             vcx.update(|_, cx| match view.read(cx).daemon_state().connection() {
                 DaemonConnectionState::Connected { snapshot, sync } => {
-                    *sync == ConnectedSyncState::Idle && snapshot.status.active_turns == 4
+                    *sync == ConnectedSyncState::Idle
+                        && snapshot
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| s.active_turns == 4)
                 }
                 _ => false,
             })
@@ -1020,12 +1094,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.stage_view(), StageView::Conversation);
-        assert!(
-            wb.conversation
-                .composer()
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert!(neutral(wb).is_focused(window));
     });
 
     // Open DaemonStatus via Mod+,; move focus to sidebar; collapse sidebar via Mod+B.
@@ -1049,20 +1118,15 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         assert!(wb.daemon.focus_handle().is_focused(window));
     });
 
-    // Escape returns from DaemonStatus to Conversation and focuses Composer.
+    // Escape returns from DaemonStatus to Conversation and focuses the neutral stage.
     dispatch_key(&mut visual_cx, "escape");
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.stage_view(), StageView::Conversation);
-        assert!(
-            wb.conversation
-                .composer()
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert!(neutral(wb).is_focused(window));
     });
 
-    // Re-open DaemonStatus via Mod+,, then press Mod+L to jump back to Conversation + Composer.
+    // Re-open DaemonStatus via Mod+,, then verify Mod+L cannot target an absent composer.
     dispatch_key(&mut visual_cx, PRIMARY_COMMA);
     assert_eq!(
         visual_cx.update(|_, cx| view.read(cx).stage_view()),
@@ -1071,17 +1135,9 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     dispatch_key(&mut visual_cx, PRIMARY_L);
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.stage_view(), StageView::Conversation);
-        assert!(
-            wb.conversation
-                .composer()
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert_eq!(wb.stage_view(), StageView::DaemonStatus);
+        assert!(wb.daemon.focus_handle().is_focused(window));
     });
-
-    // Re-open DaemonStatus and click Disconnect.
-    dispatch_key(&mut visual_cx, PRIMARY_COMMA);
     visual_cx.update(|window, cx| {
         window.click("daemon-disconnect-btn", cx);
     });
@@ -1117,9 +1173,9 @@ fn window_close_cancels_hung_rpc_stops_bridge_and_leaves_listener_healthy(cx: &m
         // First connection hangs on system.status until the desktop window closes and drops it.
         {
             let mut stream = accept_and_verify_desktop_hello(&listener).await;
-            let (rh, _wh) = stream.split();
+            let (rh, mut wh) = stream.split();
             let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-            let st_req = read_request(&mut reader).await.expect("status expected");
+            let st_req = subscribe(&mut reader, &mut wh).await;
             assert_eq!(st_req.method, METHOD_SYSTEM_STATUS);
             let _ = in_flight_tx.send(());
             let next = reader.next_line().await.expect("eof read should succeed");
@@ -1192,5 +1248,331 @@ fn window_close_cancels_hung_rpc_stops_bridge_and_leaves_listener_healthy(cx: &m
         client.close().await.expect("probe client closes cleanly");
     });
 
+    server.join();
+}
+
+fn live_snapshot() -> serde_json::Value {
+    let workspace = |id: &str, parent: Option<&str>| {
+        json!({
+            "id":id,"project_id":"repo","name":id,"parent_workspace_id":parent,
+            "branch_or_change":id,"path":format!("/repo/{id}"),"base_ref":"main",
+            "vcs_kind":if parent.is_none(){"project_folder"}else{"git_worktree"},
+            "sort_order":0,"created_at_ms":1,"updated_at_ms":1
+        })
+    };
+    let thread = |id: &str, parent: Option<&str>| {
+        json!({
+            "id":id,"workspace_id":"main","parent_thread_id":parent,"title":id,
+            "provider_instance_id":"account","hold_auto_wake":false,
+            "role":if parent.is_some(){json!({"kind":"worker","dispatch_depth":1})}else{json!({"kind":"user"})},
+            "status":{"state":"ready"},"total_input_tokens":0,"total_output_tokens":0,
+            "created_at_ms":1,"updated_at_ms":1
+        })
+    };
+    json!({"projects":[{"id":"repo","environment_id":"local","name":"Live repo","root_path":"/repo",
+        "root_workspace_id":"main","default_base_ref":"main","created_at_ms":1,"updated_at_ms":1}],
+        "workspaces":[workspace("main",None),workspace("child",Some("main"))],
+        "threads":[thread("Build",None),thread("Review",Some("Build"))],
+        "provider_instances":[{"id":"account","label":"Codex","driver_kind":"codex",
+            "allow_as_worker":true,"created_at_ms":1,"updated_at_ms":1}]})
+}
+
+#[gpui_kit::test]
+fn live_tabs_limit_hints_and_show_only_known_mixed_provider_labels(cx: &mut TestAppContext) {
+    let socket = TempSocket::new("tabs");
+    let server = MockServerHandle::spawn(socket.path().to_path_buf(), move |listener| async move {
+        let mut stream = accept_and_verify_desktop_hello(&listener).await;
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let status = subscribe(&mut reader, &mut wh).await;
+        write_response(
+            &mut wh,
+            RpcResponse::ok(status.id, json!(sample_status(0, FocusCounts::default()))),
+        )
+        .await;
+
+        let mut snapshot = live_snapshot();
+        let mut other = snapshot["provider_instances"][0].clone();
+        other["id"] = json!("other");
+        other["label"] = json!("Work");
+        snapshot["provider_instances"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        let threads = snapshot["threads"].as_array_mut().unwrap();
+        let mut template = threads.remove(0);
+        threads.clear();
+        for idx in 0..10 {
+            template["id"] = json!(idx.to_string());
+            template["title"] = json!(idx.to_string());
+            template["provider_instance_id"] = json!(match idx {
+                0 => "account",
+                1 => "other",
+                _ => "missing",
+            });
+            threads.push(template.clone());
+        }
+        push(&mut wh, "catalog.snapshot", snapshot).await;
+        push(&mut wh, "projection.snapshot_end", json!({})).await;
+        assert!(read_request(&mut reader).await.is_none());
+    });
+    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    wait_until(&mut vcx, WAIT_TIMEOUT, "mixed provider tabs", |vcx| {
+        vcx.update(|window, _| !window.find_all("tab-0").is_empty())
+    });
+    assert_eq!(element_label(&mut vcx, "tab-provider-0"), "Codex");
+    assert_eq!(element_label(&mut vcx, "tab-provider-1"), "Work");
+    assert_eq!(element_label(&mut vcx, "tab-shortcut-8"), "9");
+    vcx.update(|window, cx| {
+        assert!(window.find_all("tab-provider-2").is_empty());
+        assert_eq!(window.find_all("tab-9").len(), 1);
+        assert!(window.find_all("tab-shortcut-9").is_empty());
+        view.update(cx, |wb, cx| wb.disconnect_daemon(cx));
+    });
+    server.join();
+}
+
+#[gpui_kit::test]
+fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
+    let socket = TempSocket::new("live");
+    let (start, show) = oneshot::channel();
+    let (commit, finish) = oneshot::channel();
+    let (disconnect, close) = oneshot::channel();
+    let server = MockServerHandle::spawn(socket.path().to_path_buf(), move |listener| async move {
+        let mut stream = accept_and_verify_desktop_hello(&listener).await;
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let status = subscribe(&mut reader, &mut wh).await;
+        write_response(
+            &mut wh,
+            RpcResponse::ok(status.id, json!(sample_status(0, FocusCounts::default()))),
+        )
+        .await;
+        if show.await.is_err() {
+            return;
+        }
+        push(&mut wh, "catalog.snapshot", live_snapshot()).await;
+        if finish.await.is_err() {
+            return;
+        }
+        push(&mut wh, "projection.snapshot_end", json!({})).await;
+        if close.await.is_err() {
+            return;
+        }
+        let mut replacement = live_snapshot();
+        replacement["threads"] = json!([]);
+        push(&mut wh, "catalog.snapshot", replacement).await;
+        drop(stream);
+
+        let mut stream = accept_and_verify_desktop_hello(&listener).await;
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let status = subscribe(&mut reader, &mut wh).await;
+        write_response(
+            &mut wh,
+            RpcResponse::ok(status.id, json!(sample_status(0, FocusCounts::default()))),
+        )
+        .await;
+        assert!(read_request(&mut reader).await.is_none());
+    });
+    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    wait_until(&mut vcx, WAIT_TIMEOUT, "empty catalog", |vcx| {
+        vcx.update(|_, cx| view.read(cx).daemon_state().synced)
+    });
+    vcx.update(|window, cx| {
+        assert!(neutral(view.read(cx)).is_focused(window));
+        assert_eq!(view.read(cx).layout.diff(), PanelVisibility::Collapsed);
+        assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        for id in [
+            "composer-send-circle",
+            "quota-hud-card",
+            "sidebar-connect-ssh",
+            "project-row-harn",
+            "live-diff",
+        ] {
+            assert!(window.find_all(id).is_empty());
+        }
+        window.click("stage-toggle-diff", cx);
+    });
+    draw_frame(&mut vcx);
+    vcx.update(|window, cx| {
+        assert_eq!(window.find_all("live-diff").len(), 1);
+        window.click("live-close-diff", cx);
+    });
+    start.send(()).unwrap();
+    wait_until(&mut vcx, WAIT_TIMEOUT, "resync in progress", |vcx| {
+        vcx.update(|_, cx| !view.read(cx).daemon_state().synced)
+    });
+    vcx.update(|window, _| {
+        assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        assert!(window.find_all("project-row-repo").is_empty());
+    });
+    commit.send(()).unwrap();
+    wait_until(&mut vcx, WAIT_TIMEOUT, "atomic replacement", |vcx| {
+        vcx.update(|_, cx| view.read(cx).daemon_state().synced)
+    });
+    assert_eq!(element_label(&mut vcx, "project-row-repo"), "Live repo");
+    assert!(element_label(&mut vcx, "tab-Review").contains("Worker"));
+    assert_eq!(
+        element_label(&mut vcx, "ws-row-main"),
+        "Build · main · Project folder · 2 tabs · Ready"
+    );
+    assert_eq!(
+        element_label(&mut vcx, "ws-row-child"),
+        "child · child · Idle"
+    );
+    vcx.update(|window, _| {
+        assert!(window.find_all("ws-connector-main").is_empty());
+        assert_eq!(window.find_all("ws-connector-child").len(), 1);
+        assert!(window.find_all("tab-provider-0").is_empty());
+        assert!(window.find_all("stage-breadcrumb").is_empty());
+    });
+    dispatch_key(&mut vcx, PRIMARY_B);
+    assert_eq!(
+        element_label(&mut vcx, "stage-breadcrumb"),
+        "Live repo / main"
+    );
+    dispatch_key(&mut vcx, PRIMARY_B);
+    vcx.update(|window, cx| window.click("tab-Review", cx));
+    draw_frame(&mut vcx);
+    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    vcx.update(|window, cx| window.click("ws-row-child", cx));
+    draw_frame(&mut vcx);
+    assert!(element_label(&mut vcx, "live-workspace").contains("/repo/child"));
+    vcx.update(|window, cx| {
+        assert_eq!(window.find_all("live-empty-workspace").len(), 1);
+        window.click("ws-row-main", cx);
+    });
+    draw_frame(&mut vcx);
+    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    vcx.update(|window, cx| window.click("project-row-repo", cx));
+    draw_frame(&mut vcx);
+    vcx.update(|window, cx| {
+        assert!(window.find_all("ws-row-main").is_empty());
+        window.click("project-row-repo", cx);
+    });
+    disconnect.send(()).unwrap();
+    wait_until(&mut vcx, WAIT_TIMEOUT, "offline catalog", |vcx| {
+        vcx.update(|_, cx| {
+            matches!(
+                view.read(cx).daemon_state().connection(),
+                DaemonConnectionState::Error(_)
+            )
+        })
+    });
+    assert!(element_label(&mut vcx, "live-connection").contains("read-only"));
+    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    vcx.update(|window, cx| window.click("live-reconnect", cx));
+    wait_until(&mut vcx, WAIT_TIMEOUT, "reconnected", |vcx| {
+        vcx.update(|_, cx| view.read(cx).daemon_state().synced)
+    });
+    vcx.update(|window, cx| {
+        assert!(window.find_all("tab-Review").is_empty());
+        assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        view.update(cx, |wb, cx| wb.disconnect_daemon(cx));
+    });
+    server.join();
+}
+
+#[gpui_kit::test]
+fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut TestAppContext) {
+    use crate::catalog::RemovalTarget;
+    use crate::daemon::Operation;
+
+    let socket = TempSocket::new("lock");
+    let (start, show) = oneshot::channel();
+    let (release, reply) = oneshot::channel();
+    let server = MockServerHandle::spawn(socket.path().to_path_buf(), move |listener| async move {
+        let mut stream = accept_and_verify_desktop_hello(&listener).await;
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let status = subscribe(&mut reader, &mut wh).await;
+        write_response(
+            &mut wh,
+            RpcResponse::ok(status.id, json!(sample_status(0, FocusCounts::default()))),
+        )
+        .await;
+        if show.await.is_err() {
+            return;
+        }
+        push(&mut wh, "catalog.snapshot", live_snapshot()).await;
+        push(&mut wh, "projection.snapshot_end", json!({})).await;
+        let delete = read_request(&mut reader).await.unwrap();
+        assert_eq!(delete.method, harn_protocol::METHOD_THREAD_DELETE);
+        let mut next = live_snapshot();
+        next["threads"][0]["title"] = json!("Replaced");
+        push(&mut wh, "catalog.snapshot", next).await;
+        push(&mut wh, "projection.snapshot_end", json!({})).await;
+        if reply.await.is_err() {
+            return;
+        }
+        write_response(
+            &mut wh,
+            RpcResponse::err(Some(delete.id), RpcErrorObject::internal_error("busy")),
+        )
+        .await;
+        push(
+            &mut wh,
+            "thread.status_changed",
+            json!({"thread_id":"Build","workspace_id":"main","status":{"state":"idle"}}),
+        )
+        .await;
+        let retry = read_request(&mut reader).await.unwrap();
+        assert_eq!(retry.method, harn_protocol::METHOD_THREAD_DELETE);
+        push(&mut wh,"catalog.changed",json!({"kind":"thread_removed","thread_id":"Build","workspace_id":"main","detached_child_ids":["Review"]})).await;
+        write_response(
+            &mut wh,
+            RpcResponse::ok(
+                retry.id,
+                json!({"thread_id":"Build","workspace_id":"main","detached_child_ids":["Review"]}),
+            ),
+        )
+        .await;
+        assert!(read_request(&mut reader).await.is_none());
+    });
+    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    wait_until(&mut vcx, WAIT_TIMEOUT, "initial projection", |vcx| {
+        vcx.update(|_, cx| view.read(cx).daemon_state().synced)
+    });
+    start.send(()).unwrap();
+    wait_until(&mut vcx, WAIT_TIMEOUT, "thread loaded", |vcx| {
+        vcx.update(|window, _| !window.find_all("tab-Build").is_empty())
+    });
+    let delete = |wb: &mut WorkbenchView| {
+        let id: harn_protocol::ThreadId = "Build".parse().unwrap();
+        let scope = wb
+            .daemon_state()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .scope(RemovalTarget::Thread(id.clone()))
+            .unwrap();
+        wb.daemon
+            .request(Operation::Remove(scope), move |handle| async move {
+                handle
+                    .thread_delete(&harn_protocol::ThreadDeleteParams { thread_id: id })
+                    .await
+            })
+    };
+    vcx.update(|_, cx| view.update(cx, |wb, _| drop(delete(wb).unwrap())));
+    wait_until(&mut vcx, WAIT_TIMEOUT, "replacement while locked", |vcx| {
+        element_label(vcx, "live-thread").starts_with("Replaced")
+    });
+    vcx.update(|_, cx| view.update(cx, |wb, _| assert!(delete(wb).is_none())));
+    release.send(()).unwrap();
+    wait_until(&mut vcx, WAIT_TIMEOUT, "post-error update", |vcx| {
+        element_label(vcx, "live-thread").ends_with("idle")
+    });
+    let (_, mut result) = vcx.update(|_, cx| view.update(cx, |wb, _| delete(wb).unwrap()));
+    wait_until(&mut vcx, WAIT_TIMEOUT, "ordered completion", |_| {
+        result.try_recv().is_ok_and(|reply| reply.is_ok())
+    });
+    draw_frame(&mut vcx);
+    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    assert!(!element_label(&mut vcx, "tab-Review").contains("Worker"));
+    vcx.update(|_, cx| view.update(cx, |wb, cx| wb.disconnect_daemon(cx)));
     server.join();
 }

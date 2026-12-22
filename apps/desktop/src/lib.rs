@@ -1,5 +1,6 @@
 //! Native GPUI desktop workbench for Harn.
 
+mod catalog;
 mod conversation;
 mod daemon;
 mod fixtures;
@@ -28,13 +29,23 @@ const MIN_WINDOW_WIDTH_PX: f32 = 820.0;
 /// Minimum resizable window height in logical pixels.
 const MIN_WINDOW_HEIGHT_PX: f32 = 540.0;
 
+/// Reports invalid desktop startup configuration before any window or socket is opened.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StartupError(String);
+
 /// Initializes tracing and runs the native GPUI desktop workbench event loop.
-pub fn run() {
+///
+/// # Errors
+///
+/// Returns [`StartupError`] when the selected fixture scenario is invalid.
+pub fn run() -> Result<(), StartupError> {
     init_tracing();
+    let scenario = fixtures::WorkbenchScenario::from_env()?;
 
     gpui_kit::application()
         .with_assets(HarnAssets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             apply_harn_theme(HarnAppearance::Dark, cx);
             configure_app_bindings(cx);
@@ -62,12 +73,13 @@ pub fn run() {
                 ..WindowOptions::default()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WorkbenchView::new_live(window, cx))
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| WorkbenchView::startup(scenario, window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    Ok(())
 }
 
 fn init_tracing() {

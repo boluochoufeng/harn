@@ -3,6 +3,8 @@
 
 mod assets;
 mod chrome;
+mod input_guard;
+pub(crate) use input_guard::{composing, guard_input};
 mod markdown;
 mod theme;
 

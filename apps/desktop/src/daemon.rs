@@ -6,7 +6,18 @@ mod state;
 mod view;
 
 pub(crate) use controller::DaemonController;
-pub(crate) use state::{ConnectedSyncState, DaemonBootstrap, DaemonConnectionState};
 #[cfg(test)]
-pub(crate) use state::{DaemonStatusModel, ProtocolVersionMismatchInfo};
+pub(crate) use state::ProtocolVersionMismatchInfo;
+pub(crate) use state::{ConnectedSyncState, DaemonBootstrap, DaemonConnectionState};
+pub(crate) use state::{DaemonStatusModel, SessionGen};
 pub(crate) use view::{DaemonPageAction, DaemonPageChrome, render_status_page};
+
+/// Describes cancellation and locking for an operation on the subscription socket.
+pub(crate) enum Operation {
+    /// Cancels the task when its result receiver is dropped.
+    Query,
+    /// Keeps a submitted change alive until completion or session teardown.
+    Write,
+    /// Acquires the reviewed scope before submitting a destructive request.
+    Remove(crate::catalog::RemovalScope),
+}

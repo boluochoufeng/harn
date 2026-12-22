@@ -1,0 +1,476 @@
+//! Resolves palette and menu commands against the latest committed catalog.
+
+use super::{Create, Form, Modal, ProjectForm, Removal, RemovalTarget as Target, WorkbenchView};
+use crate::catalog::{Attention, Blocker};
+use crate::daemon::DaemonStatusModel;
+use crate::ui::{HarnPalette, render_status_glyph};
+use gpui_kit::component::{
+    Disableable as _, IconName, IndexPath, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    command::{Command, CommandItem, CommandState},
+    h_flex,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window, div, px,
+};
+use harn_protocol::{ProjectId, ThreadId, WorkspaceId};
+
+#[derive(Clone, PartialEq)]
+/// Binds menu and palette actions to domain identities across projection updates.
+pub(super) enum PaletteCommand {
+    Thread(ThreadId),
+    Workspace(WorkspaceId),
+    Add,
+    Create(ProjectId, Option<WorkspaceId>),
+    Remove(Target),
+    Status,
+    Sidebar,
+    Diff,
+    Theme,
+}
+
+/// Explains the highest-priority thread deletion blocker.
+pub(super) fn reason(blocker: Blocker) -> &'static str {
+    match blocker {
+        Blocker::MissingThread => "Thread no longer available",
+        Blocker::MissingWorkspace => "Workspace no longer available",
+        Blocker::Offline => "Offline or synchronizing",
+        Blocker::Locked => "Removal in progress",
+        Blocker::ActiveTurn => "Running or awaiting a decision",
+        Blocker::Queued => "Queued follow-ups",
+        Blocker::RunningChild => "Worker running",
+        Blocker::Claimed => "Worker delivery in progress",
+        Blocker::Pending => "Automatic delivery pending",
+        Blocker::Uncertain => "Automatic delivery uncertain",
+        Blocker::Assigned => "Active worker assignment",
+    }
+}
+
+impl PaletteCommand {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Thread(_) | Self::Workspace(_) => "Jump to workspace",
+            Self::Add => "Add Project",
+            Self::Create(_, None) => "New Workspace",
+            Self::Create(_, Some(_)) => "Create Child Worktree",
+            Self::Remove(Target::Project(_)) => "Remove Project",
+            Self::Remove(Target::Thread(_)) => "Delete Thread",
+            Self::Remove(_) => "Remove Workspace",
+            Self::Status => "Daemon Status",
+            Self::Sidebar => "Toggle Sidebar",
+            Self::Diff => "Toggle Diff",
+            Self::Theme => "Toggle Theme",
+        }
+    }
+
+    fn blocked(&self, status: &DaemonStatusModel) -> Option<&'static str> {
+        let catalog = status.catalog.as_deref();
+        match self {
+            Self::Thread(id) => {
+                return catalog
+                    .and_then(|c| c.thread(id))
+                    .is_none()
+                    .then_some("Thread removed");
+            }
+            Self::Workspace(id) => {
+                return catalog
+                    .and_then(|c| c.workspace(id))
+                    .is_none()
+                    .then_some("Workspace removed");
+            }
+            Self::Status | Self::Sidebar | Self::Diff | Self::Theme => return None,
+            Self::Remove(Target::Thread(id)) => {
+                let Some(c) = catalog else {
+                    return Some("Thread removed");
+                };
+                return c
+                    .thread_deletion(id, status.synced.then_some(&status.locks))
+                    .blocker
+                    .map(reason);
+            }
+            Self::Remove(target) => {
+                let Some(scope) = catalog.and_then(|c| c.scope(target.clone())) else {
+                    return Some(match target {
+                        Target::Project(_) => "Project removed",
+                        Target::Workspace(id) | Target::Subtree(id)
+                            if catalog
+                                .is_some_and(|c| c.workspace(id).is_some_and(|w| c.is_root(w))) =>
+                        {
+                            "Removed with project"
+                        }
+                        _ => "Workspace removed",
+                    });
+                };
+                if status.locks.conflicts(&scope) {
+                    return Some("Removal in progress");
+                }
+            }
+            Self::Create(id, parent) if !Create::available(catalog, id, parent.as_ref()) => {
+                return Some("Project or parent unavailable");
+            }
+            _ => {}
+        }
+        (!status.synced).then_some("Offline or synchronizing")
+    }
+
+    fn display(&self, status: &DaemonStatusModel) -> (String, bool) {
+        let label = self.label();
+        match self.blocked(status) {
+            Some(reason) => (format!("{label} · {reason}"), true),
+            None => (label.to_owned(), false),
+        }
+    }
+}
+
+fn project_context(status: &DaemonStatusModel) -> Option<(&ProjectId, Option<&WorkspaceId>)> {
+    let catalog = status.catalog.as_ref()?;
+    if let Some(id) = &status.navigation.active_workspace
+        && let Some(w) = catalog.workspace(id)
+    {
+        Some((&w.project_id, Some(&w.id)))
+    } else {
+        Some((&catalog.projects.first()?.id, None))
+    }
+}
+
+/// Retains search input and the last rendered row identities.
+pub(super) struct Palette {
+    /// Owns keyboard selection and filtering for this opening.
+    pub(super) state: Entity<CommandState>,
+    commands: Vec<PaletteCommand>,
+}
+
+impl Palette {
+    /// Restores selection by command identity when the catalog reorders.
+    pub(super) fn render(
+        &mut self,
+        owner: &Entity<WorkbenchView>,
+        palette: HarnPalette,
+        window: &mut Window,
+        cx: &mut Context<Modal>,
+    ) -> AnyElement {
+        use PaletteCommand::*;
+        let status = owner.read(cx).daemon.status();
+        let mut commands = Vec::new();
+        let mut items = Vec::new();
+        let mut actions = vec![Add];
+        if let Some(c) = &status.catalog {
+            for t in c.palette_threads() {
+                let Some(w) = c.workspace(&t.workspace_id) else {
+                    continue;
+                };
+                let project = c
+                    .projects
+                    .iter()
+                    .find(|p| p.id == w.project_id)
+                    .map_or("", |p| p.name.as_str());
+                let title = if t.title.trim().is_empty() {
+                    "Untitled thread"
+                } else {
+                    &t.title
+                };
+                let text = format!(
+                    "{title} · {project} / {} · {}",
+                    w.branch_or_change,
+                    t.status.as_str()
+                );
+                let badge = Attention::from(&t.status);
+                commands.push(Thread(t.id.clone()));
+                items.push(CommandItem::new().label(text.clone()).child(move |_, _| {
+                    h_flex()
+                        .gap_2()
+                        .w_full()
+                        .child(render_status_glyph(badge.into(), palette))
+                        .child(div().truncate().child(text.clone()))
+                }));
+            }
+        }
+        if let Some((project, workspace)) = project_context(status) {
+            actions.push(Create(project.clone(), None));
+            if let Some(id) = workspace {
+                actions.push(Create(project.clone(), Some(id.clone())));
+            }
+            actions.push(Remove(Target::Project(project.clone())));
+            if let Some(id) = workspace {
+                actions.push(Remove(Target::Workspace(id.clone())));
+                if let Some(id) = status.navigation.active_thread() {
+                    actions.push(Remove(Target::Thread(id.clone())));
+                }
+            }
+        }
+        actions.extend([Status, Sidebar, Diff, Theme]);
+        for action in actions {
+            let (label, disabled) = action.display(status);
+            items.push(CommandItem::new().label(label).disabled(disabled));
+            commands.push(action);
+        }
+        // Kit preserves row numbers. Restore the semantic target after the new model installs.
+        if self.commands != commands
+            && let Some(index) = self.state.read(cx).selected_index()
+            && let Some(old) = self.commands.get(index.row)
+            && let Some(next) = commands.iter().position(|cmd| cmd == old)
+            && next != index.row
+        {
+            let state = self.state.clone();
+            window.defer(cx, move |window, cx| {
+                state.update(cx, |state, cx| {
+                    state.set_selected_index(Some(IndexPath::new(next)), window, cx)
+                })
+            });
+        }
+        self.commands = commands.clone();
+        let weak = cx.weak_entity();
+        div()
+            .id("command-palette")
+            .on_action(cx.listener(
+                |modal, _: &crate::workbench::bindings::OpenPalette, window, cx| {
+                    if !crate::ui::composing(window, cx) {
+                        modal.finish(None, window, cx);
+                    }
+                },
+            ))
+            .on_action(|_: &crate::workbench::bindings::CloseWindow, window, _| {
+                window.remove_window()
+            })
+            .test_support()
+            .child(
+                Command::new(&self.state)
+                    .bordered(false)
+                    .items(items)
+                    .max_h(px(340.))
+                    .placeholder("Search threads and actions…")
+                    .on_confirm(move |index, window, cx| {
+                        if let Some(cmd) = commands.get(index.row) {
+                            let _ = weak.update(cx, |modal, cx| {
+                                if modal.current(cx)
+                                    && let Some(owner) = modal.owner.upgrade()
+                                    && cmd.blocked(owner.read(cx).daemon.status()).is_none()
+                                {
+                                    modal.finish(Some(cmd.clone()), window, cx);
+                                }
+                            });
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+fn menu(
+    owner: WeakEntity<WorkbenchView>,
+    commands: Vec<PaletteCommand>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+    move |mut menu, _, cx| {
+        let Some(view) = owner.upgrade() else {
+            return menu;
+        };
+        for cmd in &commands {
+            let (label, disabled) = cmd.display(view.read(cx).daemon.status());
+            let mut item = PopupMenuItem::new(label).disabled(disabled);
+            if matches!(cmd, PaletteCommand::Remove(_)) {
+                item = item.danger();
+            }
+            let cmd = cmd.clone();
+            let owner = owner.clone();
+            menu = menu.item(item.on_click(move |_, window, cx| {
+                let (cmd, owner) = (cmd.clone(), owner.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = owner.update(cx, |view, cx| view.execute(cmd, window, cx));
+                });
+            }));
+        }
+        menu
+    }
+}
+
+impl WorkbenchView {
+    /// Offers project-wide creation and removal without folding its tree.
+    pub(in crate::workbench) fn project_menu(
+        id: &ProjectId,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        Button::new(format!("project-menu-{id}"))
+            .ghost()
+            .compact()
+            .icon(IconName::Ellipsis)
+            .accessibility_label("Project actions")
+            .dropdown_menu(menu(
+                cx.weak_entity(),
+                vec![
+                    PaletteCommand::Create(id.clone(), None),
+                    PaletteCommand::Remove(Target::Project(id.clone())),
+                ],
+            ))
+    }
+
+    /// Targets the clicked workspace independently of sidebar selection.
+    pub(in crate::workbench) fn workspace_menu(
+        project: &ProjectId,
+        id: &WorkspaceId,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        menu(
+            cx.weak_entity(),
+            vec![
+                PaletteCommand::Create(project.clone(), Some(id.clone())),
+                PaletteCommand::Remove(Target::Workspace(id.clone())),
+            ],
+        )
+    }
+
+    /// Binds the deletion entry to the clicked tab.
+    pub(in crate::workbench) fn thread_menu(
+        id: &ThreadId,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        menu(
+            cx.weak_entity(),
+            vec![PaletteCommand::Remove(Target::Thread(id.clone()))],
+        )
+    }
+
+    /// Disables registration while the subscription is read-only.
+    pub(in crate::workbench) fn add_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .ghost()
+            .compact()
+            .icon(IconName::Plus)
+            .label("Add project…")
+            .disabled(!self.daemon.status().synced)
+            .on_click(
+                cx.listener(|this, _, window, cx| this.execute(PaletteCommand::Add, window, cx)),
+            )
+    }
+
+    /// Opens one searchable command list in the live workbench.
+    pub(in crate::workbench) fn open_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_navigate(window, cx) {
+            let state = cx.new(|cx| CommandState::new(window, cx));
+            self.present(
+                Form::Palette(Palette {
+                    state,
+                    commands: vec![],
+                }),
+                "Threads and actions",
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Uses the same project as the palette, including when no workspace is selected.
+    pub(in crate::workbench) fn new_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((project, _)) = project_context(self.daemon.status()) {
+            self.execute(PaletteCommand::Create(project.clone(), None), window, cx);
+        }
+    }
+
+    /// Selects a zero-based tab in the same order as the stage header.
+    pub(in crate::workbench) fn select_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_navigate(window, cx) {
+            return;
+        }
+        let status = self.daemon.status();
+        if let Some(id) = &status.navigation.active_workspace
+            && let Some(c) = &status.catalog
+            && let Some((t, _)) = c.tabs(id).get(index)
+        {
+            self.daemon.select_thread(&t.id.clone());
+            self.show_conversation_stage(window, cx);
+        }
+    }
+
+    /// Cycles actionable threads or reports that none require attention.
+    pub(in crate::workbench) fn next_attention(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_navigate(window, cx) {
+            return;
+        }
+        let status = self.daemon.status();
+        if let Some(c) = &status.catalog {
+            if let Some(t) = c.next_attention(status.navigation.active_thread()) {
+                self.execute(PaletteCommand::Thread(t.id.clone()), window, cx);
+            } else {
+                window.push_notification("All clear — no threads awaiting attention.", cx);
+            }
+        }
+    }
+
+    /// Consumes the current jump origin and focuses the neutral stage.
+    pub(in crate::workbench) fn jump_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_navigate(window, cx) && self.daemon.status().navigation.can_return() {
+            self.daemon.navigate(|c, n| n.jump_back(c));
+            self.show_conversation_stage(window, cx);
+        }
+    }
+
+    /// Revalidates menu and palette targets before dispatch.
+    pub(super) fn execute(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_navigate(window, cx) || cmd.blocked(self.daemon.status()).is_some() {
+            return;
+        }
+        let title = cmd.label();
+        match cmd {
+            PaletteCommand::Thread(id) => {
+                self.daemon.navigate(|c, n| {
+                    if let Some(t) = c.thread(&id) {
+                        n.jump(t)
+                    }
+                });
+                self.show_conversation_stage(window, cx);
+            }
+            PaletteCommand::Workspace(id) => {
+                self.daemon.select_workspace(&id);
+                self.show_conversation_stage(window, cx);
+            }
+            PaletteCommand::Add => {
+                self.present(Form::Add(ProjectForm::new(window, cx)), title, window, cx)
+            }
+            PaletteCommand::Create(project, parent) => self.present(
+                Form::Create(Create::new(project, parent, window, cx)),
+                title,
+                window,
+                cx,
+            ),
+            PaletteCommand::Remove(target) => {
+                if let Some(r) = Removal::new(target, self.daemon.status()) {
+                    self.present(Form::Remove(r), title, window, cx);
+                }
+            }
+            PaletteCommand::Status => {
+                self.stage_view = crate::workbench::StageView::DaemonStatus;
+                self.focus_active_center(window, cx);
+            }
+            PaletteCommand::Sidebar => self.toggle_sidebar(window, cx),
+            PaletteCommand::Diff => self.toggle_diff(window, cx),
+            PaletteCommand::Theme => self.toggle_theme(cx),
+        }
+    }
+}

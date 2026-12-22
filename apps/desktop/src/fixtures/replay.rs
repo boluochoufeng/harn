@@ -1,5 +1,6 @@
 //! Deterministic streaming replay scripts, cursor state, and environment scenario parsing.
 
+use crate::StartupError;
 use std::time::{Duration, Instant};
 
 /// Default historical turn count for the stress fixture.
@@ -91,19 +92,50 @@ impl WorkbenchScenario {
         }
     }
 
-    /// Reads the full startup workbench scenario from process environment variables.
-    #[must_use]
-    pub(crate) fn from_env() -> Self {
-        let scenario = std::env::var(SCENARIO_ENV_VAR).ok();
+    /// Selects fixtures only for explicit, recognized scenarios.
+    pub(crate) fn from_env() -> Result<Option<Self>, StartupError> {
+        let scenario = std::env::var_os(SCENARIO_ENV_VAR);
+        let raw = scenario
+            .as_deref()
+            .map(|s| {
+                s.to_str()
+                    .ok_or_else(|| StartupError(format!("{SCENARIO_ENV_VAR} must be valid UTF-8")))
+            })
+            .transpose()?;
+        let Some(scenario) = Self::selected(raw)? else {
+            return Ok(None);
+        };
         let turns = std::env::var(STRESS_TURNS_ENV_VAR).ok();
         let diff_lines = std::env::var(DIFF_LINES_ENV_VAR).ok();
         let diff_refresh_ms = std::env::var(DIFF_REFRESH_INTERVAL_ENV_VAR).ok();
-        Self::parse(
-            scenario.as_deref(),
+        Ok(Some(Self::parse(
+            Some(scenario),
             turns.as_deref(),
             diff_lines.as_deref(),
             diff_refresh_ms.as_deref(),
-        )
+        )))
+    }
+
+    fn selected(raw: Option<&str>) -> Result<Option<&str>, StartupError> {
+        let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let names = [
+            "baseline",
+            "replay",
+            "small",
+            "stress",
+            "diff-small",
+            "diff-stress",
+        ];
+        if names.iter().any(|name| value.eq_ignore_ascii_case(name)) {
+            Ok(Some(value))
+        } else {
+            Err(StartupError(format!(
+                "Invalid {SCENARIO_ENV_VAR}={value:?}. Expected one of {}",
+                names.join(", ")
+            )))
+        }
     }
 
     /// Parses a [`WorkbenchScenario`] from raw optional environment variable strings.
@@ -511,6 +543,28 @@ mod tests {
         DiffFixtureProfile, ReplayEvent, ReplayScenario, StreamingReplayCursor,
         StreamingReplayScript, WorkbenchScenario, parse_replay_interval,
     };
+
+    #[test]
+    fn only_explicit_known_scenarios_enable_fixtures() {
+        assert_eq!(WorkbenchScenario::selected(None).unwrap(), None);
+        assert_eq!(WorkbenchScenario::selected(Some("  ")).unwrap(), None);
+        for name in [
+            "baseline",
+            "replay",
+            "small",
+            "stress",
+            "diff-small",
+            "diff-stress",
+        ] {
+            assert_eq!(WorkbenchScenario::selected(Some(name)).unwrap(), Some(name));
+        }
+        assert!(
+            WorkbenchScenario::selected(Some("unknown"))
+                .unwrap_err()
+                .to_string()
+                .contains(super::SCENARIO_ENV_VAR)
+        );
+    }
 
     #[test]
     fn scenario_parsing_defaults_and_clamps_safely() {

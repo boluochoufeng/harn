@@ -137,23 +137,27 @@ pub(crate) fn render_status_page<V: 'static>(
         || "—".to_owned(),
         |snap| format!("seq {}", snap.hello.latest_event_seq),
     );
-    let active_turns_display = snapshot.map_or_else(
+    let counters = snapshot.and_then(|s| s.status.as_ref());
+    let active_turns_display =
+        counters.map_or_else(|| "—".to_owned(), |snap| snap.active_turns.to_string());
+    let memory_rss_display = counters.map_or_else(
         || "—".to_owned(),
-        |snap| snap.status.active_turns.to_string(),
+        |snap| format_memory_rss(snap.memory_rss_bytes),
     );
-    let memory_rss_display = snapshot.map_or_else(
-        || "—".to_owned(),
-        |snap| format_memory_rss(snap.status.memory_rss_bytes),
-    );
-    let cgroup_display = snapshot.map_or("—", |snap| {
-        if snap.status.cgroup_available {
+    let cgroup_display = counters.map_or("—", |snap| {
+        if snap.cgroup_available {
             "Available"
         } else {
             "Unavailable"
         }
     });
 
-    let focus_counts = snapshot.map(|snap| snap.status.focus_counts);
+    let focus_counts = status
+        .catalog
+        .as_ref()
+        .filter(|_| status.synced)
+        .map(|catalog| catalog.focus_counts())
+        .or_else(|| counters.map(|snap| snap.focus_counts));
     let focus_aria = focus_counts.map_or_else(
         || "—".to_owned(),
         |fc| {
@@ -170,9 +174,11 @@ pub(crate) fn render_status_page<V: 'static>(
             mono_font.clone(),
             palette,
         )),
-        DaemonConnectionState::Disconnected
-        | DaemonConnectionState::Connecting
-        | DaemonConnectionState::Connected { .. } => None,
+        DaemonConnectionState::Disconnected | DaemonConnectionState::Connecting => None,
+        DaemonConnectionState::Connected { .. } => status
+            .status_error
+            .as_ref()
+            .map(|report| render_daemon_error_banner(report, mono_font.clone(), palette)),
     };
 
     let page_focus = daemon.focus_handle().clone();
