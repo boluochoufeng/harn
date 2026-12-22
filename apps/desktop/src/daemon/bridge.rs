@@ -586,10 +586,17 @@ mod tests {
     async fn read_req(
         reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
     ) -> Option<RpcRequest> {
-        let line = reader
-            .next_line()
-            .await
-            .expect("mock read should succeed")?;
+        // Linux AF_UNIX returns ECONNRESET when the peer closes with unread receive-buffer bytes.
+        let line = match reader.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => return None,
+            Err(harn_protocol::LineReadError::Io(err))
+                if err.kind() == std::io::ErrorKind::ConnectionReset =>
+            {
+                return None;
+            }
+            Err(err) => panic!("mock read should succeed: {err:?}"),
+        };
         match decode_frame(&line).expect("client frame should decode") {
             RpcFrame::Request(req) => Some(req),
             other => panic!("expected request frame, got {other:?}"),

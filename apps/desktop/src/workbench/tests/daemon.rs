@@ -165,10 +165,17 @@ fn sample_status(active_turns: u32, focus_counts: FocusCounts) -> SystemStatusRe
 async fn read_request(
     reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
 ) -> Option<RpcRequest> {
-    let line = reader
-        .next_line()
-        .await
-        .expect("mock server should read frame")?;
+    // Linux AF_UNIX returns ECONNRESET when the peer closes with unread receive-buffer bytes.
+    let line = match reader.next_line().await {
+        Ok(Some(line)) => line,
+        Ok(None) => return None,
+        Err(harn_protocol::LineReadError::Io(err))
+            if err.kind() == std::io::ErrorKind::ConnectionReset =>
+        {
+            return None;
+        }
+        Err(err) => panic!("mock server should read frame: {err:?}"),
+    };
     match decode_frame(&line).expect("client frame should decode") {
         RpcFrame::Request(req) => Some(req),
         other => panic!("expected rpc request, got {other:?}"),
@@ -1178,8 +1185,17 @@ fn window_close_cancels_hung_rpc_stops_bridge_and_leaves_listener_healthy(cx: &m
             let st_req = subscribe(&mut reader, &mut wh).await;
             assert_eq!(st_req.method, METHOD_SYSTEM_STATUS);
             let _ = in_flight_tx.send(());
-            let next = reader.next_line().await.expect("eof read should succeed");
-            let _ = eof_tx.send(next.is_none());
+            let closed = match reader.next_line().await {
+                Ok(None) => true,
+                Err(harn_protocol::LineReadError::Io(err))
+                    if err.kind() == std::io::ErrorKind::ConnectionReset =>
+                {
+                    true
+                }
+                Ok(Some(_)) => false,
+                Err(err) => panic!("eof read should succeed: {err:?}"),
+            };
+            let _ = eof_tx.send(closed);
         }
 
         // Listener remains healthy and accepts a subsequent client handshake.
