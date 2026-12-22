@@ -1,14 +1,14 @@
 # Harn 多客户端架构与状态归属
 
-> **已采纳 · 2026-12-18**（现状同步：2026-12-20）　[系统架构](harn-architecture.md) · [实施路线图](harn-roadmap-and-agents-guide.md) · [对话交互](harn-conversation-ux-spec.md)
+> **已采纳 · 2026-12-18**（现状同步：2026-12-22）　[系统架构](harn-architecture.md) · [实施路线图](harn-roadmap-and-agents-guide.md) · [对话交互](harn-conversation-ux-spec.md)
 
 **每个执行环境由一个独立的 `harnd` 管理。** 客户端通过 RPC 提交用户意图，根据服务端返回的数据和推送事件生成界面或命令行输出。关闭窗口、退出 CLI 或断开连接都不表示取消任务。取消正在执行的回合需要显式请求。
 
 ## 1. 客户端定位
 
-| 客户端 | 当前状态（2026-12-20） | 长期职责 |
+| 客户端 | 当前状态（2026-12-22） | 长期职责 |
 | --- | --- | --- |
-| Desktop · `apps/desktop` | 仅占位目录 | 采用 GPUI + GPUI Kit 构建原生主力工作台，优先支持长会话、多面板、键盘操作、Diff 审阅和系统集成。取消 Tauri 桌面壳计划。 |
+| Desktop · `apps/desktop` | 已完成 D0 原生窗口/IME/流式/50k Diff 验证与 D1 本地 `harnd` 状态页接入（经 `harn-client` + 后台单线程 Tokio 桥接） | 采用 GPUI + GPUI Kit 构建原生主力工作台，优先支持长会话、多面板、键盘操作、Diff 审阅和系统集成。取消 Tauri 桌面壳计划。 |
 | Web · `apps/web` | 已有 React + TypeScript 工作台，可连接本机 `harnd` | 长期保留现有会话、工作区和审阅能力，逐步优化窄屏交互、跨设备查看与移动审批。 |
 | CLI · `crates/harn-cli` | 已有 `harn` 命令（含 `worker`）、`--json` 和 `thread send --follow` | 保持轻量，服务终端操作、脚本自动化和无头环境诊断。按实际需求增加命令。 |
 
@@ -25,7 +25,7 @@ React Web                  ── 回环 WebSocket（可选）─┘
 ```
 
 - [`harn-protocol`](../../crates/harn-protocol/src/lib.rs) 是 RPC 方法、DTO、通知、错误和帧格式的唯一契约。Rust 直接使用协议类型，Web 使用 `ts-rs` 生成的 [TypeScript 绑定](../../apps/web/src/generated/protocol.ts)。新增协议先在这里定义。
-- **`harn-client` 随原生桌面开发引入。** 从[当前 CLI 客户端](../../crates/harn-cli/src/client.rs)提取共享通信代码，承担连接、握手、请求 ID 与响应匹配、类型化调用、通知接收、超时和关闭。保留 CLI 的输出格式和退出行为。重连时机、草稿恢复、界面更新由各应用决定。
+- **`harn-client` 随原生桌面开发引入。** D1.1 已落地基础 Unix Socket 连接、握手、受限 NDJSON 帧与类型化错误并由 Desktop 复用；D2 扩展并发 RPC、请求 ID 与响应匹配、通知接收并迁移 [当前 CLI 客户端](../../crates/harn-cli/src/client.rs)，保留 CLI 的输出格式和退出行为。重连时机、草稿恢复、界面更新由各应用决定。
 - **各端独立构建与发布。** `harn-client` 依赖协议，不依赖 GPUI、CLI 或 daemon 实现。Desktop 通过 RPC 请求 Agent 执行和工作区变更。只有 `harnd` 直接打开 Harn 数据库。单独构建 `harnd` 和 CLI 不引入图形栈，Desktop 的构建不要求先构建 Web。
 - **Web 保留自己的传输层。** 当前 [Vite](../../apps/web/vite.config.ts) 将同源 `/ws` 代理至按需开启的回环 WebSocket。跨设备访问仍需单独设计认证、授权、加密传输与设备撤销。桌面 SSH 转发和浏览器远程访问分别规划。
 - **Worker Bridge 独立授权。** Agent 通过 [`harnd mcp-worker-bridge`](../../crates/harn-daemon/src/mcp_bridge.rs) 访问受限工具，继续沿用会话身份与授权边界。

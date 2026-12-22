@@ -2,8 +2,8 @@
 
 ## Core Design Baseline
 
-- [Architecture Design Document](design/harn-architecture.md) — Living v1.3 architecture covering daemon ownership, the four runtime pillars, Turso storage, the current workspace, and planned desktop integration.
-- [Client Architecture and State Ownership](design/harn-client-architecture.md) — Roles of GPUI Desktop, React Web, and the CLI, the planned Rust RPC library, snapshot recovery, and cross-client acceptance scenarios.
+- [Architecture Design Document](design/harn-architecture.md) — Living v1.3 architecture covering daemon ownership, the four runtime pillars, Turso storage, the current workspace, and native GPUI desktop integration.
+- [Client Architecture and State Ownership](design/harn-client-architecture.md) — Roles of GPUI Desktop, React Web, and the CLI, the shared Rust RPC library (`harn-client`), snapshot recovery, and cross-client acceptance scenarios.
 - [GPUI Desktop Development Plan](design/harn-gpui-plan.md) — Track D tasks and acceptance checks from the first native window through shared RPC, conversation recovery, Diff review, and desktop packaging.
 - [MVP Product & Interaction Spec](design/harn-mvp-spec.md) — Initial Phase 0 MVP baseline (with top superseded notes for evolved decisions), spatial sidebar, `1:N` thread stage, diff annotations, deterministic Tab Hand Off, Design Mode preview, and exception-state contracts.
 - [Conversation UX & Stage Spec](design/harn-conversation-ux-spec.md) — Finalized v2.2 conversation stage interaction & visual design: Turn document flow, single-slot inline-to-sticky live status, interleaved WorkRail, `Edited N file(s)` card, bottom-docked `QuestionDock`, multi-instance side panes, GFM/syntax rendering, daemon-owned `Queue next`, and rollout status.

@@ -270,7 +270,7 @@ sequenceDiagram
 
 ## 5. Cargo Workspace 工程组织与依赖基线
 
-[当前 Workspace](../../Cargo.toml) 有 8 个 Rust 成员（已包含 `apps/desktop` 即 `harn-desktop`），另有独立的 `apps/web`；D1 起再按实际 RPC 切片加入 `harn-client`，届时共 9 个成员（不计其他规划模块）。单独构建 CLI 和 daemon 不引入图形依赖。方括号表示未来按需新增的 crate。
+[当前 Workspace](../../Cargo.toml) 有 9 个 Rust 成员（已包含 `crates/harn-client` 与 `apps/desktop` 即 `harn-desktop`），另有独立的 `apps/web`（不计其他规划模块）。单独构建 CLI 和 daemon 不引入图形依赖。方括号表示未来按需新增的 crate。
 
 ```text
 harn/
@@ -283,13 +283,13 @@ harn/
 │   ├── harn-agent/                # AgentDriver Trait + 原生 Codex + 共享 ACP v1 (Agy/Qwen/Cursor) + PGID 回收与隔离启动
 │   ├── harn-daemon/               # 常驻守护进程 harnd（Unix Socket + 可选回环 WS + runtime/{turn,workers,stream_hub}/workspace/annotations/mcp_bridge）
 │   ├── harn-cli/                  # 机器可读 CLI `harn`（status / project / ws / provider / thread / worker，支持 --json）
-│   ├── [harn-client/]             # D1 起：Desktop 与 CLI 共用的 Rust RPC 客户端库
+│   ├── harn-client/               # D1 已接入：Desktop 复用中，D2.3 切换 CLI 的共享 Rust RPC 客户端库
 │   ├── [harn-shell/]              # 规划中 (A3.1)：独立解耦的附属人类 Shell (portable-pty)
 │   ├── [harn-preview/]            # 规划中 (A3.3)：本地 HTTP 反代 + 注入式 DOM Picker (Design Mode)
 │   └── [harn-sandbox/]            # 规划中 (按需延后)：Linux cgroups v2 (systemd-run --user --scope)
 └── apps/
     ├── web/                       # React 19 + TypeScript + Vite 工作台（纯 TS 外部 Store + Catalog 同步）
-    └── desktop/                   # 原生桌面应用 harn-desktop（GPUI + GPUI Kit；D0 验证实施中）
+    └── desktop/                   # 原生桌面应用 harn-desktop（GPUI + GPUI Kit；已完成 D0 窗口/IME/流式/50k Diff 与 D1 本地 harnd 状态页接入）
 ```
 
 ### 核心依赖核验清单
@@ -299,7 +299,7 @@ harn/
 | 持久化 | `turso` | `0.8.4`（`default-features = false, features = ["pure-rust-crypto"]`） | 已接入 | 嵌入式 SQLite 兼容数据库（运行期零 `libsqlite3.so`、原生异步；构建期需 `clang`/`libclang`） |
 | ACP 协议底座 | `agent-client-protocol` | `5.6.1`（Edition 2024） | 已接入 | 共享 ACP v1 stdio 传输与会话客户端 |
 | ACP 协议类型 | `agent-client-protocol-schema` | `1.22.0` | 已接入 | ACP Wire Schema |
-| 原生桌面 | `gpui` / `gpui_platform` / `gpui-kit` | `0.3.0` / `0.3.0` / `1.0.0` | 已接入 Workspace（macOS CI 已开启） | 原生桌面窗口、虚拟列表、Markdown 渲染与三栏交互（不污染 CLI/daemon 依赖） |
+| 原生桌面 | `gpui` / `gpui_platform` / `gpui-kit` | `0.3.0` / `0.3.0` / `1.0.0` | 已接入 Workspace（Linux/macOS CI 已开启） | 原生桌面窗口、虚拟列表、Markdown 渲染与三栏交互（不污染 CLI/daemon 依赖） |
 | 附属人类终端 | `portable-pty` | `0.9.0` | Phase 0 后续 | 独立人类辅助 Shell（`harn-shell`） |
 | P2P 远控与 RPC | `iroh` / `irpc` | `1.6.0` / `1.0.0` | V1 | QUIC P2P E2EE 与类型化远程 RPC |
 | 高阶 VCS 后端 | `jj-lib` / `reflink-copy` | `0.47.1` / `0.1.33` | V1 | `JjVcs` 原子撤销与 APFS/Btrfs CoW 克隆 |
