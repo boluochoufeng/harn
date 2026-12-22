@@ -1,4 +1,4 @@
-//! Command-line argument parsing and socket path resolution for `harn`.
+//! Command-line argument parsing for `harn`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -13,9 +13,6 @@ use harn_protocol::{
     ProviderInstanceId, RemoveMode, ThreadId, WorkerBatchId, WorkerRunId, WorkerTaskSpec,
     WorkerTaskTarget, WorkerWakeMode, WorkerWorkspaceMode, WorkspaceCreateMode, WorkspaceId,
 };
-
-const ENV_HARN_HOME: &str = "HARN_HOME";
-const ENV_HARN_SOCKET: &str = "HARN_SOCKET";
 
 /// Output representation selected for CLI commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1215,39 +1212,6 @@ fn parse_answer_pair(raw: &str) -> std::result::Result<AnswerPair, String> {
     })
 }
 
-pub(crate) fn resolve_socket_path(socket_override: Option<PathBuf>) -> Result<PathBuf> {
-    resolve_socket_path_with_env(socket_override, |key| std::env::var_os(key))
-}
-
-fn resolve_socket_path_with_env(
-    socket_override: Option<PathBuf>,
-    get_env: impl Fn(&str) -> Option<OsString>,
-) -> Result<PathBuf> {
-    if let Some(socket) = socket_override {
-        return Ok(socket);
-    }
-
-    if let Some(env_socket) = non_empty_env(&get_env, ENV_HARN_SOCKET) {
-        return Ok(PathBuf::from(env_socket));
-    }
-
-    let harn_home = if let Some(dir) = non_empty_env(&get_env, ENV_HARN_HOME) {
-        PathBuf::from(dir)
-    } else if let Some(home) = non_empty_env(&get_env, "HOME") {
-        PathBuf::from(home).join(".harn")
-    } else {
-        bail!(
-            "cannot determine default harnd socket path: neither HARN_SOCKET, HARN_HOME, nor HOME is set"
-        );
-    };
-
-    Ok(harn_home.join("run").join("harnd.sock"))
-}
-
-fn non_empty_env(get_env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<OsString> {
-    get_env(key).filter(|val| !val.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory as _;
@@ -2403,41 +2367,5 @@ mod tests {
                 "expected invalid args to fail: {invalid:?}"
             );
         }
-    }
-
-    #[test]
-    fn resolves_socket_path_precedence() {
-        let from_home = resolve_socket_path_with_env(None, |key| match key {
-            "HOME" => Some(OsString::from("/home/alice")),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(from_home, PathBuf::from("/home/alice/.harn/run/harnd.sock"));
-
-        let from_harn_home = resolve_socket_path_with_env(None, |key| match key {
-            "HOME" => Some(OsString::from("/home/alice")),
-            ENV_HARN_HOME => Some(OsString::from("/var/harn")),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(from_harn_home, PathBuf::from("/var/harn/run/harnd.sock"));
-
-        let from_env_socket = resolve_socket_path_with_env(None, |key| match key {
-            ENV_HARN_HOME => Some(OsString::from("/var/harn")),
-            ENV_HARN_SOCKET => Some(OsString::from("/run/custom.sock")),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(from_env_socket, PathBuf::from("/run/custom.sock"));
-
-        let from_cli = resolve_socket_path_with_env(
-            Some(PathBuf::from("/cli/override.sock")),
-            |key| match key {
-                ENV_HARN_SOCKET => Some(OsString::from("/run/custom.sock")),
-                _ => None,
-            },
-        )
-        .unwrap();
-        assert_eq!(from_cli, PathBuf::from("/cli/override.sock"));
     }
 }

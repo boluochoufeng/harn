@@ -25,7 +25,7 @@ React Web                  ── 回环 WebSocket（可选）─┘
 ```
 
 - [`harn-protocol`](../../crates/harn-protocol/src/lib.rs) 是 RPC 方法、DTO、通知、错误和帧格式的唯一契约。Rust 直接使用协议类型，Web 使用 `ts-rs` 生成的 [TypeScript 绑定](../../apps/web/src/generated/protocol.ts)。新增协议先在这里定义。
-- **`harn-client` 随原生桌面开发引入。** D1.1 已落地基础 Unix Socket 连接、握手、受限 NDJSON 帧与类型化错误并由 Desktop 复用；D2 扩展并发 RPC、请求 ID 与响应匹配、通知接收并迁移 [当前 CLI 客户端](../../crates/harn-cli/src/client.rs)，保留 CLI 的输出格式和退出行为。重连时机、草稿恢复、界面更新由各应用决定。
+- **Desktop 和 CLI 共用 [`harn-client`](../../crates/harn-client/src/lib.rs)。** 共享库负责 Unix Socket 路径解析、连接与握手、受限 NDJSON 帧、并发 RPC 响应匹配和有序通知。[CLI 会话](../../crates/harn-cli/src/daemon.rs) 负责连接收尾和错误提示，[命令处理](../../crates/harn-cli/src/main.rs) 负责输出和退出行为。重连时机、草稿恢复、界面更新由各应用决定。
 - **各端独立构建与发布。** `harn-client` 依赖协议，不依赖 GPUI、CLI 或 daemon 实现。Desktop 通过 RPC 请求 Agent 执行和工作区变更。只有 `harnd` 直接打开 Harn 数据库。单独构建 `harnd` 和 CLI 不引入图形栈，Desktop 的构建不要求先构建 Web。
 - **Web 保留自己的传输层。** 当前 [Vite](../../apps/web/vite.config.ts) 将同源 `/ws` 代理至按需开启的回环 WebSocket。跨设备访问仍需单独设计认证、授权、加密传输与设备撤销。桌面 SSH 转发和浏览器远程访问分别规划。
 - **Worker Bridge 独立授权。** Agent 通过 [`harnd mcp-worker-bridge`](../../crates/harn-daemon/src/mcp_bridge.rs) 访问受限工具，继续沿用会话身份与授权边界。

@@ -1,32 +1,32 @@
 //! `harn` CLI entrypoint.
 
 mod cli;
-mod client;
+mod daemon;
 mod format;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::Path;
 
 use anyhow::{Context as _, Result};
+use harn_client::{ClientHandle, ConnectionError, NotificationReceiver, ServerNotification};
 use harn_protocol::{
-    EventAppendedNotification, EventPayload, EventSeq, NOTIF_EVENT_APPENDED,
-    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, ProbeFreshness, ProjectAddParams,
+    EventAppendedNotification, EventPayload, EventSeq, ProbeFreshness, ProjectAddParams,
     ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
     ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, StreamDelta, StreamSnapshotItem,
-    ThreadAnswerQuestionParams, ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams,
-    ThreadEventsParams, ThreadId, ThreadListParams, ThreadMarkReadParams,
-    ThreadResolveApprovalParams, ThreadSendMessageParams, ThreadStreamDeltaNotification,
-    ThreadStreamSnapshotNotification, TurnId, WorkerCancelParams, WorkerDispatchParams,
-    WorkerStatusParams, WorkerTaskSpec, Workspace, WorkspaceChildPolicy, WorkspaceCreateParams,
-    WorkspaceId, WorkspaceListParams, WorkspaceRemoveParams,
+    SystemSubscribeEventsParams, ThreadAnswerQuestionParams, ThreadCancelTurnParams,
+    ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadId, ThreadListParams,
+    ThreadMarkReadParams, ThreadResolveApprovalParams, ThreadSendMessageParams, TurnId,
+    WorkerCancelParams, WorkerDispatchParams, WorkerStatusParams, WorkerTaskSpec, Workspace,
+    WorkspaceChildPolicy, WorkspaceCreateParams, WorkspaceId, WorkspaceListParams,
+    WorkspaceRemoveParams,
 };
 
 use crate::cli::{
     Action, CliChildPolicy, Command, FollowMode, OutputFormat, ProjectCommand, ProviderCommand,
     RunCommand, ThreadCommand, WorkerCommand, WorkerTasksSource, WorkspaceCommand, parse_args,
-    resolve_socket_path,
 };
-use crate::client::DaemonClient;
+use crate::daemon::Session;
 use crate::format::{
     format_agent_activity_detail, format_approval_action_summary, format_questions_summary,
     format_tool_call_summary, render_json, render_project_added, render_project_list,
@@ -52,27 +52,36 @@ async fn main() -> Result<()> {
             action,
             format,
             socket,
-        }) => match action {
-            Action::Status => {
-                let socket_path = resolve_socket_path(socket)?;
-                let (mut client, hello) = DaemonClient::connect(&socket_path).await?;
-                let status = client.status().await?;
-                println!("{}", render_status(format, &socket_path, &hello, &status)?);
-                Ok(())
-            }
-            Action::Project(cmd) => run_project(cmd, format, socket).await,
-            Action::Workspace(cmd) => run_workspace(cmd, format, socket).await,
-            Action::Provider(cmd) => run_provider(cmd, format, socket).await,
-            Action::Worker(cmd) => run_worker(cmd, format, socket).await,
-            Action::Thread(cmd) => run_thread(cmd, format, socket).await,
-        },
+        }) => {
+            let mut session = Session::new(socket);
+            let result = run(action, format, &mut session).await;
+            session.close().await;
+            result.map_err(daemon::diagnostic)
+        }
     }
 }
 
-async fn connect_for_socket(socket: Option<PathBuf>) -> Result<DaemonClient> {
-    let socket_path = resolve_socket_path(socket)?;
-    let (client, _) = DaemonClient::connect(&socket_path).await?;
-    Ok(client)
+async fn run(action: Action, format: OutputFormat, session: &mut Session) -> Result<()> {
+    match action {
+        Action::Status => {
+            let client = session.client().await?;
+            let status = client.handle().status().await?;
+            print_line(&render_status(
+                format,
+                client.socket_path(),
+                client.hello(),
+                &status,
+            )?)?;
+            Ok(())
+        }
+        Action::Project(cmd) => run_project(cmd, format, session).await,
+        Action::Workspace(cmd) => {
+            run_workspace(cmd, format, &session.client().await?.handle()).await
+        }
+        Action::Provider(cmd) => run_provider(cmd, format, &session.client().await?.handle()).await,
+        Action::Worker(cmd) => run_worker(cmd, format, session).await,
+        Action::Thread(cmd) => run_thread(cmd, format, session).await,
+    }
 }
 
 fn resolve_local_path(raw: &str) -> Result<String> {
@@ -95,13 +104,13 @@ fn resolve_local_path(raw: &str) -> Result<String> {
 async fn run_project(
     command: ProjectCommand,
     format: OutputFormat,
-    socket: Option<PathBuf>,
+    session: &mut Session,
 ) -> Result<()> {
     match command {
         ProjectCommand::List => {
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             let res = client.project_list(&ProjectListParams::default()).await?;
-            println!("{}", render_project_list(format, &res)?);
+            print_line(&render_project_list(format, &res)?)?;
         }
         ProjectCommand::Add {
             root_path,
@@ -109,7 +118,7 @@ async fn run_project(
             default_base_ref,
         } => {
             let root_path = resolve_local_path(&root_path)?;
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             let res = client
                 .project_add(&ProjectAddParams {
                     root_path,
@@ -117,13 +126,13 @@ async fn run_project(
                     default_base_ref,
                 })
                 .await?;
-            println!("{}", render_project_added(format, &res)?);
+            print_line(&render_project_added(format, &res)?)?;
         }
         ProjectCommand::Remove {
             project_id,
             remove_mode,
         } => {
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             let listed = client
                 .workspace_list(&WorkspaceListParams {
                     project_id: Some(project_id.clone()),
@@ -136,7 +145,7 @@ async fn run_project(
                     remove_mode,
                 })
                 .await?;
-            println!("{}", render_project_removed(format, &res)?);
+            print_line(&render_project_removed(format, &res)?)?;
         }
     }
     Ok(())
@@ -170,22 +179,20 @@ fn collect_descendant_ids(root: &WorkspaceId, workspaces: &[Workspace]) -> Vec<W
 async fn run_workspace(
     command: WorkspaceCommand,
     format: OutputFormat,
-    socket: Option<PathBuf>,
+    client: &ClientHandle,
 ) -> Result<()> {
     match command {
         WorkspaceCommand::List { project_id } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .workspace_list(&WorkspaceListParams { project_id })
                 .await?;
-            println!("{}", render_workspace_list(format, &res)?);
+            print_line(&render_workspace_list(format, &res)?)?;
         }
         WorkspaceCommand::Create {
             project_id,
             name,
             mode,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .workspace_create(&WorkspaceCreateParams {
                     project_id,
@@ -193,14 +200,13 @@ async fn run_workspace(
                     mode,
                 })
                 .await?;
-            println!("{}", render_workspace_created(format, &res)?);
+            print_line(&render_workspace_created(format, &res)?)?;
         }
         WorkspaceCommand::Remove {
             workspace_id,
             remove_mode,
             child_policy,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let child_policy = match child_policy {
                 CliChildPolicy::KeepChildren => WorkspaceChildPolicy::KeepChildren,
                 CliChildPolicy::RemoveChildren => {
@@ -222,7 +228,7 @@ async fn run_workspace(
                     child_policy,
                 })
                 .await?;
-            println!("{}", render_workspace_removed(format, &res)?);
+            print_line(&render_workspace_removed(format, &res)?)?;
         }
     }
     Ok(())
@@ -231,20 +237,18 @@ async fn run_workspace(
 async fn run_provider(
     command: ProviderCommand,
     format: OutputFormat,
-    socket: Option<PathBuf>,
+    client: &ClientHandle,
 ) -> Result<()> {
     match command {
         ProviderCommand::List => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client.provider_list_instances().await?;
-            println!("{}", render_provider_list(format, &res)?);
+            print_line(&render_provider_list(format, &res)?)?;
         }
         ProviderCommand::Add {
             driver_kind,
             label,
             isolation,
         } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_add_instance(&ProviderAddInstanceParams {
                     driver_kind,
@@ -252,17 +256,15 @@ async fn run_provider(
                     isolation,
                 })
                 .await?;
-            println!("{}", render_provider_added(format, &res)?);
+            print_line(&render_provider_added(format, &res)?)?;
         }
         ProviderCommand::Remove { instance_id } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_remove_instance(&ProviderRemoveInstanceParams { instance_id })
                 .await?;
-            println!("{}", render_provider_removed(format, &res)?);
+            print_line(&render_provider_removed(format, &res)?)?;
         }
         ProviderCommand::Probe { instance_id } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_probe_health(&ProviderProbeHealthParams {
                     instance_id,
@@ -270,14 +272,13 @@ async fn run_provider(
                     freshness: ProbeFreshness::ForceRefresh,
                 })
                 .await?;
-            println!("{}", render_provider_probe(format, &res)?);
+            print_line(&render_provider_probe(format, &res)?)?;
         }
         ProviderCommand::Quota { instance_id } => {
-            let mut client = connect_for_socket(socket).await?;
             let res = client
                 .provider_refresh_quota(&ProviderRefreshQuotaParams { instance_id })
                 .await?;
-            println!("{}", render_provider_quota(format, &res)?);
+            print_line(&render_provider_quota(format, &res)?)?;
         }
     }
     Ok(())
@@ -303,11 +304,11 @@ fn load_worker_tasks(source: WorkerTasksSource) -> Result<Vec<WorkerTaskSpec>> {
 async fn run_worker(
     command: WorkerCommand,
     format: OutputFormat,
-    socket: Option<PathBuf>,
+    session: &mut Session,
 ) -> Result<()> {
     let output = match command {
         WorkerCommand::List => {
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             render_worker_targets(format, &client.worker_list_targets().await?)?
         }
         WorkerCommand::Dispatch {
@@ -322,14 +323,14 @@ async fn run_worker(
                 wake_mode,
                 idempotency_key,
             };
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             render_worker_dispatched(format, &client.worker_dispatch(&params).await?)?
         }
         WorkerCommand::Status {
             parent_thread_id,
             batch_id,
         } => {
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             let res = client
                 .worker_status(&WorkerStatusParams {
                     parent_thread_id,
@@ -342,7 +343,7 @@ async fn run_worker(
             parent_thread_id,
             run_id,
         } => {
-            let mut client = connect_for_socket(socket).await?;
+            let client = session.client().await?.handle();
             let res = client
                 .worker_cancel(&WorkerCancelParams {
                     parent_thread_id,
@@ -352,22 +353,22 @@ async fn run_worker(
             render_worker_cancel(format, &res)?
         }
     };
-    println!("{output}");
+    print_line(&output)?;
     Ok(())
 }
 
 async fn run_thread(
     command: ThreadCommand,
     format: OutputFormat,
-    socket: Option<PathBuf>,
+    session: &mut Session,
 ) -> Result<()> {
-    let mut client = connect_for_socket(socket).await?;
+    let client = session.client().await?.handle();
     match command {
         ThreadCommand::List { workspace_id } => {
             let res = client
                 .thread_list(&ThreadListParams { workspace_id })
                 .await?;
-            println!("{}", render_thread_list(format, &res)?);
+            print_line(&render_thread_list(format, &res)?)?;
         }
         ThreadCommand::New {
             workspace_id,
@@ -385,7 +386,7 @@ async fn run_thread(
                     title,
                 })
                 .await?;
-            println!("{}", render_thread_created(format, &res)?);
+            print_line(&render_thread_created(format, &res)?)?;
         }
         ThreadCommand::Send {
             thread_id,
@@ -401,10 +402,17 @@ async fn run_thread(
                 })
                 .await?;
             match follow {
-                FollowMode::Immediate => println!("{}", render_send_result(format, &res)?),
+                FollowMode::Immediate => print_line(&render_send_result(format, &res)?)?,
                 FollowMode::Follow => {
-                    follow_turn(&mut client, &thread_id, &res.turn_id, res.event_seq, format)
-                        .await?;
+                    follow_turn(
+                        &client,
+                        session.notifications()?,
+                        &thread_id,
+                        &res.turn_id,
+                        res.event_seq,
+                        format,
+                    )
+                    .await?;
                 }
             }
         }
@@ -420,7 +428,7 @@ async fn run_thread(
                     limit,
                 })
                 .await?;
-            println!("{}", render_thread_events(format, &res)?);
+            print_line(&render_thread_events(format, &res)?)?;
         }
         ThreadCommand::Approve {
             thread_id,
@@ -460,7 +468,7 @@ async fn run_thread(
             let res = client
                 .thread_delete(&ThreadDeleteParams { thread_id })
                 .await?;
-            println!("{}", render_thread_deleted(format, &res)?);
+            print_line(&render_thread_deleted(format, &res)?)?;
         }
         ThreadCommand::MarkRead { thread_id } => {
             let res = client
@@ -472,96 +480,117 @@ async fn run_thread(
     Ok(())
 }
 
+fn print_line(line: &str) -> Result<()> {
+    writeln!(std::io::stdout(), "{line}").context("failed to write stdout")
+}
+
 fn print_ok_or_json<T: serde::Serialize>(
     format: OutputFormat,
     value: &T,
     human_msg: &str,
 ) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", render_json(value)?),
-        OutputFormat::Human => println!("{human_msg}"),
+        OutputFormat::Json => print_line(&render_json(value)?)?,
+        OutputFormat::Human => print_line(human_msg)?,
     }
     Ok(())
 }
 
 async fn follow_turn(
-    client: &mut DaemonClient,
+    client: &ClientHandle,
+    notifications: &mut NotificationReceiver,
     thread_id: &ThreadId,
     turn_id: &TurnId,
     user_event_seq: EventSeq,
     format: OutputFormat,
 ) -> Result<()> {
-    let replay_after = EventSeq::new(user_event_seq.as_i64().saturating_sub(1));
-    let _ = client.subscribe_events(replay_after, None).await?;
+    let params = SystemSubscribeEventsParams {
+        after_seq: EventSeq::new(user_event_seq.as_i64().saturating_sub(1)),
+        workspace_id: None,
+    };
+    let subscribe = client.subscribe_events(&params);
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(subscribe, interrupt);
 
+    let mut acknowledged = false;
+    let mut outcome = FollowStop::Continue;
     let mut output = HumanFollow::default();
     let mut stdout = std::io::stdout();
 
-    loop {
-        let notif = tokio::select! {
-            res = client.next_notification() => res?,
-            _ = tokio::signal::ctrl_c() => break,
+    while !acknowledged || outcome == FollowStop::Continue {
+        let received = tokio::select! {
+            biased;
+            signal = &mut interrupt => {
+                signal.context("failed to listen for Ctrl-C")?;
+                return Ok(());
+            }
+            result = &mut subscribe, if !acknowledged => match result {
+                Ok(_) => {
+                    acknowledged = true;
+                    continue;
+                }
+                Err(error) => Err(error),
+            },
+            result = notifications.recv() => result,
         };
-        let Some(notif) = notif else {
-            anyhow::bail!("harnd closed event stream before turn {turn_id} finished");
+        let notification = match received {
+            Ok(Some(notification)) => notification,
+            Err(error)
+                if !matches!(
+                    error.connection_error(),
+                    Some(ConnectionError::UnexpectedEof)
+                ) =>
+            {
+                return Err(error.into());
+            }
+            _ => anyhow::bail!("harnd closed event stream before turn {turn_id} finished"),
         };
-        let Some(params) = notif.params else {
+        // Replay precedes the reply. Keep draining the bounded queue after the first stop.
+        if outcome != FollowStop::Continue {
             continue;
-        };
-        let event: EventAppendedNotification = match notif.method.as_str() {
-            NOTIF_THREAD_STREAM_DELTA if format == OutputFormat::Human => {
-                let update: ThreadStreamDeltaNotification = serde_json::from_value(params)?;
-                if &update.thread_id == thread_id
-                    && &update.turn_id == turn_id
-                    && let StreamDelta::AssistantMessage { item_id, delta, .. } = update.delta
-                {
+        }
+        match notification {
+            ServerNotification::EventAppended(event)
+                if &event.thread_id == thread_id && event.turn_id.as_ref() == Some(turn_id) =>
+            {
+                match format {
+                    OutputFormat::Json => print_line(
+                        &serde_json::to_string(&event)
+                            .context("failed to encode event json line")?,
+                    )?,
+                    OutputFormat::Human => output.render_event(&mut stdout, &event)?,
+                }
+                outcome = follow_stop_outcome(&event);
+            }
+            ServerNotification::ThreadStreamDelta(update)
+                if format == OutputFormat::Human
+                    && &update.thread_id == thread_id
+                    && &update.turn_id == turn_id =>
+            {
+                if let StreamDelta::AssistantMessage { item_id, delta, .. } = update.delta {
                     output.stream(&mut stdout, item_id, &delta)?;
                 }
-                continue;
             }
-            NOTIF_THREAD_STREAM_SNAPSHOT if format == OutputFormat::Human => {
-                let snapshot: ThreadStreamSnapshotNotification = serde_json::from_value(params)?;
-                if &snapshot.thread_id == thread_id && &snapshot.turn_id == turn_id {
-                    for item in snapshot.items {
-                        if let StreamSnapshotItem::AssistantMessage { item_id, text, .. } = item
-                            && !output.streamed_items.contains(&item_id)
-                        {
-                            output.stream(&mut stdout, item_id, &text)?;
-                        }
+            ServerNotification::ThreadStreamSnapshot(snapshot)
+                if format == OutputFormat::Human
+                    && &snapshot.thread_id == thread_id
+                    && &snapshot.turn_id == turn_id =>
+            {
+                for item in snapshot.items {
+                    if let StreamSnapshotItem::AssistantMessage { item_id, text, .. } = item
+                        && !output.streamed_items.contains(&item_id)
+                    {
+                        output.stream(&mut stdout, item_id, &text)?;
                     }
                 }
-                continue;
             }
-            NOTIF_EVENT_APPENDED => {
-                serde_json::from_value(params).context("failed to decode event.appended payload")?
-            }
-            _ => continue,
-        };
-        if &event.thread_id != thread_id || event.turn_id.as_ref() != Some(turn_id) {
-            continue;
-        }
-
-        match format {
-            OutputFormat::Json => {
-                println!(
-                    "{}",
-                    serde_json::to_string(&event).context("failed to encode event json line")?
-                );
-            }
-            OutputFormat::Human => {
-                output.render_event(&mut stdout, &event)?;
-            }
-        }
-
-        match follow_stop_outcome(&event) {
-            FollowStop::Continue => {}
-            FollowStop::Done => break,
-            FollowStop::Failed { code, message } => {
-                anyhow::bail!("turn {turn_id} failed ({code}): {message}");
-            }
+            _ => {}
         }
     }
 
+    if let FollowStop::Failed { code, message } = outcome {
+        anyhow::bail!("turn {turn_id} failed ({code}): {message}");
+    }
     Ok(())
 }
 

@@ -11,16 +11,18 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-harn-protocol = { path = "../harn-protocol", features = ["framing"] }
+harn-client = { path = "../harn-client" }
+harn-protocol = { path = "../harn-protocol" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }
 
 [dev-dependencies]
 futures-core.workspace = true
 harn-agent = { path = "../harn-agent" }
 harn-daemon = { path = "../harn-daemon" }
 harn-store = { path = "../harn-store" }
+tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
 
 [lints]
 workspace = true
