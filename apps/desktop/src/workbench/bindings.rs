@@ -10,6 +10,7 @@ actions!(
         CloseWindow,
         ToggleSidebar,
         ToggleDiff,
+        ToggleDaemonStatus,
         FocusComposer,
         ToggleTheme,
     ]
@@ -42,6 +43,10 @@ pub(crate) fn configure_app_bindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-t", ToggleTheme, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", ToggleDaemonStatus, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-,", ToggleDaemonStatus, None),
     ]);
 
     cx.on_action(|_: &Quit, cx| {
@@ -79,6 +84,7 @@ pub(crate) fn configure_app_bindings(cx: &mut App) {
                 MenuItem::action("Toggle Diff Panel", ToggleDiff),
                 MenuItem::separator(),
                 MenuItem::action("Focus Composer", FocusComposer),
+                MenuItem::action("Daemon Status", ToggleDaemonStatus),
                 MenuItem::action("Toggle Theme", ToggleTheme),
             ],
             disabled: false,

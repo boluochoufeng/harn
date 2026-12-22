@@ -7,14 +7,15 @@ use gpui_kit::component::{Icon, IconName, IconNamed, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, WindowControlArea, div,
-    px,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    WindowControlArea, div, px,
 };
 
-use super::WorkbenchView;
 use super::chrome::{
     PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, icon_action_button, render_status_glyph,
 };
+use super::{StageView, WorkbenchView};
+use crate::daemon::{ConnectedSyncState, DaemonConnectionState};
 use crate::sample::{SampleWorkspace, SampleWorkspaceKind};
 use crate::theme::{HarnAppearance, HarnPalette};
 
@@ -62,8 +63,24 @@ impl WorkbenchView {
                             .justify_between()
                             .child(
                                 h_flex()
+                                    .id("sidebar-env-local")
+                                    .aria_label("Local daemon")
+                                    .test_support()
                                     .gap(px(6.))
-                                    .child(div().size(px(6.)).rounded_full().bg(palette.ready))
+                                    .px(px(4.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(palette.hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_daemon_status(window, cx);
+                                    }))
+                                    .child(div().size(px(6.)).rounded_full().bg(
+                                        daemon_status_dot_color(
+                                            self.daemon_state.connection(),
+                                            palette,
+                                        ),
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(12.))
@@ -140,7 +157,8 @@ impl WorkbenchView {
                             ),
                     ),
             )
-            .child(self.render_quota_hud(palette))
+            .child(self.render_sidebar_daemon_card(palette, cx))
+            .child(self.render_quota_hud(palette, cx))
     }
 
     fn render_sidebar_header(
@@ -307,15 +325,163 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    fn render_quota_hud(&self, palette: HarnPalette) -> impl IntoElement {
+    fn render_sidebar_daemon_card(
+        &self,
+        palette: HarnPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let connection = self.daemon_state.connection();
+        let is_selected = self.stage_view == StageView::DaemonStatus;
+        let dot_color = daemon_status_dot_color(connection, palette);
+        let (title, summary, summary_color) = match connection {
+            DaemonConnectionState::Connected { snapshot, sync } => {
+                let summary = match sync {
+                    ConnectedSyncState::Idle => format!(
+                        "{}/{} · {} active",
+                        snapshot.hello.host_os,
+                        snapshot.hello.host_arch,
+                        snapshot.status.active_turns
+                    ),
+                    ConnectedSyncState::Refreshing => "Refreshing status…".to_owned(),
+                };
+                (
+                    format!("harnd v{}", snapshot.hello.harnd_version),
+                    summary,
+                    palette.fg_muted,
+                )
+            }
+            DaemonConnectionState::Connecting => (
+                "Local daemon".to_owned(),
+                "Connecting to harnd…".to_owned(),
+                palette.running_fg,
+            ),
+            DaemonConnectionState::Error(report) => (
+                "Local daemon".to_owned(),
+                report.headline.clone(),
+                palette.error_fg,
+            ),
+            DaemonConnectionState::Disconnected => (
+                "Local daemon".to_owned(),
+                "Disconnected".to_owned(),
+                palette.fg_muted,
+            ),
+        };
+        let card_aria = format!("{title}: {summary}");
+        let can_refresh = self.daemon_target.is_some()
+            && self.daemon_bridge.is_some()
+            && !self.daemon_state.is_busy();
+
+        div()
+            .w_full()
+            .px(px(10.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(palette.border)
+            .child(
+                v_flex()
+                    .id("sidebar-daemon-card")
+                    .aria_label(card_aria)
+                    .test_support()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(3.))
+                    .rounded(px(8.))
+                    .bg(if is_selected {
+                        palette.active
+                    } else {
+                        palette.elevated
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(palette.border_strong))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_daemon_status(window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(self.fonts.mono.clone())
+                                            .text_size(px(11.5))
+                                            .font_medium()
+                                            .text_color(palette.fg)
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("sidebar-daemon-refresh")
+                                    .aria_label("Refresh daemon status")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if can_refresh {
+                                            this.refresh_daemon_status(cx);
+                                        }
+                                    }))
+                                    .test_support()
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .when(can_refresh, |el| {
+                                        el.cursor_pointer().hover(|style| style.bg(palette.hover))
+                                    })
+                                    .when(!can_refresh, |el| el.opacity(0.4))
+                                    .child(
+                                        Icon::new(LucideIcon::RefreshCw)
+                                            .size(px(11.5))
+                                            .text_color(palette.fg_2),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-daemon-summary")
+                            .aria_label(summary.clone())
+                            .test_support()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(summary_color)
+                            .child(summary),
+                    ),
+            )
+    }
+
+    fn render_quota_hud(&self, palette: HarnPalette, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .w_full()
             .px(px(10.))
             .py(px(8.))
             .gap(px(6.))
             .items_center()
-            .border_t_1()
-            .border_color(palette.border)
             .child(
                 v_flex()
                     .id("quota-hud-card")
@@ -372,6 +538,8 @@ impl WorkbenchView {
             .child(
                 h_flex()
                     .id("quota-settings-btn")
+                    .aria_label("Open daemon status")
+                    .test_support()
                     .h(px(42.))
                     .w(px(36.))
                     .flex_shrink_0()
@@ -382,12 +550,28 @@ impl WorkbenchView {
                     .border_color(palette.border)
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.hover).border_color(palette.border_strong))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_daemon_status(window, cx);
+                    }))
                     .child(
                         Icon::new(IconName::Settings)
                             .size(px(15.))
                             .text_color(palette.fg_2),
                     ),
             )
+    }
+}
+
+/// Maps the current daemon connection state to the semantic status dot color.
+fn daemon_status_dot_color(
+    connection: &DaemonConnectionState,
+    palette: HarnPalette,
+) -> gpui_kit::Hsla {
+    match connection {
+        DaemonConnectionState::Connected { .. } => palette.ready,
+        DaemonConnectionState::Connecting => palette.running,
+        DaemonConnectionState::Error(_) => palette.error,
+        DaemonConnectionState::Disconnected => palette.idle,
     }
 }
 

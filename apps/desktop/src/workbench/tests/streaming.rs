@@ -10,8 +10,8 @@ use gpui_kit::{
     point, px, size,
 };
 
-use super::bindings::configure_app_bindings;
-use super::{ReplayDriver, WorkbenchView};
+use super::super::bindings::configure_app_bindings;
+use super::super::{ReplayDriver, WorkbenchView};
 use crate::streaming_replay::{ReplayEvent, ReplayScenario, StreamingReplayScript};
 use crate::theme::{HarnAppearance, apply_harn_theme};
 

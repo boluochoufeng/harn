@@ -9,8 +9,8 @@ use gpui_kit::{
     Pixels, PlatformInput, Point, Size, TestAppContext, VisualTestContext, Window, px, size,
 };
 
-use super::WorkbenchView;
-use super::bindings::configure_app_bindings;
+use super::super::bindings::configure_app_bindings;
+use super::super::{StageView, WorkbenchView};
 use crate::composer_input::SubmitTrigger;
 use crate::layout::PanelVisibility;
 use crate::theme::{HarnAppearance, apply_harn_theme};
@@ -39,6 +39,11 @@ const PRIMARY_SHIFT_D: &str = "ctrl-shift-d";
 const PRIMARY_SHIFT_T: &str = "cmd-shift-t";
 #[cfg(not(target_os = "macos"))]
 const PRIMARY_SHIFT_T: &str = "ctrl-shift-t";
+
+#[cfg(target_os = "macos")]
+const PRIMARY_COMMA: &str = "cmd-,";
+#[cfg(not(target_os = "macos"))]
+const PRIMARY_COMMA: &str = "ctrl-,";
 
 #[cfg(target_os = "macos")]
 const PRIMARY_Z: &str = "cmd-z";
@@ -709,6 +714,7 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
     let mut chords: Vec<&'static str> = vec![
         PRIMARY_L,
         PRIMARY_SHIFT_T,
+        PRIMARY_COMMA,
         PRIMARY_V,
         PRIMARY_X,
         PRIMARY_A,
@@ -755,6 +761,7 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
             assert_eq!(wb.layout.sidebar(), PanelVisibility::Visible);
             assert_eq!(wb.layout.diff(), PanelVisibility::Visible);
             assert_eq!(wb.appearance, HarnAppearance::Dark);
+            assert_eq!(wb.stage_view(), StageView::Conversation);
         });
     }
 

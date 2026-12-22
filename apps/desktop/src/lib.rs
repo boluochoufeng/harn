@@ -2,6 +2,7 @@
 
 mod assets;
 mod composer_input;
+mod daemon;
 mod diff_model;
 mod layout;
 mod markdown;
@@ -10,27 +11,6 @@ mod streaming_replay;
 mod theme;
 mod workbench;
 
-pub use composer_input::{
-    ComposerInputGuard, CompositionShortcutAction, CompositionState, ShortcutModifiers,
-    ShortcutPlatform, SubmissionStats, SubmitDecision, SubmitTrigger,
-    classify_shortcut_during_composition,
-};
-pub use diff_model::{
-    DiffAnchorSide, DiffDocument, DiffFileData, DiffFileKind, DiffHunkData, DiffLineData,
-    DiffLineIdentity, DiffLineKind, DiffRevision, DiffSelectionKind, DiffSelectionSnapshot,
-    INLINE_DIFF_MAX_LINES, MAX_ANNOTATION_LINE_SPAN, inline_diff_unit_for_lines,
-    resolve_selection_snapshot,
-};
-pub use layout::{PaneId, PanelVisibility, WorkbenchLayout};
-pub use streaming_replay::{
-    DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT, DEFAULT_REPLAY_INTERVAL_MS, DEFAULT_STRESS_DIFF_LINES,
-    DEFAULT_STRESS_HISTORY_TURNS, DIFF_LINES_ENV_VAR, DIFF_REFRESH_INTERVAL_ENV_VAR,
-    DiffFixtureProfile, REPLAY_INTERVAL_ENV_VAR, ReplayEvent, ReplayScenario, ReplayStepKind,
-    SCENARIO_ENV_VAR, STRESS_TURNS_ENV_VAR, StreamingReplayCursor, StreamingReplayScript,
-    WorkbenchScenario, parse_replay_interval, replay_interval_from_env,
-};
-pub use theme::{HarnAppearance, HarnFonts, HarnPalette, ThreadBadgeState};
-
 use gpui_kit::{
     App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
     point, px, size,
@@ -38,7 +18,7 @@ use gpui_kit::{
 use tracing_subscriber::EnvFilter;
 
 use crate::assets::HarnAssets;
-use crate::theme::apply_harn_theme;
+use crate::theme::{HarnAppearance, apply_harn_theme};
 use crate::workbench::{WorkbenchView, configure_app_bindings};
 
 /// Initial logical window width in pixels.
@@ -88,7 +68,7 @@ pub fn run() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WorkbenchView::new(window, cx))
+                cx.new(|cx| WorkbenchView::new_live(window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

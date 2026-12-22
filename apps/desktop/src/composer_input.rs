@@ -3,17 +3,31 @@
 
 /// Host platform family used to determine primary modifier shortcuts (`Cmd` vs `Ctrl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShortcutPlatform {
+pub(crate) enum ShortcutPlatform {
     /// macOS hosts where `platform` (`Cmd`) is the primary shortcut modifier.
+    #[cfg_attr(
+        all(not(test), not(target_os = "macos")),
+        expect(
+            dead_code,
+            reason = "constructed on macOS targets and in cross-platform unit tests"
+        )
+    )]
     MacOs,
     /// Non-macOS hosts where `control` (`Ctrl`) is the primary shortcut modifier.
+    #[cfg_attr(
+        all(not(test), target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "constructed on non-macOS targets and in cross-platform unit tests"
+        )
+    )]
     Other,
 }
 
 impl ShortcutPlatform {
     /// Returns the shortcut platform corresponding to the current compilation target.
     #[must_use]
-    pub const fn current() -> Self {
+    pub(crate) const fn current() -> Self {
         #[cfg(target_os = "macos")]
         {
             Self::MacOs
@@ -27,22 +41,22 @@ impl ShortcutPlatform {
 
 /// Normalized keyboard modifier state for shortcut classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ShortcutModifiers {
+pub(crate) struct ShortcutModifiers {
     /// Command on macOS or Super/Windows key elsewhere.
-    pub platform: bool,
+    pub(crate) platform: bool,
     /// Control key.
-    pub control: bool,
+    pub(crate) control: bool,
     /// Shift key.
-    pub shift: bool,
+    pub(crate) shift: bool,
     /// Option/Alt key.
-    pub alt: bool,
+    pub(crate) alt: bool,
 }
 
 impl ShortcutModifiers {
     /// Returns `true` when the platform's primary shortcut modifier (`Cmd` on macOS, `Ctrl`
     /// elsewhere) is held.
     #[must_use]
-    pub const fn has_primary(self, platform: ShortcutPlatform) -> bool {
+    pub(crate) const fn has_primary(self, platform: ShortcutPlatform) -> bool {
         match platform {
             ShortcutPlatform::MacOs => self.platform,
             ShortcutPlatform::Other => self.control,
@@ -52,7 +66,7 @@ impl ShortcutModifiers {
 
 /// Whether the active input handler currently has an uncommitted IME composition (marked text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompositionState {
+pub(crate) enum CompositionState {
     /// No active IME preedit or marked text range.
     Inactive,
     /// An IME composition session is in progress.
@@ -62,14 +76,14 @@ pub enum CompositionState {
 impl CompositionState {
     /// Returns `true` when an IME composition is active.
     #[must_use]
-    pub const fn is_composing(self) -> bool {
+    pub(crate) const fn is_composing(self) -> bool {
         matches!(self, Self::Composing)
     }
 }
 
 /// Gesture attempting to submit the Composer draft or insert a newline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SubmitTrigger {
+pub(crate) enum SubmitTrigger {
     /// Plain `Enter` key press.
     Enter,
     /// Secondary `Enter` shortcut (`Cmd+Enter` on macOS, `Ctrl+Enter` elsewhere).
@@ -82,7 +96,7 @@ pub enum SubmitTrigger {
 
 /// Outcome produced by [`ComposerInputGuard::decide_submit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SubmitDecision {
+pub(crate) enum SubmitDecision {
     /// Submit the trimmed draft as a new turn.
     Submit,
     /// Keep editing and insert a newline instead of submitting.
@@ -98,7 +112,7 @@ pub enum SubmitDecision {
 
 /// Whether a keystroke should pass through or be suppressed while the Composer is composing via IME.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompositionShortcutAction {
+pub(crate) enum CompositionShortcutAction {
     /// Let the keystroke continue through normal dispatch.
     Allow,
     /// Consume the keystroke to avoid premature submit, layout teardown, or marked-text desync.
@@ -107,19 +121,19 @@ pub enum CompositionShortcutAction {
 
 /// Lightweight text statistics captured for structured debug logging on each local submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SubmissionStats {
+pub(crate) struct SubmissionStats {
     /// Count of Unicode scalar values (`str::chars`).
-    pub chars: usize,
+    pub(crate) chars: usize,
     /// Count of `\n`-delimited lines (`0` when empty).
-    pub lines: usize,
+    pub(crate) lines: usize,
     /// UTF-8 byte length.
-    pub bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 impl SubmissionStats {
     /// Computes character, line, and byte metrics for `text`.
     #[must_use]
-    pub fn from_text(text: &str) -> Self {
+    pub(crate) fn from_text(text: &str) -> Self {
         let lines = if text.is_empty() {
             0
         } else {
@@ -136,44 +150,48 @@ impl SubmissionStats {
 /// Headless state machine protecting Composer submission against IME confirms, held-Enter repeats,
 /// and blank sends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ComposerInputGuard {
+pub(crate) struct ComposerInputGuard {
     sent_count: usize,
     enter_submit_latched: bool,
+    #[cfg(test)]
     last_submission: Option<SubmissionStats>,
 }
 
 impl ComposerInputGuard {
     /// Creates an idle guard with zero recorded submissions and an unlocked Enter latch.
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             sent_count: 0,
             enter_submit_latched: false,
+            #[cfg(test)]
             last_submission: None,
         }
     }
 
     /// Returns the total number of accepted local submissions.
     #[must_use]
-    pub const fn sent_count(&self) -> usize {
+    pub(crate) const fn sent_count(&self) -> usize {
         self.sent_count
     }
 
     /// Returns `true` when keyboard Enter repeat submissions are currently latched off.
+    #[cfg(test)]
     #[must_use]
-    pub const fn is_enter_latched(&self) -> bool {
+    pub(crate) const fn is_enter_latched(&self) -> bool {
         self.enter_submit_latched
     }
 
     /// Returns statistics for the most recent accepted submission, if any.
+    #[cfg(test)]
     #[must_use]
-    pub const fn last_submission(&self) -> Option<SubmissionStats> {
+    pub(crate) const fn last_submission(&self) -> Option<SubmissionStats> {
         self.last_submission
     }
 
     /// Decides whether `trigger` should submit, insert a newline, or be ignored.
     #[must_use]
-    pub fn decide_submit(
+    pub(crate) fn decide_submit(
         &self,
         trigger: SubmitTrigger,
         composition: CompositionState,
@@ -200,7 +218,7 @@ impl ComposerInputGuard {
 
     /// Records an accepted submission and latches keyboard Enter triggers until release, edit, or
     /// blur.
-    pub fn record_submission(
+    pub(crate) fn record_submission(
         &mut self,
         trigger: SubmitTrigger,
         submitted_text: &str,
@@ -213,22 +231,25 @@ impl ComposerInputGuard {
             self.enter_submit_latched = true;
         }
         let stats = SubmissionStats::from_text(submitted_text);
-        self.last_submission = Some(stats);
+        #[cfg(test)]
+        {
+            self.last_submission = Some(stats);
+        }
         stats
     }
 
     /// Unlocks the Enter repeat latch when the Enter key is released.
-    pub fn on_enter_key_up(&mut self) {
+    pub(crate) fn on_enter_key_up(&mut self) {
         self.enter_submit_latched = false;
     }
 
     /// Unlocks the Enter repeat latch when the draft is edited by the user.
-    pub fn on_draft_changed(&mut self) {
+    pub(crate) fn on_draft_changed(&mut self) {
         self.enter_submit_latched = false;
     }
 
     /// Unlocks the Enter repeat latch when the Composer loses focus.
-    pub fn on_blur(&mut self) {
+    pub(crate) fn on_blur(&mut self) {
         self.enter_submit_latched = false;
     }
 }
@@ -241,7 +262,7 @@ impl ComposerInputGuard {
 /// active is suppressed to avoid premature submit, layout teardown, or caret/buffer edits that
 /// desync Rust `ime_marked_range` from native `NSTextInputContext`.
 #[must_use]
-pub fn classify_shortcut_during_composition(
+pub(crate) fn classify_shortcut_during_composition(
     key: &str,
     modifiers: ShortcutModifiers,
     platform: ShortcutPlatform,
@@ -454,7 +475,13 @@ mod tests {
             }
 
             // Suppressed workbench shortcuts.
-            for (key, shift) in [("b", false), ("l", false), ("d", true), ("t", true)] {
+            for (key, shift) in [
+                ("b", false),
+                ("l", false),
+                ("d", true),
+                ("t", true),
+                (",", false),
+            ] {
                 assert_eq!(
                     classify_shortcut_during_composition(
                         key,

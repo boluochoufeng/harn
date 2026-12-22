@@ -3789,6 +3789,11 @@ name = "harn-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "harn-client",
+ "harn-protocol",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

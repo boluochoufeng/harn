@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 /// Default historical turn count for the stress fixture.
-pub const DEFAULT_STRESS_HISTORY_TURNS: usize = 1_000;
+pub(crate) const DEFAULT_STRESS_HISTORY_TURNS: usize = 1_000;
 
 /// Minimum allowed historical turn count parsed from `HARN_DESKTOP_STRESS_TURNS`.
 const MIN_STRESS_HISTORY_TURNS: usize = 1;
@@ -12,7 +12,7 @@ const MIN_STRESS_HISTORY_TURNS: usize = 1;
 const MAX_STRESS_HISTORY_TURNS: usize = 5_000;
 
 /// Default hunk line count for the stress Diff fixture.
-pub const DEFAULT_STRESS_DIFF_LINES: usize = 50_000;
+const DEFAULT_STRESS_DIFF_LINES: usize = 50_000;
 
 /// Minimum allowed hunk line count parsed from `HARN_DESKTOP_DIFF_LINES`.
 const MIN_STRESS_DIFF_LINES: usize = 1;
@@ -21,7 +21,7 @@ const MIN_STRESS_DIFF_LINES: usize = 1;
 const MAX_STRESS_DIFF_LINES: usize = 200_000;
 
 /// Default interval in milliseconds between replayed streaming events.
-pub const DEFAULT_REPLAY_INTERVAL_MS: u64 = 28;
+const DEFAULT_REPLAY_INTERVAL_MS: u64 = 28;
 
 /// Minimum allowed interval in milliseconds parsed from `HARN_DESKTOP_REPLAY_MS`.
 const MIN_REPLAY_INTERVAL_MS: u64 = 5;
@@ -36,27 +36,26 @@ const MIN_DIFF_REFRESH_INTERVAL_MS: u64 = 100;
 const MAX_DIFF_REFRESH_INTERVAL_MS: u64 = 10_000;
 
 /// Number of timed background Diff refreshes emitted when `HARN_DESKTOP_DIFF_REFRESH_MS` is set.
-pub const DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT: usize = 5;
+pub(crate) const DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT: usize = 5;
 
 /// Environment variable selecting the startup fixture scenario without adding demo UI controls.
-pub const SCENARIO_ENV_VAR: &str = "HARN_DESKTOP_SCENARIO";
+const SCENARIO_ENV_VAR: &str = "HARN_DESKTOP_SCENARIO";
 
 /// Environment variable overriding the historical turn count for `stress` runs.
-pub const STRESS_TURNS_ENV_VAR: &str = "HARN_DESKTOP_STRESS_TURNS";
+const STRESS_TURNS_ENV_VAR: &str = "HARN_DESKTOP_STRESS_TURNS";
 
 /// Environment variable overriding the target hunk line count for structured Diff fixtures.
-pub const DIFF_LINES_ENV_VAR: &str = "HARN_DESKTOP_DIFF_LINES";
+const DIFF_LINES_ENV_VAR: &str = "HARN_DESKTOP_DIFF_LINES";
 
 /// Environment variable enabling periodic background Diff refreshes in milliseconds.
-pub const DIFF_REFRESH_INTERVAL_ENV_VAR: &str = "HARN_DESKTOP_DIFF_REFRESH_MS";
+const DIFF_REFRESH_INTERVAL_ENV_VAR: &str = "HARN_DESKTOP_DIFF_REFRESH_MS";
 
 /// Environment variable overriding the per-event replay timer interval in milliseconds.
-pub const REPLAY_INTERVAL_ENV_VAR: &str = "HARN_DESKTOP_REPLAY_MS";
+const REPLAY_INTERVAL_ENV_VAR: &str = "HARN_DESKTOP_REPLAY_MS";
 
 /// Structured Diff fixture profile loaded alongside the reading stage scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DiffFixtureProfile {
+pub(crate) enum DiffFixtureProfile {
     /// Lightweight baseline Diff covering added, modified, and deleted files.
     Baseline,
     /// Small control Diff (~120 lines) covering all four statuses, CJK/tabs, and long lines.
@@ -71,19 +70,20 @@ pub enum DiffFixtureProfile {
 /// Complete startup scenario combining conversation replay, Diff load profile, and optional
 /// background Diff refreshes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkbenchScenario {
+pub(crate) struct WorkbenchScenario {
     /// Conversation history and streaming replay configuration.
-    pub replay: ReplayScenario,
+    pub(crate) replay: ReplayScenario,
     /// Structured Diff dataset loaded into the inspector panel.
-    pub diff: DiffFixtureProfile,
+    pub(crate) diff: DiffFixtureProfile,
     /// Optional interval for bounded background Diff refresh cycles.
-    pub diff_refresh_interval: Option<Duration>,
+    pub(crate) diff_refresh_interval: Option<Duration>,
 }
 
 impl WorkbenchScenario {
     /// Returns the clean baseline workbench scenario with no background timers.
+    #[cfg(test)]
     #[must_use]
-    pub const fn baseline() -> Self {
+    pub(crate) const fn baseline() -> Self {
         Self {
             replay: ReplayScenario::Baseline,
             diff: DiffFixtureProfile::Baseline,
@@ -93,7 +93,7 @@ impl WorkbenchScenario {
 
     /// Reads the full startup workbench scenario from process environment variables.
     #[must_use]
-    pub fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         let scenario = std::env::var(SCENARIO_ENV_VAR).ok();
         let turns = std::env::var(STRESS_TURNS_ENV_VAR).ok();
         let diff_lines = std::env::var(DIFF_LINES_ENV_VAR).ok();
@@ -108,7 +108,7 @@ impl WorkbenchScenario {
 
     /// Parses a [`WorkbenchScenario`] from raw optional environment variable strings.
     #[must_use]
-    pub fn parse(
+    pub(crate) fn parse(
         scenario_raw: Option<&str>,
         turns_raw: Option<&str>,
         diff_lines_raw: Option<&str>,
@@ -168,8 +168,7 @@ impl WorkbenchScenario {
 
 /// Startup scenario controlling which fixture dataset and replay run the desktop opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ReplayScenario {
+pub(crate) enum ReplayScenario {
     /// Clean baseline workbench with no automatic streaming replay.
     Baseline,
     /// Small control history fixture paired with the deterministic streaming replay.
@@ -182,17 +181,9 @@ pub enum ReplayScenario {
 }
 
 impl ReplayScenario {
-    /// Reads the startup scenario from process environment variables.
-    #[must_use]
-    pub fn from_env() -> Self {
-        let scenario = std::env::var(SCENARIO_ENV_VAR).ok();
-        let turns = std::env::var(STRESS_TURNS_ENV_VAR).ok();
-        Self::parse(scenario.as_deref(), turns.as_deref())
-    }
-
     /// Parses a startup scenario from raw optional environment variable strings.
     #[must_use]
-    pub fn parse(raw: Option<&str>, turns_raw: Option<&str>) -> Self {
+    pub(crate) fn parse(raw: Option<&str>, turns_raw: Option<&str>) -> Self {
         let Some(value) = raw.map(str::trim) else {
             return Self::Baseline;
         };
@@ -214,14 +205,14 @@ impl ReplayScenario {
 
 /// Reads the replay event interval from `HARN_DESKTOP_REPLAY_MS`, clamped to a safe range.
 #[must_use]
-pub fn replay_interval_from_env() -> Duration {
+pub(crate) fn replay_interval_from_env() -> Duration {
     let raw = std::env::var(REPLAY_INTERVAL_ENV_VAR).ok();
     parse_replay_interval(raw.as_deref())
 }
 
 /// Parses a replay interval in milliseconds, clamping invalid or out-of-range values safely.
 #[must_use]
-pub fn parse_replay_interval(raw: Option<&str>) -> Duration {
+fn parse_replay_interval(raw: Option<&str>) -> Duration {
     let millis = raw
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_REPLAY_INTERVAL_MS)
@@ -231,20 +222,16 @@ pub fn parse_replay_interval(raw: Option<&str>) -> Duration {
 
 /// Tool category for a replayed `WorkRail` step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ReplayStepKind {
+pub(crate) enum ReplayStepKind {
     /// File read / inspect step.
     Read,
-    /// File edit step.
-    Edit,
     /// Shell command step.
     Shell,
 }
 
 /// Single ordered event emitted by a [`StreamingReplayScript`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ReplayEvent {
+pub(crate) enum ReplayEvent {
     /// Appends a new streaming turn to the active thread.
     StartTurn {
         /// Stable turn identifier.
@@ -294,7 +281,7 @@ pub enum ReplayEvent {
 
 /// Fixed ordered replay sequence exercising streaming reading invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamingReplayScript {
+pub(crate) struct StreamingReplayScript {
     events: Vec<ReplayEvent>,
 }
 
@@ -302,7 +289,7 @@ impl StreamingReplayScript {
     /// Builds the standard script covering fragmented Chinese prose, split GFM tables,
     /// unclosed-to-closed fenced code blocks (Rust + Shell), and interleaved tool output.
     #[must_use]
-    pub fn standard() -> Self {
+    pub(crate) fn standard() -> Self {
         let events = vec![
             ReplayEvent::StartTurn {
                 turn_id: "replay-turn-stream".to_owned(),
@@ -398,14 +385,15 @@ impl StreamingReplayScript {
 
     /// Returns the ordered slice of replay events.
     #[must_use]
-    pub fn events(&self) -> &[ReplayEvent] {
+    pub(crate) fn events(&self) -> &[ReplayEvent] {
         &self.events
     }
 
     /// Returns the exact concatenated Markdown produced by all [`ReplayEvent::AppendMarkdown`]
     /// chunks in order.
+    #[cfg(test)]
     #[must_use]
-    pub fn expected_full_markdown(&self) -> String {
+    pub(crate) fn expected_full_markdown(&self) -> String {
         let mut full = String::new();
         for event in &self.events {
             if let ReplayEvent::AppendMarkdown(chunk) = event {
@@ -416,8 +404,9 @@ impl StreamingReplayScript {
     }
 
     /// Returns the exact concatenated tool output produced for `step_id`.
+    #[cfg(test)]
     #[must_use]
-    pub fn expected_tool_output(&self, step_id: &str) -> String {
+    pub(crate) fn expected_tool_output(&self, step_id: &str) -> String {
         let mut full = String::new();
         for event in &self.events {
             if let ReplayEvent::AppendToolOutput {
@@ -435,7 +424,7 @@ impl StreamingReplayScript {
 
 /// Timer-free deterministic cursor stepping through a [`StreamingReplayScript`].
 #[derive(Debug, Clone)]
-pub struct StreamingReplayCursor {
+pub(crate) struct StreamingReplayCursor {
     script: StreamingReplayScript,
     next_index: usize,
 }
@@ -443,7 +432,7 @@ pub struct StreamingReplayCursor {
 impl StreamingReplayCursor {
     /// Creates a cursor positioned at the first event of `script`.
     #[must_use]
-    pub fn new(script: StreamingReplayScript) -> Self {
+    pub(crate) fn new(script: StreamingReplayScript) -> Self {
         Self {
             script,
             next_index: 0,
@@ -451,7 +440,7 @@ impl StreamingReplayCursor {
     }
 
     /// Returns the next event and advances the cursor, or `None` once finished.
-    pub fn next_event(&mut self) -> Option<&ReplayEvent> {
+    pub(crate) fn next_event(&mut self) -> Option<&ReplayEvent> {
         let event = self.script.events().get(self.next_index)?;
         self.next_index += 1;
         Some(event)
@@ -459,26 +448,20 @@ impl StreamingReplayCursor {
 
     /// Returns the number of events already yielded by this cursor.
     #[must_use]
-    pub const fn applied_count(&self) -> usize {
+    pub(crate) const fn applied_count(&self) -> usize {
         self.next_index
     }
 
     /// Returns the total number of events in the underlying script.
     #[must_use]
-    pub fn total_events(&self) -> usize {
+    pub(crate) fn total_events(&self) -> usize {
         self.script.events().len()
     }
 
     /// Returns whether every event in the script has been yielded.
     #[must_use]
-    pub fn is_finished(&self) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
         self.next_index >= self.script.events().len()
-    }
-
-    /// Returns a reference to the underlying replay script.
-    #[must_use]
-    pub const fn script(&self) -> &StreamingReplayScript {
-        &self.script
     }
 }
 

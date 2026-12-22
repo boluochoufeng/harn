@@ -3,15 +3,12 @@
 mod bindings;
 mod chrome;
 mod composer;
+mod daemon_status;
 mod diff;
-#[cfg(test)]
-mod diff_tests;
-#[cfg(test)]
-mod ime_tests;
 mod sidebar;
 mod stage;
 #[cfg(test)]
-mod streaming_tests;
+mod tests;
 mod turn;
 
 use std::collections::{HashMap, HashSet};
@@ -29,13 +26,22 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, div, px,
 };
+use harn_client::ClientConfig;
+use harn_protocol::ClientKind;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) use bindings::configure_app_bindings;
-use bindings::{CloseWindow, FocusComposer, ToggleDiff, ToggleSidebar, ToggleTheme};
+use bindings::{
+    CloseWindow, FocusComposer, ToggleDaemonStatus, ToggleDiff, ToggleSidebar, ToggleTheme,
+};
 
 use crate::composer_input::{
     ComposerInputGuard, CompositionShortcutAction, CompositionState, ShortcutModifiers,
     ShortcutPlatform, SubmitDecision, SubmitTrigger, classify_shortcut_during_composition,
+};
+use crate::daemon::{
+    DaemonBootstrap, DaemonBridge, DaemonConnectionState, DaemonErrorReport, DaemonEvent,
+    DaemonStatusModel,
 };
 use crate::diff_model::{DiffDocument, DiffSelectionSnapshot, resolve_selection_snapshot};
 use crate::layout::{
@@ -58,9 +64,18 @@ const STAGE_ROW_ESTIMATE_HEIGHT_PX: f32 = 220.0;
 /// Historical turn count for the small control replay scenario.
 const SMALL_CONTROL_HISTORY_TURNS: usize = 6;
 
+/// Active content view rendered inside the center pane of the workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageView {
+    /// Conversation reading stage and bottom composer.
+    Conversation,
+    /// Local `harnd` status and RPC diagnostics view.
+    DaemonStatus,
+}
+
 /// Controls whether a replay scenario advances automatically on a timer or manually in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplayDriver {
+enum ReplayDriver {
     /// Tests step events explicitly via [`WorkbenchView::step_replay`] or
     /// [`WorkbenchView::apply_replay_event`].
     #[cfg(test)]
@@ -102,6 +117,7 @@ pub(crate) struct WorkbenchView {
     appearance: HarnAppearance,
     fonts: HarnFonts,
     layout: WorkbenchLayout,
+    stage_view: StageView,
     catalog: SampleCatalog,
     active_workspace_id: String,
     active_thread_id: String,
@@ -124,30 +140,73 @@ pub(crate) struct WorkbenchView {
     replay_timing: ReplayTimingStats,
     replay_task: Option<Task<()>>,
     composer: Entity<TextareaState>,
+    daemon_target: Option<ClientConfig>,
+    daemon_state: DaemonStatusModel,
+    daemon_bridge: Option<DaemonBridge>,
+    daemon_stopped_rx: Option<watch::Receiver<bool>>,
+    daemon_event_task: Option<Task<()>>,
     root_focus: FocusHandle,
     sidebar_focus: FocusHandle,
     stage_focus: FocusHandle,
     diff_focus: FocusHandle,
+    daemon_status_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkbenchView {
-    /// Creates a new workbench view configured from `HARN_DESKTOP_*` environment variables and
-    /// places initial keyboard focus in the bottom composer.
+    /// Creates a live workbench view configured from environment variables and auto-connects to
+    /// the resolved local `harnd` Unix socket.
     #[must_use]
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new_live(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let scenario = WorkbenchScenario::from_env();
         let driver = ReplayDriver::Auto {
             interval: replay_interval_from_env(),
         };
-        Self::new_with_workbench_scenario(scenario, driver, window, cx)
+        let config = ClientConfig::resolve(None, ClientKind::Desktop);
+        Self::new_with_config(
+            scenario,
+            driver,
+            DaemonBootstrap::AutoConnect(config),
+            window,
+            cx,
+        )
+    }
+
+    /// Creates an offline workbench view with daemon integration disabled for UI tests.
+    #[cfg(test)]
+    #[must_use]
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_config(
+            WorkbenchScenario::baseline(),
+            ReplayDriver::Manual,
+            DaemonBootstrap::Disabled,
+            window,
+            cx,
+        )
+    }
+
+    /// Creates a baseline workbench view wired to an explicit [`DaemonBootstrap`] for daemon tests.
+    #[cfg(test)]
+    #[must_use]
+    fn new_with_daemon(
+        daemon: DaemonBootstrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_config(
+            WorkbenchScenario::baseline(),
+            ReplayDriver::Manual,
+            daemon,
+            window,
+            cx,
+        )
     }
 
     /// Creates a workbench view for an explicit [`ReplayScenario`] using the baseline Diff
-    /// fixture.
+    /// fixture and daemon integration disabled.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn new_with_scenario(
+    fn new_with_scenario(
         scenario: ReplayScenario,
         driver: ReplayDriver,
         window: &mut Window,
@@ -165,11 +224,24 @@ impl WorkbenchView {
         )
     }
 
-    /// Creates a workbench view for an explicit [`WorkbenchScenario`] and [`ReplayDriver`].
+    /// Creates a workbench view for an explicit [`WorkbenchScenario`] and [`ReplayDriver`] with
+    /// daemon integration disabled.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn new_with_workbench_scenario(
+    fn new_with_workbench_scenario(
         scenario: WorkbenchScenario,
         driver: ReplayDriver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_config(scenario, driver, DaemonBootstrap::Disabled, window, cx)
+    }
+
+    #[must_use]
+    fn new_with_config(
+        scenario: WorkbenchScenario,
+        driver: ReplayDriver,
+        daemon: DaemonBootstrap,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -208,6 +280,7 @@ impl WorkbenchView {
         let sidebar_focus = cx.focus_handle();
         let stage_focus = cx.focus_handle();
         let diff_focus = cx.focus_handle();
+        let daemon_status_focus = cx.focus_handle();
 
         let stage_scroller = cx.new(|cx| {
             MessageScrollerState::new(initial_turn_count, cx)
@@ -306,7 +379,7 @@ impl WorkbenchView {
                 },
             );
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             ime_interceptor,
             scroller_observer,
             diff_event_sub,
@@ -350,12 +423,62 @@ impl WorkbenchView {
                 this.layout.set_focused_pane(PaneId::Diff);
                 cx.notify();
             }),
+            cx.on_focus_in(&daemon_status_focus, window, |this, _, cx| {
+                this.layout.set_focused_pane(PaneId::Stage);
+                cx.notify();
+            }),
         ];
+
+        let (daemon_target, daemon_state, bridge_pair) = init_daemon_bootstrap(daemon);
+        let (daemon_bridge, daemon_stopped_rx, daemon_event_task) = match bridge_pair {
+            Some((bridge, mut event_rx)) => {
+                let stopped_rx = bridge.stopped_watcher();
+                let event_task = cx.spawn(async move |this, cx| {
+                    while let Some(event) = event_rx.recv().await {
+                        let ok = this
+                            .update(cx, |view, cx| {
+                                if view.daemon_state.apply_event(event) {
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                });
+
+                let this_window_id = window.window_handle().window_id();
+                let weak_for_close = cx.entity().downgrade();
+                subscriptions.push(cx.on_window_closed(move |cx, closed_window_id| {
+                    if closed_window_id == this_window_id {
+                        let _ = weak_for_close.update(cx, |view, _cx| {
+                            let _ = view.shutdown_daemon_bridge();
+                        });
+                    }
+                }));
+                subscriptions.push(cx.on_app_quit(|this, _cx| {
+                    let stopped_rx = this.shutdown_daemon_bridge();
+                    async move {
+                        if let Some(rx) = stopped_rx {
+                            DaemonBridge::wait_stopped(rx).await;
+                        }
+                    }
+                }));
+                subscriptions.push(cx.on_release(|this, _cx| {
+                    let _ = this.shutdown_daemon_bridge();
+                }));
+
+                (Some(bridge), Some(stopped_rx), Some(event_task))
+            }
+            None => (None, None, None),
+        };
 
         let mut view = Self {
             appearance: HarnAppearance::Dark,
             fonts: HarnFonts::global(cx),
             layout: WorkbenchLayout::new(),
+            stage_view: StageView::Conversation,
             catalog,
             active_workspace_id,
             active_thread_id,
@@ -378,10 +501,16 @@ impl WorkbenchView {
             replay_timing: ReplayTimingStats::default(),
             replay_task: None,
             composer,
+            daemon_target,
+            daemon_state,
+            daemon_bridge,
+            daemon_stopped_rx,
+            daemon_event_task,
             root_focus,
             sidebar_focus,
             stage_focus,
             diff_focus,
+            daemon_status_focus,
             _subscriptions: subscriptions,
         };
         view.focus_composer(window, cx);
@@ -460,7 +589,7 @@ impl WorkbenchView {
 
     /// Replaces the displayed Diff snapshot without stealing keyboard focus and clears any
     /// selection resolved against the previous revision.
-    pub(crate) fn apply_diff_document(&mut self, next_doc: DiffDocument, cx: &mut Context<Self>) {
+    fn apply_diff_document(&mut self, next_doc: DiffDocument, cx: &mut Context<Self>) {
         let started = Instant::now();
         let file_count = next_doc.files.len();
         let line_count = next_doc.total_line_count();
@@ -497,7 +626,7 @@ impl WorkbenchView {
     }
 
     /// Generates and installs a deterministic refreshed revision of the active Diff snapshot.
-    pub(crate) fn refresh_diff_snapshot(&mut self, cx: &mut Context<Self>) {
+    fn refresh_diff_snapshot(&mut self, cx: &mut Context<Self>) {
         let next_revision = self.catalog.diff.revision.next();
         let next_doc = build_refreshed_diff(&self.catalog.diff, next_revision);
         self.apply_diff_document(next_doc, cx);
@@ -516,7 +645,7 @@ impl WorkbenchView {
     }
 
     /// Applies one ordered [`ReplayEvent`] to the active thread and streaming `TextViewState`.
-    pub(crate) fn apply_replay_event(&mut self, event: &ReplayEvent, cx: &mut Context<Self>) {
+    fn apply_replay_event(&mut self, event: &ReplayEvent, cx: &mut Context<Self>) {
         match event {
             ReplayEvent::StartTurn {
                 turn_id,
@@ -662,7 +791,7 @@ impl WorkbenchView {
     }
 
     /// Advances the active replay cursor by one event and returns whether more events remain.
-    pub(crate) fn step_replay(&mut self, cx: &mut Context<Self>) -> bool {
+    fn step_replay(&mut self, cx: &mut Context<Self>) -> bool {
         let next_event = self
             .replay_cursor
             .as_mut()
@@ -700,38 +829,132 @@ impl WorkbenchView {
 
     /// Returns the virtualized reading stage scroller entity.
     #[cfg(test)]
-    pub(crate) fn stage_scroller(&self) -> &Entity<MessageScrollerState> {
+    fn stage_scroller(&self) -> &Entity<MessageScrollerState> {
         &self.stage_scroller
     }
 
     /// Returns the materialized `TextViewState` for `turn_id`, if it has been created.
     #[cfg(test)]
-    pub(crate) fn turn_view_for(&self, turn_id: &str) -> Option<Entity<TextViewState>> {
+    fn turn_view_for(&self, turn_id: &str) -> Option<Entity<TextViewState>> {
         self.turn_views.get(turn_id).cloned()
     }
 
     /// Returns how many `TextViewState` entities have been lazily instantiated.
     #[cfg(test)]
-    pub(crate) fn materialized_turn_view_count(&self) -> usize {
+    fn materialized_turn_view_count(&self) -> usize {
         self.turn_views.len()
     }
 
     /// Returns the virtualized Diff viewer state entity.
     #[cfg(test)]
-    pub(crate) fn diff_state(&self) -> &Entity<DiffState> {
+    fn diff_state(&self) -> &Entity<DiffState> {
         &self.diff_state
     }
 
     /// Returns the active revisioned Diff domain document.
     #[cfg(test)]
-    pub(crate) fn diff_document(&self) -> &DiffDocument {
+    fn diff_document(&self) -> &DiffDocument {
         &self.catalog.diff
     }
 
     /// Returns the latest resolved dual-side Diff selection snapshot, if any.
     #[cfg(test)]
-    pub(crate) fn diff_selection(&self) -> Option<&DiffSelectionSnapshot> {
+    fn diff_selection(&self) -> Option<&DiffSelectionSnapshot> {
         self.diff_selection.as_ref()
+    }
+
+    /// Returns the current daemon connection state model.
+    #[cfg(test)]
+    fn daemon_state(&self) -> &DaemonStatusModel {
+        &self.daemon_state
+    }
+
+    /// Returns the active center-pane view.
+    #[cfg(test)]
+    fn stage_view(&self) -> StageView {
+        self.stage_view
+    }
+
+    /// Returns whether the background daemon event consumer task is still retained.
+    #[cfg(test)]
+    fn has_daemon_event_task(&self) -> bool {
+        self.daemon_event_task.is_some()
+    }
+
+    /// Returns a clone of the watch receiver tracking background daemon runtime shutdown.
+    #[cfg(test)]
+    fn daemon_stopped_watcher(&self) -> Option<watch::Receiver<bool>> {
+        self.daemon_stopped_rx.clone()
+    }
+
+    /// Cancels the UI daemon event task and initiates non-blocking bridge shutdown.
+    fn shutdown_daemon_bridge(&mut self) -> Option<watch::Receiver<bool>> {
+        self.daemon_event_task = None;
+        if let Some(mut bridge) = self.daemon_bridge.take() {
+            bridge.initiate_shutdown();
+            self.daemon_stopped_rx = Some(bridge.stopped_watcher());
+        }
+        self.daemon_stopped_rx.clone()
+    }
+
+    fn toggle_daemon_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.stage_view {
+            StageView::Conversation => {
+                self.stage_view = StageView::DaemonStatus;
+                self.focus_active_center(window, cx);
+            }
+            StageView::DaemonStatus => self.show_conversation_stage(window, cx),
+        }
+    }
+
+    fn show_conversation_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stage_view = StageView::Conversation;
+        self.focus_composer(window, cx);
+    }
+
+    fn focus_active_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.stage_view {
+            StageView::Conversation => self.focus_composer(window, cx),
+            StageView::DaemonStatus => {
+                self.layout.set_focused_pane(PaneId::Stage);
+                let focus_handle = self.daemon_status_focus.clone();
+                window.focus(&focus_handle, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn connect_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.daemon_target.clone() else {
+            return;
+        };
+        let Some(bridge) = &self.daemon_bridge else {
+            return;
+        };
+        let op_id = self.daemon_state.begin_connect();
+        bridge.connect(op_id, config);
+        cx.notify();
+    }
+
+    fn refresh_daemon_status(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.daemon_target.clone() else {
+            return;
+        };
+        let Some(bridge) = &self.daemon_bridge else {
+            return;
+        };
+        let op_id = self.daemon_state.begin_refresh();
+        bridge.refresh(op_id, config);
+        cx.notify();
+    }
+
+    fn disconnect_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(bridge) = &self.daemon_bridge else {
+            return;
+        };
+        let op_id = self.daemon_state.begin_disconnect();
+        bridge.disconnect(op_id);
+        cx.notify();
     }
 
     fn stop_streaming_observer(&mut self) {
@@ -804,7 +1027,7 @@ impl WorkbenchView {
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let return_target = self.layout.toggle_sidebar();
         if return_target == Some(PaneId::Composer) {
-            self.focus_composer(window, cx);
+            self.focus_active_center(window, cx);
         } else {
             cx.notify();
         }
@@ -813,7 +1036,7 @@ impl WorkbenchView {
     fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let return_target = self.layout.toggle_diff();
         if return_target == Some(PaneId::Composer) {
-            self.focus_composer(window, cx);
+            self.focus_active_center(window, cx);
         } else {
             cx.notify();
         }
@@ -829,7 +1052,7 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    pub(super) fn toggle_turn_work(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+    fn toggle_turn_work(&mut self, turn_id: &str, cx: &mut Context<Self>) {
         if !self.expanded_work_turns.remove(turn_id) {
             self.expanded_work_turns.insert(turn_id.to_owned());
         }
@@ -837,12 +1060,7 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    pub(super) fn toggle_work_step(
-        &mut self,
-        turn_id: &str,
-        step_id: &str,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_work_step(&mut self, turn_id: &str, step_id: &str, cx: &mut Context<Self>) {
         let key = (turn_id.to_owned(), step_id.to_owned());
         if !self.expanded_work_steps.remove(&key) {
             self.expanded_work_steps.insert(key);
@@ -851,7 +1069,7 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    pub(super) fn toggle_turn_edits(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+    fn toggle_turn_edits(&mut self, turn_id: &str, cx: &mut Context<Self>) {
         if !self.collapsed_edits_turns.remove(turn_id) {
             self.collapsed_edits_turns.insert(turn_id.to_owned());
         }
@@ -900,7 +1118,12 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let returning_to_stage = self.stage_view == StageView::DaemonStatus;
+        self.stage_view = StageView::Conversation;
         if self.active_workspace_id == workspace_id {
+            if returning_to_stage {
+                cx.notify();
+            }
             return;
         }
         self.active_workspace_id = workspace_id.to_owned();
@@ -913,7 +1136,12 @@ impl WorkbenchView {
     }
 
     fn select_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let returning_to_stage = self.stage_view == StageView::DaemonStatus;
+        self.stage_view = StageView::Conversation;
         if self.active_thread_id == thread_id {
+            if returning_to_stage {
+                cx.notify();
+            }
             return;
         }
         self.active_thread_id = thread_id.to_owned();
@@ -922,7 +1150,7 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    pub(super) fn handle_composer_submit(
+    fn handle_composer_submit(
         &mut self,
         trigger: SubmitTrigger,
         window: &mut Window,
@@ -1022,7 +1250,12 @@ impl Render for WorkbenchView {
         split = split.child(
             resizable_panel()
                 .size_range(px(MIN_STAGE_WIDTH_PX)..px(4000.))
-                .child(self.render_stage(palette, cx)),
+                .child(match self.stage_view {
+                    StageView::Conversation => self.render_stage(palette, cx).into_any_element(),
+                    StageView::DaemonStatus => self
+                        .render_daemon_status_page(palette, cx)
+                        .into_any_element(),
+                }),
         );
         if diff_visible {
             split = split.child(
@@ -1074,7 +1307,7 @@ impl Render for WorkbenchView {
                     );
                     return;
                 }
-                this.focus_composer(window, cx);
+                this.show_conversation_stage(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
                 if this.is_composer_composing(window, cx) {
@@ -1086,12 +1319,23 @@ impl Render for WorkbenchView {
                 }
                 this.toggle_theme(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleDaemonStatus, window, cx| {
+                if this.is_composer_composing(window, cx) {
+                    tracing::debug!(
+                        action = "toggle_daemon_status",
+                        "ignored action during IME composition"
+                    );
+                    return;
+                }
+                this.toggle_daemon_status(window, cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && !this.composer_composition_state(cx).is_composing()
-                    && this.layout.escape_returns_to_composer()
-                {
-                    this.focus_composer(window, cx);
+                if event.keystroke.key == "escape" && !this.is_composer_composing(window, cx) {
+                    if this.stage_view == StageView::DaemonStatus {
+                        this.show_conversation_stage(window, cx);
+                    } else if this.layout.escape_returns_to_composer() {
+                        this.focus_composer(window, cx);
+                    }
                 }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
@@ -1124,7 +1368,6 @@ fn format_composer_placeholder(
 const fn map_replay_step_kind(kind: ReplayStepKind) -> SampleStepKind {
     match kind {
         ReplayStepKind::Read => SampleStepKind::Read,
-        ReplayStepKind::Edit => SampleStepKind::Edit,
         ReplayStepKind::Shell => SampleStepKind::Shell,
     }
 }
@@ -1159,6 +1402,66 @@ fn parse_diff_with_timing(doc: &DiffDocument) -> Vec<DiffFile> {
             Vec::new()
         }
     }
+}
+
+type BridgePair = (DaemonBridge, mpsc::UnboundedReceiver<DaemonEvent>);
+
+fn init_daemon_bootstrap(
+    daemon: DaemonBootstrap,
+) -> (Option<ClientConfig>, DaemonStatusModel, Option<BridgePair>) {
+    match daemon {
+        #[cfg(test)]
+        DaemonBootstrap::Disabled => (None, DaemonStatusModel::new_disabled(), None),
+        DaemonBootstrap::AutoConnect(config_res) => start_daemon_with_config(config_res, true),
+        #[cfg(test)]
+        DaemonBootstrap::Manual(config_res) => start_daemon_with_config(config_res, false),
+    }
+}
+
+fn start_daemon_with_config(
+    config_res: Result<ClientConfig, harn_client::ClientError>,
+    auto_connect: bool,
+) -> (Option<ClientConfig>, DaemonStatusModel, Option<BridgePair>) {
+    let config = match config_res {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return (
+                None,
+                DaemonStatusModel::new_with_target(
+                    None,
+                    DaemonConnectionState::Error(DaemonErrorReport::from_client_error(&err)),
+                ),
+                None,
+            );
+        }
+    };
+    let target_socket = config.socket_path().to_path_buf();
+    let (bridge, event_rx) = match DaemonBridge::spawn() {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                Some(config),
+                DaemonStatusModel::new_with_target(
+                    Some(target_socket),
+                    DaemonConnectionState::Error(DaemonErrorReport::configuration(
+                        "Daemon bridge startup failed",
+                        err.to_string(),
+                    )),
+                ),
+                None,
+            );
+        }
+    };
+
+    let mut model = DaemonStatusModel::new_with_target(
+        Some(target_socket),
+        DaemonConnectionState::Disconnected,
+    );
+    if auto_connect {
+        let op_id = model.begin_connect();
+        bridge.connect(op_id, config.clone());
+    }
+    (Some(config), model, Some((bridge, event_rx)))
 }
 
 fn make_diff_syntax_highlighter(

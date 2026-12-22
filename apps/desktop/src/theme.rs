@@ -33,19 +33,20 @@ const ROOT_REM_SIZE_PX: f32 = 16.0;
 
 /// Resolved UI and monospace font families available on the current host.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnFonts {
+pub(crate) struct HarnFonts {
     /// Active UI sans-serif font family (`Inter` if installed, else GPUI `.SystemUIFont`).
-    pub ui: SharedString,
+    pub(crate) ui: SharedString,
     /// Active monospace font family (`JetBrains Mono` if installed, else `Menlo` / platform mono).
-    pub mono: SharedString,
+    pub(crate) mono: SharedString,
 }
 
 impl Global for HarnFonts {}
 
 impl HarnFonts {
     /// Picks the best available UI and monospace fonts from the host's installed family list.
+    #[cfg(test)]
     #[must_use]
-    pub fn resolve_from_installed<S: AsRef<str>>(installed: &[S]) -> Self {
+    pub(crate) fn resolve_from_installed<S: AsRef<str>>(installed: &[S]) -> Self {
         let ui = pick_first_installed(installed, UI_FONT_CANDIDATES).unwrap_or(SYSTEM_UI_FONT);
         let mono =
             pick_first_installed(installed, MONO_FONT_CANDIDATES).unwrap_or(FALLBACK_MONO_FONT);
@@ -57,15 +58,21 @@ impl HarnFonts {
 
     /// Queries GPUI's text system for installed font families and resolves [`HarnFonts`].
     #[must_use]
-    pub fn detect(cx: &App) -> Self {
+    pub(crate) fn detect(cx: &App) -> Self {
         let installed = cx.text_system().all_font_names();
-        Self::resolve_from_installed(&installed)
+        let ui = pick_first_installed(&installed, UI_FONT_CANDIDATES).unwrap_or(SYSTEM_UI_FONT);
+        let mono =
+            pick_first_installed(&installed, MONO_FONT_CANDIDATES).unwrap_or(FALLBACK_MONO_FONT);
+        Self {
+            ui: SharedString::from(ui),
+            mono: SharedString::from(mono),
+        }
     }
 
     /// Returns the currently registered [`HarnFonts`] from GPUI global state, falling back to
     /// platform defaults if not yet initialized.
     #[must_use]
-    pub fn global(cx: &App) -> Self {
+    pub(crate) fn global(cx: &App) -> Self {
         cx.try_global::<Self>().cloned().unwrap_or_else(|| Self {
             ui: SharedString::from(SYSTEM_UI_FONT),
             mono: SharedString::from(FALLBACK_MONO_FONT),
@@ -86,7 +93,7 @@ fn pick_first_installed<S: AsRef<str>>(
 
 /// Supported desktop window appearance modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum HarnAppearance {
+pub(crate) enum HarnAppearance {
     /// Warm-Neutral Obsidian dark workbench theme (default).
     #[default]
     Dark,
@@ -97,7 +104,7 @@ pub enum HarnAppearance {
 impl HarnAppearance {
     /// Returns the opposite appearance mode.
     #[must_use]
-    pub const fn toggled(self) -> Self {
+    pub(crate) const fn toggled(self) -> Self {
         match self {
             Self::Dark => Self::Light,
             Self::Light => Self::Dark,
@@ -116,7 +123,7 @@ impl HarnAppearance {
 
 /// Strict 5-state semantic badge model shared across sidebar rows and thread tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ThreadBadgeState {
+pub(crate) enum ThreadBadgeState {
     /// Idle thread awaiting user input.
     Idle,
     /// Active agent turn in progress.
@@ -131,97 +138,93 @@ pub enum ThreadBadgeState {
 
 /// Color tokens aligned with `apps/web/src/styles/tokens.css`.
 #[derive(Debug, Clone, Copy)]
-pub struct HarnPalette {
+pub(crate) struct HarnPalette {
     /// Spatial sidebar background surface.
-    pub sidebar: Hsla,
+    pub(crate) sidebar: Hsla,
     /// Main reading stage canvas background.
-    pub canvas: Hsla,
+    pub(crate) canvas: Hsla,
     /// Right inspector / drawer background surface.
-    pub drawer: Hsla,
+    pub(crate) drawer: Hsla,
     /// Elevated card and user prompt surface.
-    pub elevated: Hsla,
+    pub(crate) elevated: Hsla,
     /// Secondary elevated control surface.
-    pub elevated_2: Hsla,
+    pub(crate) elevated_2: Hsla,
     /// Bottom composer container background.
-    pub composer_bg: Hsla,
+    pub(crate) composer_bg: Hsla,
     /// Monospace code block and diff body background.
-    pub code_bg: Hsla,
+    pub(crate) code_bg: Hsla,
     /// Subtle hover fill.
-    pub hover: Hsla,
+    pub(crate) hover: Hsla,
     /// Active row / tab fill.
-    pub active: Hsla,
+    pub(crate) active: Hsla,
     /// Standard 1px hairline border.
-    pub border: Hsla,
+    pub(crate) border: Hsla,
     /// Subtle internal divider border.
-    pub border_subtle: Hsla,
+    pub(crate) border_subtle: Hsla,
     /// Emphasized border for focused controls.
-    pub border_strong: Hsla,
+    pub(crate) border_strong: Hsla,
     /// Primary text foreground.
-    pub fg: Hsla,
+    pub(crate) fg: Hsla,
     /// Secondary text foreground.
-    pub fg_2: Hsla,
+    pub(crate) fg_2: Hsla,
     /// Muted metadata foreground.
-    pub fg_muted: Hsla,
+    pub(crate) fg_muted: Hsla,
     /// High-contrast solid primary action fill.
-    pub ink_bg: Hsla,
+    pub(crate) ink_bg: Hsla,
     /// Foreground text on `ink_bg`.
-    pub ink_fg: Hsla,
+    pub(crate) ink_fg: Hsla,
     /// Idle semantic badge color.
-    pub idle: Hsla,
+    pub(crate) idle: Hsla,
     /// Running semantic badge color.
-    pub running: Hsla,
+    pub(crate) running: Hsla,
     /// Running semantic text color.
-    pub running_fg: Hsla,
+    pub(crate) running_fg: Hsla,
     /// Running semantic pill fill.
-    pub running_bg: Hsla,
+    pub(crate) running_bg: Hsla,
     /// Needs-decision semantic badge color.
-    pub decision: Hsla,
+    pub(crate) decision: Hsla,
     /// Needs-decision semantic text color.
-    pub decision_fg: Hsla,
+    pub(crate) decision_fg: Hsla,
     /// Needs-decision semantic pill fill.
-    pub decision_bg: Hsla,
+    pub(crate) decision_bg: Hsla,
     /// Ready semantic badge color.
-    pub ready: Hsla,
+    pub(crate) ready: Hsla,
     /// Ready semantic text color.
-    pub ready_fg: Hsla,
+    pub(crate) ready_fg: Hsla,
     /// Ready semantic pill fill.
-    pub ready_bg: Hsla,
+    pub(crate) ready_bg: Hsla,
     /// Error semantic badge color.
-    pub error: Hsla,
+    pub(crate) error: Hsla,
     /// Error semantic text color.
-    pub error_fg: Hsla,
+    pub(crate) error_fg: Hsla,
     /// Error semantic pill fill.
-    pub error_bg: Hsla,
-    /// Diff added line background wash.
-    pub diff_add_bg: Hsla,
+    pub(crate) error_bg: Hsla,
     /// Diff added line foreground accent.
-    pub diff_add_fg: Hsla,
-    /// Diff deleted line background wash.
-    pub diff_del_bg: Hsla,
+    pub(crate) diff_add_fg: Hsla,
     /// Diff deleted line foreground accent.
-    pub diff_del_fg: Hsla,
+    pub(crate) diff_del_fg: Hsla,
     /// Muted syntax keyword color (scoped to code surfaces).
-    pub syn_kw: Hsla,
+    pub(crate) syn_kw: Hsla,
     /// Muted syntax type color (scoped to code surfaces).
-    pub syn_type: Hsla,
+    pub(crate) syn_type: Hsla,
     /// Muted syntax function/number color (scoped to code surfaces).
-    pub syn_fn: Hsla,
+    pub(crate) syn_fn: Hsla,
     /// Muted syntax string color (scoped to code surfaces).
-    pub syn_str: Hsla,
+    pub(crate) syn_str: Hsla,
     /// Muted syntax comment color (scoped to code surfaces).
-    pub syn_comment: Hsla,
+    pub(crate) syn_comment: Hsla,
     /// Soft selection highlight background.
-    pub selection: Hsla,
+    pub(crate) selection: Hsla,
     /// Subtle scrollbar thumb color.
-    pub scrollbar_thumb: Hsla,
+    pub(crate) scrollbar_thumb: Hsla,
     /// Subtle scrollbar thumb hover color.
-    pub scrollbar_thumb_hover: Hsla,
+    pub(crate) scrollbar_thumb_hover: Hsla,
 }
 
 impl HarnPalette {
     /// Returns the Harn palette for the requested appearance mode.
     #[must_use]
-    pub fn for_appearance(appearance: HarnAppearance) -> Self {
+    pub(crate) fn for_appearance(appearance: HarnAppearance) -> Self {
         match appearance {
             HarnAppearance::Dark => Self::dark(),
             HarnAppearance::Light => Self::light(),
@@ -230,7 +233,7 @@ impl HarnPalette {
 
     /// Warm-Neutral Obsidian dark palette matching `tokens.css` `[data-theme="dark"]`.
     #[must_use]
-    pub fn dark() -> Self {
+    pub(crate) fn dark() -> Self {
         Self {
             sidebar: rgb(0x111215).into(),
             canvas: rgb(0x16171b).into(),
@@ -262,9 +265,7 @@ impl HarnPalette {
             error: rgb(0xf15b5b).into(),
             error_fg: rgb(0xff9c9c).into(),
             error_bg: rgba(0xf15b_5b1f).into(),
-            diff_add_bg: rgba(0x34c7_7b1c).into(),
             diff_add_fg: rgb(0x76e3a8).into(),
-            diff_del_bg: rgba(0xf15b_5b1c).into(),
             diff_del_fg: rgb(0xfa9494).into(),
             syn_kw: rgb(0xc1b2e7).into(),
             syn_type: rgb(0xa4c6df).into(),
@@ -279,7 +280,7 @@ impl HarnPalette {
 
     /// Paper Light palette matching `tokens.css` `[data-theme="light"]`.
     #[must_use]
-    pub fn light() -> Self {
+    pub(crate) fn light() -> Self {
         Self {
             sidebar: rgb(0xf5f6f8).into(),
             canvas: rgb(0xffffff).into(),
@@ -311,9 +312,7 @@ impl HarnPalette {
             error: rgb(0xcc2b2b).into(),
             error_fg: rgb(0xa11f1f).into(),
             error_bg: rgba(0xcc2b_2b14).into(),
-            diff_add_bg: rgba(0x1580_4d17).into(),
             diff_add_fg: rgb(0x126b40).into(),
-            diff_del_bg: rgba(0xcc2b_2b14).into(),
             diff_del_fg: rgb(0xb82323).into(),
             syn_kw: rgb(0x705496).into(),
             syn_type: rgb(0x365e83).into(),
@@ -327,8 +326,9 @@ impl HarnPalette {
     }
 
     /// Returns the dot, foreground text, and pill background colors for a [`ThreadBadgeState`].
+    #[cfg(test)]
     #[must_use]
-    pub fn state_colors(self, state: ThreadBadgeState) -> (Hsla, Hsla, Hsla) {
+    pub(crate) fn state_colors(self, state: ThreadBadgeState) -> (Hsla, Hsla, Hsla) {
         match state {
             ThreadBadgeState::Idle => (self.idle, self.fg_muted, self.elevated),
             ThreadBadgeState::Running => (self.running, self.running_fg, self.running_bg),

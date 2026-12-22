@@ -11,11 +11,11 @@ use gpui_kit::component::diff::{
 ///
 /// Above this threshold, inline comparison degrades to `None` to cap per-snapshot presentation
 /// allocations and memory footprint while keeping line-level diffs and syntax highlighting active.
-pub const INLINE_DIFF_MAX_LINES: usize = 20_000;
+pub(crate) const INLINE_DIFF_MAX_LINES: usize = 20_000;
 
 /// Returns the [`DiffInlineUnit`] policy for a snapshot containing `total_lines` hunk lines.
 #[must_use]
-pub const fn inline_diff_unit_for_lines(total_lines: usize) -> Option<DiffInlineUnit> {
+pub(crate) const fn inline_diff_unit_for_lines(total_lines: usize) -> Option<DiffInlineUnit> {
     if total_lines <= INLINE_DIFF_MAX_LINES {
         Some(DiffInlineUnit::Word)
     } else {
@@ -24,11 +24,11 @@ pub const fn inline_diff_unit_for_lines(total_lines: usize) -> Option<DiffInline
 }
 
 /// Maximum inclusive line span permitted for a single review annotation, matching `harn-daemon`.
-pub const MAX_ANNOTATION_LINE_SPAN: u32 = 200;
+pub(crate) const MAX_ANNOTATION_LINE_SPAN: u32 = 200;
 
 /// Monotonically increasing revision assigned to each loaded Diff snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DiffRevision(u64);
+pub(crate) struct DiffRevision(u64);
 
 impl Default for DiffRevision {
     fn default() -> Self {
@@ -39,42 +39,30 @@ impl Default for DiffRevision {
 impl DiffRevision {
     /// Returns the initial revision assigned to the first loaded snapshot.
     #[must_use]
-    pub const fn initial() -> Self {
+    pub(crate) const fn initial() -> Self {
         Self(1)
     }
 
     /// Returns the next monotonic revision after this one.
     #[must_use]
-    pub const fn next(self) -> Self {
+    pub(crate) const fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
 
     /// Returns the raw numeric revision value for structured logging.
     #[must_use]
-    pub const fn value(self) -> u64 {
+    pub(crate) const fn value(self) -> u64 {
         self.0
     }
 }
 
 /// Source side targeted by a structured Diff line selection or review anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum DiffAnchorSide {
+pub(crate) enum DiffAnchorSide {
     /// Baseline (original / deleted) side of the Diff.
     Old,
     /// Modified (current / added or context) side of the Diff.
     New,
-}
-
-impl DiffAnchorSide {
-    /// Returns the canonical lowercase identifier used in logs and wire records.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Old => "old",
-            Self::New => "new",
-        }
-    }
 }
 
 impl From<KitDiffSide> for DiffAnchorSide {
@@ -88,8 +76,7 @@ impl From<KitDiffSide> for DiffAnchorSide {
 
 /// Git file status classification for a structured Diff entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum DiffFileKind {
+pub(crate) enum DiffFileKind {
     /// Newly added file.
     Added,
     /// Existing file modified in place.
@@ -101,20 +88,9 @@ pub enum DiffFileKind {
 }
 
 impl DiffFileKind {
-    /// Returns the lowercase Git status badge label displayed in file headers.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Modified => "modified",
-            Self::Deleted => "deleted",
-            Self::Renamed => "renamed",
-        }
-    }
-
     /// Returns the single-letter status badge rendered in compact edit summaries.
     #[must_use]
-    pub const fn short_badge(self) -> &'static str {
+    pub(crate) const fn short_badge(self) -> &'static str {
         match self {
             Self::Added => "A",
             Self::Modified => "M",
@@ -126,8 +102,7 @@ impl DiffFileKind {
 
 /// Classification of a single row inside a unified Diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum DiffLineKind {
+pub(crate) enum DiffLineKind {
     /// Unchanged context line present on both sides.
     Context,
     /// Newly added line present only on the new side.
@@ -138,35 +113,35 @@ pub enum DiffLineKind {
 
 /// One structured line within a [`DiffHunkData`] carrying exact 1-based side line numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffLineData {
+pub(crate) struct DiffLineData {
     /// Line change classification.
-    pub kind: DiffLineKind,
+    pub(crate) kind: DiffLineKind,
     /// 1-based line number on the old side (`None` for [`DiffLineKind::Added`]).
-    pub old_line: Option<u32>,
+    pub(crate) old_line: Option<u32>,
     /// 1-based line number on the new side (`None` for [`DiffLineKind::Deleted`]).
-    pub new_line: Option<u32>,
+    pub(crate) new_line: Option<u32>,
     /// Line text without the unified diff prefix marker or trailing newline.
-    pub content: String,
+    pub(crate) content: String,
 }
 
 /// One contiguous unified Diff hunk whose line counts and header stay derived from its rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffHunkData {
+pub(crate) struct DiffHunkData {
     /// Optional scope/function suffix rendered after the closing `@@`.
-    pub header_context: String,
+    pub(crate) header_context: String,
     /// 1-based starting line on the old side (`0` when `old_count == 0`).
-    pub old_start: u32,
+    pub(crate) old_start: u32,
     /// 1-based starting line on the new side (`0` when `new_count == 0`).
-    pub new_start: u32,
+    pub(crate) new_start: u32,
     /// Ordered lines belonging to this hunk.
-    pub lines: Vec<DiffLineData>,
+    pub(crate) lines: Vec<DiffLineData>,
 }
 
 impl DiffHunkData {
     /// Builds a hunk from ordered `(kind, content)` entries and derives 1-based `old_line` /
     /// `new_line` numbers automatically.
     #[must_use]
-    pub fn from_entries(
+    pub(crate) fn from_entries(
         old_start: u32,
         new_start: u32,
         header_context: impl Into<String>,
@@ -213,7 +188,7 @@ impl DiffHunkData {
 
     /// Returns the number of old-side lines (`Context` + `Deleted`) in this hunk.
     #[must_use]
-    pub fn old_count(&self) -> u32 {
+    pub(crate) fn old_count(&self) -> u32 {
         let count = self
             .lines
             .iter()
@@ -224,7 +199,7 @@ impl DiffHunkData {
 
     /// Returns the number of new-side lines (`Context` + `Added`) in this hunk.
     #[must_use]
-    pub fn new_count(&self) -> u32 {
+    pub(crate) fn new_count(&self) -> u32 {
         let count = self
             .lines
             .iter()
@@ -235,7 +210,7 @@ impl DiffHunkData {
 
     /// Formats the canonical unified hunk header (`@@ -old_start,old_count +new_start,new_count @@`).
     #[must_use]
-    pub fn header_line(&self) -> String {
+    pub(crate) fn header_line(&self) -> String {
         let old_count = self.old_count();
         let new_count = self.new_count();
         if self.header_context.is_empty() {
@@ -254,29 +229,29 @@ impl DiffHunkData {
 
 /// Structured Diff representation for a single file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffFileData {
+pub(crate) struct DiffFileData {
     /// Semantic Git status for the file.
-    pub status: DiffFileKind,
+    pub(crate) status: DiffFileKind,
     /// Repository-relative path on the old side (`None` for [`DiffFileKind::Added`]).
-    pub old_path: Option<String>,
+    pub(crate) old_path: Option<String>,
     /// Repository-relative path on the new side (`None` for [`DiffFileKind::Deleted`]).
-    pub new_path: Option<String>,
+    pub(crate) new_path: Option<String>,
     /// Count of added lines across all hunks.
-    pub additions: usize,
+    pub(crate) additions: usize,
     /// Count of deleted lines across all hunks.
-    pub deletions: usize,
+    pub(crate) deletions: usize,
     /// Whether the file is binary and carries no textual hunks.
-    pub is_binary: bool,
+    pub(crate) is_binary: bool,
     /// Whether textual hunks were truncated by a size budget.
-    pub is_truncated: bool,
+    pub(crate) is_truncated: bool,
     /// Ordered unified hunks belonging to this file.
-    pub hunks: Vec<DiffHunkData>,
+    pub(crate) hunks: Vec<DiffHunkData>,
 }
 
 impl DiffFileData {
     /// Constructs a textual file entry and computes `additions`/`deletions` directly from `hunks`.
     #[must_use]
-    pub fn new_from_hunks(
+    pub(crate) fn new_from_hunks(
         status: DiffFileKind,
         old_path: Option<String>,
         new_path: Option<String>,
@@ -306,7 +281,7 @@ impl DiffFileData {
 
     /// Returns the primary display path (`new_path`, falling back to `old_path`).
     #[must_use]
-    pub fn display_path(&self) -> &str {
+    pub(crate) fn display_path(&self) -> &str {
         self.new_path
             .as_deref()
             .or(self.old_path.as_deref())
@@ -315,7 +290,7 @@ impl DiffFileData {
 
     /// Returns the canonical anchor path for `side` (`old_path` for `Old`, `new_path` for `New`).
     #[must_use]
-    pub fn anchor_path(&self, side: DiffAnchorSide) -> &str {
+    pub(crate) fn anchor_path(&self, side: DiffAnchorSide) -> &str {
         match side {
             DiffAnchorSide::Old => self
                 .old_path
@@ -332,30 +307,30 @@ impl DiffFileData {
 
     /// Returns the total number of hunk content lines carried by this file.
     #[must_use]
-    pub fn line_count(&self) -> usize {
+    pub(crate) fn line_count(&self) -> usize {
         self.hunks.iter().map(|hunk| hunk.lines.len()).sum()
     }
 }
 
 /// Complete revisioned snapshot of structured Diff files backing the inspector panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffDocument {
+pub(crate) struct DiffDocument {
     /// Monotonic revision used to invalidate stale selections across refreshes.
-    pub revision: DiffRevision,
+    pub(crate) revision: DiffRevision,
     /// Ordered files included in this snapshot.
-    pub files: Vec<DiffFileData>,
+    pub(crate) files: Vec<DiffFileData>,
 }
 
 impl DiffDocument {
     /// Creates a new snapshot with the supplied `revision` and ordered `files`.
     #[must_use]
-    pub fn new(revision: DiffRevision, files: Vec<DiffFileData>) -> Self {
+    pub(crate) fn new(revision: DiffRevision, files: Vec<DiffFileData>) -> Self {
         Self { revision, files }
     }
 
     /// Returns aggregate `(additions, deletions)` across all files in this snapshot.
     #[must_use]
-    pub fn total_stats(&self) -> (usize, usize) {
+    pub(crate) fn total_stats(&self) -> (usize, usize) {
         self.files.iter().fold((0, 0), |(add, del), file| {
             (add + file.additions, del + file.deletions)
         })
@@ -363,25 +338,25 @@ impl DiffDocument {
 
     /// Returns the total number of hunk content lines across all files.
     #[must_use]
-    pub fn total_line_count(&self) -> usize {
+    pub(crate) fn total_line_count(&self) -> usize {
         self.files.iter().map(DiffFileData::line_count).sum()
     }
 
     /// Returns the inline word-diff policy for this snapshot based on [`INLINE_DIFF_MAX_LINES`].
     #[must_use]
-    pub fn inline_diff_unit(&self) -> Option<DiffInlineUnit> {
+    pub(crate) fn inline_diff_unit(&self) -> Option<DiffInlineUnit> {
         inline_diff_unit_for_lines(self.total_line_count())
     }
 
     /// Finds a file by its primary [`DiffFileData::display_path`].
     #[must_use]
-    pub fn file_by_display_path(&self, path: &str) -> Option<&DiffFileData> {
+    pub(crate) fn file_by_display_path(&self, path: &str) -> Option<&DiffFileData> {
         self.files.iter().find(|file| file.display_path() == path)
     }
 
     /// Serializes all files into a strict Git unified patch accepted by [`DiffFile::parse`].
     #[must_use]
-    pub fn to_unified_patch(&self) -> String {
+    pub(crate) fn to_unified_patch(&self) -> String {
         let approx_bytes = self.total_line_count().saturating_mul(96) + self.files.len() * 160;
         let mut out = String::with_capacity(approx_bytes);
 
@@ -456,7 +431,7 @@ impl DiffDocument {
     /// # Errors
     ///
     /// Returns [`DiffParseError`] if any file header, hunk count, or line ordering is invalid.
-    pub fn parse_for_viewer(&self) -> Result<Vec<DiffFile>, DiffParseError> {
+    pub(crate) fn parse_for_viewer(&self) -> Result<Vec<DiffFile>, DiffParseError> {
         if self.files.is_empty() {
             return Ok(Vec::new());
         }
@@ -467,25 +442,24 @@ impl DiffDocument {
 
 /// Stable source identity for a single line inside a resolved selection snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffLineIdentity {
+pub(crate) struct DiffLineIdentity {
     /// Canonical repository-relative path for `side` (uses `old_path` on renamed old-side lines).
-    pub file_path: String,
+    pub(crate) file_path: String,
     /// Diff side owning this line identity.
-    pub side: DiffAnchorSide,
+    pub(crate) side: DiffAnchorSide,
     /// 1-based old-side line number when present on the old side.
-    pub old_line: Option<u32>,
+    pub(crate) old_line: Option<u32>,
     /// 1-based new-side line number when present on the new side.
-    pub new_line: Option<u32>,
+    pub(crate) new_line: Option<u32>,
     /// Change classification of the line.
-    pub kind: DiffLineKind,
+    pub(crate) kind: DiffLineKind,
     /// Line text without diff prefix or trailing newline.
-    pub content: String,
+    pub(crate) content: String,
 }
 
 /// Shape of a resolved selection range across one or both sides of a unified file view.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DiffSelectionKind {
+pub(crate) enum DiffSelectionKind {
     /// Inclusive line range on a single side.
     SingleSide {
         /// Canonical anchor path (`old_path` for `Old`, `new_path` for `New`).
@@ -514,21 +488,21 @@ pub enum DiffSelectionKind {
 
 /// Snapshot of selected Diff lines resolved against a specific [`DiffRevision`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffSelectionSnapshot {
+pub(crate) struct DiffSelectionSnapshot {
     /// Document revision against which these line identities were resolved.
-    pub revision: DiffRevision,
+    pub(crate) revision: DiffRevision,
     /// Primary display path reported by the viewer (`new_path`, or `old_path` for deletions).
-    pub display_path: String,
+    pub(crate) display_path: String,
     /// Range classification and annotation eligibility.
-    pub kind: DiffSelectionKind,
+    pub(crate) kind: DiffSelectionKind,
     /// Resolved line identities in patch order.
-    pub lines: Vec<DiffLineIdentity>,
+    pub(crate) lines: Vec<DiffLineIdentity>,
 }
 
 impl DiffSelectionSnapshot {
     /// Returns the canonical single-side anchor path, or `None` for cross-side selections.
     #[must_use]
-    pub fn anchor_path(&self) -> Option<&str> {
+    pub(crate) fn anchor_path(&self) -> Option<&str> {
         match &self.kind {
             DiffSelectionKind::SingleSide { anchor_path, .. } => Some(anchor_path.as_str()),
             DiffSelectionKind::CrossSide { .. } => None,
@@ -539,7 +513,7 @@ impl DiffSelectionSnapshot {
 /// Resolves a viewer [`DiffLineRange`] back into exact `(file, side, old_line / new_line)`
 /// identities inside `doc`, independent of virtualized row recycling.
 #[must_use]
-pub fn resolve_selection_snapshot(
+pub(crate) fn resolve_selection_snapshot(
     doc: &DiffDocument,
     range: &DiffLineRange,
 ) -> Option<DiffSelectionSnapshot> {
