@@ -1,543 +1,368 @@
-//! Sequential Unix socket NDJSON JSON-RPC 2.0 client transport with explicit close semantics.
+//! Owns a handshaken connection and supervises its independent read and write tasks.
 
+mod handshake;
+mod methods;
+mod notifications;
+mod pending;
+mod reader;
+mod writer;
+
+use std::future::{Future, poll_fn};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
-use harn_protocol::{
-    BoundedLineReader, ClientKind, LineReadError, MAX_FRAME_BYTES, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, PROTOCOL_VERSION, ProtocolError, RPC_CODE_INVALID_PARAMS, RequestId,
-    RpcErrorData, RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult,
-    SystemStatusResult, decode_frame, encode_ndjson_line,
-};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
-use tokio::io::{AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::time;
+use harn_protocol::{ClientKind, SystemHelloResult};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::{self, Instant};
 
-use crate::config::ClientConfig;
-use crate::error::{ClientError, IoOperation, TimeoutStage};
+use crate::{ClientConfig, ClientError, ConnectionError, IoOperation, TimeoutStage};
 
-#[derive(Debug)]
-struct ConnectedTransport {
-    reader: BoundedLineReader<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
-}
+pub use notifications::{NotificationReceiver, ServerNotification};
+use pending::{Pending, Shared};
 
-enum ExchangeError {
-    /// Wire framing remained aligned so the socket may be reused for subsequent requests.
-    Reusable(ClientError),
-    /// Socket state may be desynchronized or dead; the transport must remain closed.
-    Fatal(ClientError),
-}
+/// Reserves the first request on every socket for the mandatory hello exchange.
+const HELLO_ID: i64 = 1;
+/// Limits buffered request payloads when the daemon stops reading.
+const OUTBOUND_QUEUE_CAPACITY: usize = 8;
 
-/// Connected Unix socket RPC client for communicating with a local `harnd` instance.
-///
-/// The client performs the mandatory `system.hello` handshake during [`Self::connect`] and keeps
-/// framing bounded to [`MAX_FRAME_BYTES`]. Dropping a client closes the socket synchronously
-/// without blocking; call [`Self::close`] for explicit asynchronous shutdown of the outbound half.
+/// Owns the Unix socket session and aborts both tasks on drop.
 #[derive(Debug)]
 pub struct DaemonClient {
-    socket_path: PathBuf,
-    client_kind: ClientKind,
-    rpc_timeout: Duration,
+    config: ClientConfig,
     hello: SystemHelloResult,
-    next_id: i64,
-    transport: Option<ConnectedTransport>,
+    handle: ClientHandle,
+    notifications: Option<NotificationReceiver>,
+    workers: JoinSet<io::Result<()>>,
+}
+
+/// Issues concurrent RPCs while the owning [`DaemonClient`] remains alive.
+///
+/// Calls share one bounded admission queue per connection. A timeout or cancellation
+/// after dispatch leaves the request outstanding until the daemon responds. The
+/// client never automatically retries a call.
+#[derive(Debug, Clone)]
+pub struct ClientHandle {
+    shared: Arc<Shared>,
+    outbound: mpsc::Sender<Outbound>,
+    standard: Duration,
+    extended: Duration,
+}
+
+struct Outbound {
+    params: Option<serde_json::Value>,
+    pending: Pending,
+    deadline: Option<Instant>,
+    timeout: Duration,
 }
 
 impl DaemonClient {
-    /// Connects to `harnd` and completes the `system.hello` handshake using one combined timeout
-    /// budget (proceeding without a deadline when the configured duration overflows `Instant`).
+    /// Connects and completes `system.hello` within one shared timeout on the current Tokio runtime.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] categorized as configuration, connection, timeout, protocol
-    /// (including [`ClientError::ProtocolVersionMismatch`]), or server error if connecting or
-    /// handshaking fails.
+    /// Returns the socket, deadline, protocol or server error that prevented the handshake.
     ///
     /// # Cancel safety
     ///
-    /// Cancelling the returned future drops the socket synchronously without leaving background
-    /// tasks behind.
+    /// Cancellation drops the socket before any workers are spawned.
     pub async fn connect(config: &ClientConfig) -> Result<Self, ClientError> {
-        let client_kind = config.client_kind();
+        let (shared, notifications) = notifications::channel();
+        let (hello, reader, mut writer) = handshake::connect(config, &shared).await?;
+        let (outbound, mut queue) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+        let mut workers = JoinSet::new();
 
-        let connect_timeout = config.connect_timeout();
-        let deadline = time::Instant::now().checked_add(connect_timeout);
-        let stream = run_before_deadline(deadline, UnixStream::connect(config.socket_path()))
-            .await
-            .map_err(|_| ClientError::Timeout {
-                stage: TimeoutStage::Connect,
-                timeout: connect_timeout,
-            })?
-            .map_err(|source| map_connect_error(config.socket_path(), source))?;
-
-        let (read_half, write_half) = stream.into_split();
-        let mut transport = ConnectedTransport {
-            reader: BoundedLineReader::new(BufReader::new(read_half), MAX_FRAME_BYTES),
-            writer: write_half,
-        };
-
-        let hello_params = SystemHelloParams {
-            protocol_version: PROTOCOL_VERSION,
-            client_kind,
-        };
-        let encoded_params =
-            serde_json::to_value(&hello_params).map_err(|source| ClientError::InvalidPayload {
-                method: METHOD_SYSTEM_HELLO.to_owned(),
-                source,
-            })?;
-
-        let hello_value = match exchange_at_deadline(
-            &mut transport,
-            RequestId::Int(1),
-            METHOD_SYSTEM_HELLO,
-            Some(encoded_params),
-            connect_timeout,
-            deadline,
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(ExchangeError::Reusable(err) | ExchangeError::Fatal(err)) => {
-                return Err(map_hello_error(err));
+        let read = Worker(shared.clone());
+        workers.spawn(async move {
+            read.run(reader::run(reader, &read.0)).await;
+            Ok(())
+        });
+        let write = Worker(shared.clone());
+        workers.spawn(async move {
+            write
+                .run(writer::run(&mut writer, &mut queue, &write.0))
+                .await;
+            if write.0.closed_locally() {
+                writer::shutdown(&mut writer).await?;
             }
-        };
-
-        let hello: SystemHelloResult =
-            serde_json::from_value(hello_value).map_err(|source| ClientError::InvalidPayload {
-                method: METHOD_SYSTEM_HELLO.to_owned(),
-                source,
-            })?;
-
+            Ok(())
+        });
         Ok(Self {
-            socket_path: config.socket_path().to_path_buf(),
-            client_kind,
-            rpc_timeout: config.rpc_timeout(),
+            config: config.clone(),
             hello,
-            next_id: 2,
-            transport: Some(transport),
+            handle: ClientHandle {
+                shared,
+                outbound,
+                standard: config.rpc_timeout(),
+                extended: config.extended_rpc_timeout(),
+            },
+            notifications: Some(notifications),
+            workers,
         })
     }
 
-    /// Returns the socket path this client connected to.
+    /// Returns a shareable handle for issuing typed requests on this session.
+    #[must_use]
+    pub fn handle(&self) -> ClientHandle {
+        self.handle.clone()
+    }
+
+    /// Transfers the sole ordered stream, including any already buffered notifications.
+    #[must_use]
+    pub fn take_notifications(&mut self) -> Option<NotificationReceiver> {
+        let receiver = self.notifications.take()?;
+        self.handle.shared.take_receiver();
+        Some(receiver)
+    }
+
+    /// Returns the socket path used to establish this connection.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.config.socket_path()
     }
 
-    /// Returns the client kind sent in `system.hello`.
+    /// Returns the identity announced during the handshake.
     #[must_use]
     pub const fn client_kind(&self) -> ClientKind {
-        self.client_kind
+        self.config.client_kind()
     }
 
-    /// Returns the server handshake metadata received from `system.hello`.
+    /// Returns the per-request budget for standard control-plane calls.
+    #[must_use]
+    pub const fn rpc_timeout(&self) -> Duration {
+        self.config.rpc_timeout()
+    }
+
+    /// Returns the budget for extended operations including subscription setup.
+    #[must_use]
+    pub const fn extended_rpc_timeout(&self) -> Duration {
+        self.config.extended_rpc_timeout()
+    }
+
+    /// Returns the server metadata received during the handshake.
     #[must_use]
     pub const fn hello(&self) -> &SystemHelloResult {
         &self.hello
     }
 
-    /// Returns the default per-request timeout used for post-handshake RPC calls.
+    /// Reports whether the connection still admits new requests.
     #[must_use]
-    pub const fn rpc_timeout(&self) -> Duration {
-        self.rpc_timeout
+    pub fn is_open(&self) -> bool {
+        self.handle.is_open()
     }
 
-    /// Returns `true` while the underlying Unix socket remains open and frame-aligned.
-    #[must_use]
-    pub const fn is_open(&self) -> bool {
-        self.transport.is_some()
-    }
-
-    /// Queries `system.status` from the connected `harnd` instance.
+    /// Stops admission, wakes callers, shuts down the writer and joins both workers.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] if the connection is already closed, the request times out, the
-    /// peer closes unexpectedly, the frame is invalid or oversized, response ID correlation fails,
-    /// the payload cannot be decoded, or `harnd` returns a JSON-RPC error. Server business errors
-    /// with a matching request ID and payload decode errors keep the connection open; all other
-    /// failures close the socket immediately so subsequent calls fail with [`ClientError::Closed`].
+    /// Returns [`ClientError::Io`] for unexpected socket shutdown failures. Otherwise
+    /// reports [`ConnectionError::TaskTerminated`] if either worker panicked.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future before completion closes the underlying socket immediately
-    /// (because a half-completed sequential exchange cannot be safely resynchronized), leaving
-    /// [`Self::is_open`] equal to `false` and delivering EOF to `harnd`.
-    pub async fn status(&mut self) -> Result<SystemStatusResult, ClientError> {
-        self.call_no_params(METHOD_SYSTEM_STATUS, self.rpc_timeout)
-            .await
-    }
-
-    /// Gracefully shuts down the outbound half of the Unix socket and releases the connection.
-    ///
-    /// Peer-already-closed errors (`NotConnected`, `BrokenPipe`, `ConnectionReset`) are treated
-    /// as a clean close so macOS `ENOTCONN` on shutdown does not surface as a spurious failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Io`] with [`IoOperation::Close`] if shutting down the socket fails
-    /// with an unexpected OS error.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancelling the returned future drops the socket synchronously without blocking.
+    /// Cancellation aborts any workers that have yet to finish.
     pub async fn close(mut self) -> Result<(), ClientError> {
-        let Some(mut transport) = self.transport.take() else {
-            return Ok(());
-        };
-        match transport.writer.shutdown().await {
-            Ok(()) => Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotConnected
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                Ok(())
+        self.handle.shared.close();
+        join_workers(&mut self.workers).await
+    }
+}
+
+async fn join_workers(workers: &mut JoinSet<io::Result<()>>) -> Result<(), ClientError> {
+    let mut result = Ok(());
+    while let Some(exit) = workers.join_next().await {
+        match exit {
+            Ok(Err(source)) => {
+                result = Err(ClientError::Io {
+                    operation: IoOperation::Close,
+                    source,
+                });
             }
-            Err(source) => Err(ClientError::Io {
-                operation: IoOperation::Close,
-                source,
-            }),
+            Err(error) if error.is_panic() && result.is_ok() => {
+                result = Err(ConnectionError::TaskTerminated.into());
+            }
+            _ => {}
         }
     }
-
-    async fn call_no_params<R: DeserializeOwned>(
-        &mut self,
-        method: &str,
-        timeout: Duration,
-    ) -> Result<R, ClientError> {
-        let value = self.call_value(method, None, timeout).await?;
-        serde_json::from_value(value).map_err(|source| ClientError::InvalidPayload {
-            method: method.to_owned(),
-            source,
-        })
-    }
-
-    #[expect(
-        dead_code,
-        reason = "shared parameterized helper ready for upcoming typed RPC methods"
-    )]
-    async fn call<P: Serialize, R: DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: &P,
-        timeout: Duration,
-    ) -> Result<R, ClientError> {
-        let params_val =
-            serde_json::to_value(params).map_err(|source| ClientError::InvalidPayload {
-                method: method.to_owned(),
-                source,
-            })?;
-        let value = self.call_value(method, Some(params_val), timeout).await?;
-        serde_json::from_value(value).map_err(|source| ClientError::InvalidPayload {
-            method: method.to_owned(),
-            source,
-        })
-    }
-
-    async fn call_value(
-        &mut self,
-        method: &str,
-        params: Option<Value>,
-        timeout: Duration,
-    ) -> Result<Value, ClientError> {
-        // Take ownership before any await point so cancellation drops the socket instead of
-        // leaving a partially completed exchange open for future calls.
-        let mut transport = self.transport.take().ok_or(ClientError::Closed)?;
-        let Some(next_id) = self.next_id.checked_add(1) else {
-            return Err(ClientError::Closed);
-        };
-        let request_id = RequestId::Int(self.next_id);
-        self.next_id = next_id;
-
-        let deadline = time::Instant::now().checked_add(timeout);
-        match exchange_at_deadline(
-            &mut transport,
-            request_id,
-            method,
-            params,
-            timeout,
-            deadline,
-        )
-        .await
-        {
-            Ok(result) => {
-                self.transport = Some(transport);
-                Ok(result)
-            }
-            Err(ExchangeError::Reusable(err)) => {
-                self.transport = Some(transport);
-                Err(err)
-            }
-            Err(ExchangeError::Fatal(err)) => Err(err),
-        }
-    }
+    result
 }
 
 impl Drop for DaemonClient {
     fn drop(&mut self) {
-        if self.transport.take().is_some() {
-            tracing::trace!(
-                socket = %self.socket_path.display(),
-                client_kind = ?self.client_kind,
-                "dropping daemon client without explicit close"
-            );
-        }
+        self.handle.shared.close();
     }
 }
 
-async fn run_before_deadline<F: std::future::Future>(
-    deadline: Option<time::Instant>,
-    fut: F,
-) -> Result<F::Output, time::error::Elapsed> {
-    match deadline {
-        Some(deadline) => time::timeout_at(deadline, fut).await,
-        None => Ok(fut.await),
+impl ClientHandle {
+    /// Reports whether the connection still admits new requests.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.shared.error().is_none()
     }
 }
 
-async fn exchange_at_deadline(
-    transport: &mut ConnectedTransport,
-    request_id: RequestId,
-    method: &str,
-    params: Option<Value>,
-    timeout: Duration,
-    deadline: Option<time::Instant>,
-) -> Result<Value, ExchangeError> {
-    let frame = RpcFrame::Request(RpcRequest::new(request_id.clone(), method, params));
-    let encoded = encode_ndjson_line(&frame)
-        .map_err(|source| ExchangeError::Fatal(map_protocol_error(method, source)))?;
+// Constructed before spawn so even a task dropped before its first poll terminates its peer.
+struct Worker(Arc<Shared>);
 
-    let write_res = run_before_deadline(deadline, async {
-        transport.writer.write_all(encoded.as_bytes()).await?;
-        transport.writer.flush().await
-    })
-    .await
-    .map_err(|_| {
-        ExchangeError::Fatal(ClientError::Timeout {
-            stage: TimeoutStage::Rpc {
-                method: method.to_owned(),
-            },
-            timeout,
+impl Worker {
+    async fn run(&self, operation: impl Future<Output = Result<(), ConnectionError>>) {
+        let mut stopped = pin!(self.0.stopped());
+        let mut operation = pin!(operation);
+        let result = poll_fn(|cx| {
+            if stopped.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Ok(()))
+            } else {
+                operation.as_mut().poll(cx)
+            }
         })
-    })?;
-
-    if let Err(source) = write_res {
-        return Err(ExchangeError::Fatal(ClientError::Io {
-            operation: IoOperation::Write,
-            source,
-        }));
+        .await;
+        if let Err(error) = result {
+            self.0.fail(error);
+        }
     }
+}
 
-    loop {
-        let line = run_before_deadline(deadline, transport.reader.next_line())
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.0.error().is_none() {
+            self.0.fail(ConnectionError::TaskTerminated);
+        }
+    }
+}
+
+async fn before_deadline<T>(
+    deadline: Option<Instant>,
+    timeout: Duration,
+    stage: TimeoutStage,
+    operation: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, ClientError> {
+    match deadline {
+        Some(at) => time::timeout_at(at, operation)
             .await
-            .map_err(|_| {
-                ExchangeError::Fatal(ClientError::Timeout {
-                    stage: TimeoutStage::Rpc {
-                        method: method.to_owned(),
-                    },
-                    timeout,
-                })
-            })?
-            .map_err(|err| ExchangeError::Fatal(map_line_read_error(err)))?
-            .ok_or_else(|| {
-                ExchangeError::Fatal(ClientError::UnexpectedEof {
-                    method: method.to_owned(),
-                })
-            })?;
-
-        match decode_frame(&line)
-            .map_err(|source| ExchangeError::Fatal(map_protocol_error(method, source)))?
-        {
-            RpcFrame::Notification(notif) => {
-                tracing::debug!(
-                    notification_method = %notif.method,
-                    awaiting_method = method,
-                    "ignoring notification frame while awaiting rpc response"
-                );
-            }
-            RpcFrame::Request(req) => {
-                return Err(ExchangeError::Fatal(ClientError::UnexpectedServerRequest {
-                    method: method.to_owned(),
-                    server_method: req.method,
-                }));
-            }
-            RpcFrame::Response(RpcResponse::Ok { id, result }) => {
-                if id != request_id {
-                    return Err(ExchangeError::Fatal(ClientError::ResponseIdMismatch {
-                        method: method.to_owned(),
-                        expected: request_id,
-                        actual: id,
-                    }));
-                }
-                return Ok(result);
-            }
-            RpcFrame::Response(RpcResponse::Err {
-                id: Some(actual),
-                error,
-            }) => {
-                if actual != request_id {
-                    return Err(ExchangeError::Fatal(ClientError::ResponseIdMismatch {
-                        method: method.to_owned(),
-                        expected: request_id,
-                        actual,
-                    }));
-                }
-                return Err(ExchangeError::Reusable(ClientError::Rpc {
-                    method: method.to_owned(),
-                    error: Box::new(error),
-                }));
-            }
-            RpcFrame::Response(RpcResponse::Err { id: None, error }) => {
-                return Err(ExchangeError::Fatal(ClientError::Rpc {
-                    method: method.to_owned(),
-                    error: Box::new(error),
-                }));
-            }
-        }
-    }
-}
-
-fn map_connect_error(path: &Path, source: io::Error) -> ClientError {
-    let path = path.to_path_buf();
-    match source.kind() {
-        io::ErrorKind::NotFound => ClientError::SocketNotFound { path, source },
-        io::ErrorKind::ConnectionRefused => ClientError::ConnectionRefused { path, source },
-        _ => ClientError::Connect { path, source },
-    }
-}
-
-fn map_line_read_error(err: LineReadError) -> ClientError {
-    match err {
-        LineReadError::FrameTooLarge { max } => ClientError::FrameTooLarge { max },
-        LineReadError::InvalidUtf8(utf8) => ClientError::InvalidUtf8(utf8),
-        LineReadError::Io(source) => ClientError::Io {
-            operation: IoOperation::Read,
-            source,
-        },
-        other => ClientError::Io {
-            operation: IoOperation::Read,
-            source: io::Error::other(other.to_string()),
-        },
-    }
-}
-
-fn map_protocol_error(method: &str, source: ProtocolError) -> ClientError {
-    match source {
-        ProtocolError::FrameTooLarge { max, .. } => ClientError::FrameTooLarge { max },
-        other => ClientError::Protocol {
-            method: method.to_owned(),
-            source: other,
-        },
-    }
-}
-
-fn map_hello_error(err: ClientError) -> ClientError {
-    match err {
-        ClientError::Rpc { method, error }
-            if method == METHOD_SYSTEM_HELLO && error.code == RPC_CODE_INVALID_PARAMS =>
-        {
-            if let Some(RpcErrorData::Raw(Value::Object(map))) = &error.data
-                && let Some(server_version) = map
-                    .get("expected_protocol_version")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-            {
-                let client_version = map
-                    .get("actual_protocol_version")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(PROTOCOL_VERSION);
-                return ClientError::ProtocolVersionMismatch {
-                    client_version,
-                    server_version,
-                    message: error.message,
-                };
-            }
-            ClientError::Rpc { method, error }
-        }
-        other => other,
+            .map_err(|_| ClientError::Timeout { stage, timeout })?,
+        None => operation.await,
     }
 }
 
 const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    const fn assert_clone<T: Clone>() {}
     assert_send_sync::<ClientConfig>();
     assert_send_sync::<DaemonClient>();
+    assert_send_sync::<ClientHandle>();
+    assert_clone::<ClientHandle>();
+    assert_send_sync::<NotificationReceiver>();
+    assert_send_sync::<ServerNotification>();
 };
 
 #[cfg(test)]
 mod tests {
-    use harn_protocol::RpcErrorObject;
+    //! Checks worker shutdown independently of races between the two socket halves.
+
+    use harn_protocol::LineReadError;
+    use tokio::net::UnixStream;
 
     use super::*;
 
     #[test]
-    fn client_futures_implement_send() {
-        fn assert_send<F: std::future::Future + Send>(_: F) {}
-
-        fn check(config: &ClientConfig, client: &mut DaemonClient, owned: DaemonClient) {
-            assert_send(DaemonClient::connect(config));
-            assert_send(client.status());
-            assert_send(owned.close());
+    fn client_futures_are_send() {
+        fn check_send<T: Send>(_: T) {}
+        fn check(
+            cfg: &ClientConfig,
+            owner: DaemonClient,
+            h: ClientHandle,
+            rx: &mut NotificationReceiver,
+        ) {
+            check_send(DaemonClient::connect(cfg));
+            check_send(owner.close());
+            check_send(rx.recv());
+            check_send(h.subscribe_events(&Default::default()));
+            check_send(async move { h.status().await });
         }
-
         let _ = check;
     }
 
-    #[test]
-    fn extracts_protocol_version_mismatch_only_when_expected_version_is_valid_u32() {
-        let mut mismatch_obj = RpcErrorObject::invalid_params("unsupported protocol_version 1");
-        mismatch_obj.data = Some(RpcErrorData::Raw(serde_json::json!({
-            "expected_protocol_version": 2,
-            "actual_protocol_version": 1
-        })));
-        let mapped = map_hello_error(ClientError::Rpc {
-            method: METHOD_SYSTEM_HELLO.to_owned(),
-            error: Box::new(mismatch_obj),
-        });
-        assert!(matches!(
-            mapped,
-            ClientError::ProtocolVersionMismatch {
-                client_version: 1,
-                server_version: 2,
-                ..
+    #[tokio::test]
+    async fn worker_failures_wake_all_callers_with_the_same_cause() {
+        for operation in [IoOperation::Write, IoOperation::Read] {
+            let (shared, mut rx) = notifications::channel();
+            let (outbound, mut queue) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+            let handle = ClientHandle {
+                shared: shared.clone(),
+                outbound,
+                standard: Duration::MAX,
+                extended: Duration::MAX,
+            };
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let (_, mut write) = socket.into_split();
+            drop(peer);
+            let worker = Worker(shared);
+            let (first, second, ()) = tokio::join!(biased; handle.status(), handle.status(), async {
+                match operation {
+                    IoOperation::Write => worker.run(writer::run(&mut write, &mut queue, &worker.0)).await,
+                    IoOperation::Read => worker.run(async {
+                        Err(LineReadError::Io(io::ErrorKind::ConnectionReset.into()).into())
+                    }).await,
+                    IoOperation::Close => unreachable!(),
+                }
+            });
+            let ClientError::Connection(cause) = rx.recv().await.unwrap_err() else {
+                panic!("expected a fatal socket failure")
+            };
+            assert!(
+                matches!(*cause,ConnectionError::Io {operation: actual,..} if actual == operation)
+            );
+            for result in [first, second] {
+                assert!(
+                    matches!(result, Err(ClientError::Connection(ref other)) if Arc::ptr_eq(other, &cause))
+                );
             }
-        ));
+        }
+    }
 
-        let mut bad_actual = RpcErrorObject::invalid_params("unsupported protocol_version");
-        bad_actual.data = Some(RpcErrorData::Raw(serde_json::json!({
-            "expected_protocol_version": 3,
-            "actual_protocol_version": "invalid"
-        })));
-        let mapped_fallback = map_hello_error(ClientError::Rpc {
-            method: METHOD_SYSTEM_HELLO.to_owned(),
-            error: Box::new(bad_actual),
+    #[tokio::test]
+    async fn worker_panic_is_reported_after_joining_the_remaining_worker() {
+        let mut workers = JoinSet::new();
+        workers.spawn(async { panic!("simulated worker panic") });
+        workers.spawn(async {
+            tokio::task::yield_now().await;
+            Ok(())
         });
+
+        let error = join_workers(&mut workers).await.unwrap_err();
         assert!(matches!(
-            mapped_fallback,
-            ClientError::ProtocolVersionMismatch {
-                client_version: PROTOCOL_VERSION,
-                server_version: 3,
-                ..
-            }
+            error.connection_error(),
+            Some(ConnectionError::TaskTerminated)
         ));
+        assert!(workers.is_empty());
+    }
 
-        let plain = RpcErrorObject::invalid_params("missing system.hello params");
-        let mapped_plain = map_hello_error(ClientError::Rpc {
-            method: METHOD_SYSTEM_HELLO.to_owned(),
-            error: Box::new(plain),
-        });
-        assert!(matches!(mapped_plain, ClientError::Rpc { .. }));
+    #[tokio::test]
+    async fn shutdown_io_error_takes_priority_over_worker_panic() {
+        let mut workers = JoinSet::new();
+        workers.spawn(async { Err(io::Error::other("shutdown failed")) });
+        workers.spawn(async { panic!("simulated worker panic") });
+        assert!(matches!(
+            join_workers(&mut workers).await,
+            Err(ClientError::Io {
+                operation: IoOperation::Close,
+                ..
+            })
+        ));
+        assert!(workers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unexpected_worker_drop_finishes_the_stream() {
+        let (shared, mut rx) = notifications::channel();
+        drop(Worker(shared));
+        assert!(matches!(
+            rx.recv().await.unwrap_err().connection_error(),
+            Some(ConnectionError::TaskTerminated)
+        ));
+        assert!(rx.recv().await.unwrap().is_none());
     }
 }

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use harn_client::{ClientConfig, ClientError, ClientErrorCategory, TimeoutStage};
+use harn_client::{ClientConfig, ClientError, ClientErrorCategory, ConnectionError, TimeoutStage};
 use harn_protocol::{SystemHelloResult, SystemStatusResult};
 
 const KIB: u64 = 1024;
@@ -91,118 +91,49 @@ impl DaemonErrorReport {
     /// protocol version mismatch details, and JSON-RPC error codes.
     #[must_use]
     pub(crate) fn from_client_error(err: &ClientError) -> Self {
-        let category = err.category();
-        let detail = err.to_string();
-        match err {
-            ClientError::SocketPath(_) => Self {
-                category,
-                headline: "Socket configuration error".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::SocketNotFound { .. } => Self {
-                category,
-                headline: "Daemon socket not found".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::ConnectionRefused { .. } => Self {
-                category,
-                headline: "Daemon connection refused".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::Connect { .. } => Self {
-                category,
-                headline: "Failed to connect to daemon".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::UnexpectedEof { .. } => Self {
-                category,
-                headline: "Daemon closed connection unexpectedly (EOF)".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::Closed => Self {
-                category,
-                headline: "Daemon connection closed".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::Io { .. } => Self {
-                category,
-                headline: "Socket I/O error".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::Timeout {
-                stage: TimeoutStage::Connect,
-                ..
-            } => Self {
-                category,
-                headline: "Daemon connection timed out".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::Timeout { .. } => Self {
-                category,
-                headline: "Daemon request timed out".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::ProtocolVersionMismatch {
-                client_version,
-                server_version,
-                message,
-            } => Self {
-                category,
-                headline: "Protocol version mismatch".to_owned(),
-                detail: format!(
+        let mut report = Self {
+            category: err.category(),
+            detail: err.to_string(),
+            headline: String::new(),
+            version_mismatch: None,
+            rpc_code: err.rpc_error().map(|error| error.code),
+        };
+        report.headline = match err {
+            ClientError::SocketPath(_) => "Socket configuration error",
+            ClientError::SocketNotFound { .. } => "Daemon socket not found",
+            ClientError::ConnectionRefused { .. } => "Daemon connection refused",
+            ClientError::Connect { .. } => "Failed to connect to daemon",
+            ClientError::Closed => "Daemon connection closed",
+            ClientError::Io { .. } => "Socket I/O error",
+            ClientError::Timeout { stage: TimeoutStage::Connect, .. } => "Daemon connection timed out",
+            ClientError::Timeout { .. } => "Daemon request timed out",
+            ClientError::ProtocolVersionMismatch {client_version,server_version,message} => {
+                report.detail = format!(
                     "Client protocol v{client_version} != server protocol v{server_version}: {message}"
-                ),
-                version_mismatch: Some(ProtocolVersionMismatchInfo {
+                );
+                report.version_mismatch = Some(ProtocolVersionMismatchInfo {
                     client_version: *client_version,
                     server_version: *server_version,
-                }),
-                rpc_code: None,
+                });
+                "Protocol version mismatch"
+            }
+            ClientError::Connection(cause) => match cause.as_ref() {
+                ConnectionError::UnexpectedEof => "Daemon closed connection unexpectedly (EOF)",
+                ConnectionError::Io { .. } => "Socket I/O error",
+                ConnectionError::NotificationOverflow { .. } => "Notification queue full. Reconnect to refresh the snapshot",
+                ConnectionError::NotificationReceiverDropped => "Notification stream lost. Reconnect to resume updates",
+                ConnectionError::TaskTerminated => "Daemon I/O task stopped unexpectedly",
+                ConnectionError::UncorrelatedRpcError { .. } => "Daemon returned an RPC error",
+                _ => "Protocol error",
             },
-            ClientError::FrameTooLarge { .. }
-            | ClientError::InvalidUtf8(_)
-            | ClientError::Protocol { .. }
-            | ClientError::UnexpectedServerRequest { .. }
-            | ClientError::ResponseIdMismatch { .. }
-            | ClientError::InvalidPayload { .. } => Self {
-                category,
-                headline: "Protocol error".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-            ClientError::Rpc { error, .. } => Self {
-                category,
-                headline: "Daemon returned an RPC error".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: Some(error.code),
-            },
-            _ => Self {
-                category,
-                headline: "Daemon client error".to_owned(),
-                detail,
-                version_mismatch: None,
-                rpc_code: None,
-            },
-        }
+            ClientError::InvalidPayload { .. } | ClientError::Encode { .. } => "Protocol error",
+            ClientError::Rpc { .. } => "Daemon returned an RPC error",
+            ClientError::NotificationsNotTaken | ClientError::NotificationsUnavailable
+            | ClientError::SubscriptionPending | ClientError::AlreadySubscribed
+            | ClientError::SubscriptionUncertain => "Daemon subscription error",
+            _ => "Daemon client error",
+        }.to_owned();
+        report
     }
 
     /// Constructs a configuration error report outside [`ClientError`], such as background bridge
@@ -607,7 +538,7 @@ mod tests {
 
         let rpc_timeout = DaemonErrorReport::from_client_error(&ClientError::Timeout {
             stage: TimeoutStage::Rpc {
-                method: "system.status".to_owned(),
+                method: "system.status",
             },
             timeout: Duration::from_millis(250),
         });
@@ -633,12 +564,43 @@ mod tests {
         assert!(mismatch.detail.contains("v4"));
 
         let rpc_err = DaemonErrorReport::from_client_error(&ClientError::Rpc {
-            method: "system.status".to_owned(),
+            method: "system.status",
             error: Box::new(RpcErrorObject::internal_error("boom")),
         });
         assert_eq!(rpc_err.category, ClientErrorCategory::Server);
         assert_eq!(rpc_err.rpc_code, Some(-32603));
         assert!(rpc_err.detail.contains("boom"));
+    }
+
+    #[test]
+    fn shared_connection_errors_preserve_headlines_and_recovery_details() {
+        let report = |cause: ConnectionError| DaemonErrorReport::from_client_error(&cause.into());
+        let eof = report(ConnectionError::UnexpectedEof);
+        assert_eq!(eof.headline, "Daemon closed connection unexpectedly (EOF)");
+        assert_eq!(eof.category, ClientErrorCategory::Connection);
+
+        let rpc = report(ConnectionError::UncorrelatedRpcError {
+            error: Box::new(RpcErrorObject::parse_error("bad frame")),
+        });
+        assert_eq!(rpc.category, ClientErrorCategory::Server);
+        assert_eq!(rpc.rpc_code, Some(harn_protocol::RPC_CODE_PARSE_ERROR));
+        assert_eq!(rpc.headline, "Daemon returned an RPC error");
+        assert!(rpc.detail.contains("bad frame"));
+
+        let protocol = report(ConnectionError::FrameTooLarge {
+            max: harn_protocol::MAX_FRAME_BYTES,
+        });
+        assert_eq!(protocol.headline, "Protocol error");
+        assert_eq!(protocol.category, ClientErrorCategory::Protocol);
+        for cause in [
+            ConnectionError::NotificationOverflow {
+                max_frames: 4096,
+                max_bytes: 64 * 1024 * 1024,
+            },
+            ConnectionError::NotificationReceiverDropped,
+        ] {
+            assert!(report(cause).headline.contains("Reconnect"));
+        }
     }
 
     #[test]

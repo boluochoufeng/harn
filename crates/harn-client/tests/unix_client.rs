@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use harn_client::{ClientConfig, ClientError, ClientErrorCategory, DaemonClient, TimeoutStage};
+use harn_client::{
+    ClientConfig, ClientError, ClientErrorCategory, ConnectionError, DaemonClient,
+    ServerNotification, TimeoutStage,
+};
 use harn_protocol::{
     BoundedLineReader, ClientKind, EventSeq, FocusCounts, MAX_FRAME_BYTES, METHOD_SYSTEM_HELLO,
     METHOD_SYSTEM_STATUS, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorKind, RpcErrorObject,
@@ -72,7 +75,7 @@ fn sample_status(active_turns: u32) -> SystemStatusResult {
 }
 
 async fn read_request(
-    reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
+    reader: &mut BoundedLineReader<impl tokio::io::AsyncBufRead + Unpin>,
 ) -> Option<RpcRequest> {
     let line = reader
         .next_line()
@@ -84,7 +87,7 @@ async fn read_request(
     }
 }
 
-async fn write_frame(writer: &mut tokio::net::unix::WriteHalf<'_>, frame: &RpcFrame) {
+async fn write_frame(writer: &mut (impl tokio::io::AsyncWrite + Unpin), frame: &RpcFrame) {
     let line = encode_ndjson_line(frame).expect("mock server frame should encode");
     writer
         .write_all(line.as_bytes())
@@ -107,6 +110,7 @@ async fn accept_and_handshake(listener: &UnixListener, expected_kind: ClientKind
         .await
         .expect("client should send system.hello before closing");
     assert_eq!(req.method, METHOD_SYSTEM_HELLO);
+    assert_eq!(req.id, RequestId::Int(1));
     let params = req
         .params
         .expect("system.hello request should include params");
@@ -128,7 +132,7 @@ async fn accept_and_handshake(listener: &UnixListener, expected_kind: ClientKind
 }
 
 #[tokio::test]
-async fn connects_reuses_connection_ignores_notifications_and_closes_cleanly() {
+async fn connects_reuses_connection_buffers_notifications_and_closes_cleanly() {
     for kind in [ClientKind::Desktop, ClientKind::Cli, ClientKind::Web] {
         let sock = TempSocket::new();
         let listener = sock.bind();
@@ -148,8 +152,8 @@ async fn connects_reuses_connection_ignores_notifications_and_closes_cleanly() {
             write_frame(
                 &mut write_half,
                 &RpcFrame::Notification(RpcNotification::new(
-                    "focus_counts.changed",
-                    Some(json!({})),
+                    harn_protocol::NOTIF_FOCUS_COUNTS_CHANGED,
+                    Some(json!(sample_status(1).focus_counts)),
                 )),
             )
             .await;
@@ -185,10 +189,14 @@ async fn connects_reuses_connection_ignores_notifications_and_closes_cleanly() {
         assert_eq!(client.hello(), &sample_hello());
         assert!(client.is_open());
 
-        assert_eq!(client.status().await.unwrap(), sample_status(2));
-        assert_eq!(client.status().await.unwrap(), sample_status(5));
+        assert_eq!(client.handle().status().await.unwrap(), sample_status(2));
+        assert_eq!(client.handle().status().await.unwrap(), sample_status(5));
         assert!(client.is_open());
-
+        let mut receiver = client.take_notifications().unwrap();
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            Some(ServerNotification::FocusCountsChanged(_))
+        ));
         client.close().await.unwrap();
         assert!(
             time::timeout(Duration::from_secs(2), eof_rx)
@@ -306,10 +314,10 @@ async fn server_business_error_with_matching_id_keeps_connection_open() {
         .await;
     });
 
-    let mut client = DaemonClient::connect(&ClientConfig::new(sock.path(), ClientKind::Desktop))
+    let client = DaemonClient::connect(&ClientConfig::new(sock.path(), ClientKind::Desktop))
         .await
         .unwrap();
-    let err = client.status().await.unwrap_err();
+    let err = client.handle().status().await.unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Server);
     assert_eq!(
         err.rpc_error().and_then(RpcErrorObject::kind),
@@ -317,13 +325,13 @@ async fn server_business_error_with_matching_id_keeps_connection_open() {
     );
     assert!(client.is_open());
 
-    assert_eq!(client.status().await.unwrap(), sample_status(1));
+    assert_eq!(client.handle().status().await.unwrap(), sample_status(1));
     client.close().await.unwrap();
     server.await.unwrap();
 }
 
 #[tokio::test]
-async fn handshake_and_status_timeouts_fail_and_close_connection() {
+async fn handshake_timeout_closes_but_status_timeout_keeps_session() {
     let sock = TempSocket::new();
     let listener = sock.bind();
     let (release_tx, release_rx) = oneshot::channel::<()>();
@@ -350,26 +358,23 @@ async fn handshake_and_status_timeouts_fail_and_close_connection() {
     assert!(matches!(
         err,
         ClientError::Timeout {
-            stage: TimeoutStage::Rpc { ref method },
+            stage: TimeoutStage::Rpc { method },
             ..
         } if method == METHOD_SYSTEM_HELLO
     ));
 
-    let mut client = DaemonClient::connect(&cfg).await.unwrap();
-    let status_err = client.status().await.unwrap_err();
+    let client = DaemonClient::connect(&cfg).await.unwrap();
+    let status_err = client.handle().status().await.unwrap_err();
     assert_eq!(status_err.category(), ClientErrorCategory::Timeout);
     assert!(matches!(
         status_err,
         ClientError::Timeout {
-            stage: TimeoutStage::Rpc { ref method },
+            stage: TimeoutStage::Rpc { method },
             ..
         } if method == METHOD_SYSTEM_STATUS
     ));
-    assert!(!client.is_open());
-    assert!(matches!(
-        client.status().await.unwrap_err(),
-        ClientError::Closed
-    ));
+    assert!(client.is_open());
+    client.close().await.unwrap();
 
     let _ = release_tx.send(());
     server.await.unwrap();
@@ -400,16 +405,16 @@ async fn reports_unexpected_eof_during_handshake_and_status() {
     let err = DaemonClient::connect(&cfg).await.unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Connection);
     assert!(matches!(
-        err,
-        ClientError::UnexpectedEof { ref method } if method == METHOD_SYSTEM_HELLO
+        err.connection_error(),
+        Some(ConnectionError::UnexpectedEof)
     ));
 
-    let mut client = DaemonClient::connect(&cfg).await.unwrap();
-    let err = client.status().await.unwrap_err();
+    let client = DaemonClient::connect(&cfg).await.unwrap();
+    let err = client.handle().status().await.unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Connection);
     assert!(matches!(
-        err,
-        ClientError::UnexpectedEof { ref method } if method == METHOD_SYSTEM_STATUS
+        err.connection_error(),
+        Some(ConnectionError::UnexpectedEof)
     ));
     assert!(!client.is_open());
 
@@ -463,35 +468,40 @@ async fn rejects_oversized_invalid_utf8_malformed_and_server_request_frames() {
 
     let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
 
-    let mut c1 = DaemonClient::connect(&cfg).await.unwrap();
-    let e1 = c1.status().await.unwrap_err();
+    let c1 = DaemonClient::connect(&cfg).await.unwrap();
+    let e1 = c1.handle().status().await.unwrap_err();
     assert_eq!(e1.category(), ClientErrorCategory::Protocol);
     assert!(matches!(
-        e1,
-        ClientError::FrameTooLarge {
+        e1.connection_error(),
+        Some(ConnectionError::FrameTooLarge {
             max: MAX_FRAME_BYTES
-        }
+        })
     ));
     assert!(!c1.is_open());
 
-    let mut c2 = DaemonClient::connect(&cfg).await.unwrap();
-    let e2 = c2.status().await.unwrap_err();
+    let c2 = DaemonClient::connect(&cfg).await.unwrap();
+    let e2 = c2.handle().status().await.unwrap_err();
     assert_eq!(e2.category(), ClientErrorCategory::Protocol);
-    assert!(matches!(e2, ClientError::InvalidUtf8(_)));
+    assert!(matches!(
+        e2.connection_error(),
+        Some(ConnectionError::InvalidUtf8(_))
+    ));
     assert!(!c2.is_open());
 
-    let mut c3 = DaemonClient::connect(&cfg).await.unwrap();
-    let e3 = c3.status().await.unwrap_err();
+    let c3 = DaemonClient::connect(&cfg).await.unwrap();
+    let e3 = c3.handle().status().await.unwrap_err();
     assert_eq!(e3.category(), ClientErrorCategory::Protocol);
-    assert!(matches!(e3, ClientError::Protocol { .. }));
+    assert!(matches!(
+        e3.connection_error(),
+        Some(ConnectionError::Protocol { .. })
+    ));
     assert!(!c3.is_open());
 
-    let mut c4 = DaemonClient::connect(&cfg).await.unwrap();
-    let e4 = c4.status().await.unwrap_err();
+    let c4 = DaemonClient::connect(&cfg).await.unwrap();
+    let e4 = c4.handle().status().await.unwrap_err();
     assert_eq!(e4.category(), ClientErrorCategory::Protocol);
     assert!(matches!(
-        e4,
-        ClientError::UnexpectedServerRequest { ref server_method, .. }
+        e4.connection_error(), Some(ConnectionError::UnexpectedServerRequest { server_method, .. })
         if server_method == "server.ping"
     ));
     assert!(!c4.is_open());
@@ -570,43 +580,42 @@ async fn handles_mismatched_ids_null_error_id_and_invalid_payload() {
 
     let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
 
-    let mut c1 = DaemonClient::connect(&cfg).await.unwrap();
-    let e1 = c1.status().await.unwrap_err();
+    let c1 = DaemonClient::connect(&cfg).await.unwrap();
+    let e1 = c1.handle().status().await.unwrap_err();
     assert_eq!(e1.category(), ClientErrorCategory::Protocol);
     assert!(matches!(
-        e1,
-        ClientError::ResponseIdMismatch {
-            expected: RequestId::Int(2),
+        e1.connection_error(),
+        Some(ConnectionError::UnexpectedResponseId {
             actual: RequestId::Int(999),
             ..
-        }
+        })
     ));
     assert!(!c1.is_open());
 
-    let mut c2 = DaemonClient::connect(&cfg).await.unwrap();
-    let e2 = c2.status().await.unwrap_err();
+    let c2 = DaemonClient::connect(&cfg).await.unwrap();
+    let e2 = c2.handle().status().await.unwrap_err();
     assert_eq!(e2.category(), ClientErrorCategory::Protocol);
     assert!(matches!(
-        e2,
-        ClientError::ResponseIdMismatch {
-            expected: RequestId::Int(2),
+        e2.connection_error(),
+        Some(ConnectionError::UnexpectedResponseId {
             actual: RequestId::Int(888),
             ..
-        }
+        })
     ));
     assert!(!c2.is_open());
 
-    let mut c3 = DaemonClient::connect(&cfg).await.unwrap();
-    let e3 = c3.status().await.unwrap_err();
+    let c3 = DaemonClient::connect(&cfg).await.unwrap();
+    let e3 = c3.handle().status().await.unwrap_err();
     assert_eq!(e3.category(), ClientErrorCategory::Server);
+    assert_eq!(e3.rpc_error().unwrap().message, "bad json");
     assert!(!c3.is_open());
 
-    let mut c4 = DaemonClient::connect(&cfg).await.unwrap();
-    let e4 = c4.status().await.unwrap_err();
+    let c4 = DaemonClient::connect(&cfg).await.unwrap();
+    let e4 = c4.handle().status().await.unwrap_err();
     assert_eq!(e4.category(), ClientErrorCategory::Protocol);
     assert!(matches!(e4, ClientError::InvalidPayload { .. }));
     assert!(c4.is_open());
-    assert_eq!(c4.status().await.unwrap(), sample_status(3));
+    assert_eq!(c4.handle().status().await.unwrap(), sample_status(3));
     c4.close().await.unwrap();
 
     server.await.unwrap();
@@ -657,9 +666,10 @@ async fn close_after_peer_disconnect_drop_and_cancel_deliver_eof() {
             .unwrap()
     );
 
-    let mut c3 = DaemonClient::connect(&cfg).await.unwrap();
+    let c3 = DaemonClient::connect(&cfg).await.unwrap();
     {
-        let status_fut = c3.status();
+        let handle = c3.handle();
+        let status_fut = handle.status();
         tokio::pin!(status_fut);
         tokio::select! {
             biased;
@@ -667,7 +677,8 @@ async fn close_after_peer_disconnect_drop_and_cancel_deliver_eof() {
             _ = status_seen_rx => {}
         }
     }
-    assert!(!c3.is_open());
+    assert!(c3.is_open());
+    c3.close().await.unwrap();
     assert!(
         time::timeout(Duration::from_secs(2), cancel_eof_rx)
             .await
@@ -701,16 +712,108 @@ async fn max_duration_timeouts_proceed_without_deadline_overflow_panic() {
 
     let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop)
         .with_connect_timeout(Duration::MAX)
-        .with_rpc_timeout(Duration::MAX);
+        .with_rpc_timeout(Duration::MAX)
+        .with_extended_rpc_timeout(Duration::from_secs(90));
 
     time::timeout(Duration::from_secs(2), async {
-        let mut client = DaemonClient::connect(&cfg).await.unwrap();
-        assert_eq!(client.status().await.unwrap(), sample_status(1));
-        assert!(client.is_open());
+        let client = DaemonClient::connect(&cfg).await.unwrap();
+        assert_eq!(client.rpc_timeout(), Duration::MAX);
+        assert_eq!(client.extended_rpc_timeout(), Duration::from_secs(90));
+        assert_eq!(client.handle().status().await.unwrap(), sample_status(1));
         client.close().await.unwrap();
     })
     .await
     .unwrap();
 
     server.await.unwrap();
+}
+
+#[cfg(test)]
+mod unix_client {
+    //! Exercises multiplexing and typed APIs over real Unix sockets.
+    use super::*;
+
+    mod lifecycle;
+    mod methods;
+    mod multiplex;
+    mod notifications;
+
+    struct Peer {
+        reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl Peer {
+        async fn connect() -> (DaemonClient, Self) {
+            let socket = TempSocket::new();
+            let listener = socket.bind();
+            let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+            let (client, peer) = tokio::join!(DaemonClient::connect(&cfg), Self::accept(&listener));
+            (client.unwrap(), peer)
+        }
+
+        async fn accept(listener: &UnixListener) -> Self {
+            let server = accept_and_handshake(listener, ClientKind::Desktop).await;
+            let (read, writer) = server.into_split();
+            Self {
+                reader: BufReader::new(read),
+                writer,
+            }
+        }
+
+        async fn request(&mut self) -> RpcRequest {
+            let mut reader = BoundedLineReader::new(&mut self.reader, MAX_FRAME_BYTES);
+            time::timeout(Duration::from_secs(5), read_request(&mut reader))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn readable(&mut self) {
+            use tokio::io::AsyncBufReadExt as _;
+            assert!(!self.reader.fill_buf().await.unwrap().is_empty());
+        }
+
+        async fn ok(&mut self, id: RequestId, value: Value) {
+            write_frame(
+                &mut self.writer,
+                &RpcFrame::Response(RpcResponse::ok(id, value)),
+            )
+            .await;
+        }
+
+        async fn reject(&mut self, id: RequestId) {
+            write_frame(
+                &mut self.writer,
+                &RpcFrame::Response(RpcResponse::err(
+                    Some(id),
+                    RpcErrorObject::invalid_params("rejected"),
+                )),
+            )
+            .await;
+        }
+
+        async fn notify(&mut self, method: &str, params: Option<Value>) {
+            write_frame(
+                &mut self.writer,
+                &RpcFrame::Notification(RpcNotification::new(method, params)),
+            )
+            .await;
+        }
+    }
+
+    async fn poll_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await
+    }
+
+    fn cause(error: ClientError) -> std::sync::Arc<ConnectionError> {
+        let ClientError::Connection(cause) = error else {
+            panic!("expected terminal error, got {error:?}")
+        };
+        cause
+    }
 }

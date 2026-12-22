@@ -20,6 +20,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for fast local control-plane RPCs, matching the CLI client budget.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Allows time for VCS, driver operations, and subscription replay before acknowledgment.
+pub const DEFAULT_EXTENDED_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+
 const DEFAULT_HOME_DIR_NAME: &str = ".harn";
 const DEFAULT_RUN_DIR_NAME: &str = "run";
 const DEFAULT_SOCKET_FILENAME: &str = "harnd.sock";
@@ -92,6 +95,7 @@ pub struct ClientConfig {
     client_kind: ClientKind,
     connect_timeout: Duration,
     rpc_timeout: Duration,
+    extended_rpc_timeout: Duration,
 }
 
 impl ClientConfig {
@@ -103,6 +107,7 @@ impl ClientConfig {
             client_kind,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            extended_rpc_timeout: DEFAULT_EXTENDED_RPC_TIMEOUT,
         }
     }
 
@@ -130,7 +135,7 @@ impl ClientConfig {
         self
     }
 
-    /// Sets the default per-request timeout for post-handshake RPC calls.
+    /// Sets the per-request timeout for standard control-plane calls.
     ///
     /// If the duration overflows the monotonic clock's representable range, the request proceeds
     /// without a deadline (matching `tokio::time::timeout`).
@@ -138,6 +143,19 @@ impl ClientConfig {
     pub const fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
         self.rpc_timeout = timeout;
         self
+    }
+
+    /// Sets the budget for VCS, driver, and subscription setup calls, excluding stream idle time.
+    #[must_use]
+    pub const fn with_extended_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.extended_rpc_timeout = timeout;
+        self
+    }
+
+    /// Returns the budget for extended operations including subscription setup.
+    #[must_use]
+    pub const fn extended_rpc_timeout(&self) -> Duration {
+        self.extended_rpc_timeout
     }
 
     /// Returns the configured `harnd` Unix socket path.
@@ -158,7 +176,7 @@ impl ClientConfig {
         self.connect_timeout
     }
 
-    /// Returns the default per-request timeout for post-handshake RPC calls.
+    /// Returns the per-request timeout for standard control-plane calls.
     #[must_use]
     pub const fn rpc_timeout(&self) -> Duration {
         self.rpc_timeout
@@ -236,9 +254,12 @@ mod tests {
         assert_eq!(cfg.connect_timeout(), DEFAULT_CONNECT_TIMEOUT);
         assert_eq!(cfg.rpc_timeout(), DEFAULT_RPC_TIMEOUT);
 
+        assert_eq!(cfg.extended_rpc_timeout(), Duration::from_secs(60));
         let custom = cfg
+            .with_extended_rpc_timeout(Duration::from_secs(30))
             .with_connect_timeout(Duration::from_secs(3))
             .with_rpc_timeout(Duration::from_secs(7));
+        assert_eq!(custom.extended_rpc_timeout(), Duration::from_secs(30));
         assert_eq!(custom.connect_timeout(), Duration::from_secs(3));
         assert_eq!(custom.rpc_timeout(), Duration::from_secs(7));
     }

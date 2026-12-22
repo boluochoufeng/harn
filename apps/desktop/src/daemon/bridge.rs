@@ -210,37 +210,77 @@ async fn run_bridge_loop(
             },
         };
 
-        match cmd {
-            DaemonCommand::Connect { op_id, config } => {
-                let op = pin!(execute_connect(client.take(), op_id, config));
-                match race_cmd_or_op(&mut cmd_rx, op).await {
-                    RaceOutcome::Command(None | Some(DaemonCommand::Shutdown)) => break,
-                    RaceOutcome::Command(Some(next_cmd)) => pending_cmd = Some(next_cmd),
-                    RaceOutcome::Completed((next_client, event)) => {
-                        client = next_client;
-                        let _ = event_tx.send(event);
-                    }
-                }
-            }
-            DaemonCommand::Refresh { op_id, config } => {
-                let op = pin!(execute_refresh(client.take(), op_id, config));
-                match race_cmd_or_op(&mut cmd_rx, op).await {
-                    RaceOutcome::Command(None | Some(DaemonCommand::Shutdown)) => break,
-                    RaceOutcome::Command(Some(next_cmd)) => pending_cmd = Some(next_cmd),
-                    RaceOutcome::Completed((next_client, event)) => {
-                        client = next_client;
-                        let _ = event_tx.send(event);
-                    }
-                }
+        let reconnect = matches!(cmd, DaemonCommand::Connect { .. })
+            || !client.as_ref().is_some_and(DaemonClient::is_open);
+        let (op_id, config) = match cmd {
+            DaemonCommand::Connect { op_id, config } | DaemonCommand::Refresh { op_id, config } => {
+                (op_id, config)
             }
             DaemonCommand::Disconnect { op_id } => {
                 if let Some(prev) = client.take() {
                     close_bounded(prev).await;
                 }
                 let _ = event_tx.send(DaemonEvent::Disconnected { op_id });
+                continue;
             }
             DaemonCommand::Shutdown => break,
+        };
+
+        if reconnect {
+            if let Some(prev) = client.take() {
+                close_bounded(prev).await;
+            }
+            match race_cmd_or_op(&mut cmd_rx, pin!(DaemonClient::connect(&config))).await {
+                RaceOutcome::Command(None) => break,
+                RaceOutcome::Command(next) => {
+                    pending_cmd = next;
+                    continue;
+                }
+                RaceOutcome::Completed(Err(err)) => {
+                    let _ = event_tx.send(DaemonEvent::Failed {
+                        op_id,
+                        error: DaemonErrorReport::from_client_error(&err),
+                    });
+                    continue;
+                }
+                RaceOutcome::Completed(Ok(connected)) => client = Some(connected),
+            }
         }
+
+        let session = client
+            .as_ref()
+            .expect("a successful connect or refresh owns a session");
+        let handle = session.handle();
+        let outcome = race_cmd_or_op(&mut cmd_rx, pin!(handle.status())).await;
+        let event = match outcome {
+            RaceOutcome::Command(next) => {
+                if let Some(prev) = client.take() {
+                    close_bounded(prev).await;
+                }
+                let Some(next) = next else { break };
+                pending_cmd = Some(next);
+                continue;
+            }
+            RaceOutcome::Completed(Ok(status)) if reconnect => DaemonEvent::Connected {
+                op_id,
+                snapshot: DaemonSnapshot {
+                    socket_path: session.socket_path().to_path_buf(),
+                    hello: session.hello().clone(),
+                    status,
+                },
+            },
+            RaceOutcome::Completed(Ok(status)) => DaemonEvent::StatusUpdated { op_id, status },
+            RaceOutcome::Completed(Err(err)) => {
+                if let Some(prev) = client.take() {
+                    close_bounded(prev).await;
+                }
+                DaemonEvent::Failed {
+                    op_id,
+                    error: DaemonErrorReport::from_client_error(&err),
+                }
+            }
+        };
+        let _ = event_tx.send(event);
     }
 
     if let Some(prev) = client.take() {
@@ -260,8 +300,7 @@ async fn race_cmd_or_op<F>(
 where
     F: Future,
 {
-    // Poll commands first so Disconnect/Shutdown preempt hung RPCs immediately; returning
-    // `RaceOutcome::Command` drops `op` at the caller and closes its socket without waiting.
+    // Poll commands first so Disconnect/Shutdown preempt hung RPCs before the next I/O poll.
     future::poll_fn(|cx| {
         if let Poll::Ready(cmd) = cmd_rx.poll_recv(cx) {
             return Poll::Ready(RaceOutcome::Command(cmd));
@@ -272,77 +311,6 @@ where
         Poll::Pending
     })
     .await
-}
-
-async fn execute_connect(
-    prev_client: Option<DaemonClient>,
-    op_id: DaemonOpId,
-    config: ClientConfig,
-) -> (Option<DaemonClient>, DaemonEvent) {
-    if let Some(prev) = prev_client {
-        close_bounded(prev).await;
-    }
-
-    let mut client = match DaemonClient::connect(&config).await {
-        Ok(client) => client,
-        Err(err) => {
-            return (
-                None,
-                DaemonEvent::Failed {
-                    op_id,
-                    error: DaemonErrorReport::from_client_error(&err),
-                },
-            );
-        }
-    };
-
-    match client.status().await {
-        Ok(status) => {
-            let snapshot = DaemonSnapshot {
-                socket_path: client.socket_path().to_path_buf(),
-                hello: client.hello().clone(),
-                status,
-            };
-            (Some(client), DaemonEvent::Connected { op_id, snapshot })
-        }
-        Err(err) => {
-            if client.is_open() {
-                close_bounded(client).await;
-            }
-            (
-                None,
-                DaemonEvent::Failed {
-                    op_id,
-                    error: DaemonErrorReport::from_client_error(&err),
-                },
-            )
-        }
-    }
-}
-
-async fn execute_refresh(
-    prev_client: Option<DaemonClient>,
-    op_id: DaemonOpId,
-    config: ClientConfig,
-) -> (Option<DaemonClient>, DaemonEvent) {
-    match prev_client {
-        Some(mut client) if client.is_open() => match client.status().await {
-            Ok(status) => (Some(client), DaemonEvent::StatusUpdated { op_id, status }),
-            Err(err) => {
-                if client.is_open() {
-                    close_bounded(client).await;
-                }
-                (
-                    None,
-                    DaemonEvent::Failed {
-                        op_id,
-                        error: DaemonErrorReport::from_client_error(&err),
-                    },
-                )
-            }
-        },
-        other => execute_connect(other, op_id, config).await,
-    }
 }
 
 async fn close_bounded(client: DaemonClient) {
