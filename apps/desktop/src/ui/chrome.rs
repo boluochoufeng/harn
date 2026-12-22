@@ -7,22 +7,22 @@ use gpui_kit::{
     Styled as _, div, px,
 };
 
-use crate::theme::{HarnPalette, ThreadBadgeState};
+use super::theme::{HarnPalette, ThreadBadgeState};
 
 /// Left inset reserved for macOS traffic lights inside the integrated 44px top header.
 #[cfg(target_os = "macos")]
-pub(super) const TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
+pub(crate) const TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
 
 /// Left inset for the integrated 44px top header outside macOS.
 #[cfg(not(target_os = "macos"))]
-pub(super) const TRAFFIC_LIGHT_INSET_PX: f32 = 12.0;
+pub(crate) const TRAFFIC_LIGHT_INSET_PX: f32 = 12.0;
 
 /// Uniform height shared by left, center, and right pane headers for one aligned hairline.
-pub(super) const PANE_HEADER_HEIGHT_PX: f32 = 44.0;
+pub(crate) const PANE_HEADER_HEIGHT_PX: f32 = 44.0;
 
 /// Renders the 5-state semantic glyph matching `apps/web/src/components/ui/StatusGlyph.tsx`.
 #[must_use]
-pub(super) fn render_status_glyph(state: ThreadBadgeState, palette: HarnPalette) -> AnyElement {
+pub(crate) fn render_status_glyph(state: ThreadBadgeState, palette: HarnPalette) -> AnyElement {
     match state {
         ThreadBadgeState::Running => h_flex()
             .size(px(16.))
@@ -84,7 +84,7 @@ pub(super) fn render_status_glyph(state: ThreadBadgeState, palette: HarnPalette)
 
 /// Borderless 28x28 hover icon button shared across sidebar, stage, and diff headers.
 #[must_use]
-pub(super) fn icon_action_button(
+pub(crate) fn icon_action_button(
     id: &'static str,
     icon: impl IconNamed,
     palette: HarnPalette,

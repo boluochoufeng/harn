@@ -14,13 +14,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WindowControlArea, div, px,
+    TestSupportExt as _, Window, WindowControlArea, div, px,
 };
 
-use super::WorkbenchView;
-use super::chrome::{PANE_HEADER_HEIGHT_PX, icon_action_button};
-use crate::diff_model::DiffDocument;
-use crate::theme::HarnPalette;
+use super::model::DiffDocument;
+use super::state::ReviewState;
+use crate::ui::{HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button};
+
+/// Header button action emitted from the right Diff inspector panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewPanelAction {
+    /// Generate or reload the next Diff snapshot.
+    Refresh,
+    /// Collapse the Diff inspector panel.
+    Close,
+}
 
 /// Per-file stats and truncation metadata preserved from [`DiffDocument`] across patch parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,166 +53,173 @@ pub(super) fn build_diff_file_meta(doc: &DiffDocument) -> Rc<HashMap<String, Dif
     Rc::new(map)
 }
 
-impl WorkbenchView {
-    pub(super) fn render_diff_panel(
-        &self,
-        palette: HarnPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mono_font = self.fonts.mono.clone();
-        let header_mono = mono_font.clone();
-        let header_meta = Rc::clone(&self.diff_file_meta);
-        let notice_meta = Rc::clone(&self.diff_file_meta);
+/// Renders the right Diff inspector panel from `review` and forwards header actions via
+/// `on_action`.
+pub(crate) fn render_diff_panel<V: 'static>(
+    review: &ReviewState,
+    palette: HarnPalette,
+    mono_font: SharedString,
+    on_action: fn(&mut V, ReviewPanelAction, &mut Window, &mut Context<V>),
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let header_mono = mono_font.clone();
+    let header_meta = Rc::clone(review.file_meta());
+    let notice_meta = Rc::clone(review.file_meta());
+    let (total_add, total_del) = review.total_stats();
+    let diff_state_for_focus = review.diff_state().clone();
 
-        v_flex()
-            .id("harn-diff-panel")
-            .track_focus(&self.diff_focus)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    // Respect child controls (e.g. `collapse-file` and hunk fold buttons) that call
-                    // `window.prevent_default()` to avoid stealing focus; otherwise focus `diff_state`
-                    // and suppress GPUI's default `track_focus` handler on outer `diff_focus`.
-                    if !window.default_prevented() {
-                        let focus_handle = this.diff_state.focus_handle(cx);
-                        if !focus_handle.is_focused(window) {
-                            window.focus(&focus_handle, cx);
-                        }
-                        window.prevent_default();
-                    }
-                }),
-            )
-            .size_full()
-            .bg(palette.drawer)
-            .child(self.render_diff_header(palette, cx))
-            .child(
-                div()
-                    .id("diff-inspector-viewport")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        Diff::new(&self.diff_state)
-                            .size_full()
-                            .border_0()
-                            .bg(palette.code_bg)
-                            .line_number(true)
-                            .sticky_header(true)
-                            .soft_wrap(false)
-                            .hover_highlight(DiffHoverHighlight::Both)
-                            .hunk_separator(DiffHunkSeparator::Metadata)
-                            .change_indicator(DiffChangeIndicator::Signs)
-                            .render_header(move |file, _window, _cx| {
-                                render_diff_file_header(
-                                    file,
-                                    header_meta.get(file.path().as_str()).copied(),
-                                    palette,
-                                    header_mono.clone(),
-                                )
-                            })
-                            .notice(move |file, _window, _cx| {
-                                render_diff_file_notice(
-                                    file,
-                                    notice_meta.get(file.path().as_str()).copied(),
-                                    palette,
-                                )
-                            }),
-                    )
-                    .contain_text_selection("diff-panel-selection"),
-            )
-    }
-
-    fn render_diff_header(&self, palette: HarnPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total_add, total_del) = self.catalog.total_diff_stats();
-
-        h_flex()
-            .h(px(PANE_HEADER_HEIGHT_PX))
-            .px_3()
-            .justify_between()
-            .border_b_1()
-            .border_color(palette.border)
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(13.))
-                            .font_semibold()
-                            .text_color(palette.fg)
-                            .child("Changes"),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .h(px(24.))
-                            .px(px(6.))
-                            .gap(px(3.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(palette.hover))
-                            .text_size(px(11.5))
-                            .font_medium()
-                            .text_color(palette.fg_2)
-                            .child(div().min_w_0().truncate().child("Working tree"))
-                            .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(11.))
-                                    .flex_shrink_0()
-                                    .text_color(palette.fg_muted),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap(px(4.))
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(px(11.5))
-                            .child(
-                                div()
-                                    .text_color(palette.diff_add_fg)
-                                    .child(format!("+{total_add}")),
+    v_flex()
+        .id("harn-diff-panel")
+        .track_focus(review.focus_handle())
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            // Respect child controls (e.g. `collapse-file` and hunk fold buttons) that call
+            // `window.prevent_default()` to avoid stealing focus; otherwise focus `diff_state`
+            // and suppress GPUI's default `track_focus` handler on outer `focus_handle`.
+            if !window.default_prevented() {
+                let focus_handle = diff_state_for_focus.focus_handle(cx);
+                if !focus_handle.is_focused(window) {
+                    window.focus(&focus_handle, cx);
+                }
+                window.prevent_default();
+            }
+        })
+        .size_full()
+        .bg(palette.drawer)
+        .child(render_diff_header(
+            total_add, total_del, palette, mono_font, on_action, cx,
+        ))
+        .child(
+            div()
+                .id("diff-inspector-viewport")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    Diff::new(review.diff_state())
+                        .size_full()
+                        .border_0()
+                        .bg(palette.code_bg)
+                        .line_number(true)
+                        .sticky_header(true)
+                        .soft_wrap(false)
+                        .hover_highlight(DiffHoverHighlight::Both)
+                        .hunk_separator(DiffHunkSeparator::Metadata)
+                        .change_indicator(DiffChangeIndicator::Signs)
+                        .render_header(move |file, _window, _cx| {
+                            render_diff_file_header(
+                                file,
+                                header_meta.get(file.path().as_str()).copied(),
+                                palette,
+                                header_mono.clone(),
                             )
-                            .child(
-                                div()
-                                    .text_color(palette.diff_del_fg)
-                                    .child(format!("-{total_del}")),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap(px(2.))
-                    .child(
-                        icon_action_button("diff-refresh-btn", LucideIcon::RefreshCw, palette)
-                            .test_support()
-                            // Prevent bubbling into `harn-diff-panel` so refreshing keeps focus in
-                            // whichever pane the user was typing in.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_diff_snapshot(cx);
-                            })),
-                    )
-                    .child(
-                        icon_action_button("diff-collapse-btn", IconName::PanelRightClose, palette)
-                            .test_support()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_diff(window, cx);
-                            })),
-                    ),
-            )
-    }
+                        })
+                        .notice(move |file, _window, _cx| {
+                            render_diff_file_notice(
+                                file,
+                                notice_meta.get(file.path().as_str()).copied(),
+                                palette,
+                            )
+                        }),
+                )
+                .contain_text_selection("diff-panel-selection"),
+        )
+}
+
+fn render_diff_header<V: 'static>(
+    total_add: usize,
+    total_del: usize,
+    palette: HarnPalette,
+    mono_font: SharedString,
+    on_action: fn(&mut V, ReviewPanelAction, &mut Window, &mut Context<V>),
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    h_flex()
+        .h(px(PANE_HEADER_HEIGHT_PX))
+        .px_3()
+        .justify_between()
+        .border_b_1()
+        .border_color(palette.border)
+        .window_control_area(WindowControlArea::Drag)
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(13.))
+                        .font_semibold()
+                        .text_color(palette.fg)
+                        .child("Changes"),
+                )
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .h(px(24.))
+                        .px(px(6.))
+                        .gap(px(3.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(palette.hover))
+                        .text_size(px(11.5))
+                        .font_medium()
+                        .text_color(palette.fg_2)
+                        .child(div().min_w_0().truncate().child("Working tree"))
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(palette.fg_muted),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(px(4.))
+                        .font_family(mono_font)
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .text_color(palette.diff_add_fg)
+                                .child(format!("+{total_add}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.diff_del_fg)
+                                .child(format!("-{total_del}")),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .child(
+                    icon_action_button("diff-refresh-btn", LucideIcon::RefreshCw, palette)
+                        .test_support()
+                        // Prevent bubbling into `harn-diff-panel` so refreshing keeps focus in
+                        // whichever pane the user was typing in.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_action(this, ReviewPanelAction::Refresh, window, cx);
+                        })),
+                )
+                .child(
+                    icon_action_button("diff-collapse-btn", IconName::PanelRightClose, palette)
+                        .test_support()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_action(this, ReviewPanelAction::Close, window, cx);
+                        })),
+                ),
+        )
 }
 
 fn render_diff_file_header(
@@ -337,8 +352,8 @@ fn render_diff_file_notice(
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::{DiffDocument, DiffFileData, DiffFileKind, DiffRevision};
     use super::build_diff_file_meta;
-    use crate::diff_model::{DiffDocument, DiffFileData, DiffFileKind, DiffRevision};
 
     #[test]
     fn build_diff_file_meta_keeps_first_entry_for_duplicate_paths() {

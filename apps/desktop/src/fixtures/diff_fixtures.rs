@@ -1,7 +1,7 @@
 //! Deterministic baseline, small control, 50,000-line stress, and background-refresh Diff
 //! fixture generators.
 
-use crate::diff_model::{
+use crate::review::{
     DiffDocument, DiffFileData, DiffFileKind, DiffHunkData, DiffLineData, DiffLineKind,
     DiffRevision,
 };
@@ -657,7 +657,7 @@ mod tests {
     use super::{
         build_baseline_diff, build_refreshed_diff, build_small_control_diff, build_stress_diff,
     };
-    use crate::diff_model::{DiffFileData, DiffFileKind, DiffHunkData, DiffLineKind, DiffRevision};
+    use crate::review::{DiffFileData, DiffFileKind, DiffHunkData, DiffLineKind, DiffRevision};
 
     #[test]
     fn baseline_small_and_stress_diffs_parse_cleanly() {
@@ -765,7 +765,7 @@ mod tests {
             .expect("small control fixture contains a multi-hunk file");
         let original_second_new_start = multi_hunk_file.hunks[1].new_start;
         let mut doc =
-            crate::diff_model::DiffDocument::new(DiffRevision::initial(), vec![multi_hunk_file]);
+            crate::review::DiffDocument::new(DiffRevision::initial(), vec![multi_hunk_file]);
         for step in 1..=5u32 {
             let next_rev = doc.revision.next();
             doc = build_refreshed_diff(&doc, next_rev);
@@ -791,8 +791,7 @@ mod tests {
                 vec![(DiffLineKind::Deleted, "fn removed() {}".to_owned())],
             )],
         );
-        let top_doc =
-            crate::diff_model::DiffDocument::new(DiffRevision::initial(), vec![top_delete]);
+        let top_doc = crate::review::DiffDocument::new(DiffRevision::initial(), vec![top_delete]);
         let top_refreshed = build_refreshed_diff(&top_doc, DiffRevision::initial().next());
         assert_eq!(top_refreshed.files[0].hunks[0].new_start, 1);
         assert!(top_refreshed.parse_for_viewer().is_ok());

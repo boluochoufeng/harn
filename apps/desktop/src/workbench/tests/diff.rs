@@ -17,15 +17,14 @@ use gpui_kit::{
 };
 
 use super::super::bindings::configure_app_bindings;
+use super::super::layout::{MAX_DIFF_WIDTH_PX, MIN_DIFF_WIDTH_PX, PaneId};
 use super::super::{ReplayDriver, WorkbenchView};
-use crate::diff_model::{
+use crate::fixtures::{DiffFixtureProfile, ReplayScenario, SampleCatalog, WorkbenchScenario};
+use crate::review::{
     DiffAnchorSide, DiffDocument, DiffFileData, DiffFileKind, DiffLineKind, DiffSelectionKind,
     INLINE_DIFF_MAX_LINES, resolve_selection_snapshot,
 };
-use crate::layout::{MAX_DIFF_WIDTH_PX, MIN_DIFF_WIDTH_PX, PaneId};
-use crate::sample::SampleCatalog;
-use crate::streaming_replay::{DiffFixtureProfile, ReplayScenario, WorkbenchScenario};
-use crate::theme::{HarnAppearance, apply_harn_theme};
+use crate::ui::{HarnAppearance, apply_harn_theme};
 
 fn init_desktop_app(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -876,7 +875,7 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
     // Return focus to Composer and enter a bilingual draft.
     visual_cx.update(|window, cx| {
         view.update(cx, |wb, cx| wb.focus_composer(window, cx));
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| {
             state.replace_text_in_range(None, "并发刷新 Diff 与流式回复时保持焦点", window, cx);
         });
@@ -895,11 +894,14 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
         visual_cx.update(|window, cx| {
             let wb = view.read(cx);
             assert!(
-                wb.composer.focus_handle(cx).is_focused(window),
+                wb.conversation
+                    .composer()
+                    .focus_handle(cx)
+                    .is_focused(window),
                 "background diff refresh and streaming must not steal composer focus"
             );
             assert_eq!(
-                wb.composer.read(cx).value().as_ref(),
+                wb.conversation.composer().read(cx).value().as_ref(),
                 "并发刷新 Diff 与流式回复时保持焦点"
             );
         });
@@ -928,7 +930,13 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
     });
     settle_frames(&mut visual_cx, 2);
     visual_cx.update(|window, cx| {
-        assert!(view.read(cx).composer.focus_handle(cx).is_focused(window));
+        assert!(
+            view.read(cx)
+                .conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 
     // Focusing Diff via open_diff_panel and pressing Escape returns focus to Composer.
@@ -947,7 +955,12 @@ fn background_diff_refresh_and_streaming_never_steal_composer_focus_and_invalida
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.layout.focused_pane(), PaneId::Composer);
-        assert!(wb.composer.focus_handle(cx).is_focused(window));
+        assert!(
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 }
 
@@ -1108,7 +1121,13 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
 
     // Clicking `collapse-file` calls `window.prevent_default()` and must not steal Composer focus.
     visual_cx.update(|window, cx| {
-        assert!(view.read(cx).composer.focus_handle(cx).is_focused(window));
+        assert!(
+            view.read(cx)
+                .conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
         window
             .within(("diff-file", 0usize))
             .click("collapse-file", cx);
@@ -1117,7 +1136,10 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert!(
-            wb.composer.focus_handle(cx).is_focused(window),
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window),
             "clicking collapse-file must not steal focus from Composer"
         );
         window
@@ -1188,7 +1210,12 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
     // Clamp Diff to MIN_DIFF_WIDTH_PX (280px) with Sidebar collapsed so breadcrumb shares Stage.
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert!(wb.composer.focus_handle(cx).is_focused(window));
+        assert!(
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
         view.update(cx, |wb, cx| {
             wb.toggle_sidebar(window, cx);
             wb.layout.record_split_sizes(&[540.0, 120.0]);

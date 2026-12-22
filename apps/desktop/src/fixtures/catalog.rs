@@ -1,14 +1,8 @@
 //! Local fixture catalog models and queries for window, reading stage, and diff verification.
 
-mod baseline;
-mod diff_fixtures;
-mod stress;
-
-use crate::diff_model::{DiffDocument, DiffFileKind};
-use crate::streaming_replay::DiffFixtureProfile;
-use crate::theme::ThreadBadgeState;
-
-pub(crate) use diff_fixtures::build_refreshed_diff;
+use super::{baseline, diff_fixtures, replay::DiffFixtureProfile, stress};
+use crate::review::{DiffDocument, DiffFileKind};
+use crate::ui::ThreadBadgeState;
 
 /// Maximum parent-chain hops inspected when computing worktree depth (guards against cycles).
 const MAX_WORKSPACE_DEPTH_HOPS: usize = 8;
@@ -237,6 +231,7 @@ impl SampleCatalog {
     }
 
     /// Returns total `(additions, deletions)` across all sample diff files.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn total_diff_stats(&self) -> (usize, usize) {
         self.diff.total_stats()
@@ -258,7 +253,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::SampleCatalog;
-    use crate::theme::ThreadBadgeState;
+    use crate::ui::ThreadBadgeState;
 
     #[test]
     fn baseline_covers_all_five_semantic_states_and_valid_parents() {

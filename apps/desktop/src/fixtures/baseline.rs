@@ -1,12 +1,12 @@
 //! Deterministic baseline workspaces, threads, and diff fixtures.
 
-use super::diff_fixtures;
-use super::{
+use super::catalog::{
     SampleCatalog, SampleStepKind, SampleStepStatus, SampleThread, SampleTurn, SampleTurnEdit,
     SampleTurnStatus, SampleWorkStep, SampleWorkspace, SampleWorkspaceKind,
 };
-use crate::diff_model::DiffFileKind;
-use crate::theme::ThreadBadgeState;
+use super::diff_fixtures;
+use crate::review::DiffFileKind;
+use crate::ui::ThreadBadgeState;
 
 /// Builds the deterministic local baseline fixture dataset covering all 5 semantic states,
 /// parent-child worktree hierarchy, bilingual Markdown, and structured Diff files.

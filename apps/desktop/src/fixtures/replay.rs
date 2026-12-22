@@ -1,9 +1,9 @@
 //! Deterministic streaming replay scripts, cursor state, and environment scenario parsing.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default historical turn count for the stress fixture.
-pub(crate) const DEFAULT_STRESS_HISTORY_TURNS: usize = 1_000;
+const DEFAULT_STRESS_HISTORY_TURNS: usize = 1_000;
 
 /// Minimum allowed historical turn count parsed from `HARN_DESKTOP_STRESS_TURNS`.
 const MIN_STRESS_HISTORY_TURNS: usize = 1;
@@ -462,6 +462,43 @@ impl StreamingReplayCursor {
     #[must_use]
     pub(crate) fn is_finished(&self) -> bool {
         self.next_index >= self.script.events().len()
+    }
+}
+
+/// Elapsed timing accumulator for deterministic streaming replay scenarios.
+#[derive(Default)]
+pub(crate) struct ReplayTimingStats {
+    started_at: Option<Instant>,
+    event_durations_us: Vec<u64>,
+}
+
+impl ReplayTimingStats {
+    /// Marks the start timestamp for a replay scenario run.
+    pub(crate) fn start(&mut self) {
+        self.started_at = Some(Instant::now());
+    }
+
+    /// Records the microsecond duration of a single applied replay event.
+    pub(crate) fn record(&mut self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.event_durations_us.push(micros);
+    }
+
+    /// Returns `(total_ms, p50_us, p95_us, max_us)` timing percentiles across recorded events.
+    #[must_use]
+    pub(crate) fn summary(&self) -> (u64, u64, u64, u64) {
+        let total_ms = self.started_at.map_or(0, |start| {
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        if self.event_durations_us.is_empty() {
+            return (total_ms, 0, 0, 0);
+        }
+        let mut sorted = self.event_durations_us.clone();
+        sorted.sort_unstable();
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[(sorted.len().saturating_sub(1)) * 95 / 100];
+        let max = *sorted.last().unwrap_or(&0);
+        (total_ms, p50, p95, max)
     }
 }
 

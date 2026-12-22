@@ -30,12 +30,12 @@ use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::oneshot;
 
 use super::super::bindings::configure_app_bindings;
+use super::super::layout::{PaneId, PanelVisibility};
 use super::super::{StageView, WorkbenchView};
 use crate::daemon::{
     ConnectedSyncState, DaemonBootstrap, DaemonConnectionState, ProtocolVersionMismatchInfo,
 };
-use crate::layout::{PaneId, PanelVisibility};
-use crate::theme::{HarnAppearance, apply_harn_theme};
+use crate::ui::{HarnAppearance, apply_harn_theme};
 
 #[cfg(target_os = "macos")]
 const PRIMARY_B: &str = "cmd-b";
@@ -502,7 +502,7 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
     );
 
     visual_cx.update(|window, cx| {
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| {
             state.replace_text_in_range(None, "still responsive", window, cx);
         });
@@ -514,7 +514,10 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
     draw_frame(&mut visual_cx);
     visual_cx.update(|_, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.composer.read(cx).value().as_ref(), "still responsive");
+        assert_eq!(
+            wb.conversation.composer().read(cx).value().as_ref(),
+            "still responsive"
+        );
         assert_eq!(wb.layout.diff(), PanelVisibility::Collapsed);
         assert_eq!(wb.appearance, HarnAppearance::Light);
     });
@@ -627,7 +630,7 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
             view.read(cx).daemon_state().connection(),
             &DaemonConnectionState::Connecting
         );
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         let focus_handle = composer.focus_handle(cx);
         window.focus(&focus_handle, cx);
         composer.update(cx, |state, cx| {
@@ -642,7 +645,7 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
     visual_cx.update(|_, cx| {
         let wb = view.read(cx);
         assert_eq!(
-            wb.composer.read(cx).value().as_ref(),
+            wb.conversation.composer().read(cx).value().as_ref(),
             "responsive during timeout"
         );
         assert_eq!(wb.layout.diff(), PanelVisibility::Collapsed);
@@ -914,14 +917,25 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     {
         let (view, mut visual_cx, _window) = open_daemon_workbench(DaemonBootstrap::Disabled, cx);
         visual_cx.update(|window, cx| {
-            assert!(view.read(cx).composer.focus_handle(cx).is_focused(window));
+            assert!(
+                view.read(cx)
+                    .conversation
+                    .composer()
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
             window.click("sidebar-daemon-refresh", cx);
         });
         draw_frame(&mut visual_cx);
         visual_cx.update(|window, cx| {
             let wb = view.read(cx);
             assert_eq!(wb.stage_view(), StageView::Conversation);
-            assert!(wb.composer.focus_handle(cx).is_focused(window));
+            assert!(
+                wb.conversation
+                    .composer()
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
         });
     }
 
@@ -981,7 +995,13 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
 
     // Clicking enabled `sidebar-daemon-refresh` must refresh without stealing Composer focus or opening DaemonStatus.
     visual_cx.update(|window, cx| {
-        assert!(view.read(cx).composer.focus_handle(cx).is_focused(window));
+        assert!(
+            view.read(cx)
+                .conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
         window.click("sidebar-daemon-refresh", cx);
     });
     wait_until(
@@ -1000,7 +1020,12 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.stage_view(), StageView::Conversation);
-        assert!(wb.composer.focus_handle(cx).is_focused(window));
+        assert!(
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 
     // Open DaemonStatus via Mod+,; move focus to sidebar; collapse sidebar via Mod+B.
@@ -1010,7 +1035,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         let sidebar_focus = {
             let wb = view.read(cx);
             assert_eq!(wb.stage_view(), StageView::DaemonStatus);
-            assert!(wb.daemon_status_focus.is_focused(window));
+            assert!(wb.daemon.focus_handle().is_focused(window));
             wb.sidebar_focus.clone()
         };
         window.focus(&sidebar_focus, cx);
@@ -1021,7 +1046,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         let wb = view.read(cx);
         assert_eq!(wb.layout.sidebar(), PanelVisibility::Collapsed);
         assert_eq!(wb.layout.focused_pane(), PaneId::Stage);
-        assert!(wb.daemon_status_focus.is_focused(window));
+        assert!(wb.daemon.focus_handle().is_focused(window));
     });
 
     // Escape returns from DaemonStatus to Conversation and focuses Composer.
@@ -1029,7 +1054,12 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.stage_view(), StageView::Conversation);
-        assert!(wb.composer.focus_handle(cx).is_focused(window));
+        assert!(
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 
     // Re-open DaemonStatus via Mod+,, then press Mod+L to jump back to Conversation + Composer.
@@ -1042,7 +1072,12 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.stage_view(), StageView::Conversation);
-        assert!(wb.composer.focus_handle(cx).is_focused(window));
+        assert!(
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 
     // Re-open DaemonStatus and click Disconnect.

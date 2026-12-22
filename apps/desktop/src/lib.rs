@@ -1,14 +1,10 @@
 //! Native GPUI desktop workbench for Harn.
 
-mod assets;
-mod composer_input;
+mod conversation;
 mod daemon;
-mod diff_model;
-mod layout;
-mod markdown;
-mod sample;
-mod streaming_replay;
-mod theme;
+mod fixtures;
+mod review;
+mod ui;
 mod workbench;
 
 use gpui_kit::{
@@ -17,8 +13,7 @@ use gpui_kit::{
 };
 use tracing_subscriber::EnvFilter;
 
-use crate::assets::HarnAssets;
-use crate::theme::{HarnAppearance, apply_harn_theme};
+use crate::ui::{HarnAppearance, HarnAssets, apply_harn_theme};
 use crate::workbench::{WorkbenchView, configure_app_bindings};
 
 /// Initial logical window width in pixels.

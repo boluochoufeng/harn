@@ -5,11 +5,11 @@ use std::ops::Range;
 use gpui_kit::base::TextViewStyle;
 use gpui_kit::{FontStyle, HighlightStyle};
 
-use crate::theme::{HarnAppearance, HarnPalette};
+use super::theme::{HarnAppearance, HarnPalette};
 
 /// Builds a [`TextViewStyle`] matching `apps/web/src/styles/index.css` Markdown tokens.
 #[must_use]
-pub(crate) fn harn_text_view_style(
+pub(super) fn harn_text_view_style(
     palette: HarnPalette,
     appearance: HarnAppearance,
 ) -> TextViewStyle {
@@ -222,8 +222,8 @@ fn is_keyword(word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::theme::HarnPalette;
     use super::highlight_code_4hue;
-    use crate::theme::HarnPalette;
 
     #[test]
     fn highlights_rust_keywords_types_functions_strings_and_comments() {

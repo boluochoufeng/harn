@@ -10,10 +10,10 @@ use gpui_kit::{
 };
 
 use super::super::bindings::configure_app_bindings;
+use super::super::layout::PanelVisibility;
 use super::super::{StageView, WorkbenchView};
-use crate::composer_input::SubmitTrigger;
-use crate::layout::PanelVisibility;
-use crate::theme::{HarnAppearance, apply_harn_theme};
+use crate::conversation::SubmitTrigger;
+use crate::ui::{HarnAppearance, apply_harn_theme};
 
 #[cfg(target_os = "macos")]
 const PRIMARY_ENTER: &str = "cmd-enter";
@@ -139,10 +139,13 @@ fn open_workbench_with_size(
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
         assert!(
-            wb.composer.focus_handle(cx).is_focused(window),
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window),
             "initial focus should sit in composer"
         );
-        assert_eq!(wb.input_guard.sent_count(), 0);
+        assert_eq!(wb.conversation.input_guard().sent_count(), 0);
     });
 
     (view, visual_cx)
@@ -210,14 +213,15 @@ fn update_composer(
     ),
 ) {
     cx.update(|window, cx| {
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| f(state, window, cx));
     });
 }
 
 fn composer_placeholder(view: &Entity<WorkbenchView>, cx: &VisualTestContext) -> String {
     view.read_with(cx, |wb, cx| {
-        wb.composer
+        wb.conversation
+            .composer()
             .read(cx)
             .presentation()
             .placeholder()
@@ -231,7 +235,7 @@ fn set_marked(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
-    let composer = view.read(cx).composer.clone();
+    let composer = view.read(cx).conversation.composer().clone();
     composer.update(cx, |state, cx| {
         state.replace_and_mark_text_in_range(None, text, None, window, cx);
     });
@@ -243,7 +247,7 @@ fn commit_text(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
-    let composer = view.read(cx).composer.clone();
+    let composer = view.read(cx).conversation.composer().clone();
     composer.update(cx, |state, cx| {
         state.replace_text_in_range(None, text, window, cx);
     });
@@ -257,7 +261,7 @@ fn ime_composition_blocks_enter_shortcuts_and_commits_cleanly(cx: &mut TestAppCo
     cx.update(|window, cx| {
         set_marked(&view, "nihao", window, cx);
         let wb = view.read(cx);
-        let composer = wb.composer.read(cx);
+        let composer = wb.conversation.composer().read(cx);
         assert!(composer.is_composing());
         assert_eq!(composer.value().as_ref(), "nihao");
     });
@@ -283,8 +287,8 @@ fn ime_composition_blocks_enter_shortcuts_and_commits_cleanly(cx: &mut TestAppCo
 
     cx.update(|_, cx| {
         let wb = view.read(cx);
-        let composer = wb.composer.read(cx);
-        assert_eq!(wb.input_guard.sent_count(), 0);
+        let composer = wb.conversation.composer().read(cx);
+        assert_eq!(wb.conversation.input_guard().sent_count(), 0);
         assert_eq!(wb.layout.sidebar(), PanelVisibility::Visible);
         assert_eq!(wb.layout.diff(), PanelVisibility::Visible);
         assert!(composer.is_composing());
@@ -295,27 +299,40 @@ fn ime_composition_blocks_enter_shortcuts_and_commits_cleanly(cx: &mut TestAppCo
     cx.update(|window, cx| {
         commit_text(&view, "你好", window, cx);
         let wb = view.read(cx);
-        let composer = wb.composer.read(cx);
+        let composer = wb.conversation.composer().read(cx);
         assert!(!composer.is_composing());
         assert_eq!(composer.value().as_ref(), "你好");
-        assert_eq!(wb.input_guard.sent_count(), 0);
+        assert_eq!(wb.conversation.input_guard().sent_count(), 0);
     });
     draw_frame(&mut cx);
 
     // Confirming with Enter after composition ends submits exactly once.
     dispatch_key(&mut cx, "enter");
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 1);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        1
+    );
     assert_eq!(active_turn_count(&view, &mut cx), initial_turns + 1);
     assert_eq!(last_turn_prompt(&view, &mut cx), "你好");
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         ""
     );
 
     // Undo after submit must not resurrect the cleared message.
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         ""
     );
 }
@@ -325,7 +342,7 @@ fn ime_commit_undo_and_redo_are_atomic_single_step(cx: &mut TestAppContext) {
     let (view, mut cx) = open_workbench(cx);
 
     cx.update(|window, cx| {
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| {
             state.insert("前缀", window, cx);
             state.replace_and_mark_text_in_range(None, "ni", None, window, cx);
@@ -339,13 +356,23 @@ fn ime_commit_undo_and_redo_are_atomic_single_step(cx: &mut TestAppContext) {
 
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "前缀"
     );
 
     dispatch_action(&mut cx, Redo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "前缀你好"
     );
 }
@@ -366,21 +393,39 @@ fn shift_enter_inserts_newline_and_repeat_enter_sends_once(cx: &mut TestAppConte
         state.insert("第三行 🚀", window, cx);
     });
 
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
+    assert_eq!(
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "第一行\n第二行\n第三行 🚀"
     );
 
     // Undo and Redo around the final edit preserve the earlier Shift+Enter lines.
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "第一行\n第二行\n"
     );
     dispatch_action(&mut cx, Redo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "第一行\n第二行\n第三行 🚀"
     );
 
@@ -390,7 +435,10 @@ fn shift_enter_inserts_newline_and_repeat_enter_sends_once(cx: &mut TestAppConte
     });
     dispatch_key(&mut cx, "enter");
     dispatch_enter_key_up(&mut cx);
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
 
     // First Enter submits and latches until Enter key-up, edit, or blur.
     update_composer(&view, &mut cx, |state, window, cx| {
@@ -399,14 +447,14 @@ fn shift_enter_inserts_newline_and_repeat_enter_sends_once(cx: &mut TestAppConte
     dispatch_key(&mut cx, "enter");
     cx.update(|_, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.input_guard.sent_count(), 1);
-        assert!(wb.input_guard.is_enter_latched());
+        assert_eq!(wb.conversation.input_guard().sent_count(), 1);
+        assert!(wb.conversation.input_guard().is_enter_latched());
     });
 
     // Programmatic `set_value` does not emit `InputEvent::Change`, simulating a draft kept on screen
     // while Enter is still held down (repeat must be ignored).
     cx.update(|window, cx| {
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| {
             state.set_value("仍按住回车", window, cx);
         });
@@ -415,13 +463,21 @@ fn shift_enter_inserts_newline_and_repeat_enter_sends_once(cx: &mut TestAppConte
         });
     });
     draw_frame(&mut cx);
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 1);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        1
+    );
 
     // Releasing Enter unlocks the latch so the next Cmd/Ctrl+Enter submits once.
     dispatch_enter_key_up(&mut cx);
-    assert!(!view.read_with(&cx, |wb, _| wb.input_guard.is_enter_latched()));
+    assert!(!view.read_with(&cx, |wb, _| {
+        wb.conversation.input_guard().is_enter_latched()
+    }));
     dispatch_key(&mut cx, PRIMARY_ENTER);
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 2);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        2
+    );
     assert_eq!(last_turn_prompt(&view, &mut cx), "仍按住回车");
 }
 
@@ -434,7 +490,7 @@ fn long_paste_clamps_height_scrolls_and_undoes_atomically(cx: &mut TestAppContex
     dispatch_action(&mut cx, Paste);
 
     let (value_after_paste, bounded_height_ok) = cx.update(|_, cx| {
-        let composer = view.read(cx).composer.read(cx);
+        let composer = view.read(cx).conversation.composer().read(cx);
         let value = composer.value().to_string();
         let line_height = composer
             .line_height()
@@ -454,7 +510,10 @@ fn long_paste_clamps_height_scrolls_and_undoes_atomically(cx: &mut TestAppContex
         (value, clamped)
     });
 
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
     assert_eq!(value_after_paste.split('\n').count(), 60);
     assert!(value_after_paste.contains("第一行：用于验证长文本 CRLF 粘贴"));
     assert!(value_after_paste.contains("ok-60."));
@@ -467,19 +526,37 @@ fn long_paste_clamps_height_scrolls_and_undoes_atomically(cx: &mut TestAppContex
     // Single Undo clears the entire pasted block; Redo restores all 60 lines.
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         ""
     );
     dispatch_action(&mut cx, Redo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         value_after_paste
     );
 
     dispatch_key(&mut cx, PRIMARY_ENTER);
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 1);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        1
+    );
+    assert_eq!(
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         ""
     );
 }
@@ -515,7 +592,9 @@ fn mixed_cjk_emoji_selection_copy_cut_grapheme_backspace_and_post_emoji_ime(
         state.set_selected_range(end..end, cx);
     });
     dispatch_action(&mut cx, Backspace);
-    let after_bs = view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string());
+    let after_bs = view.read_with(&cx, |wb, cx| {
+        wb.conversation.composer().read(cx).value().to_string()
+    });
     assert_eq!(after_bs, expected_after_family_bs);
     assert!(!after_bs.contains(zwj_family));
 
@@ -534,13 +613,18 @@ fn mixed_cjk_emoji_selection_copy_cut_grapheme_backspace_and_post_emoji_ime(
     assert_eq!(cut_clipboard, cut_target);
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         after_bs
     );
 
     // UTF-16 IME preedit and commit after multi-codepoint emoji must round-trip cleanly.
     cx.update(|window, cx| {
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| {
             let end = state.value().len();
             let utf16_before = state.value().encode_utf16().count();
@@ -554,7 +638,7 @@ fn mixed_cjk_emoji_selection_copy_cut_grapheme_backspace_and_post_emoji_ime(
             assert!(!state.is_composing());
             assert!(state.value().ends_with("测试"));
         });
-        assert_eq!(view.read(cx).input_guard.sent_count(), 0);
+        assert_eq!(view.read(cx).conversation.input_guard().sent_count(), 0);
     });
 }
 
@@ -605,7 +689,7 @@ fn range_bounds(
     cx: &mut VisualTestContext,
 ) -> Bounds<Pixels> {
     cx.update(|window, cx| {
-        let composer = view.read(cx).composer.clone();
+        let composer = view.read(cx).conversation.composer().clone();
         composer.update(cx, |state, cx| {
             let text_bounds = state
                 .text_bounds()
@@ -743,7 +827,7 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
         dispatch_key(&mut cx, spec);
         cx.update(|window, cx| {
             let wb = view.read(cx);
-            let composer = wb.composer.read(cx);
+            let composer = wb.conversation.composer().read(cx);
             assert!(
                 composer.is_composing(),
                 "chord {spec} unexpectedly ended composition"
@@ -753,9 +837,16 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
                 "nihao",
                 "chord {spec} mutated composing text"
             );
-            assert_eq!(wb.input_guard.sent_count(), 0, "chord {spec} submitted");
+            assert_eq!(
+                wb.conversation.input_guard().sent_count(),
+                0,
+                "chord {spec} submitted"
+            );
             assert!(
-                wb.composer.focus_handle(cx).is_focused(window),
+                wb.conversation
+                    .composer()
+                    .focus_handle(cx)
+                    .is_focused(window),
                 "chord {spec} stole composer focus"
             );
             assert_eq!(wb.layout.sidebar(), PanelVisibility::Visible);
@@ -769,9 +860,14 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
     dispatch_key(&mut cx, "escape");
     cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert!(!wb.composer.read(cx).is_composing());
-        assert_eq!(wb.input_guard.sent_count(), 0);
-        assert!(wb.composer.focus_handle(cx).is_focused(window));
+        assert!(!wb.conversation.composer().read(cx).is_composing());
+        assert_eq!(wb.conversation.input_guard().sent_count(), 0);
+        assert!(
+            wb.conversation
+                .composer()
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 }
 
@@ -792,19 +888,27 @@ fn ime_over_selection_cancel_and_commit_restore_on_undo(cx: &mut TestAppContext)
         assert_eq!(state.value().as_ref(), "你好 中国 世界");
     });
     draw_frame(&mut cx);
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
 
     // Undo restores both original text and the replaced selection range.
     dispatch_action(&mut cx, Undo);
     cx.update(|_, cx| {
-        let composer = view.read(cx).composer.read(cx);
+        let composer = view.read(cx).conversation.composer().read(cx);
         assert_eq!(composer.value().as_ref(), initial);
         assert_eq!(composer.selected_range(), rust_range);
     });
 
     dispatch_action(&mut cx, Redo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "你好 中国 世界"
     );
 
@@ -820,11 +924,19 @@ fn ime_over_selection_cancel_and_commit_restore_on_undo(cx: &mut TestAppContext)
         assert!(!state.is_composing());
     });
     draw_frame(&mut cx);
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
 
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         after_commit
     );
 }
@@ -865,11 +977,18 @@ fn mixed_cjk_emoji_keyboard_navigation_delete_mouse_selection_and_ime_bounds(
             state.set_selected_range(start..start, cx);
         });
         dispatch_action(&mut cx, Delete);
-        let actual = view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string());
+        let actual = view.read_with(&cx, |wb, cx| {
+            wb.conversation.composer().read(cx).value().to_string()
+        });
         assert_eq!(actual, expected, "forward Delete split cluster {cluster:?}");
         dispatch_action(&mut cx, Undo);
         assert_eq!(
-            view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+            view.read_with(&cx, |wb, cx| wb
+                .conversation
+                .composer()
+                .read(cx)
+                .value()
+                .to_string()),
             MIXED_CJK_EMOJI_SAMPLE
         );
     }
@@ -883,7 +1002,11 @@ fn mixed_cjk_emoji_keyboard_navigation_delete_mouse_selection_and_ime_bounds(
     });
     dispatch_key(&mut cx, "shift-left");
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).selected_range()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .selected_range()),
         family_start..family_end
     );
     dispatch_action(&mut cx, Copy);
@@ -895,18 +1018,30 @@ fn mixed_cjk_emoji_keyboard_navigation_delete_mouse_selection_and_ime_bounds(
     );
     dispatch_key(&mut cx, "left");
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).selected_range()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .selected_range()),
         family_start..family_start
     );
     dispatch_key(&mut cx, "right");
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).selected_range()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .selected_range()),
         family_end..family_end
     );
     dispatch_key(&mut cx, "shift-left");
     dispatch_key(&mut cx, "shift-right");
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).selected_range()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .selected_range()),
         family_end..family_end
     );
 
@@ -961,10 +1096,18 @@ fn shift_enter_replaces_selection_and_multiline_narrow_window_wrapping(cx: &mut 
     });
     dispatch_key(&mut cx, "shift-enter");
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         "甲乙\n庚辛"
     );
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
 
     // Vertical navigation & selection across 4 mixed CJK/emoji lines never triggers submit.
     update_composer(&view, &mut cx, |state, window, cx| {
@@ -979,7 +1122,10 @@ fn shift_enter_replaces_selection_and_multiline_narrow_window_wrapping(cx: &mut 
     draw_frame(&mut cx);
     for spec in ["up", "up", "down", "shift-up", "shift-down"] {
         dispatch_key(&mut cx, spec);
-        assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+        assert_eq!(
+            view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+            0
+        );
     }
 }
 
@@ -999,7 +1145,7 @@ fn heavy_200_line_paste_into_selection_clamps_and_undoes_atomically(cx: &mut Tes
     dispatch_action(&mut cx, Paste);
 
     let (value_after_paste, bounded_height_ok) = cx.update(|_, cx| {
-        let composer = view.read(cx).composer.read(cx);
+        let composer = view.read(cx).conversation.composer().read(cx);
         let value = composer.value().to_string();
         let line_height = composer
             .line_height()
@@ -1013,7 +1159,10 @@ fn heavy_200_line_paste_into_selection_clamps_and_undoes_atomically(cx: &mut Tes
         (value, clamped)
     });
 
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 0);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        0
+    );
     assert!(value_after_paste.starts_with("HEAD L001\t"));
     assert!(value_after_paste.ends_with(" TAIL"));
     assert_eq!(value_after_paste.split('\n').count(), 200);
@@ -1022,18 +1171,36 @@ fn heavy_200_line_paste_into_selection_clamps_and_undoes_atomically(cx: &mut Tes
     // Single Undo restores exact original text around the replaced marker.
     dispatch_action(&mut cx, Undo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         initial
     );
     dispatch_action(&mut cx, Redo);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         value_after_paste
     );
     dispatch_key(&mut cx, "enter");
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 1);
     assert_eq!(
-        view.read_with(&cx, |wb, cx| wb.composer.read(cx).value().to_string()),
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        1
+    );
+    assert_eq!(
+        view.read_with(&cx, |wb, cx| wb
+            .conversation
+            .composer()
+            .read(cx)
+            .value()
+            .to_string()),
         ""
     );
 }
@@ -1056,19 +1223,22 @@ fn focus_return_blur_unlock_and_multi_turn_send_count_accuracy(cx: &mut TestAppC
             "sidebar should be focused before collapsing; layout={:?}",
             wb.layout.focused_pane()
         );
-        assert_eq!(wb.layout.focused_pane(), crate::layout::PaneId::Sidebar);
+        assert_eq!(
+            wb.layout.focused_pane(),
+            super::super::layout::PaneId::Sidebar
+        );
     });
     dispatch_key(&mut cx, PRIMARY_B);
     cx.update(|window, cx| {
         let wb = view.read(cx);
         assert_eq!(wb.layout.sidebar(), PanelVisibility::Collapsed);
         assert!(
-            wb.composer.focus_handle(cx).is_focused(window),
+            wb.conversation.composer().focus_handle(cx).is_focused(window),
             "composer should regain focus; layout={:?}, sidebar_focused={}, stage_focused={}, diff_focused={}, root_focused={}",
             wb.layout.focused_pane(),
             wb.sidebar_focus.is_focused(window),
-            wb.stage_focus.is_focused(window),
-            wb.diff_focus.is_focused(window),
+            wb.conversation.stage_focus().is_focused(window),
+            wb.review.focus_handle().is_focused(window),
             wb.root_focus.is_focused(window)
         );
     });
@@ -1080,17 +1250,19 @@ fn focus_return_blur_unlock_and_multi_turn_send_count_accuracy(cx: &mut TestAppC
     dispatch_key(&mut cx, "enter");
     cx.update(|_, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.input_guard.sent_count(), 1);
-        assert!(wb.input_guard.is_enter_latched());
+        assert_eq!(wb.conversation.input_guard().sent_count(), 1);
+        assert!(wb.conversation.input_guard().is_enter_latched());
     });
 
     // Blurring composer (focusing stage) unlocks the Enter latch cleanly.
     cx.update(|window, cx| {
-        let stage_focus = view.read(cx).stage_focus.clone();
+        let stage_focus = view.read(cx).conversation.stage_focus().clone();
         window.focus(&stage_focus, cx);
     });
     draw_frame(&mut cx);
-    assert!(!view.read_with(&cx, |wb, _| wb.input_guard.is_enter_latched()));
+    assert!(!view.read_with(&cx, |wb, _| {
+        wb.conversation.input_guard().is_enter_latched()
+    }));
 
     // Refocus composer and send 4 more varied turns.
     cx.update(|window, cx| {
@@ -1133,7 +1305,10 @@ fn focus_return_blur_unlock_and_multi_turn_send_count_accuracy(cx: &mut TestAppC
     });
     dispatch_key(&mut cx, "enter");
 
-    assert_eq!(view.read_with(&cx, |wb, _| wb.input_guard.sent_count()), 5);
+    assert_eq!(
+        view.read_with(&cx, |wb, _| wb.conversation.input_guard().sent_count()),
+        5
+    );
     assert_eq!(active_turn_count(&view, &mut cx), initial_turns + 5);
 
     let prompts: Vec<String> = view.read_with(&cx, |wb, _| {

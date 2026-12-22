@@ -1,29 +1,29 @@
 //! Workbench three-pane layout, sizing constraints, and deterministic keyboard focus return.
 
 /// Default spatial sidebar width in logical pixels (matching Web `260px`).
-pub(crate) const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 260.0;
+pub(super) const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 260.0;
 
 /// Minimum allowed spatial sidebar width in logical pixels.
-pub(crate) const MIN_SIDEBAR_WIDTH_PX: f32 = 180.0;
+pub(super) const MIN_SIDEBAR_WIDTH_PX: f32 = 180.0;
 
 /// Maximum allowed spatial sidebar width in logical pixels.
-pub(crate) const MAX_SIDEBAR_WIDTH_PX: f32 = 360.0;
+pub(super) const MAX_SIDEBAR_WIDTH_PX: f32 = 360.0;
 
 /// Default right Diff inspector width in logical pixels.
-pub(crate) const DEFAULT_DIFF_WIDTH_PX: f32 = 448.0;
+pub(super) const DEFAULT_DIFF_WIDTH_PX: f32 = 448.0;
 
 /// Minimum allowed right Diff inspector width in logical pixels.
-pub(crate) const MIN_DIFF_WIDTH_PX: f32 = 280.0;
+pub(super) const MIN_DIFF_WIDTH_PX: f32 = 280.0;
 
 /// Maximum allowed right Diff inspector width in logical pixels.
-pub(crate) const MAX_DIFF_WIDTH_PX: f32 = 760.0;
+pub(super) const MAX_DIFF_WIDTH_PX: f32 = 760.0;
 
 /// Minimum width preserved for the central conversation stage in logical pixels.
-pub(crate) const MIN_STAGE_WIDTH_PX: f32 = 440.0;
+pub(super) const MIN_STAGE_WIDTH_PX: f32 = 440.0;
 
 /// Focusable regions of the desktop workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum PaneId {
+pub(super) enum PaneId {
     /// Left spatial sidebar containing projects and workspaces.
     Sidebar,
     /// Center conversation reading timeline.
@@ -36,7 +36,7 @@ pub(crate) enum PaneId {
 
 /// Visibility state of a collapsible workbench panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum PanelVisibility {
+pub(super) enum PanelVisibility {
     /// Panel is expanded and rendered in the split group.
     Visible,
     /// Panel is collapsed out of the split group while retaining its last width.
@@ -46,13 +46,13 @@ pub(crate) enum PanelVisibility {
 impl PanelVisibility {
     /// Returns `true` when the panel is currently shown.
     #[must_use]
-    pub(crate) const fn is_visible(self) -> bool {
+    pub(super) const fn is_visible(self) -> bool {
         matches!(self, Self::Visible)
     }
 
     /// Returns the toggled visibility state.
     #[must_use]
-    pub(crate) const fn toggled(self) -> Self {
+    pub(super) const fn toggled(self) -> Self {
         match self {
             Self::Visible => Self::Collapsed,
             Self::Collapsed => Self::Visible,
@@ -62,7 +62,7 @@ impl PanelVisibility {
 
 /// Pure, headless-testable state for the three-pane workbench layout and focus ownership.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WorkbenchLayout {
+pub(super) struct WorkbenchLayout {
     sidebar: PanelVisibility,
     diff: PanelVisibility,
     sidebar_width_px: f32,
@@ -79,7 +79,7 @@ impl Default for WorkbenchLayout {
 impl WorkbenchLayout {
     /// Creates the default three-pane workbench layout with focus on [`PaneId::Composer`].
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             sidebar: PanelVisibility::Visible,
             diff: PanelVisibility::Visible,
@@ -91,38 +91,38 @@ impl WorkbenchLayout {
 
     /// Returns the current sidebar visibility.
     #[must_use]
-    pub(crate) const fn sidebar(&self) -> PanelVisibility {
+    pub(super) const fn sidebar(&self) -> PanelVisibility {
         self.sidebar
     }
 
     /// Returns the current Diff panel visibility.
     #[must_use]
-    pub(crate) const fn diff(&self) -> PanelVisibility {
+    pub(super) const fn diff(&self) -> PanelVisibility {
         self.diff
     }
 
     /// Returns the persisted sidebar width in logical pixels.
     #[must_use]
-    pub(crate) const fn sidebar_width_px(&self) -> f32 {
+    pub(super) const fn sidebar_width_px(&self) -> f32 {
         self.sidebar_width_px
     }
 
     /// Returns the persisted Diff panel width in logical pixels.
     #[must_use]
-    pub(crate) const fn diff_width_px(&self) -> f32 {
+    pub(super) const fn diff_width_px(&self) -> f32 {
         self.diff_width_px
     }
 
     /// Returns the pane that currently owns keyboard focus.
     #[must_use]
-    pub(crate) const fn focused_pane(&self) -> PaneId {
+    pub(super) const fn focused_pane(&self) -> PaneId {
         self.focused_pane
     }
 
     /// Returns a stable key identifying the active split configuration so resizable state resets
     /// cleanly whenever panel count changes.
     #[must_use]
-    pub(crate) const fn split_layout_key(&self) -> &'static str {
+    pub(super) const fn split_layout_key(&self) -> &'static str {
         match (self.sidebar, self.diff) {
             (PanelVisibility::Visible, PanelVisibility::Visible) => "split-left-center-right",
             (PanelVisibility::Visible, PanelVisibility::Collapsed) => "split-left-center",
@@ -132,7 +132,7 @@ impl WorkbenchLayout {
     }
 
     /// Records the pane that received keyboard focus.
-    pub(crate) fn set_focused_pane(&mut self, pane: PaneId) {
+    pub(super) fn set_focused_pane(&mut self, pane: PaneId) {
         self.focused_pane = pane;
     }
 
@@ -141,7 +141,7 @@ impl WorkbenchLayout {
     /// When collapsing the sidebar while it holds keyboard focus, focus returns deterministically
     /// to [`PaneId::Composer`] and that target pane is returned.
     #[must_use]
-    pub(crate) fn toggle_sidebar(&mut self) -> Option<PaneId> {
+    pub(super) fn toggle_sidebar(&mut self) -> Option<PaneId> {
         self.sidebar = self.sidebar.toggled();
         if !self.sidebar.is_visible() && self.focused_pane == PaneId::Sidebar {
             self.focused_pane = PaneId::Composer;
@@ -155,7 +155,7 @@ impl WorkbenchLayout {
     /// When collapsing the Diff panel while it holds keyboard focus, focus returns
     /// deterministically to [`PaneId::Composer`] and that target pane is returned.
     #[must_use]
-    pub(crate) fn toggle_diff(&mut self) -> Option<PaneId> {
+    pub(super) fn toggle_diff(&mut self) -> Option<PaneId> {
         self.diff = self.diff.toggled();
         if !self.diff.is_visible() && self.focused_pane == PaneId::Diff {
             self.focused_pane = PaneId::Composer;
@@ -165,7 +165,7 @@ impl WorkbenchLayout {
     }
 
     /// Records new panel widths from a resize event, clamped to safe bounds.
-    pub(crate) fn record_split_sizes(&mut self, sizes_px: &[f32]) {
+    pub(super) fn record_split_sizes(&mut self, sizes_px: &[f32]) {
         match (self.sidebar, self.diff) {
             (PanelVisibility::Visible, PanelVisibility::Visible) => {
                 if let Some(&left) = sizes_px.first() {
@@ -191,7 +191,7 @@ impl WorkbenchLayout {
 
     /// Returns whether pressing Escape in the current pane should return focus to the composer.
     #[must_use]
-    pub(crate) const fn escape_returns_to_composer(&self) -> bool {
+    pub(super) const fn escape_returns_to_composer(&self) -> bool {
         matches!(self.focused_pane, PaneId::Sidebar | PaneId::Diff)
     }
 }

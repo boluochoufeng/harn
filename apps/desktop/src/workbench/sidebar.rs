@@ -11,13 +11,13 @@ use gpui_kit::{
     WindowControlArea, div, px,
 };
 
-use super::chrome::{
-    PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, icon_action_button, render_status_glyph,
-};
 use super::{StageView, WorkbenchView};
 use crate::daemon::{ConnectedSyncState, DaemonConnectionState};
-use crate::sample::{SampleWorkspace, SampleWorkspaceKind};
-use crate::theme::{HarnAppearance, HarnPalette};
+use crate::fixtures::{SampleWorkspace, SampleWorkspaceKind};
+use crate::ui::{
+    HarnAppearance, HarnPalette, PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, icon_action_button,
+    render_status_glyph,
+};
 
 /// Visual cap on nested child worktree indentation inside the 260px sidebar.
 const MAX_VISUAL_TREE_DEPTH: usize = 3;
@@ -77,7 +77,7 @@ impl WorkbenchView {
                                     }))
                                     .child(div().size(px(6.)).rounded_full().bg(
                                         daemon_status_dot_color(
-                                            self.daemon_state.connection(),
+                                            self.daemon.status().connection(),
                                             palette,
                                         ),
                                     ))
@@ -330,7 +330,7 @@ impl WorkbenchView {
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let connection = self.daemon_state.connection();
+        let connection = self.daemon.status().connection();
         let is_selected = self.stage_view == StageView::DaemonStatus;
         let dot_color = daemon_status_dot_color(connection, palette);
         let (title, summary, summary_color) = match connection {
@@ -367,9 +367,7 @@ impl WorkbenchView {
             ),
         };
         let card_aria = format!("{title}: {summary}");
-        let can_refresh = self.daemon_target.is_some()
-            && self.daemon_bridge.is_some()
-            && !self.daemon_state.is_busy();
+        let can_refresh = self.daemon.can_quick_refresh();
 
         div()
             .w_full()

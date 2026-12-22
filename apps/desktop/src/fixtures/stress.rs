@@ -1,8 +1,8 @@
 //! Deterministic historical turn generator for streaming control and 1,000-turn stress fixtures.
 
-use super::{
+use super::baseline;
+use super::catalog::{
     SampleCatalog, SampleStepKind, SampleStepStatus, SampleTurn, SampleTurnStatus, SampleWorkStep,
-    baseline,
 };
 
 /// Active thread populated with historical turns for streaming replay and stress fixtures.
