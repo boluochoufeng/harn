@@ -922,6 +922,7 @@ mod tests {
             .workspace;
         let thread = runtime
             .thread_create(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: workspace.id.clone(),
                 provider_instance_id: provider.id,
                 model_id: None,

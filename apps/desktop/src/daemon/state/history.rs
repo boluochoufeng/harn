@@ -36,6 +36,27 @@ impl DaemonStatusModel {
         }
     }
 
+    /// Extends verified coverage when a receipt raced past the reconnect snapshot.
+    pub(in crate::daemon) fn align_receipt(&mut self, id: &ThreadId, seq: EventSeq) {
+        if !self.synced
+            || self.pending.contains_key(id)
+            || self.catalog.as_ref().is_none_or(|c| c.thread(id).is_none())
+        {
+            return;
+        }
+        let cursor = match self.timeline.get(id).map(|t| t.coverage()) {
+            Some(HistoryCoverage::Loaded {
+                confirmed_through, ..
+            }) if confirmed_through < seq => ThreadEventCursor::After {
+                seq: confirmed_through,
+            },
+            Some(HistoryCoverage::Loaded { .. }) => return,
+            _ => ThreadEventCursor::Latest,
+        };
+        self.target = self.target.max(seq);
+        self.recovery.insert(id.clone(), cursor);
+    }
+
     /// Remains true across page boundaries and failed reads until the gap is verified.
     pub(crate) fn is_recovering(&self, id: &ThreadId) -> bool {
         self.recovery.contains_key(id)

@@ -156,6 +156,10 @@ define_id!(
     ProviderInstanceId
 );
 define_id!(
+    /// Identifies one client write across lost responses and reconnects.
+    ClientRequestId
+);
+define_id!(
     /// Unique identifier for a conversation thread within a workspace.
     ThreadId
 );

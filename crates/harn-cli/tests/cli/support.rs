@@ -120,11 +120,11 @@ pub(crate) async fn transition_via_running(
         turn_id: turn_id.clone(),
     };
     store
-        .transition_thread_status(thread_id, &ThreadStatus::Idle, running.clone())
+        .transition_thread_status(None, thread_id, &ThreadStatus::Idle, running.clone())
         .await
         .expect("idle -> running transition should succeed");
     store
-        .transition_thread_status(thread_id, &running, final_status)
+        .transition_thread_status(None, thread_id, &running, final_status)
         .await
         .expect("running -> target transition should succeed");
 }
@@ -146,19 +146,19 @@ pub(crate) async fn seed_focus_state(store: &dyn Store) {
     };
 
     let t_dec = store
-        .create_thread(make_thread("thr_dec"))
+        .create_thread(None, make_thread("thr_dec"))
         .await
         .expect("needs_decision thread should insert");
     let t_r1 = store
-        .create_thread(make_thread("thr_r1"))
+        .create_thread(None, make_thread("thr_r1"))
         .await
         .expect("ready thread 1 should insert");
     let t_r2 = store
-        .create_thread(make_thread("thr_r2"))
+        .create_thread(None, make_thread("thr_r2"))
         .await
         .expect("ready thread 2 should insert");
     let t_err = store
-        .create_thread(make_thread("thr_err"))
+        .create_thread(None, make_thread("thr_err"))
         .await
         .expect("error thread should insert");
 
@@ -197,6 +197,7 @@ pub(crate) async fn seed_focus_state(store: &dyn Store) {
                 thread_id: t_dec.id.clone(),
                 turn_id: None,
                 payload: EventPayload::UserMessage(UserMessageEvent {
+                    client_request_id: None,
                     text: format!("msg {idx}"),
                     context: None,
                 }),

@@ -362,6 +362,7 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: workspace_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("model-b".into()),
@@ -409,6 +410,7 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
                 .call(
                     METHOD_THREAD_CANCEL_TURN,
                     Some(ThreadCancelTurnParams {
+                        target: harn_protocol::CancelTarget::ActiveTurn,
                         thread_id: thread_id.clone(),
                     }),
                 )
@@ -504,6 +506,7 @@ async fn cancel_turn_and_rate_limit_error_retry_flow() {
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: thread_id.clone(),
             }),
         )
@@ -524,6 +527,7 @@ async fn cancel_turn_and_rate_limit_error_retry_flow() {
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: thread_id.clone(),
             }),
         )
@@ -592,6 +596,7 @@ async fn cancel_during_session_launch_converges_cleanly_without_orphaning_sessio
             .call_err(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: send_thread_id,
                     text: "should never reach driver".to_owned(),
                     context: None,
@@ -609,6 +614,7 @@ async fn cancel_during_session_launch_converges_cleanly_without_orphaning_sessio
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: thr.id.clone(),
             }),
         )
@@ -909,6 +915,7 @@ async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_term
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: thr.id.clone(),
             }),
         )
@@ -919,6 +926,7 @@ async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_term
         .call_err(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thr.id.clone(),
                 text: "must not overlap closing session".to_owned(),
                 context: None,
@@ -1047,6 +1055,7 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
         .call_err(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread.id.clone(),
                 text: "Hello".to_owned(),
                 context: None,
@@ -1060,6 +1069,7 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread.id.clone(),
                 text: "[Context: File · src/main.rs]\n\nThink deeply".to_owned(),
                 context: Some(harn_protocol::PromptContext {

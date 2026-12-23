@@ -334,6 +334,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .call(
                 METHOD_THREAD_CREATE,
                 Some(ThreadCreateParams {
+                    client_request_id: None,
                     workspace_id: project.workspace.id,
                     provider_instance_id: provider.instance.id,
                     model_id: None,
@@ -350,6 +351,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .call(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: thread.thread.id.clone(),
                     text: "turn 1".to_owned(),
                     context: None,
@@ -365,6 +367,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                     thread_id: thread.thread.id.clone(),
                     revision: 0,
                     action: harn_protocol::QueueAction::Enqueue {
+                        client_request_id: None,
                         turn_id: turn1.turn_id,
                         message: harn_protocol::QueuedMessage {
                             text: "turn 2 auto-queued stalled".to_owned(),
@@ -433,6 +436,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .call(
                 METHOD_THREAD_CREATE,
                 Some(ThreadCreateParams {
+                    client_request_id: None,
                     workspace_id: project.workspace.id,
                     provider_instance_id: provider.instance.id,
                     model_id: None,
@@ -446,6 +450,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .call(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: thread.thread.id.clone(),
                     text: "turn 1".to_owned(),
                     context: None,
@@ -474,6 +479,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 .call_raw(
                     METHOD_THREAD_SEND_MESSAGE,
                     Some(ThreadSendMessageParams {
+                        client_request_id: None,
                         thread_id: tid,
                         text: "turn 2 triggers stale retry".to_owned(),
                         context: None,
@@ -536,6 +542,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: None,
@@ -585,6 +592,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread.id.clone(),
                 text: "hit rate limit".to_owned(),
                 context: None,
@@ -652,6 +660,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id,
                 provider_instance_id: provider.id.clone(),
                 model_id: None,
@@ -665,6 +674,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread2.id.clone(),
                 text: "trigger unauthorized".to_owned(),
                 context: None,

@@ -12,18 +12,20 @@ use harn_protocol::{
     METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS,
     METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN,
     METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST,
-    METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RESOLVE_APPROVAL,
-    METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE,
-    PROTOCOL_VERSION, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
-    ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
-    ProviderRemoveInstanceParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
-    RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
-    ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams,
-    ThreadListParams, ThreadMarkReadParams, ThreadQueueParams, ThreadResolveApprovalParams,
-    ThreadSendMessageParams, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
-    WorkspaceDiffParams, WorkspaceListParams, WorkspaceRemoveParams,
+    METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE, METHOD_THREAD_RECONCILE_REQUEST,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE,
+    METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE,
+    METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams, ProjectListParams,
+    ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
+    ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, ProviderSetSystemPromptParams,
+    RpcErrorData, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse, SystemHelloParams,
+    SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadCancelTurnParams,
+    ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadListParams,
+    ThreadMarkReadParams, ThreadQueueParams, ThreadReconcileRequestParams,
+    ThreadResolveApprovalParams, ThreadSendMessageParams, WorkspaceCreateParams,
+    WorkspaceCreatePreflightParams, WorkspaceDiffParams, WorkspaceListParams,
+    WorkspaceRemoveParams,
 };
 use harn_protocol::{
     METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
@@ -436,6 +438,7 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
         | METHOD_THREAD_CREATE
         | METHOD_THREAD_QUEUE
         | METHOD_THREAD_SEND_MESSAGE
+        | METHOD_THREAD_RECONCILE_REQUEST
         | METHOD_THREAD_CANCEL_TURN
         | METHOD_THREAD_DELETE
         | METHOD_THREAD_MARK_READ
@@ -506,6 +509,12 @@ async fn handle_thread_request(req: RpcRequest, runtime: &Arc<DaemonRuntime>) ->
         METHOD_THREAD_SEND_MESSAGE => {
             dispatch_required_params(req, |params: ThreadSendMessageParams| {
                 runtime.thread_send_message(params)
+            })
+            .await
+        }
+        METHOD_THREAD_RECONCILE_REQUEST => {
+            dispatch_required_params(req, |params: ThreadReconcileRequestParams| {
+                runtime.thread_reconcile_request(params)
             })
             .await
         }

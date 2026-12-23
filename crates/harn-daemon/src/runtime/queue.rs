@@ -81,7 +81,9 @@ fn apply_queue_action(
     let items = &mut queue.items;
     let claim = matches!(action, QueueAction::Resume) && thread_status.is_launchable();
     match action {
-        QueueAction::Enqueue { turn_id, message } => {
+        QueueAction::Enqueue {
+            turn_id, message, ..
+        } => {
             if stopping || *thread_status != (ThreadStatus::Running { turn_id }) {
                 return Err(conflict(
                     "This turn is no longer running. Your draft was kept.",
@@ -182,6 +184,14 @@ impl DaemonRuntime {
             params.action,
             QueueAction::Enqueue { .. } | QueueAction::Resume
         ) && self.threads.cancel_requested(&thread.id, None).await;
+        let request = match &params.action {
+            QueueAction::Enqueue {
+                client_request_id: Some(id),
+                turn_id,
+                ..
+            } => Some((id.clone(), turn_id.clone())),
+            _ => None,
+        };
         match apply_queue_action(
             queue,
             params.action,
@@ -191,7 +201,7 @@ impl DaemonRuntime {
         )? {
             QueueMutationOutcome::NoOp(queue) => Ok(queue),
             QueueMutationOutcome::Save(queue) => {
-                self.save_queue_locked(&thread.id, &thread.workspace_id, queue.clone())
+                self.save_queue_locked(request, &thread.id, &thread.workspace_id, queue.clone())
                     .await
                     .map_err(|err| map_store_error(&err))?;
                 Ok(queue)
@@ -213,7 +223,7 @@ impl DaemonRuntime {
                             .map_err(|e| map_store_error(&e))?
                             .is_empty())
                 {
-                    self.save_queue_locked(&thread.id, &thread.workspace_id, queue.clone())
+                    self.save_queue_locked(None, &thread.id, &thread.workspace_id, queue.clone())
                         .await
                         .map_err(|e| map_store_error(&e))?;
                     if let Some(claim) = self.schedule_next_turn_locked(&thread.id).await {
@@ -247,8 +257,12 @@ impl DaemonRuntime {
         queue: &mut ThreadQueue,
     ) -> Result<ClaimedTurn, RpcErrorObject> {
         let message = queue.items.remove(0);
-        self.claim_thread_for_launch_locked(thread, message, Some(queue.clone()))
-            .await
+        self.claim_thread_for_launch_locked(
+            thread,
+            message,
+            super::turn::UserTurnSource::Dequeued(queue.clone()),
+        )
+        .await
     }
 
     pub(super) async fn queue_to_pause(
@@ -270,19 +284,23 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
     ) -> Result<(), StoreError> {
         if let Some(queue) = self.queue_to_pause(id).await? {
-            self.save_queue_locked(id, workspace_id, queue).await?;
+            self.save_queue_locked(None, id, workspace_id, queue)
+                .await?;
         }
         Ok(())
     }
 
     async fn save_queue_locked(
         &self,
+        request: Option<(harn_protocol::ClientRequestId, harn_protocol::TurnId)>,
         id: &ThreadId,
         workspace_id: &WorkspaceId,
         queue: ThreadQueue,
     ) -> Result<(), StoreError> {
         let publication = self.projections.mutation().await;
-        self.store.save_thread_queue(id, queue.clone()).await?;
+        self.store
+            .save_thread_queue(request, id, queue.clone())
+            .await?;
         publication.publish_queue(id, workspace_id, queue);
         Ok(())
     }
@@ -335,6 +353,7 @@ mod tests {
     #[test]
     fn enqueue_requires_the_matching_running_turn_and_normalizes_effort() {
         let action = QueueAction::Enqueue {
+            client_request_id: None,
             turn_id: TurnId::try_new("active").unwrap(),
             message: QueuedMessage {
                 text: "next".into(),

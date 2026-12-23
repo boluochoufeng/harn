@@ -44,6 +44,20 @@ impl DaemonRuntime {
         })
     }
 
+    pub(crate) async fn thread_reconcile_request(
+        self: &Arc<Self>,
+        params: harn_protocol::ThreadReconcileRequestParams,
+    ) -> Result<harn_protocol::ThreadReconcileRequestResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            runtime
+                .store
+                .reconcile_request(params)
+                .await
+                .map_err(|err| map_store_error(&err))
+        })
+        .await
+    }
+
     pub(crate) async fn thread_create(
         self: &Arc<Self>,
         params: ThreadCreateParams,
@@ -103,7 +117,7 @@ impl DaemonRuntime {
             let catalog = runtime.lock_catalog_mutation().await;
             let record = runtime
                 .store
-                .create_thread(new)
+                .create_thread(params.client_request_id, new)
                 .await
                 .map_err(|err| map_create_error(&err, "thread"))?;
 
@@ -277,7 +291,12 @@ impl DaemonRuntime {
                     let publication = runtime.projections.mutation().await;
                     runtime
                         .store
-                        .transition_thread_status(&thread.id, &thread.status, ThreadStatus::Idle)
+                        .transition_thread_status(
+                            None,
+                            &thread.id,
+                            &thread.status,
+                            ThreadStatus::Idle,
+                        )
                         .await
                         .map_err(|err| map_store_error(&err))?;
                     publication

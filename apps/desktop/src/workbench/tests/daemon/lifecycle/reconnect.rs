@@ -36,6 +36,7 @@ fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
     let socket = TempSocket::new("recovery");
     let (tx, requests) = std_mpsc::channel();
     let (frames, mut rx) = mpsc::unbounded_channel::<RpcFrame>();
+    let replies = frames.clone();
     let (drop_socket, mut close) = mpsc::unbounded_channel();
     let accepts = Arc::new(AtomicUsize::new(0));
     let seen = accepts.clone();
@@ -95,6 +96,10 @@ fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
                 _ = close.recv() => {},
                 () = async {
                     while let Some(req) = read_request(&mut reader).await {
+                        if let Some(response) = discovery_response(&req) {
+                            replies.send(RpcFrame::Response(response)).unwrap();
+                            continue;
+                        }
                         if tx.send(req).is_err() {
                             return;
                         }
@@ -525,4 +530,161 @@ fn replay_before_lag_snapshot_supplies_the_watermark_and_retired_pages_cannot_co
     });
     assert_eq!(peer.accepts.load(Ordering::SeqCst), 1);
     assert!(d.requests.try_recv().is_err());
+}
+
+fn interrupted_send(
+    cx: &mut TestAppContext,
+    active: &str,
+    typing: &str,
+) -> (Desktop, RpcRequest, Peer) {
+    let (mut d, peer) = open(cx, vec![live(1, "idle"), live(2, active)]);
+    initial(&mut d, vec![reading::prompt(1)]);
+    d.wait("live-turn-turn1");
+    d.ready_editor();
+    d.input("submitted");
+    d.key("enter");
+    let send = d.request("thread.send_message");
+    d.wait("pending-prompt");
+    offline(&mut d, &peer);
+    if !typing.is_empty() {
+        d.input(typing);
+        d.key("enter");
+        assert_eq!(d.text(), typing);
+    }
+    tick(cx, &mut d);
+    let page = after(&mut d, 1);
+    assert!(d.requests.try_recv().is_err());
+    let mut other = milestone(
+        2,
+        "user_message",
+        json!({"text":"submitted","client_request_id":"another-client"}),
+    );
+    other["turn_id"] = json!("other");
+    d.ok(page, json!({"events":[other],"has_more":false}));
+    let reconcile = d.request("thread.reconcile_request");
+    assert_eq!(
+        reconcile.params.as_ref().unwrap(),
+        &json!({"client_request_id":send.params.unwrap()["client_request_id"],"target":{"kind":"send_message","thread_id":"Build"}})
+    );
+    assert!(d.has("pending-prompt"));
+    (d, reconcile, peer)
+}
+
+#[gpui_kit::test]
+fn interrupted_send_restores_only_after_a_negative_receipt(cx: &mut TestAppContext) {
+    let (mut d, check, _peer) = interrupted_send(cx, "idle", "");
+    d.ok(check, json!({"state":"not_committed"}));
+    d.gone("pending-prompt");
+    assert_eq!(d.text(), "submitted");
+    assert!(!d.has("restore-unsent"));
+}
+
+#[gpui_kit::test]
+fn interrupted_send_keeps_offline_edits_separate(cx: &mut TestAppContext) {
+    let (mut d, check, _peer) = interrupted_send(cx, "idle", "new input");
+    d.ok(check, json!({"state":"not_committed"}));
+    d.wait("restore-unsent");
+    assert_eq!(d.text(), "new input");
+    d.click("restore-unsent");
+    assert_eq!(d.text(), "submitted");
+    d.click("restore-unsent");
+    assert_eq!(d.text(), "new input");
+}
+
+#[gpui_kit::test]
+fn interrupted_send_waits_through_launch_and_rechecks_on_terminal_status(cx: &mut TestAppContext) {
+    let (mut d, check, _peer) = interrupted_send(cx, "running", "");
+    let expected = check.params.clone();
+    d.ok(check, json!({"state":"launching","turn_id":"t"}));
+    d.wait("composer-stop");
+    d.idle("Build");
+    let again = d.request("thread.reconcile_request");
+    assert_eq!(again.params, expected);
+    assert!(d.has("pending-prompt"));
+    d.ok(
+        again,
+        json!({"state":"persisted","turn_id":"t","event_seq":3}),
+    );
+    let page = after(&mut d, 2);
+    d.ok(page,json!({"events":[milestone(3,"user_message",json!({"text":"submitted","client_request_id":expected.unwrap()["client_request_id"]}))],"has_more":false}));
+    d.wait("live-turn-t");
+    d.gone("pending-prompt");
+    assert_eq!(d.text(), "");
+    assert!(!d.has("restore-unsent"));
+}
+
+#[gpui_kit::test]
+fn interrupted_send_accepts_authoritative_event_during_launch(cx: &mut TestAppContext) {
+    let (mut d, check, _peer) = interrupted_send(cx, "running", "");
+    let id = check.params.as_ref().unwrap()["client_request_id"].clone();
+    d.ok(check, json!({"state":"launching","turn_id":"t"}));
+    d.push(
+        "event.appended",
+        milestone(
+            3,
+            "user_message",
+            json!({"text":"submitted","client_request_id":id}),
+        ),
+    );
+    d.gone("pending-prompt");
+    d.wait("live-turn-t");
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn interrupted_create_selects_original_thread_without_sending(cx: &mut TestAppContext) {
+    recover_creation(cx, CatalogOrder::Snapshot);
+}
+
+#[gpui_kit::test]
+fn interrupted_create_follows_a_late_catalog_push_without_sending(cx: &mut TestAppContext) {
+    recover_creation(cx, CatalogOrder::AfterReceipt);
+}
+
+enum CatalogOrder {
+    Snapshot,
+    AfterReceipt,
+}
+
+fn recover_creation(cx: &mut TestAppContext, order: CatalogOrder) {
+    let mut next = live(1, "idle");
+    let Session::Live { catalog, .. } = &mut next else {
+        unreachable!()
+    };
+    let mut thread = live_snapshot()["threads"][0].clone();
+    thread["id"] = json!("recovered");
+    thread["title"] = json!("Recovered");
+    if matches!(order, CatalogOrder::Snapshot) {
+        catalog["threads"]
+            .as_array_mut()
+            .unwrap()
+            .push(thread.clone());
+    }
+    let (mut d, peer) = open(cx, vec![live(1, "idle"), next]);
+    initial(&mut d, vec![]);
+    d.ready_editor();
+    d.primary("n");
+    d.input("first draft");
+    d.key("enter");
+    let create = d.request("thread.create");
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    let check = d.request("thread.reconcile_request");
+    assert_eq!(
+        check.params.as_ref().unwrap(),
+        &json!({"client_request_id":create.params.unwrap()["client_request_id"],"target":{"kind":"create","workspace_id":"main"}})
+    );
+    d.ok(check, json!({"state":"created","thread_id":"recovered"}));
+    if matches!(order, CatalogOrder::AfterReceipt) {
+        d.contains("composer-notice", "Waiting for catalog");
+        d.change(json!({"kind":"thread_upserted", "thread":thread}));
+    }
+    d.active_thread("Recovered");
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    assert_eq!(d.text(), "first draft");
+    assert!(d.requests.try_recv().is_err());
+    d.click("composer-send-circle");
+    let send = d.request("thread.send_message");
+    assert_eq!(send.params.unwrap()["thread_id"], "recovered");
 }

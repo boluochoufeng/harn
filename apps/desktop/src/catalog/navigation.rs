@@ -89,6 +89,7 @@ impl CatalogState {
 pub(crate) struct NavigationState {
     /// Identifies the workspace shown in the stage.
     pub(crate) active_workspace: Option<WorkspaceId>,
+    new_drafts: HashSet<WorkspaceId>,
     active_thread_by_workspace: HashMap<WorkspaceId, ThreadId>,
     jump_origin: Option<(WorkspaceId, Option<ThreadId>)>,
     /// Holds only projects explicitly collapsed by the user.
@@ -107,13 +108,20 @@ impl NavigationState {
         self.jump_origin.as_ref()?.1.as_ref()
     }
 
+    /// Pins a new draft across catalog insertions until an explicit tab selection.
+    pub(crate) fn new_thread(&mut self, workspace: WorkspaceId) {
+        self.active_thread_by_workspace.remove(&workspace);
+        self.new_drafts.insert(workspace.clone());
+        self.active_workspace = Some(workspace);
+    }
+
     /// Restores a remembered tab or prioritizes a decision, then a user conversation.
     pub(crate) fn select_workspace(&mut self, c: &CatalogState, id: &WorkspaceId) {
         if c.workspace(id).is_none() {
             return;
         }
         self.active_workspace = Some(id.clone());
-        if self.active_thread().is_none() {
+        if self.active_thread().is_none() && !self.new_drafts.contains(id) {
             let local = c.threads.iter().filter(|t| t.workspace_id == *id);
             if let Some(t) = local.min_by_key(|t| match t.status {
                 ThreadStatus::NeedsDecision { .. } => 0,
@@ -121,12 +129,15 @@ impl NavigationState {
                 _ => 2,
             }) {
                 self.select_thread(t);
+            } else {
+                self.new_thread(id.clone());
             }
         }
     }
 
     /// Changes the active tab without overwriting jump history.
     pub(crate) fn select_thread(&mut self, t: &Thread) {
+        self.new_drafts.remove(&t.workspace_id);
         self.active_workspace = Some(t.workspace_id.clone());
         self.active_thread_by_workspace
             .insert(t.workspace_id.clone(), t.id.clone());
@@ -158,7 +169,7 @@ impl NavigationState {
             if let Some(thread) = t.as_ref().and_then(|id| c.thread(id)) {
                 self.select_thread(thread);
             } else {
-                self.select_workspace(c, &w.clone());
+                self.new_thread(w.clone());
             }
             self.jump_origin = None;
         }
@@ -174,6 +185,7 @@ impl NavigationState {
         let lost_thread = self
             .active_thread()
             .is_some_and(|t| removed.threads.contains(t));
+        self.new_drafts.retain(|w| c.workspace(w).is_some());
         self.collapsed_projects
             .retain(|id| !removed.projects.contains(id));
         self.active_thread_by_workspace
@@ -195,6 +207,8 @@ impl NavigationState {
                     .min_by_key(|t| t.role != ThreadRole::User)
                 {
                     self.select_thread(t);
+                } else {
+                    self.new_thread(id);
                 }
             } else if self.active_thread().is_none() {
                 self.select_workspace(c, &id);

@@ -205,12 +205,13 @@ impl Store for FaultInjectingStore {
         update_provider_quota(instance_id: &ProviderInstanceId, quota_json: String, updated_at_ms: i64) -> ();
         list_provider_instances() -> Vec<ProviderInstanceRecord>;
         delete_provider_instance(instance_id: &ProviderInstanceId) -> ();
-        create_thread(thread: NewThread) -> ThreadRecord;
+        reconcile_request(params: harn_protocol::ThreadReconcileRequestParams) -> harn_protocol::ThreadReconcileRequestResult;
+        create_thread(request: Option<harn_protocol::ClientRequestId>,thread: NewThread) -> ThreadRecord;
 
         delete_idle_thread(thread_id: &ThreadId) -> DeletedThread;
         thread_queues(thread_id: Option<&ThreadId>) -> HashMap<ThreadId, ThreadQueue>;
-        save_thread_queue(thread_id: &ThreadId, queue: ThreadQueue) -> ();
-        transition_thread_status(thread_id: &ThreadId, expected: &ThreadStatus, next: ThreadStatus) -> ();
+        save_thread_queue(request: Option<(harn_protocol::ClientRequestId,harn_protocol::TurnId)>,thread_id: &ThreadId, queue: ThreadQueue) -> ();
+        transition_thread_status(request: Option<harn_protocol::ClientRequestId>,thread_id: &ThreadId, expected: &ThreadStatus, next: ThreadStatus) -> ();
         update_thread_provider_session(thread_id: &ThreadId, provider_session_id: &str) -> ();
         add_thread_token_usage(thread_id: &ThreadId, delta_input: u64, delta_output: u64) -> ();
         reconcile_interrupted_threads_on_boot(error_code: &str, error_message: &str) -> ReconciledBoot;

@@ -489,6 +489,7 @@ mod tests {
             .workspace;
         let thread = runtime
             .thread_create(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: workspace.id,
                 provider_instance_id: provider.id,
                 model_id: None,
@@ -499,6 +500,55 @@ mod tests {
             .unwrap()
             .thread;
         (env, runtime, thread)
+    }
+
+    #[tokio::test]
+    async fn reconciliation_seals_a_request_waiting_for_the_thread_lock() {
+        use harn_protocol::{
+            ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadRequestTarget,
+            ThreadSendMessageParams,
+        };
+        let (env, runtime, thread) = runtime_with_thread("locked-request").await;
+        let guard = runtime.threads.lock_thread(&thread.id).await;
+        let query = ThreadReconcileRequestParams {
+            client_request_id: "delayed".parse().unwrap(),
+            target: ThreadRequestTarget::SendMessage {
+                thread_id: thread.id.clone(),
+            },
+        };
+        let params = ThreadSendMessageParams {
+            client_request_id: Some(query.client_request_id.clone()),
+            thread_id: thread.id.clone(),
+            text: "blocked".into(),
+            context: None,
+            reasoning_effort: None,
+        };
+        {
+            let send = runtime.send_message_inner(params);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                _=&mut send=>panic!("held thread lock must block submission"),
+                result=runtime.thread_reconcile_request(query)=>assert_eq!(result.unwrap(),ThreadReconcileRequestResult::NotCommitted),
+            }
+            drop(guard);
+            assert_eq!(
+                send.await.unwrap_err().code,
+                harn_protocol::RPC_CODE_INVALID_STATE_TRANSITION
+            );
+        }
+        assert_eq!(
+            runtime.load_thread(&thread.id).await.unwrap().status,
+            ThreadStatus::Idle
+        );
+        assert!(
+            env.store
+                .list_thread_events(&thread.id, None, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        close_runtime(env, runtime).await.unwrap();
     }
 
     #[tokio::test]
@@ -531,7 +581,7 @@ mod tests {
             turn_id: next_turn_id(),
         };
         env.store
-            .transition_thread_status(&thread.id, &thread.status, running.clone())
+            .transition_thread_status(None, &thread.id, &thread.status, running.clone())
             .await
             .unwrap();
         Arc::get_mut(&mut runtime).unwrap().store = Arc::new(fault_store::FaultInjectingStore {
@@ -541,6 +591,7 @@ mod tests {
 
         let err = runtime
             .thread_cancel_turn(harn_protocol::ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: thread.id.clone(),
             })
             .await
@@ -574,7 +625,7 @@ mod tests {
         };
         runtime
             .store
-            .save_thread_queue(&thread.id, queue.clone())
+            .save_thread_queue(None, &thread.id, queue.clone())
             .await
             .unwrap();
         for (mutation, paused, revision) in [
@@ -587,7 +638,7 @@ mod tests {
             };
             runtime
                 .store
-                .transition_thread_status(&thread.id, &ThreadStatus::Idle, running.clone())
+                .transition_thread_status(None, &thread.id, &ThreadStatus::Idle, running.clone())
                 .await
                 .unwrap();
             runtime

@@ -9,8 +9,8 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use harn_protocol::{
-    ApprovalDecision, ApprovalId, DriverKind, EventSeq, HomeIsolation, ProjectId,
-    ProviderInstanceId, RemoveMode, ThreadId, WorkerBatchId, WorkerRunId, WorkerTaskSpec,
+    ApprovalDecision, ApprovalId, CancelTarget, DriverKind, EventSeq, HomeIsolation, ProjectId,
+    ProviderInstanceId, RemoveMode, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkerTaskSpec,
     WorkerTaskTarget, WorkerWakeMode, WorkerWorkspaceMode, WorkspaceCreateMode, WorkspaceId,
 };
 
@@ -174,6 +174,7 @@ pub(crate) enum ThreadCommand {
     },
     Cancel {
         thread_id: ThreadId,
+        target: CancelTarget,
     },
     /// Deletes an idle conversation and its stored history.
     Delete {
@@ -530,7 +531,7 @@ enum ThreadSubcommand {
     #[command(about = "Answer a pending structured question request")]
     Answer(ThreadAnswerArgs),
     #[command(about = "Request cancellation of an active turn")]
-    Cancel(ThreadTargetArgs),
+    Cancel(ThreadCancelArgs),
     #[command(
         visible_aliases = ["delete", "remove"],
         about = "Delete an idle conversation thread"
@@ -718,6 +719,14 @@ struct ThreadAnswerArgs {
 
     #[command(flatten)]
     output: OutputArgs,
+}
+
+#[derive(Debug, Args)]
+struct ThreadCancelArgs {
+    #[command(flatten)]
+    thread: ThreadTargetArgs,
+    #[arg(long, help = "Cancel only this observed turn")]
+    turn_id: Option<TurnId>,
 }
 
 #[derive(Debug, Args)]
@@ -1169,9 +1178,12 @@ fn into_thread_command(command: ThreadSubcommand) -> (OutputFormat, ThreadComman
             )
         }
         ThreadSubcommand::Cancel(args) => (
-            args.output.format(),
+            args.thread.output.format(),
             ThreadCommand::Cancel {
-                thread_id: args.thread_id,
+                thread_id: args.thread.thread_id,
+                target: args.turn_id.map_or(CancelTarget::ActiveTurn, |turn_id| {
+                    CancelTarget::Turn { turn_id }
+                }),
             },
         ),
         ThreadSubcommand::Rm(args) => (
@@ -1758,6 +1770,7 @@ mod tests {
                 format: OutputFormat::Human,
                 socket: None,
                 action: Action::Thread(ThreadCommand::Cancel {
+                    target: CancelTarget::ActiveTurn,
                     thread_id: ThreadId::try_new("thr_1").unwrap(),
                 }),
             })
@@ -1772,6 +1785,18 @@ mod tests {
                 }),
             })
         );
+    }
+
+    #[test]
+    fn thread_cancel_alone_accepts_a_turn_guard() {
+        let command =
+            parse_args(os_args(&["thread", "cancel", "thr", "--turn-id", "turn"])).unwrap();
+        assert!(
+            matches!(command,Command::Run(RunCommand{action:Action::Thread(ThreadCommand::Cancel{thread_id,target:CancelTarget::Turn{turn_id}}),..}) if thread_id.as_str()=="thr" && turn_id.as_str()=="turn")
+        );
+        for action in ["rm", "mark-read"] {
+            assert!(parse_args(os_args(&["thread", action, "thr", "--turn-id", "turn"])).is_err());
+        }
     }
 
     #[test]

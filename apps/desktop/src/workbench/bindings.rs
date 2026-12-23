@@ -10,6 +10,7 @@ actions!(
         OpenPalette,
         NextAttention,
         JumpBack,
+        NewThread,
         NewWorkspace,
         Quit,
         CloseWindow,
@@ -24,6 +25,10 @@ actions!(
 /// Registers desktop keyboard shortcuts and native menus on the GPUI application.
 pub(crate) fn configure_app_bindings(cx: &mut App) {
     cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-n", NewThread, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-n", NewThread, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", FindInThread, None),
         #[cfg(not(target_os = "macos"))]

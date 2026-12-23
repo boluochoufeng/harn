@@ -71,6 +71,7 @@ async fn run_restart_boot1(
                 .call(
                     METHOD_THREAD_CANCEL_TURN,
                     Some(ThreadCancelTurnParams {
+                        target: harn_protocol::CancelTarget::ActiveTurn,
                         thread_id: thread.id.clone(),
                     }),
                 )
@@ -241,6 +242,7 @@ async fn thread_queue_survives_disconnect_and_pauses_on_failure_and_stop() {
         })
     };
     let enqueue = |text: &str| QueueAction::Enqueue {
+        client_request_id: None,
         turn_id: turn.turn_id.clone(),
         message: QueuedMessage {
             text: text.into(),
@@ -316,6 +318,7 @@ async fn thread_queue_survives_disconnect_and_pauses_on_failure_and_stop() {
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: id.clone(),
             }),
         )

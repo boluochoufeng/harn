@@ -1,9 +1,11 @@
 //! Native GPUI desktop workbench for Harn.
 
 mod catalog;
+mod composer;
 mod conversation;
 mod daemon;
 mod fixtures;
+mod provider;
 mod review;
 mod timeline;
 mod ui;

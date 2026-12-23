@@ -991,6 +991,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),

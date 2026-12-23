@@ -62,6 +62,15 @@ pub(super) struct ThreadReading {
 /// Routes read-only controls to the owning workbench.
 #[derive(Clone)]
 pub(crate) enum ReadingAction {
+    Selection(
+        super::selection::Source,
+        Option<(String, gpui_kit::Point<Pixels>)>,
+    ),
+    UseSelection(
+        Rc<super::selection::SelectionActionsOverlay>,
+        super::SelectionCommand,
+    ),
+    DismissSelection,
     Toggle(TurnKey, DisclosureKey, bool),
     Earlier,
     SearchAll,
@@ -846,6 +855,7 @@ impl LiveReader {
         {
             self.breadcrumb = None;
         }
+        self.check_selection(cx);
         let timeline = self.thread.as_ref().and_then(|id| model.timeline.get(id));
         let active = self
             .status

@@ -17,6 +17,7 @@ import {
   METHOD_SYSTEM_STATUS,
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
   METHOD_THREAD_CANCEL_TURN,
+  METHOD_THREAD_RECONCILE_REQUEST,
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
@@ -82,6 +83,7 @@ class Phase1TestTransport implements RpcTransport {
   private deferredSendGate: Promise<void> | null = null;
   private deferredEventsSecondPageGate: Promise<void> | null = null;
   private maxEventsPerPage = 200;
+  lastSendId?: string;
   private closedSocket = false;
   private nextSendBehavior:
     | "ok"
@@ -285,6 +287,16 @@ class Phase1TestTransport implements RpcTransport {
         return {} as RpcMethodMap[M]["result"];
       case METHOD_THREAD_LIST:
         return { threads: [...this.threads] } as RpcMethodMap[M]["result"];
+      case METHOD_THREAD_RECONCILE_REQUEST: {
+        if (this.closedSocket) throw new Error("Disconnected");
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_RECONCILE_REQUEST]["params"];
+        const target = p.target;
+        if (target.kind !== "send_message") throw new Error("Unexpected target");
+        const status = this.threads.find(t => t.id === target.thread_id)?.status;
+        return (status?.state === "running"
+          ? { state: "launching", turn_id: status.turn_id }
+          : { state: "not_committed" }) as RpcMethodMap[M]["result"];
+      }
       case METHOD_THREAD_EVENTS: {
         if (this.closedSocket) {
           throw new HarnRpcError({
@@ -393,6 +405,7 @@ class Phase1TestTransport implements RpcTransport {
           await gate;
         }
         const p = params as RpcMethodMap[typeof METHOD_THREAD_SEND_MESSAGE]["params"];
+        this.lastSendId = p.client_request_id;
         const mode = this.nextSendBehavior;
         this.nextSendBehavior = "ok";
 
@@ -416,7 +429,7 @@ class Phase1TestTransport implements RpcTransport {
               thread_id: p.thread_id,
               turn_id: turnId,
               kind: "user_message",
-              payload: { text: p.text },
+              payload: { text: p.text, client_request_id: p.client_request_id },
               created_at_ms: now,
             };
             this.events.push(userEv);
@@ -439,7 +452,7 @@ class Phase1TestTransport implements RpcTransport {
             thread_id: p.thread_id,
             turn_id: turnId,
             kind: "user_message",
-            payload: { text: p.text },
+            payload: { text: p.text, client_request_id: p.client_request_id },
             created_at_ms: now,
           };
           const errEv: ThreadEvent = {
@@ -467,7 +480,7 @@ class Phase1TestTransport implements RpcTransport {
             thread_id: p.thread_id,
             turn_id: turnId,
             kind: "user_message",
-            payload: { text: p.text },
+            payload: { text: p.text, client_request_id: p.client_request_id },
             created_at_ms: now,
           };
           this.events.push(userEv);
@@ -493,7 +506,7 @@ class Phase1TestTransport implements RpcTransport {
           thread_id: p.thread_id,
           turn_id: turnId,
           kind: "user_message",
-          payload: { text: p.text },
+          payload: { text: p.text, client_request_id: p.client_request_id },
           created_at_ms: now,
         });
         this.emitEvent({
@@ -1789,7 +1802,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         thread_id: thr.id,
         turn_id: "trn_delayed_1",
         kind: "user_message",
-        payload: { text: "Cold start delayed persist" },
+        payload: { text: "Cold start delayed persist", client_request_id: transport.lastSendId },
         created_at_ms: now + 50,
       });
     });

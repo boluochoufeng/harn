@@ -34,6 +34,7 @@ import {
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
   METHOD_THREAD_RESOLVE_APPROVAL,
+  METHOD_THREAD_RECONCILE_REQUEST,
   METHOD_THREAD_SEND_MESSAGE,
   METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DIFF,
@@ -1405,6 +1406,8 @@ class FakeGate1LiveTransport implements RpcTransport {
         });
         return { thread: { ...thread } } as RpcMethodMap[M]["result"];
       }
+      case METHOD_THREAD_RECONCILE_REQUEST:
+        return { state: "not_committed" } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_SEND_MESSAGE: {
         if (this.deferredSendGate) {
           const gate = this.deferredSendGate;
@@ -1427,7 +1430,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           thread_id: p.thread_id,
           turn_id: turnId,
           kind: "user_message",
-          payload: { text: p.text },
+          payload: { text: p.text, client_request_id: p.client_request_id },
           created_at_ms: now,
         };
         this.events.push(ev);

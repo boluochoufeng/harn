@@ -64,8 +64,8 @@ pub use event::{
 pub use framing::{BoundedLineReader, LineReadError};
 pub use fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 pub use ids::{
-    AnnotationId, ApprovalId, ArtifactId, CheckpointId, EnvironmentId, EventSeq, ProjectId,
-    ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
+    AnnotationId, ApprovalId, ArtifactId, CheckpointId, ClientRequestId, EnvironmentId, EventSeq,
+    ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
 };
 pub use notifications::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
@@ -104,16 +104,17 @@ pub use system::{
     SystemSubscribeEventsResult,
 };
 pub use thread::{
-    DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
+    CancelTarget, DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
     METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
     METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, MarkReadMode, MarkReadOutcome,
-    PromptAttachment, PromptContext, QueueAction, QueuedMessage, Thread,
-    ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
+    METHOD_THREAD_RECONCILE_REQUEST, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
+    MarkReadMode, MarkReadOutcome, PromptAttachment, PromptContext, QueueAction, QueuedMessage,
+    Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
     ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
     ThreadDeleteResult, ThreadEvent, ThreadEventCursor, ThreadEventsParams, ThreadEventsResult,
     ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueue,
-    ThreadQueueParams, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
+    ThreadQueueParams, ThreadReconcileRequestParams, ThreadReconcileRequestResult,
+    ThreadRequestTarget, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
     ThreadSendMessageParams, ThreadSendMessageResult,
 };
 pub use ts_export::render_typescript;

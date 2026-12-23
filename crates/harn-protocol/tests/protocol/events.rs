@@ -29,6 +29,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         (
             EventKind::UserMessage,
             EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "hello".to_owned(),
                 context: Some(PromptContext {
                     body_text: "hello".to_owned(),

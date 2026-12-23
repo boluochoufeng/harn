@@ -10,7 +10,8 @@ use crate::diff::{DiffScope, DiffSide};
 use crate::domain::{ApprovalDecision, EventKind, ThreadStatus};
 use crate::event::EventPayload;
 use crate::ids::{
-    AnnotationId, ApprovalId, EventSeq, ProviderInstanceId, ThreadId, TurnId, WorkspaceId,
+    AnnotationId, ApprovalId, ClientRequestId, EventSeq, ProviderInstanceId, ThreadId, TurnId,
+    WorkspaceId,
 };
 
 /// JSON-RPC method name for listing conversation threads.
@@ -97,6 +98,10 @@ pub struct ThreadListResult {
 /// Parameters for `thread.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadCreateParams {
+    /// Enables durable reconciliation of this single-use write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_request_id: Option<ClientRequestId>,
     /// Owning workspace identifier.
     pub workspace_id: WorkspaceId,
     /// Provider account instance identifier backing this thread.
@@ -238,6 +243,10 @@ pub struct PromptContext {
 /// Parameters for `thread.send_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadSendMessageParams {
+    /// Enables durable reconciliation of this single-use write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_request_id: Option<ClientRequestId>,
     /// Target thread identifier.
     pub thread_id: ThreadId,
     /// Non-empty user prompt text.
@@ -261,9 +270,92 @@ pub struct ThreadSendMessageResult {
     pub event_seq: EventSeq,
 }
 
+/// Resolves a write or permanently fences a request that has not committed.
+pub const METHOD_THREAD_RECONCILE_REQUEST: &str = "thread.reconcile_request";
+
+/// Identifies the operation and owner of a single-use request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ThreadRequestTarget {
+    /// Creates a conversation in the specified workspace.
+    Create {
+        /// Identifies the destination workspace.
+        workspace_id: WorkspaceId,
+    },
+    /// Starts a direct user turn.
+    SendMessage {
+        /// Identifies the destination thread.
+        thread_id: ThreadId,
+    },
+    /// Appends a follow-up to the observed turn.
+    Enqueue {
+        /// Identifies the queue owner.
+        thread_id: ThreadId,
+        /// Guards against a change of active turn.
+        turn_id: TurnId,
+    },
+}
+
+/// Resolves a request against its original target without replaying it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadReconcileRequestParams {
+    /// Identifies the original write independently of its transport.
+    pub client_request_id: ClientRequestId,
+    /// Binds the request to its operation and destination.
+    pub target: ThreadRequestTarget,
+}
+
+/// Reports the durable outcome at reconciliation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ThreadReconcileRequestResult {
+    /// Guarantees the write did not commit and can no longer do so.
+    NotCommitted,
+    /// Identifies the thread created by this request.
+    Created {
+        /// Identifies the original thread even after deletion.
+        thread_id: ThreadId,
+    },
+    /// Reserves a turn before the user message is durable.
+    Launching {
+        /// Identifies the starting turn.
+        turn_id: TurnId,
+    },
+    /// Confirms durable user input regardless of subsequent provider failure.
+    Persisted {
+        /// Identifies the turn that accepted the input.
+        turn_id: TurnId,
+        /// Locates the canonical user message.
+        event_seq: EventSeq,
+    },
+    /// Confirms the original enqueue even if the item has since left the queue.
+    Enqueued {
+        /// Records the revision immediately after insertion.
+        revision: u64,
+    },
+}
+
+/// Selects either the current turn at lock acquisition or a specific observed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CancelTarget {
+    /// Cancels the turn active when the server takes the thread lock.
+    ActiveTurn,
+    /// Cancels only the turn observed by the caller.
+    Turn {
+        /// Identifies the observed turn.
+        turn_id: TurnId,
+    },
+}
+
 /// Parameters for `thread.cancel_turn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadCancelTurnParams {
+    /// Selects the generation to cancel under the thread lock.
+    pub target: CancelTarget,
     /// Target thread identifier.
     pub thread_id: ThreadId,
 }
@@ -475,6 +567,10 @@ pub enum QueueAction {
     Get,
     /// Appends a follow-up while the specified turn is still running.
     Enqueue {
+        /// Enables durable reconciliation of this single-use write.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        client_request_id: Option<ClientRequestId>,
         /// Guards against late submissions after a turn boundary.
         turn_id: TurnId,
         /// Captures the user prompt and its reasoning effort.

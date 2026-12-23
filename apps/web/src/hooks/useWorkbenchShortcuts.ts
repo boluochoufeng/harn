@@ -8,12 +8,20 @@ import {
 import { orderWorkspaceThreads } from "@/lib/workerThreads";
 import { useWorkbench } from "@/state/workbenchStore";
 
+const INTERRUPT_WINDOW_MS = 650;
+
 /**
  * Keyboard-first shortcut baseline (`harn-mvp-spec.md §5.1`).
  */
 export function useWorkbenchShortcuts(): void {
   const wb = useWorkbench();
-  const lastEscRef = useRef<number>(0);
+  const lastEscRef = useRef<{ threadId: string; turnId: string; at: number } | null>(null);
+  const threadId = wb.activeThread?.id;
+  const status = wb.activeThread?.status;
+  const turnId = status && "turn_id" in status ? status.turn_id : null;
+  useEffect(() => {
+    lastEscRef.current = null;
+  }, [threadId, turnId, wb.composingNewThread, wb.activeModal, wb.quotaPopoverOpen]);
 
   useEscapeLayer(Boolean(wb.activeModal), ESCAPE_LAYER_MODAL, () => {
     wb.setActiveModal(null);
@@ -28,17 +36,14 @@ export function useWorkbenchShortcuts(): void {
       wb.cancelNewThreadDraft();
       return true;
     }
-    if (
-      wb.activeThread &&
-      (wb.activeThread.status.state === "running" ||
-        wb.activeThread.status.state === "needs_decision")
-    ) {
+    if (threadId && turnId) {
       const now = Date.now();
-      if (now - lastEscRef.current < 650) {
-        void wb.cancelTurn(wb.activeThread.id);
-        lastEscRef.current = 0;
+      const last = lastEscRef.current;
+      if (last && last.threadId === threadId && last.turnId === turnId && now - last.at < INTERRUPT_WINDOW_MS) {
+        void wb.cancelTurn(threadId, turnId);
+        lastEscRef.current = null;
       } else {
-        lastEscRef.current = now;
+        lastEscRef.current = { threadId, turnId, at: now };
         wb.notify("Press Esc again to interrupt active turn");
       }
       return true;

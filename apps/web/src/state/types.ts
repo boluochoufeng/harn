@@ -113,7 +113,7 @@ export interface PendingTurnSend {
   reasoningEffort?: string;
   createdAtMs: number;
   baselineSeq: number;
-  /** Set when send failed while disconnected so reconnect history decides reconcile vs restore. */
+  /** Waits for matching history or a durable request receipt before recovery. */
   unverifiedAfterDisconnect?: boolean;
   reconciledTurnId?: string | null;
   reconciledEventSeq?: number | null;
@@ -346,7 +346,7 @@ export interface WorkbenchContextValue {
     reasoningEffort?: string;
     text?: string;
   }) => Promise<boolean>;
-  cancelTurn: (threadId: ThreadId) => Promise<void>;
+  cancelTurn: (threadId: ThreadId, turnId: TurnId) => Promise<void>;
   markThreadRead: (threadId: ThreadId, mode: MarkReadMode) => Promise<void>;
   resolveApproval: (
     threadId: ThreadId,

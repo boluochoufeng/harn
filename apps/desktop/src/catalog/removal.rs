@@ -254,7 +254,7 @@ impl CatalogState {
             (locked, Blocker::Locked),
             (!t.status.is_launchable(), Blocker::ActiveTurn),
             (
-                self.queues.get(id).is_some_and(|q| !q.items.is_empty()),
+                self.queue(id).is_some_and(|q| !q.items.is_empty()),
                 Blocker::Queued,
             ),
             (running, Blocker::RunningChild),

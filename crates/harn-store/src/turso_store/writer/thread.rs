@@ -1,8 +1,9 @@
 //! Thread lifecycle, queue, token usage, boot reconciliation, and event SQL executors.
 
 use harn_protocol::{
-    ErrorEvent, EventPayload, EventSeq, QueuedMessage, ThreadId, ThreadQueue, ThreadStatus, TurnId,
-    WorkerBatchId, WorkspaceId,
+    ClientRequestId, ErrorEvent, EventPayload, EventSeq, QueuedMessage, ThreadId, ThreadQueue,
+    ThreadReconcileRequestParams, ThreadReconcileRequestResult as Receipt,
+    ThreadRequestTarget as Target, ThreadStatus, TurnId, WorkerBatchId, WorkspaceId,
 };
 use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
@@ -17,11 +18,16 @@ use crate::models::{
     ThreadTransitionCommit, encode_thread_status,
 };
 
-use super::now_unix_ms;
+use super::{immediate, now_unix_ms, request};
 
 /// Serializes thread, usage and event mutations.
 pub(in crate::turso_store) enum ThreadWrite {
+    Reconcile {
+        params: ThreadReconcileRequestParams,
+        reply: oneshot::Sender<Result<Receipt, StoreError>>,
+    },
     CreateThread {
+        request: Option<ClientRequestId>,
         thread: NewThread,
         reply: oneshot::Sender<Result<ThreadRecord, StoreError>>,
     },
@@ -30,12 +36,14 @@ pub(in crate::turso_store) enum ThreadWrite {
         reply: oneshot::Sender<Result<DeletedThread, StoreError>>,
     },
     TransitionThreadStatus {
+        request: Option<ClientRequestId>,
         thread_id: ThreadId,
         expected: ThreadStatus,
         next: ThreadStatus,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     SaveThreadQueue {
+        request: Option<(ClientRequestId, TurnId)>,
         thread_id: ThreadId,
         queue: ThreadQueue,
         reply: oneshot::Sender<Result<(), StoreError>>,
@@ -75,8 +83,34 @@ pub(in crate::turso_store) enum ThreadWrite {
 
 pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite) {
     match command {
-        ThreadWrite::CreateThread { thread, reply } => {
-            let _ = reply.send(exec_create_thread(conn, thread, ThreadStatus::Idle).await);
+        ThreadWrite::Reconcile { params, reply } => {
+            let _ =
+                reply.send(immediate(conn, async |tx| request::reconcile(tx, params).await).await);
+        }
+        ThreadWrite::CreateThread {
+            request,
+            thread,
+            reply,
+        } => {
+            let _ = reply.send(
+                immediate(conn, async |tx| {
+                    if let Some(id) = request {
+                        request::claim(
+                            tx,
+                            &id,
+                            Target::Create {
+                                workspace_id: thread.workspace_id.clone(),
+                            },
+                            Receipt::Created {
+                                thread_id: thread.id.clone(),
+                            },
+                        )
+                        .await?;
+                    }
+                    exec_create_thread(tx, thread, ThreadStatus::Idle).await
+                })
+                .await,
+            );
         }
         ThreadWrite::DeleteIdleThread { thread_id, reply } => {
             let result = super::immediate(conn, async |tx| {
@@ -86,20 +120,63 @@ pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite)
             let _ = reply.send(result);
         }
         ThreadWrite::TransitionThreadStatus {
+            request,
             thread_id,
             expected,
             next,
             reply,
         } => {
-            let _ =
-                reply.send(exec_transition_thread_status(conn, &thread_id, &expected, &next).await);
+            let _ = reply.send(
+                immediate(conn, async |tx| {
+                    if let Some(id) = request {
+                        let ThreadStatus::Running { turn_id } = &next else {
+                            return Err(StoreError::ConstraintViolation {
+                                message: "request requires a running turn".into(),
+                            });
+                        };
+                        request::claim(
+                            tx,
+                            &id,
+                            Target::SendMessage {
+                                thread_id: thread_id.clone(),
+                            },
+                            Receipt::Launching {
+                                turn_id: turn_id.clone(),
+                            },
+                        )
+                        .await?;
+                    }
+                    exec_transition_thread_status(tx, &thread_id, &expected, &next).await
+                })
+                .await,
+            );
         }
         ThreadWrite::SaveThreadQueue {
+            request,
             thread_id,
             queue,
             reply,
         } => {
-            let _ = reply.send(exec_save_thread_queue(conn, &thread_id, &queue).await);
+            let _ = reply.send(
+                immediate(conn, async |tx| {
+                    if let Some((id, turn_id)) = request {
+                        request::claim(
+                            tx,
+                            &id,
+                            Target::Enqueue {
+                                thread_id: thread_id.clone(),
+                                turn_id,
+                            },
+                            Receipt::Enqueued {
+                                revision: queue.revision,
+                            },
+                        )
+                        .await?;
+                    }
+                    exec_save_thread_queue(tx, &thread_id, &queue).await
+                })
+                .await,
+            );
         }
         ThreadWrite::TransitionThreadStatusWithEvent { commit, reply } => {
             let _ = reply.send(exec_transition_thread_status_with_event(conn, *commit).await);
@@ -422,6 +499,11 @@ async fn exec_transition_thread_status(
             reason: reason.to_string(),
         })?;
 
+    if let Some(turn) = expected.active_turn_id()
+        && next.active_turn_id() != Some(turn)
+    {
+        request::finish(conn, thread_id, turn).await?;
+    }
     let cols = encode_thread_status(next)?;
     let now = now_unix_ms();
     let updated = conn
@@ -675,6 +757,7 @@ async fn reconcile_interrupted_threads_in_tx(
     error_code: &str,
     error_message: &str,
 ) -> Result<ReconciledBoot, StoreError> {
+    request::recover(tx).await?;
     // A restart must not silently run pending prompts, even between completion and dispatch.
     tx.execute(
         "UPDATE thread_queues SET paused = 1, revision = revision + 1 WHERE paused = 0 AND items_json <> '[]'",
@@ -826,6 +909,11 @@ pub(super) async fn append_events_in_tx(
         last_seq = last_seq
             .checked_add(1)
             .ok_or_else(|| StoreError::Database("event sequence counter overflow".to_owned()))?;
+        if let EventPayload::UserMessage(message) = &event.payload
+            && let Some(id) = &message.client_request_id
+        {
+            request::persist(tx, id, &event.thread_id, event.turn_id.as_ref(), last_seq).await?;
+        }
         let (kind, payload_json) = event.payload.to_kind_and_json()?;
         insert
             .execute((

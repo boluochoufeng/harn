@@ -13,10 +13,11 @@ use std::path::Path;
 use std::thread;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, DispatchOrigin, EnvironmentId, EventSeq,
-    FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId,
-    WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace,
-    WorkerWriteAccess, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin, EnvironmentId,
+    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
+    ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId, WorkerAccess,
+    WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess,
+    WorkspaceId,
 };
 use tokio::sync::{mpsc, oneshot};
 use turso::Builder;
@@ -395,10 +396,27 @@ impl Store for TursoStore {
         })
     }
 
-    fn create_thread(&self, thread: NewThread) -> BoxFuture<'_, Result<ThreadRecord, StoreError>> {
+    fn reconcile_request(
+        &self,
+        params: ThreadReconcileRequestParams,
+    ) -> BoxFuture<'_, Result<ThreadReconcileRequestResult, StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| WriteCommand::Thread(ThreadWrite::Reconcile { params, reply }))
+                .await
+        })
+    }
+    fn create_thread(
+        &self,
+        request: Option<ClientRequestId>,
+        thread: NewThread,
+    ) -> BoxFuture<'_, Result<ThreadRecord, StoreError>> {
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Thread(ThreadWrite::CreateThread { thread, reply })
+                WriteCommand::Thread(ThreadWrite::CreateThread {
+                    request,
+                    thread,
+                    reply,
+                })
             })
             .await
         })
@@ -433,6 +451,7 @@ impl Store for TursoStore {
 
     fn transition_thread_status(
         &self,
+        request: Option<ClientRequestId>,
         thread_id: &ThreadId,
         expected: &ThreadStatus,
         next: ThreadStatus,
@@ -442,6 +461,7 @@ impl Store for TursoStore {
         Box::pin(async move {
             self.send_write(|reply| {
                 WriteCommand::Thread(ThreadWrite::TransitionThreadStatus {
+                    request,
                     thread_id,
                     expected,
                     next,
@@ -461,6 +481,7 @@ impl Store for TursoStore {
 
     fn save_thread_queue(
         &self,
+        request: Option<(ClientRequestId, TurnId)>,
         thread_id: &ThreadId,
         queue: ThreadQueue,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
@@ -468,6 +489,7 @@ impl Store for TursoStore {
         Box::pin(async move {
             self.send_write(|reply| {
                 WriteCommand::Thread(ThreadWrite::SaveThreadQueue {
+                    request,
                     thread_id,
                     queue,
                     reply,

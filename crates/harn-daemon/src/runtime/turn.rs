@@ -24,7 +24,7 @@ use crate::ids::now_unix_ms;
 pub(super) use launch::ClaimedTurn;
 #[cfg(test)]
 pub(super) use scheduler::WakeSubmission;
-pub(super) use scheduler::{TurnInput, TurnOwnership};
+pub(super) use scheduler::{TurnInput, TurnOwnership, UserTurnSource};
 pub(super) use stream::TurnStream;
 
 /// Selects the queue write included in a turn transaction.

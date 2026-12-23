@@ -126,6 +126,7 @@ async fn timed_out_requests_hold_slots_until_first_late_response() {
 
 fn large_message(len: usize) -> harn_protocol::ThreadSendMessageParams {
     harn_protocol::ThreadSendMessageParams {
+        client_request_id: None,
         thread_id: "thread".parse().unwrap(),
         text: "x".repeat(len),
         context: None,

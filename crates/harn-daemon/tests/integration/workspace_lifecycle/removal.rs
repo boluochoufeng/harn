@@ -373,6 +373,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_active.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
@@ -388,6 +389,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thr_active.id.clone(),
                 text: "hold_open".to_owned(),
                 context: None,
@@ -628,6 +630,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_wt.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
@@ -641,6 +644,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thr_ready.id.clone(),
                 text: "complete_ready".to_owned(),
                 context: None,
@@ -895,6 +899,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws.id.clone(),
                 provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
@@ -911,6 +916,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
             .call_err(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: thread.id,
                     text: "hold_open".to_owned(),
                     context: None,
@@ -966,6 +972,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
                         thread_id: thread_id.clone(),
                         revision,
                         action: QueueAction::Enqueue {
+                            client_request_id: None,
                             turn_id: turn_id.clone(),
                             message: QueuedMessage {
                                 text: "probe".to_owned(),
@@ -1394,6 +1401,7 @@ async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_
             .call(
                 METHOD_THREAD_CREATE,
                 Some(ThreadCreateParams {
+                    client_request_id: None,
                     workspace_id: workspace_id.clone(),
                     provider_instance_id: provider.instance.id,
                     model_id: None,
@@ -1407,6 +1415,7 @@ async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_
             .call(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: thread_id.clone(),
                     text: "complete_ready".into(),
                     context: None,

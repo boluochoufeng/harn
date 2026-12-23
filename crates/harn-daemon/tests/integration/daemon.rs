@@ -214,11 +214,11 @@ async fn transition_via_running(
         turn_id: turn_id.clone(),
     };
     store
-        .transition_thread_status(thread_id, &ThreadStatus::Idle, running.clone())
+        .transition_thread_status(None, thread_id, &ThreadStatus::Idle, running.clone())
         .await
         .expect("idle -> running transition should succeed");
     store
-        .transition_thread_status(thread_id, &running, final_status)
+        .transition_thread_status(None, thread_id, &running, final_status)
         .await
         .expect("running -> target transition should succeed");
 }
@@ -240,19 +240,19 @@ async fn seed_threads_and_events(store: &dyn Store) {
     };
 
     let t_idle = store
-        .create_thread(make_thread("thr_idle"))
+        .create_thread(None, make_thread("thr_idle"))
         .await
         .expect("idle thread should insert");
     let t_dec = store
-        .create_thread(make_thread("thr_dec"))
+        .create_thread(None, make_thread("thr_dec"))
         .await
         .expect("needs_decision thread should insert");
     let t_ready = store
-        .create_thread(make_thread("thr_ready"))
+        .create_thread(None, make_thread("thr_ready"))
         .await
         .expect("ready thread should insert");
     let t_err = store
-        .create_thread(make_thread("thr_err"))
+        .create_thread(None, make_thread("thr_err"))
         .await
         .expect("error thread should insert");
 
@@ -289,6 +289,7 @@ async fn seed_threads_and_events(store: &dyn Store) {
                 thread_id: t_idle.id.clone(),
                 turn_id: None,
                 payload: EventPayload::UserMessage(UserMessageEvent {
+                    client_request_id: None,
                     text: format!("msg {idx}"),
                     context: None,
                 }),

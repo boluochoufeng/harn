@@ -44,6 +44,7 @@ async fn pages_keep_the_nearest_events_in_both_directions() {
             turn_id: None,
             created_at_ms: 1,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "x".repeat(size),
                 context: None,
             }),
@@ -145,7 +146,7 @@ async fn receipts_only_clear_the_observed_completion_or_explicit_state() {
     };
     let running = ThreadStatus::Running { turn_id: b.clone() };
     store
-        .transition_thread_status(&id, &ThreadStatus::Ready, running.clone())
+        .transition_thread_status(None, &id, &ThreadStatus::Ready, running.clone())
         .await
         .unwrap();
     let decision = ThreadId::try_new("thr_dec").unwrap();
@@ -168,7 +169,7 @@ async fn receipts_only_clear_the_observed_completion_or_explicit_state() {
         completed_seq: complete(b).await.unwrap(),
     };
     store
-        .transition_thread_status(&id, &running, ThreadStatus::Ready)
+        .transition_thread_status(None, &id, &running, ThreadStatus::Ready)
         .await
         .unwrap();
     let stale: ThreadMarkReadResult = client

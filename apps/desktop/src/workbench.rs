@@ -2,6 +2,7 @@
 //! domain controllers (`conversation`, `review`, `daemon`).
 
 mod bindings;
+mod composing;
 mod layout;
 mod lifecycle;
 mod live;
@@ -102,6 +103,7 @@ pub(crate) struct WorkbenchView {
 
 enum WorkbenchContent {
     Live {
+        editor: Box<composing::Editor>,
         neutral_stage_focus: FocusHandle,
         reader: Box<crate::conversation::LiveReader>,
     },
@@ -174,16 +176,19 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (editor, input) = composing::Editor::new(window, cx);
         let mut view = Self::shell(
             WorkbenchContent::Live {
+                editor,
                 neutral_stage_focus: cx.focus_handle(),
                 reader: Box::new(crate::conversation::LiveReader::new(cx)),
             },
             bootstrap,
-            vec![],
+            vec![input],
             window,
             cx,
         );
+        view.mount_editor(window, cx);
         view.mount_reader(window, cx);
         let _ = view.layout.toggle_diff();
         view.focus_active_center(window, cx);
@@ -581,12 +586,24 @@ impl WorkbenchView {
 
     fn show_conversation_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stage_view = StageView::Conversation;
-        self.focus_composer(window, cx);
+        self.focus_active_center(window, cx);
     }
 
     fn focus_active_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.stage_view {
-            StageView::Conversation => self.focus_composer(window, cx),
+            StageView::Conversation => {
+                if let WorkbenchContent::Live {
+                    neutral_stage_focus,
+                    ..
+                } = &self.content
+                {
+                    self.layout.set_focused_pane(PaneId::Stage);
+                    window.focus(neutral_stage_focus, cx);
+                    cx.notify();
+                } else {
+                    self.focus_composer(window, cx)
+                }
+            }
             StageView::DaemonStatus => {
                 self.layout.set_focused_pane(PaneId::Stage);
                 let focus_handle = self.daemon.focus_handle().clone();
@@ -624,11 +641,17 @@ impl WorkbenchView {
     fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let WorkbenchContent::Live {
             neutral_stage_focus,
+            editor,
             ..
         } = &self.content
         {
-            self.layout.set_focused_pane(PaneId::Stage);
-            window.focus(neutral_stage_focus, cx);
+            if self.daemon.status().navigation.active_workspace.is_some() {
+                self.layout.set_focused_pane(PaneId::Composer);
+                window.focus(&editor.view.input.focus_handle(cx), cx);
+            } else {
+                self.layout.set_focused_pane(PaneId::Stage);
+                window.focus(neutral_stage_focus, cx);
+            }
             cx.notify();
             return;
         }
@@ -837,12 +860,18 @@ impl WorkbenchView {
         {
             return false;
         }
+        if self.dismiss_editor(window, cx) {
+            return true;
+        }
         if self.reader_mut().is_some_and(|r| r.find_input().is_some()) {
             self.reading_action(crate::conversation::ReadingAction::CloseFind, window, cx);
             return true;
         }
         if self.stage_view == StageView::DaemonStatus {
             self.show_conversation_stage(window, cx);
+            return true;
+        }
+        if self.interrupt(cx) {
             return true;
         }
         if self.layout.escape_returns_to_composer() {
@@ -949,7 +978,11 @@ impl Render for WorkbenchView {
         let diff_visible = self.layout.diff().is_visible();
         let mono_font = self.fonts.mono.clone();
 
-        if let WorkbenchContent::Live { reader, .. } = &mut self.content {
+        if matches!(&self.content, WorkbenchContent::Live { .. }) {
+            self.sync_editor(_window, cx);
+        }
+        if let WorkbenchContent::Live { reader, editor, .. } = &mut self.content {
+            reader.set_pending(editor.has_pending());
             let mut width = f32::from(_window.viewport_size().width);
             if sidebar_visible {
                 width -= self.layout.sidebar_width_px();
@@ -1075,6 +1108,7 @@ impl Render for WorkbenchView {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &bindings::NewThread, w, cx| this.new_thread(w, cx)))
             .on_action(cx.listener(|this, _: &bindings::NewWorkspace, window, cx| {
                 this.new_workspace(window, cx)
             }))
@@ -1089,9 +1123,11 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &InputEnter, window, cx| {
                 // Consume `submit_on_enter`'s propagated Enter so macOS does not forward it back
                 // through `NSTextInputContext` and test `dispatch_keystroke` does not inject `\n`.
-                if !matches!(&this.content, WorkbenchContent::Fixture(f)
-                    if f.conversation.composer().focus_handle(cx).is_focused(window))
-                {
+                let input = match &this.content {
+                    WorkbenchContent::Live { editor, .. } => &editor.view.input,
+                    WorkbenchContent::Fixture(f) => f.conversation.composer(),
+                };
+                if !input.focus_handle(cx).is_focused(window) {
                     cx.propagate();
                 }
             }))
@@ -1123,8 +1159,11 @@ impl Render for WorkbenchView {
                     );
                     return;
                 }
-                if matches!(this.content, WorkbenchContent::Fixture(_)) {
-                    this.show_conversation_stage(window, cx);
+                if matches!(this.content, WorkbenchContent::Fixture(_))
+                    || this.daemon.status().navigation.active_workspace.is_some()
+                {
+                    this.stage_view = StageView::Conversation;
+                    this.focus_composer(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
@@ -1168,10 +1207,12 @@ impl Render for WorkbenchView {
                 }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                if event.keystroke.key.eq_ignore_ascii_case("enter")
-                    && let WorkbenchContent::Fixture(f) = &mut this.content
-                {
-                    f.conversation.input_guard_mut().on_enter_key_up();
+                if event.keystroke.key.eq_ignore_ascii_case("enter") {
+                    let guard = match &mut this.content {
+                        WorkbenchContent::Live { editor, .. } => &mut editor.view.guard,
+                        WorkbenchContent::Fixture(f) => f.conversation.input_guard_mut(),
+                    };
+                    guard.on_enter_key_up();
                 }
             }))
             .size_full()

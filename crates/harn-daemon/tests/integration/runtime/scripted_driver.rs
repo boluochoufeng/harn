@@ -981,6 +981,7 @@ pub(super) async fn create_thread(
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: workspace_id.clone(),
                 provider_instance_id: provider_instance_id.clone(),
                 model_id: Some("gpt-5-codex".to_owned()),
@@ -1001,6 +1002,7 @@ pub(super) async fn send_message(
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread_id.clone(),
                 text: text.to_owned(),
                 context: None,
@@ -1132,6 +1134,7 @@ pub(super) async fn assert_invalid_approval_transitions(
         .call_err(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread_id.clone(),
                 text: "overlap".to_owned(),
                 context: None,

@@ -183,6 +183,7 @@ async fn enqueue(client: &mut RpcClient, parent: &Thread) {
         parent,
         0,
         QueueAction::Enqueue {
+            client_request_id: None,
             turn_id: sent.turn_id,
             message: QueuedMessage {
                 text: "queued".into(),
@@ -681,6 +682,7 @@ async fn cancelling_wake_before_submission_releases_claim_and_holds_parent() {
                 .call(
                     METHOD_THREAD_CANCEL_TURN,
                     Some(ThreadCancelTurnParams {
+                        target: harn_protocol::CancelTarget::ActiveTurn,
                         thread_id: parent.id.clone(),
                     }),
                 )
@@ -1112,6 +1114,7 @@ async fn failure_after_cancel_retires_the_session_before_idle() {
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: parent.id.clone(),
             }),
         )
@@ -1164,6 +1167,7 @@ async fn interrupted_parent_closes_before_idle_and_wake_resumes_fresh_session() 
     let (entered, release) = driver.pause_next_close();
     let sent = send_message(&mut client, &parent.id, "wait_cancel").await;
     let cancel = ThreadCancelTurnParams {
+        target: harn_protocol::CancelTarget::ActiveTurn,
         thread_id: parent.id.clone(),
     };
     let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(&cancel)).await;
@@ -1272,6 +1276,7 @@ async fn delete_rejects_launch_stream_approval_and_interrupt_retirement() {
     );
     assert_delete_blocked(&mut client, &parent.id).await;
     let cancel = ThreadCancelTurnParams {
+        target: harn_protocol::CancelTarget::ActiveTurn,
         thread_id: parent.id.clone(),
     };
     let _: ThreadCancelTurnResult = client.call(METHOD_THREAD_CANCEL_TURN, Some(&cancel)).await;
@@ -1395,6 +1400,7 @@ async fn caller_orphan_cancel_settles_worker_run_after_restarted_session_close()
             .call::<_, ThreadCancelTurnResult>(
                 METHOD_THREAD_CANCEL_TURN,
                 Some(ThreadCancelTurnParams {
+                    target: harn_protocol::CancelTarget::ActiveTurn,
                     thread_id: cancel_worker,
                 }),
             )

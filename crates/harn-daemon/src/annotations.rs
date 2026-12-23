@@ -358,6 +358,7 @@ impl DaemonRuntime {
         // `send_message_inner` directly so we do not nest `run_owned` admission.
         let send_res = self
             .send_message_inner(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: params.target_thread_id.clone(),
                 text: prompt,
                 context: Some(context),

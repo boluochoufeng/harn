@@ -379,6 +379,7 @@ async fn run_thread(
         } => {
             let res = client
                 .thread_create(&ThreadCreateParams {
+                    client_request_id: None,
                     workspace_id,
                     provider_instance_id,
                     model_id,
@@ -395,6 +396,7 @@ async fn run_thread(
         } => {
             let res = client
                 .thread_send_message(&ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: thread_id.clone(),
                     text: message,
                     context: None,
@@ -460,9 +462,9 @@ async fn run_thread(
                 .await?;
             print_ok_or_json(format, &res, "question answered")?;
         }
-        ThreadCommand::Cancel { thread_id } => {
+        ThreadCommand::Cancel { thread_id, target } => {
             let res = client
-                .thread_cancel_turn(&ThreadCancelTurnParams { thread_id })
+                .thread_cancel_turn(&ThreadCancelTurnParams { thread_id, target })
                 .await?;
             print_ok_or_json(format, &res, "turn cancel requested")?;
         }

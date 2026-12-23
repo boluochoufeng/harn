@@ -31,6 +31,7 @@ export const METHOD_THREAD_LIST = "thread.list";
 export const METHOD_THREAD_CREATE = "thread.create";
 export const METHOD_THREAD_QUEUE = "thread.queue";
 export const METHOD_THREAD_SEND_MESSAGE = "thread.send_message";
+export const METHOD_THREAD_RECONCILE_REQUEST = "thread.reconcile_request";
 export const METHOD_THREAD_CANCEL_TURN = "thread.cancel_turn";
 export const METHOD_THREAD_DELETE = "thread.delete";
 export const METHOD_THREAD_MARK_READ = "thread.mark_read";
@@ -517,6 +518,15 @@ login_hint?: string | null, } | { "state": "unknown" };
 export type AutoWakeHold = "hold" | "clear";
 
 /**
+ * Selects either the current turn at lock acquisition or a specific observed turn.
+ */
+export type CancelTarget = { "kind": "active_turn" } | { "kind": "turn",
+/**
+ * Identifies the observed turn.
+ */
+turn_id: TurnId, };
+
+/**
  * Updates the most recent [`CatalogSnapshotNotification`] on unfiltered subscriptions.
  */
 export type CatalogChangedNotification = { "kind": "provider_worker_access_updated",
@@ -639,6 +649,11 @@ export type CheckpointId = string;
  * Kind of client connecting to `harnd`.
  */
 export type ClientKind = "desktop" | "cli" | "web";
+
+/**
+ * Identifies one client write across lost responses and reconnects.
+ */
+export type ClientRequestId = string;
 
 /**
  * Structured action classification reported by the agent for a shell command.
@@ -1999,6 +2014,10 @@ description?: string | null, };
  */
 export type QueueAction = { "kind": "get" } | { "kind": "enqueue",
 /**
+ * Enables durable reconciliation of this single-use write.
+ */
+client_request_id?: ClientRequestId,
+/**
  * Guards against late submissions after a turn boundary.
  */
 turn_id: TurnId,
@@ -2597,6 +2616,10 @@ ok: boolean, };
  */
 export type ThreadCancelTurnParams = {
 /**
+ * Selects the generation to cancel under the thread lock.
+ */
+target: CancelTarget,
+/**
  * Target thread identifier.
  */
 thread_id: ThreadId, };
@@ -2614,6 +2637,10 @@ ok: boolean, };
  * Parameters for `thread.create`.
  */
 export type ThreadCreateParams = {
+/**
+ * Enables durable reconciliation of this single-use write.
+ */
+client_request_id?: ClientRequestId,
 /**
  * Owning workspace identifier.
  */
@@ -2848,6 +2875,65 @@ revision: number,
 action: QueueAction, };
 
 /**
+ * Resolves a request against its original target without replaying it.
+ */
+export type ThreadReconcileRequestParams = {
+/**
+ * Identifies the original write independently of its transport.
+ */
+client_request_id: ClientRequestId,
+/**
+ * Binds the request to its operation and destination.
+ */
+target: ThreadRequestTarget, };
+
+/**
+ * Reports the durable outcome at reconciliation time.
+ */
+export type ThreadReconcileRequestResult = { "state": "not_committed" } | { "state": "created",
+/**
+ * Identifies the original thread even after deletion.
+ */
+thread_id: ThreadId, } | { "state": "launching",
+/**
+ * Identifies the starting turn.
+ */
+turn_id: TurnId, } | { "state": "persisted",
+/**
+ * Identifies the turn that accepted the input.
+ */
+turn_id: TurnId,
+/**
+ * Locates the canonical user message.
+ */
+event_seq: EventSeq, } | { "state": "enqueued",
+/**
+ * Records the revision immediately after insertion.
+ */
+revision: number, };
+
+/**
+ * Identifies the operation and owner of a single-use request.
+ */
+export type ThreadRequestTarget = { "kind": "create",
+/**
+ * Identifies the destination workspace.
+ */
+workspace_id: WorkspaceId, } | { "kind": "send_message",
+/**
+ * Identifies the destination thread.
+ */
+thread_id: ThreadId, } | { "kind": "enqueue",
+/**
+ * Identifies the queue owner.
+ */
+thread_id: ThreadId,
+/**
+ * Guards against a change of active turn.
+ */
+turn_id: TurnId, };
+
+/**
  * Parameters for `thread.resolve_approval`.
  */
 export type ThreadResolveApprovalParams = {
@@ -2886,6 +2972,10 @@ dispatch_depth: number, };
  * Parameters for `thread.send_message`.
  */
 export type ThreadSendMessageParams = {
+/**
+ * Enables durable reconciliation of this single-use write.
+ */
+client_request_id?: ClientRequestId,
 /**
  * Target thread identifier.
  */
@@ -3256,6 +3346,10 @@ export type UsageScope = "incremental" | "cumulative";
  * Message authored by the user to start or continue a turn.
  */
 export type UserMessageEvent = {
+/**
+ * Enables durable reconciliation of this single-use write.
+ */
+client_request_id?: ClientRequestId,
 /**
  * Complete serialized user prompt text submitted to the agent.
  */

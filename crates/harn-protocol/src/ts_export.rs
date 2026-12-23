@@ -87,13 +87,15 @@ use crate::thread::{
     DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
     METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
     METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, MarkReadMode, MarkReadOutcome,
-    PromptAttachment, PromptContext, Thread, ThreadAnswerQuestionParams,
-    ThreadAnswerQuestionResult, ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventCursor,
-    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
-    ThreadMarkReadParams, ThreadMarkReadResult, ThreadQueueParams, ThreadResolveApprovalParams,
-    ThreadResolveApprovalResult, ThreadSendMessageParams, ThreadSendMessageResult,
+    METHOD_THREAD_RECONCILE_REQUEST, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
+    MarkReadMode, MarkReadOutcome, PromptAttachment, PromptContext, Thread,
+    ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
+    ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
+    ThreadDeleteResult, ThreadEvent, ThreadEventCursor, ThreadEventsParams, ThreadEventsResult,
+    ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
+    ThreadQueueParams, ThreadReconcileRequestParams, ThreadReconcileRequestResult,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult,
 };
 use crate::worker::{
     AutoWakeHold, DispatchOrigin, METHOD_PROVIDER_SET_WORKER_ACCESS, METHOD_WORKER_CANCEL,
@@ -213,6 +215,10 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
     ("METHOD_THREAD_CREATE", METHOD_THREAD_CREATE),
     ("METHOD_THREAD_QUEUE", METHOD_THREAD_QUEUE),
     ("METHOD_THREAD_SEND_MESSAGE", METHOD_THREAD_SEND_MESSAGE),
+    (
+        "METHOD_THREAD_RECONCILE_REQUEST",
+        METHOD_THREAD_RECONCILE_REQUEST,
+    ),
     ("METHOD_THREAD_CANCEL_TURN", METHOD_THREAD_CANCEL_TURN),
     ("METHOD_THREAD_DELETE", METHOD_THREAD_DELETE),
     ("METHOD_THREAD_MARK_READ", METHOD_THREAD_MARK_READ),
@@ -483,6 +489,8 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ThreadQueueChangedNotification>();
     collector.collect::<ThreadSendMessageParams>();
     collector.collect::<ThreadSendMessageResult>();
+    collector.collect::<ThreadReconcileRequestParams>();
+    collector.collect::<ThreadReconcileRequestResult>();
     collector.collect::<ThreadCancelTurnParams>();
     collector.collect::<ThreadCancelTurnResult>();
     collector.collect::<ThreadDeleteParams>();

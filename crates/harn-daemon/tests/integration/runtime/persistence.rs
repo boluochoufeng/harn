@@ -1,6 +1,7 @@
 //! Exercises turn commit failures, subscriber visibility, and recovery on the real store.
 
 mod fault_store;
+mod receipts;
 mod thread_delete;
 mod worker_teardown;
 
@@ -124,6 +125,7 @@ async fn failed_turn(fault: Fault, prompt: &str) {
                 thread_id: id.clone(),
                 revision: 0,
                 action: QueueAction::Enqueue {
+                    client_request_id: None,
                     turn_id: turn.clone(),
                     message: QueuedMessage {
                         text: "private queued message".into(),
@@ -144,6 +146,7 @@ async fn failed_turn(fault: Fault, prompt: &str) {
             .call_err(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: id.clone(),
                     text: "retry during close".into(),
                     context: None,
@@ -355,6 +358,7 @@ async fn startup_event_failure_has_a_canonical_error() {
         .call_err(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread.id.clone(),
                 text: "prompt".into(),
                 context: None,
@@ -428,6 +432,7 @@ async fn caller_cancels_orphans_even_when_cached_session_accepts_or_does_not_kno
         server
             .store()
             .transition_thread_status(
+                None,
                 &id,
                 &initial,
                 ThreadStatus::Running {
@@ -440,6 +445,7 @@ async fn caller_cancels_orphans_even_when_cached_session_accepts_or_does_not_kno
             .call(
                 METHOD_THREAD_CANCEL_TURN,
                 Some(ThreadCancelTurnParams {
+                    target: harn_protocol::CancelTarget::ActiveTurn,
                     thread_id: id.clone(),
                 }),
             )
@@ -507,7 +513,7 @@ async fn caller_orphan_cancel_closes_restarted_session_before_exposing_idle() {
         };
         server
             .store()
-            .transition_thread_status(&id, &ThreadStatus::Ready, running.clone())
+            .transition_thread_status(None, &id, &ThreadStatus::Ready, running.clone())
             .await
             .unwrap();
 
@@ -519,6 +525,7 @@ async fn caller_orphan_cancel_closes_restarted_session_before_exposing_idle() {
                 .call::<_, ThreadCancelTurnResult>(
                     METHOD_THREAD_CANCEL_TURN,
                     Some(ThreadCancelTurnParams {
+                        target: harn_protocol::CancelTarget::ActiveTurn,
                         thread_id: cancel_thread_id,
                     }),
                 )
@@ -535,6 +542,7 @@ async fn caller_orphan_cancel_closes_restarted_session_before_exposing_idle() {
             client.call(
                 METHOD_THREAD_CANCEL_TURN,
                 Some(ThreadCancelTurnParams {
+                    target: harn_protocol::CancelTarget::ActiveTurn,
                     thread_id: id.clone(),
                 }),
             ),
@@ -557,6 +565,7 @@ async fn caller_orphan_cancel_closes_restarted_session_before_exposing_idle() {
             .call_err(
                 METHOD_THREAD_SEND_MESSAGE,
                 Some(ThreadSendMessageParams {
+                    client_request_id: None,
                     thread_id: id.clone(),
                     text: "must not overlap closing session".to_owned(),
                     context: None,
@@ -716,6 +725,7 @@ async fn caller_orphan_cancel_yields_to_workspace_removal_fence() {
     server
         .store()
         .transition_thread_status(
+            None,
             &thread_a,
             &ThreadStatus::Ready,
             ThreadStatus::Running {
@@ -748,6 +758,7 @@ async fn caller_orphan_cancel_yields_to_workspace_removal_fence() {
                 .call_err(
                     METHOD_THREAD_SEND_MESSAGE,
                     Some(ThreadSendMessageParams {
+                        client_request_id: None,
                         thread_id,
                         text: "hold_open".to_owned(),
                         context: None,
@@ -800,6 +811,7 @@ async fn caller_orphan_cancel_yields_to_workspace_removal_fence() {
                         thread_id: thread_b.clone(),
                         revision,
                         action: QueueAction::Enqueue {
+                            client_request_id: None,
                             turn_id: turn_b.clone(),
                             message: QueuedMessage {
                                 text: "probe".to_owned(),
@@ -839,6 +851,7 @@ async fn caller_orphan_cancel_yields_to_workspace_removal_fence() {
         client.call_err(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: thread_a,
             }),
         ),

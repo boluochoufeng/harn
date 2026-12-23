@@ -180,16 +180,23 @@ impl Rail {
 }
 
 /// Extracted display metadata for a [`PromptAttachment`].
-pub(super) struct AttachmentMeta<'a> {
-    pub(super) id: &'a str,
-    pub(super) label: &'a str,
-    pub(super) payload: &'a str,
-    pub(super) file_path: Option<&'a str>,
-    pub(super) icon: LucideIcon,
-    pub(super) is_file_path_only: bool,
+pub(crate) struct AttachmentMeta<'a> {
+    /// Keeps chip expansion stable across edits.
+    pub(crate) id: &'a str,
+    /// Supplies the compact chip caption.
+    pub(crate) label: &'a str,
+    /// Borrows the unmodified preview content.
+    pub(crate) payload: &'a str,
+    /// Links file-backed attachments to their path.
+    pub(crate) file_path: Option<&'a str>,
+    /// Identifies the attachment kind in prompts and drafts.
+    pub(crate) icon: LucideIcon,
+    /// Distinguishes path mentions from embedded file content.
+    pub(crate) is_file_path_only: bool,
 }
 
-pub(super) fn attachment_meta(a: &PromptAttachment) -> AttachmentMeta<'_> {
+/// Shares attachment presentation between drafts and submitted prompts.
+pub(crate) fn attachment_meta(a: &PromptAttachment) -> AttachmentMeta<'_> {
     match a {
         PromptAttachment::File {
             id,

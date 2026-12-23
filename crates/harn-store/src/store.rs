@@ -6,10 +6,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, DispatchOrigin, EnvironmentId, EventSeq,
-    FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId,
-    WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace,
-    WorkerWriteAccess, WorkspaceId,
+    AnnotationId, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin, EnvironmentId,
+    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
+    ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId, WorkerAccess,
+    WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess,
+    WorkspaceId,
 };
 
 use crate::error::StoreError;
@@ -214,12 +215,26 @@ pub trait Store: Send + Sync {
         instance_id: &ProviderInstanceId,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
+    /// Reads a bound receipt or atomically seals an unseen write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidStateTransition`] for a different target.
+    fn reconcile_request(
+        &self,
+        params: ThreadReconcileRequestParams,
+    ) -> BoxFuture<'_, Result<ThreadReconcileRequestResult, StoreError>>;
+
     /// Inserts a new conversation thread initialized in [`ThreadStatus::Idle`].
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::ConstraintViolation`] if a foreign key or primary key constraint fails.
-    fn create_thread(&self, thread: NewThread) -> BoxFuture<'_, Result<ThreadRecord, StoreError>>;
+    fn create_thread(
+        &self,
+        request: Option<ClientRequestId>,
+        thread: NewThread,
+    ) -> BoxFuture<'_, Result<ThreadRecord, StoreError>>;
 
     /// Fetches a single thread by identifier, returning `Ok(None)` when absent.
     ///
@@ -269,6 +284,7 @@ pub trait Store: Send + Sync {
     /// Returns a store error if the parent thread is gone or the write fails.
     fn save_thread_queue(
         &self,
+        request: Option<(ClientRequestId, TurnId)>,
         thread_id: &ThreadId,
         queue: ThreadQueue,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
@@ -282,6 +298,7 @@ pub trait Store: Send + Sync {
     /// `expected` or the transition is disallowed by the thread state machine.
     fn transition_thread_status(
         &self,
+        request: Option<ClientRequestId>,
         thread_id: &ThreadId,
         expected: &ThreadStatus,
         next: ThreadStatus,

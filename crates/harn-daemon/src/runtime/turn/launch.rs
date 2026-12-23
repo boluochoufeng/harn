@@ -10,8 +10,8 @@ use harn_agent::{
 use harn_ledger::UsageTotals;
 use harn_protocol::{
     EventPayload, EventSeq, McpServerSpec, QueuedMessage, RpcErrorKind, RpcErrorObject, ThreadId,
-    ThreadQueue, ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId,
-    TurnStartedEvent, UsageReport, UsageScope,
+    ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId, TurnStartedEvent,
+    UsageReport, UsageScope,
 };
 use harn_store::{ProviderInstanceRecord, StoreError, ThreadRecord, WorkspaceRecord};
 
@@ -124,7 +124,11 @@ impl DaemonRuntime {
         let message =
             queue::validated_message(params.text, params.context, params.reasoning_effort)?;
         let claim = self
-            .claim_thread_for_launch_locked(thread, message, None)
+            .claim_thread_for_launch_locked(
+                thread,
+                message,
+                UserTurnSource::Direct(params.client_request_id),
+            )
             .await?;
         drop(guard);
         self.launch_turn(claim).await
@@ -329,7 +333,7 @@ impl DaemonRuntime {
         &self,
         current: ThreadRecord,
         message: QueuedMessage,
-        queue: Option<ThreadQueue>,
+        source: UserTurnSource,
     ) -> Result<ClaimedTurn, RpcErrorObject> {
         self.workspaces
             .guards
@@ -349,49 +353,58 @@ impl DaemonRuntime {
         let running_status = ThreadStatus::Running {
             turn_id: turn_id.clone(),
         };
-        let input = TurnInput::User {
-            message,
-            source: queue.map_or(UserTurnSource::Direct, UserTurnSource::Dequeued),
-        };
-        let (user_seq, turn_guard) = if let TurnInput::User {
-            message,
-            source: UserTurnSource::Dequeued(queue),
-        } = &input
-        {
-            // Dequeue and record the prompt together so a restart cannot replay a claimed item.
-            let (seq, guard) = self
-                .transition_status_with_event_and_broadcast(
-                    &current.id,
-                    &current.workspace_id,
-                    TurnTransition {
-                        expected: &current.status,
-                        next: running_status,
-                        turn_id: turn_id.clone(),
-                        payload: user_message_payload(message),
-                        worker_effect: None,
-                        queue: QueueMutation::Replace(queue.clone()),
-                    },
-                    self.threads.claim(&current.id, &turn_id, &input),
-                )
-                .await
-                .map_err(|err| map_store_error(&err))?;
-            (Some(seq), guard)
-        } else {
-            let publication = self.projections.mutation().await;
-            self.store
-                .transition_thread_status(&current.id, &current.status, running_status.clone())
-                .await
-                .map_err(|err| map_store_error(&err))?;
-            let guard = self.threads.claim(&current.id, &turn_id, &input).await;
-            publication
-                .publish_status_and_focus(
-                    self.store(),
-                    &current.id,
-                    &current.workspace_id,
-                    running_status,
-                )
-                .await;
-            (None, guard)
+        let (input, user_seq, turn_guard) = match source {
+            UserTurnSource::Dequeued(queue) => {
+                let payload = user_message_payload(&message, None);
+                let input = TurnInput::User {
+                    message,
+                    client_request_id: None,
+                };
+                // Dequeue and record the prompt together so a restart cannot replay a claimed item.
+                let (seq, guard) = self
+                    .transition_status_with_event_and_broadcast(
+                        &current.id,
+                        &current.workspace_id,
+                        TurnTransition {
+                            expected: &current.status,
+                            next: running_status,
+                            turn_id: turn_id.clone(),
+                            payload,
+                            worker_effect: None,
+                            queue: QueueMutation::Replace(queue),
+                        },
+                        self.threads.claim(&current.id, &turn_id, &input),
+                    )
+                    .await
+                    .map_err(|err| map_store_error(&err))?;
+                (input, Some(seq), guard)
+            }
+            UserTurnSource::Direct(request) => {
+                let publication = self.projections.mutation().await;
+                self.store
+                    .transition_thread_status(
+                        request.clone(),
+                        &current.id,
+                        &current.status,
+                        running_status.clone(),
+                    )
+                    .await
+                    .map_err(|err| map_store_error(&err))?;
+                let input = TurnInput::User {
+                    message,
+                    client_request_id: request,
+                };
+                let guard = self.threads.claim(&current.id, &turn_id, &input).await;
+                publication
+                    .publish_status_and_focus(
+                        self.store(),
+                        &current.id,
+                        &current.workspace_id,
+                        running_status,
+                    )
+                    .await;
+                (input, None, guard)
+            }
         };
         Ok(ClaimedTurn {
             thread: current,
@@ -565,14 +578,18 @@ impl DaemonRuntime {
         let user_seq = match user_seq {
             Some(seq) => seq,
             None => {
-                let TurnInput::User { message, .. } = input else {
+                let TurnInput::User {
+                    message,
+                    client_request_id: request,
+                } = input
+                else {
                     unreachable!("worker inputs are committed during reservation")
                 };
                 self.append_and_broadcast_event(
                     &thread.id,
                     &thread.workspace_id,
                     turn_id,
-                    user_message_payload(message),
+                    user_message_payload(message, request.clone()),
                 )
                 .await?
             }

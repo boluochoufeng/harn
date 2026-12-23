@@ -426,13 +426,16 @@ function QuestionDockInner({
     }
   };
 
+  const status = wb.activeThread?.id === threadId ? wb.activeThread.status : null;
+  const stopTurn = status?.state === "needs_decision" && status.approval_id === approvalId
+    ? status.turn_id : null;
   const stopButton = (
     <button
       type="button"
-      disabled={readOnly}
+      disabled={readOnly || !stopTurn}
       onClick={() => {
         clearAutoAdvance();
-        void wb.cancelTurn(threadId);
+        if (stopTurn) void wb.cancelTurn(threadId, stopTurn);
       }}
       title="Stop turn (Esc twice)"
       aria-label="Stop"

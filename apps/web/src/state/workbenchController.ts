@@ -731,7 +731,8 @@ export class WorkbenchController {
       const queue = await callTransport.call(METHOD_THREAD_QUEUE, {
         thread_id: threadId,
         revision,
-        action,
+        action: action.kind === "enqueue" && !action.client_request_id
+          ? { ...action, client_request_id: crypto.randomUUID() } : action,
       });
       if (this.transport === callTransport) {
         if (!this.catalog.threads.some((t) => t.id === threadId)) return false;
@@ -764,6 +765,7 @@ export class WorkbenchController {
     title?: string;
   }): Promise<Thread> => {
     const res = await this.transport.call(METHOD_THREAD_CREATE, {
+      client_request_id: crypto.randomUUID(),
       workspace_id: params.workspaceId,
       provider_instance_id: params.providerInstanceId,
       model_id: params.modelId ?? null,
@@ -776,10 +778,10 @@ export class WorkbenchController {
     return res.thread;
   };
 
-  readonly cancelTurn = async (threadId: ThreadId): Promise<void> => {
+  readonly cancelTurn = async (threadId: ThreadId, turnId: TurnId): Promise<void> => {
     try {
-      await this.transport.call(METHOD_THREAD_CANCEL_TURN, { thread_id: threadId });
-      this.notify("Turn interrupted");
+      await this.transport.call(METHOD_THREAD_CANCEL_TURN, { thread_id: threadId, target: { kind: "turn", turn_id: turnId } });
+      this.notify("Cancellation requested");
     } catch (err) {
       this.notify(err instanceof HarnRpcError ? err.message : "Unable to cancel turn");
     }
@@ -1725,6 +1727,7 @@ export class WorkbenchController {
 
   private restoreUnverifiedPendingSends(targetTransport: RpcTransport): void {
     if (this.transport !== targetTransport) return;
+    this.threadStream.verifyUnresolvedWrites(targetTransport);
     for (const tid of this.threadStream.getPendingThreadSendIds()) {
       const thread = this.catalog.threads.find((t) => t.id === tid);
       this.threadStream.restoreUnverifiedPendingSendIfAbsent(tid, targetTransport, thread);

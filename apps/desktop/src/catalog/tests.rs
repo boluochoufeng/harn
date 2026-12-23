@@ -582,3 +582,74 @@ fn workspace_review_survives_thread_churn_but_locks_include_new_threads() {
             .all(|scope| scope.revalidated(&c, &locks).is_some())
     );
 }
+
+#[test]
+fn session_model_is_ephemeral_and_preserves_configured_model() {
+    use crate::composer::config::{Settings, resolve_composer_config};
+    use harn_protocol::{ModelInfo, ReasoningEffortCatalog, ThreadModelChangedNotification};
+    let mut c = catalog();
+    let id: ThreadId = "parent".parse().unwrap();
+    let ws: harn_protocol::WorkspaceId = "branch".parse().unwrap();
+    let model = ModelInfo {
+        id: "available".into(),
+        display_name: "Display".into(),
+        is_default: true,
+        reasoning_efforts: ReasoningEffortCatalog::RequiresModelProbe,
+    };
+    let update = |model| {
+        Update::Model(ThreadModelChangedNotification {
+            thread_id: id.clone(),
+            workspace_id: ws.clone(),
+            model,
+        })
+    };
+    c.threads.iter_mut().find(|t| t.id == id).unwrap().model_id = Some("original".into());
+    c.apply(update(Some(model.clone())));
+    assert_eq!(c.session_model(&id), Some(&model));
+    let models = [model.clone()];
+    let config = resolve_composer_config(
+        DriverKind::Agy,
+        Settings::Existing(c.thread(&id).unwrap(), c.session_model(&id)),
+        Some(&models),
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(config.model, Some("available"));
+    assert!(config.probe.is_none());
+    c.apply(update(None));
+    assert!(c.session_model(&id).is_none());
+    let config = resolve_composer_config(
+        DriverKind::Agy,
+        Settings::Existing(c.thread(&id).unwrap(), None),
+        Some(&models),
+        &[],
+        None,
+        None,
+    );
+    let unavailable = |catalog| {
+        resolve_composer_config(
+            DriverKind::Agy,
+            Settings::Existing(c.thread(&id).unwrap(), None),
+            catalog,
+            &[],
+            None,
+            None,
+        )
+        .unavailable
+    };
+    assert!(!unavailable(None));
+    assert!(unavailable(Some(&[])));
+    assert_eq!(config.model, Some("original"));
+    assert!(config.unavailable);
+    c.apply(update(Some(model.clone())));
+    assert!(catalog().session_model(&id).is_none());
+    c.apply(Update::Catalog(Box::new(Change::ThreadRemoved {
+        thread_id: id.clone(),
+        workspace_id: ws.clone(),
+        detached_child_ids: vec![],
+    })));
+    c.apply(update(Some(model)));
+    assert!(c.session_model(&id).is_none());
+    assert!(c.worker_batches(&id).is_empty());
+}

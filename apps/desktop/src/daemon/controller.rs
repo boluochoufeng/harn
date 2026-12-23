@@ -1,5 +1,8 @@
 //! Owns daemon session tasks, reconnect timers and history requests on the UI thread.
 
+mod discovery;
+pub(crate) use discovery::Brief;
+
 use std::collections::HashMap;
 
 use gpui_kit::component::WindowExt as _;
@@ -40,6 +43,7 @@ type BridgePair = (DaemonBridge, mpsc::Receiver<DaemonEvent>);
 /// Encapsulated desktop controller managing `harnd` connection state and background Tokio bridge
 /// teardown.
 pub(crate) struct DaemonController<V> {
+    discovery: discovery::Discovery,
     project: fn(&mut V) -> &mut Self,
     target: Option<ClientConfig>,
     status: DaemonStatusModel,
@@ -119,6 +123,7 @@ impl<V: 'static> DaemonController<V> {
 
         (
             Self {
+                discovery: Default::default(),
                 project,
                 target,
                 status,
@@ -289,16 +294,12 @@ impl<V: 'static> DaemonController<V> {
                     let _ = this.update(cx, |view, cx| {
                         let controller = project(view);
                         let mode = tag.mode;
-                        let selected =
-                            controller.status.navigation.active_thread() == Some(&tag.thread);
                         if controller.status.finish_history(tag, result) {
                             if mode == HistoryMode::Search {
                                 controller.load_earlier(mode, cx);
                             }
                             controller.sync_history(cx);
-                            if selected {
-                                cx.notify();
-                            }
+                            cx.notify();
                         }
                     });
                 }),
@@ -322,6 +323,29 @@ impl<V: 'static> DaemonController<V> {
             self.load_earlier(HistoryMode::Earlier, cx);
         } else {
             self.sync_history(cx);
+        }
+    }
+
+    /// Requests canonical events missing between the last snapshot and a committed send.
+    pub(crate) fn align_receipt(
+        &mut self,
+        id: &ThreadId,
+        seq: harn_protocol::EventSeq,
+        cx: &mut Context<V>,
+    ) {
+        self.status.align_receipt(id, seq);
+        self.sync_history(cx);
+    }
+
+    /// Makes a successful create navigable if its push has not yet arrived.
+    pub(crate) fn include_created(&mut self, thread: harn_protocol::Thread) {
+        if let Some(c) = &mut self.status.catalog
+            && c.workspace(&thread.workspace_id).is_some()
+            && c.thread(&thread.id).is_none()
+        {
+            c.apply(crate::catalog::Update::Catalog(Box::new(
+                harn_protocol::CatalogChangedNotification::ThreadUpserted { thread },
+            )));
         }
     }
 

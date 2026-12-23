@@ -1,5 +1,8 @@
 //! Protects local composer submissions against repeats and active IME composition.
 
+use super::PreparedPrompt;
+use super::draft::DraftRevision;
+
 /// Whether the active input handler currently has an uncommitted IME composition (marked text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CompositionState {
@@ -18,8 +21,8 @@ pub(crate) enum SubmitTrigger {
     SecondaryEnter,
     /// `Shift+Enter` key press requesting a newline.
     ShiftEnter,
-    /// Explicit click on the circular Send button.
-    SendButton,
+    /// Captures the draft displayed when the Send button was drawn.
+    SendButton(DraftRevision),
 }
 
 /// Outcome produced by [`ComposerInputGuard::decide_submit`].
@@ -36,6 +39,8 @@ pub(crate) enum SubmitDecision {
     IgnoreRepeat,
     /// Ignore because the draft is empty or whitespace-only.
     IgnoreEmpty,
+    /// Ignores clicks targeting a replaced draft.
+    IgnoreStale,
 }
 
 /// Lightweight text statistics captured for structured debug logging on each local submission.
@@ -70,6 +75,7 @@ impl SubmissionStats {
 /// and blank sends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ComposerInputGuard {
+    revision: DraftRevision,
     sent_count: usize,
     enter_submit_latched: bool,
     #[cfg(test)]
@@ -79,8 +85,9 @@ pub(crate) struct ComposerInputGuard {
 impl ComposerInputGuard {
     /// Creates an idle guard with zero recorded submissions and an unlocked Enter latch.
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
+            revision: DraftRevision::default(),
             sent_count: 0,
             enter_submit_latched: false,
             #[cfg(test)]
@@ -108,16 +115,26 @@ impl ComposerInputGuard {
         self.last_submission
     }
 
+    /// Identifies the edit currently guarded by this input.
+    pub(crate) fn revision(&self) -> DraftRevision {
+        self.revision
+    }
+
     /// Decides whether `trigger` should submit, insert a newline, or be ignored.
     #[must_use]
     pub(crate) fn decide_submit(
         &self,
         trigger: SubmitTrigger,
         composition: CompositionState,
-        draft: &str,
+        draft: &PreparedPrompt,
     ) -> SubmitDecision {
         if composition == CompositionState::Composing {
             return SubmitDecision::IgnoreComposing;
+        }
+        if let SubmitTrigger::SendButton(observed) = trigger
+            && observed != self.revision
+        {
+            return SubmitDecision::IgnoreStale;
         }
         if trigger == SubmitTrigger::ShiftEnter {
             return SubmitDecision::InsertNewline;
@@ -129,7 +146,7 @@ impl ComposerInputGuard {
         {
             return SubmitDecision::IgnoreRepeat;
         }
-        if draft.trim().is_empty() {
+        if draft.text.is_empty() {
             return SubmitDecision::IgnoreEmpty;
         }
         SubmitDecision::Submit
@@ -142,6 +159,7 @@ impl ComposerInputGuard {
         trigger: SubmitTrigger,
         submitted_text: &str,
     ) -> SubmissionStats {
+        self.revision.advance();
         self.sent_count += 1;
         if matches!(
             trigger,
@@ -164,6 +182,7 @@ impl ComposerInputGuard {
 
     /// Unlocks the Enter repeat latch when the draft is edited by the user.
     pub(crate) fn on_draft_changed(&mut self) {
+        self.revision.advance();
         self.enter_submit_latched = false;
     }
 
@@ -177,16 +196,42 @@ impl ComposerInputGuard {
 mod tests {
     use super::*;
     #[test]
+    fn rendered_button_cannot_submit_a_replaced_or_consumed_draft() {
+        let mut guard = ComposerInputGuard::new();
+        let prompt = PreparedPrompt::prepare("same text", &[]).unwrap();
+        let old = SubmitTrigger::SendButton(guard.revision());
+        guard.on_draft_changed();
+        assert_eq!(
+            guard.decide_submit(old, CompositionState::Inactive, &prompt),
+            SubmitDecision::IgnoreStale
+        );
+        let current = SubmitTrigger::SendButton(guard.revision());
+        assert_eq!(
+            guard.decide_submit(current, CompositionState::Inactive, &prompt),
+            SubmitDecision::Submit
+        );
+        guard.record_submission(current, &prompt.text);
+        assert_eq!(
+            guard.decide_submit(current, CompositionState::Inactive, &prompt),
+            SubmitDecision::IgnoreStale
+        );
+    }
+
+    #[test]
     fn composing_blocks_all_submit_triggers() {
         let guard = ComposerInputGuard::new();
         for trigger in [
             SubmitTrigger::Enter,
             SubmitTrigger::SecondaryEnter,
             SubmitTrigger::ShiftEnter,
-            SubmitTrigger::SendButton,
+            SubmitTrigger::SendButton(guard.revision()),
         ] {
             assert_eq!(
-                guard.decide_submit(trigger, CompositionState::Composing, "nihao"),
+                guard.decide_submit(
+                    trigger,
+                    CompositionState::Composing,
+                    &PreparedPrompt::prepare("nihao", &[]).unwrap()
+                ),
                 SubmitDecision::IgnoreComposing,
                 "trigger {trigger:?}"
             );
@@ -200,18 +245,26 @@ mod tests {
             guard.decide_submit(
                 SubmitTrigger::ShiftEnter,
                 CompositionState::Inactive,
-                "hello"
+                &PreparedPrompt::prepare("hello", &[]).unwrap()
             ),
             SubmitDecision::InsertNewline
         );
         for blank in ["", "   ", "\n\t  \n"] {
             assert_eq!(
-                guard.decide_submit(SubmitTrigger::Enter, CompositionState::Inactive, blank),
+                guard.decide_submit(
+                    SubmitTrigger::Enter,
+                    CompositionState::Inactive,
+                    &PreparedPrompt::prepare(blank, &[]).unwrap()
+                ),
                 SubmitDecision::IgnoreEmpty,
                 "blank {blank:?}"
             );
             assert_eq!(
-                guard.decide_submit(SubmitTrigger::SendButton, CompositionState::Inactive, blank),
+                guard.decide_submit(
+                    SubmitTrigger::SendButton(guard.revision()),
+                    CompositionState::Inactive,
+                    &PreparedPrompt::prepare(blank, &[]).unwrap()
+                ),
                 SubmitDecision::IgnoreEmpty,
                 "blank button {blank:?}"
             );
@@ -222,7 +275,11 @@ mod tests {
     fn keyboard_submission_latches_repeat_and_resets_on_key_up_edit_or_blur() {
         let mut guard = ComposerInputGuard::new();
         assert_eq!(
-            guard.decide_submit(SubmitTrigger::Enter, CompositionState::Inactive, "你好"),
+            guard.decide_submit(
+                SubmitTrigger::Enter,
+                CompositionState::Inactive,
+                &PreparedPrompt::prepare("你好", &[]).unwrap()
+            ),
             SubmitDecision::Submit
         );
         let stats = guard.record_submission(SubmitTrigger::Enter, "你好");
@@ -231,23 +288,27 @@ mod tests {
         assert_eq!(guard.last_submission(), Some(stats));
 
         assert_eq!(
-            guard.decide_submit(SubmitTrigger::Enter, CompositionState::Inactive, "again"),
+            guard.decide_submit(
+                SubmitTrigger::Enter,
+                CompositionState::Inactive,
+                &PreparedPrompt::prepare("again", &[]).unwrap()
+            ),
             SubmitDecision::IgnoreRepeat
         );
         assert_eq!(
             guard.decide_submit(
                 SubmitTrigger::SecondaryEnter,
                 CompositionState::Inactive,
-                "again"
+                &PreparedPrompt::prepare("again", &[]).unwrap()
             ),
             SubmitDecision::IgnoreRepeat
         );
         // Explicit button click is not suppressed by the keyboard Enter latch.
         assert_eq!(
             guard.decide_submit(
-                SubmitTrigger::SendButton,
+                SubmitTrigger::SendButton(guard.revision()),
                 CompositionState::Inactive,
-                "again"
+                &PreparedPrompt::prepare("again", &[]).unwrap()
             ),
             SubmitDecision::Submit
         );
@@ -255,7 +316,11 @@ mod tests {
         guard.on_enter_key_up();
         assert!(!guard.is_enter_latched());
         assert_eq!(
-            guard.decide_submit(SubmitTrigger::Enter, CompositionState::Inactive, "again"),
+            guard.decide_submit(
+                SubmitTrigger::Enter,
+                CompositionState::Inactive,
+                &PreparedPrompt::prepare("again", &[]).unwrap()
+            ),
             SubmitDecision::Submit
         );
 
@@ -269,7 +334,7 @@ mod tests {
         guard.on_blur();
         assert!(!guard.is_enter_latched());
 
-        let _ = guard.record_submission(SubmitTrigger::SendButton, "button");
+        let _ = guard.record_submission(SubmitTrigger::SendButton(guard.revision()), "button");
         assert!(!guard.is_enter_latched());
         assert_eq!(guard.sent_count(), 4);
     }

@@ -81,6 +81,7 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id.clone(),
                 provider_instance_id: prov.instance.id,
                 model_id: None,
@@ -93,6 +94,7 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
         .call_err(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thr.thread.id.clone(),
                 text: "Hello Codex".to_owned(),
                 context: None,

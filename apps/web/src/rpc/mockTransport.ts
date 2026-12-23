@@ -19,6 +19,7 @@ import {
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
   METHOD_THREAD_ANSWER_QUESTION,
   METHOD_THREAD_CANCEL_TURN,
+  METHOD_THREAD_RECONCILE_REQUEST,
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
@@ -58,6 +59,8 @@ import {
   RPC_CODE_INVALID_STATE_TRANSITION,
   RPC_CODE_NOT_FOUND,
   RPC_CODE_SSH_BOOTSTRAP_FAILED,
+  type ThreadRequestTarget,
+  type ThreadReconcileRequestResult,
   type AnnotationId,
   type AnnotationStatus,
   type DiffAnnotation,
@@ -312,6 +315,21 @@ export class MockTransport implements RpcTransport {
   private events: ThreadEvent[];
   private readonly pendingDecisions: Map<ThreadId, QueuedDecision[]>;
   private workerBatches: WorkerBatchSummary[];
+  private readonly receipts = new Map<string, { owner: string; result: ThreadReconcileRequestResult }>();
+
+  private requestOwner(target: ThreadRequestTarget): string {
+    if (target.kind === "create") return JSON.stringify([target.kind, target.workspace_id]);
+    return JSON.stringify([target.kind, target.thread_id, target.kind === "enqueue" ? target.turn_id : null]);
+  }
+
+  private claim(id: string | undefined, target: ThreadRequestTarget, result: ThreadReconcileRequestResult) {
+    if (id === undefined) return;
+    if (this.receipts.has(id)) {
+      throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Request already claimed" });
+    }
+    this.receipts.set(id, { owner: this.requestOwner(target), result });
+  }
+
   private readonly queues = new Map<ThreadId, ThreadQueue>();
   private readonly activeTurnTimers = new Map<ThreadId, Set<ReturnType<typeof setTimeout>>>();
   private annotations: DiffAnnotation[];
@@ -1404,6 +1422,19 @@ export class MockTransport implements RpcTransport {
         return { threads: list } as RpcMethodMap[M]["result"];
       }
 
+      case METHOD_THREAD_RECONCILE_REQUEST: {
+        const p = params as RpcMethodMap[typeof METHOD_THREAD_RECONCILE_REQUEST]["params"];
+        const saved = this.receipts.get(p.client_request_id);
+        if (!saved) {
+          this.claim(p.client_request_id, p.target, { state: "not_committed" });
+          return { state: "not_committed" } as RpcMethodMap[M]["result"];
+        }
+        if (saved.owner !== this.requestOwner(p.target)) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Request target mismatch" });
+        }
+        return saved.result as RpcMethodMap[M]["result"];
+      }
+
       case METHOD_THREAD_CREATE: {
         const p = params as RpcMethodMap[typeof METHOD_THREAD_CREATE]["params"];
         const ws = this.workspaces.find((w) => w.id === p.workspace_id);
@@ -1433,6 +1464,7 @@ export class MockTransport implements RpcTransport {
           created_at_ms: now,
           updated_at_ms: now,
         };
+        this.claim(p.client_request_id, { kind: "create", workspace_id: ws.id }, { state: "created", thread_id: thread.id });
         this.threads.push(thread);
         this.emit({
           method: NOTIF_CATALOG_CHANGED,
@@ -1469,6 +1501,10 @@ export class MockTransport implements RpcTransport {
           case "resume": paused = false; break;
         }
         const queue = { revision: revision + 1, paused: paused && items.length > 0, items };
+        if (action.kind === "enqueue") {
+          this.claim(action.client_request_id, { kind: "enqueue", thread_id, turn_id: action.turn_id },
+            { state: "enqueued", revision: queue.revision });
+        }
         this.publishQueue(thread, queue);
         if (action.kind === "resume" && thread.status.state !== "running" && thread.status.state !== "needs_decision") {
           this.runQueueHead(thread, queue);
@@ -1494,7 +1530,7 @@ export class MockTransport implements RpcTransport {
           });
         }
 
-        return this.startTurn(thread, trimmed, p.context) as RpcMethodMap[M]["result"];
+        return this.startTurn(thread, trimmed, p.context, p.client_request_id) as RpcMethodMap[M]["result"];
       }
 
       case METHOD_THREAD_CANCEL_TURN: {
@@ -1506,6 +1542,9 @@ export class MockTransport implements RpcTransport {
             message: "thread has no active turn to cancel",
             data: { kind: "invalid_state_transition" },
           });
+        }
+        if (p.target.kind === "turn" && thread.status.turn_id !== p.target.turn_id) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Turn changed" });
         }
         this.cancelMockTurn(thread, thread.status.turn_id);
         return { ok: true } as RpcMethodMap[M]["result"];
@@ -2319,12 +2358,15 @@ export class MockTransport implements RpcTransport {
     });
   }
 
-  private startTurn(thread: Thread, text: string, context?: PromptContext) {
+  private startTurn(thread: Thread, text: string, context?: PromptContext, requestId?: string) {
     const turnId = this.genId("turn");
+    this.claim(requestId, { kind: "send_message", thread_id: thread.id }, { state: "launching", turn_id: turnId });
     const seq = this.appendEvent(thread, turnId, {
       kind: "user_message",
-      payload: context ? { text, context } : { text },
+      payload: { text, context, client_request_id: requestId },
     });
+    const receipt = requestId && this.receipts.get(requestId);
+    if (receipt) receipt.result = { state: "persisted", turn_id: turnId, event_seq: seq };
     this.appendEvent(thread, turnId, {
       kind: "turn_started",
       payload: { turn_id: turnId },

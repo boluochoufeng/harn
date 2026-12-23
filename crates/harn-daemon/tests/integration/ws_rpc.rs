@@ -360,29 +360,32 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
         .await
         .unwrap();
     store
-        .create_thread(NewThread {
-            role: harn_protocol::ThreadRole::User,
-            id: thread_id.clone(),
-            workspace_id: workspace_id.clone(),
-            parent_thread_id: None,
-            provider_instance_id: provider_id.clone(),
-            model_id: Some("gpt-5.4".to_owned()),
-            permission_mode: Some("auto".to_owned()),
-            provider_session_id: None,
-            title: "Seeded Ready Thread".to_owned(),
-            created_at_ms: 1_300,
-        })
+        .create_thread(
+            None,
+            NewThread {
+                role: harn_protocol::ThreadRole::User,
+                id: thread_id.clone(),
+                workspace_id: workspace_id.clone(),
+                parent_thread_id: None,
+                provider_instance_id: provider_id.clone(),
+                model_id: Some("gpt-5.4".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+                provider_session_id: None,
+                title: "Seeded Ready Thread".to_owned(),
+                created_at_ms: 1_300,
+            },
+        )
         .await
         .unwrap();
     let running = ThreadStatus::Running {
         turn_id: turn_id.clone(),
     };
     store
-        .transition_thread_status(&thread_id, &ThreadStatus::Idle, running.clone())
+        .transition_thread_status(None, &thread_id, &ThreadStatus::Idle, running.clone())
         .await
         .unwrap();
     store
-        .transition_thread_status(&thread_id, &running, ThreadStatus::Ready)
+        .transition_thread_status(None, &thread_id, &running, ThreadStatus::Ready)
         .await
         .unwrap();
     store
@@ -390,6 +393,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             thread_id: thread_id.clone(),
             turn_id: Some(turn_id),
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "hello from store".to_owned(),
                 context: None,
             }),
@@ -446,6 +450,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
     assert_eq!(
         replayed_payload.payload,
         EventPayload::UserMessage(UserMessageEvent {
+            client_request_id: None,
             text: "hello from store".to_owned(),
             context: None,
         })
@@ -520,6 +525,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             6,
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: proj.workspace.id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),

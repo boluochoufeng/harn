@@ -98,9 +98,7 @@ impl WorkbenchView {
                             nested,
                             selected: nav.active_thread() == Some(&t.id),
                             provider: if mixed_providers {
-                                c.provider_instances
-                                    .iter()
-                                    .find(|p| p.id == t.provider_instance_id)
+                                c.provider(&t.provider_instance_id)
                                     .map(|p| p.label.clone())
                                     .unwrap_or_default()
                             } else {
@@ -251,6 +249,17 @@ impl WorkbenchView {
                         .on_click(cx.listener(|this, _, window, cx| this.jump_back(window, cx))),
                 )
             })
+            .when(
+                self.daemon.status().navigation.active_workspace.is_some(),
+                |el| {
+                    el.child(
+                        icon_action_button("stage-new-tab", IconName::Plus, palette)
+                            .test_support()
+                            .aria_label("New thread")
+                            .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx))),
+                    )
+                },
+            )
             .child(strip)
             .when_some(self.daemon.status().navigation.active_thread(), |el, id| {
                 el.child(

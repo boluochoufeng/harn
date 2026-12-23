@@ -239,3 +239,27 @@ CREATE INDEX IF NOT EXISTS idx_threads_focus      ON threads(status, updated_at_
 CREATE INDEX IF NOT EXISTS idx_events_thread_seq  ON events(thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_annotations_ws     ON diff_annotations(workspace_id, status, file_path);
 CREATE INDEX IF NOT EXISTS idx_checkpoints_ws     ON checkpoints(workspace_id, created_at_ms DESC);
+
+-- Receipts outlive deleted threads so delayed requests cannot claim an old ID.
+CREATE TABLE IF NOT EXISTS client_requests (
+    client_request_id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_thread_id TEXT,
+    turn_id TEXT,
+    event_seq INTEGER,
+    queue_revision INTEGER,
+    CHECK (
+        (kind = 'create' AND state IN ('not_committed', 'created')) OR
+        (kind = 'send_message' AND state IN ('not_committed', 'launching', 'persisted')) OR
+        (kind = 'enqueue' AND state IN ('not_committed', 'enqueued'))
+    ),
+    CHECK ((created_thread_id IS NOT NULL) = (state = 'created')),
+    CHECK ((turn_id IS NOT NULL) = (kind = 'enqueue' OR state IN ('launching', 'persisted'))),
+    CHECK ((event_seq IS NOT NULL) = (state = 'persisted') AND (event_seq IS NULL OR event_seq > 0)),
+    CHECK ((queue_revision IS NOT NULL) = (state = 'enqueued') AND (queue_revision IS NULL OR queue_revision > 0))
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS client_requests_launching
+    ON client_requests (target_id, turn_id) WHERE state = 'launching';

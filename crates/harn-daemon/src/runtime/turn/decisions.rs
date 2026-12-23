@@ -296,6 +296,16 @@ impl DaemonRuntime {
                 ));
             };
 
+            match &params.target {
+                harn_protocol::CancelTarget::ActiveTurn => {}
+                harn_protocol::CancelTarget::Turn { turn_id: observed } if observed == turn_id => {}
+                _ => {
+                    return Err(RpcErrorObject::from_kind(
+                        RpcErrorKind::InvalidStateTransition,
+                        "observed turn is no longer active",
+                    ));
+                }
+            }
             runtime
                 .cancel_locked(&thread, turn_id, None, thread_guard)
                 .await?;

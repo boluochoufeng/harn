@@ -363,11 +363,19 @@ async fn all_post_handshake_methods() {
     );
     rpc!(
         60,
+        thread_reconcile_request,
+        "thread.reconcile_request",
+        ThreadReconcileRequestResult,
+        json!({"state":"persisted","turn_id":"u","event_seq":5}),
+        json!({"client_request_id":"request","target":{"kind":"send_message","thread_id":"t"}})
+    );
+    rpc!(
+        60,
         thread_cancel_turn,
         "thread.cancel_turn",
         ThreadCancelTurnResult,
         json!({"ok":true}),
-        json!({"thread_id":"t"})
+        json!({"thread_id":"t","target":{"kind":"turn","turn_id":"u"}})
     );
     rpc!(
         60,

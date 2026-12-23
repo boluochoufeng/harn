@@ -119,18 +119,21 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .await
         .unwrap();
     store
-        .create_thread(NewThread {
-            role: harn_protocol::ThreadRole::User,
-            id: child_thr.clone(),
-            workspace_id: child_ws.clone(),
-            parent_thread_id: Some(seed.thread.clone()),
-            provider_instance_id: seed.provider.clone(),
-            model_id: Some("gpt-5-codex".to_owned()),
-            permission_mode: Some("auto".to_owned()),
-            provider_session_id: None,
-            title: "Child thread".to_owned(),
-            created_at_ms: 1_550,
-        })
+        .create_thread(
+            None,
+            NewThread {
+                role: harn_protocol::ThreadRole::User,
+                id: child_thr.clone(),
+                workspace_id: child_ws.clone(),
+                parent_thread_id: Some(seed.thread.clone()),
+                provider_instance_id: seed.provider.clone(),
+                model_id: Some("gpt-5-codex".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+                provider_session_id: None,
+                title: "Child thread".to_owned(),
+                created_at_ms: 1_550,
+            },
+        )
         .await
         .unwrap();
 
@@ -139,6 +142,7 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
             thread_id: seed.thread.clone(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "parent msg".to_owned(),
                 context: None,
             }),
@@ -151,6 +155,7 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
             thread_id: child_thr.clone(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "child msg".to_owned(),
                 context: None,
             }),
@@ -184,18 +189,21 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
         .await
         .unwrap();
     store
-        .create_thread(NewThread {
-            role: harn_protocol::ThreadRole::User,
-            id: other_thr.clone(),
-            workspace_id: other_ws.clone(),
-            parent_thread_id: None,
-            provider_instance_id: seed.provider.clone(),
-            model_id: Some("gpt-5-codex".to_owned()),
-            permission_mode: Some("auto".to_owned()),
-            provider_session_id: None,
-            title: "Other thread".to_owned(),
-            created_at_ms: 1_720,
-        })
+        .create_thread(
+            None,
+            NewThread {
+                role: harn_protocol::ThreadRole::User,
+                id: other_thr.clone(),
+                workspace_id: other_ws.clone(),
+                parent_thread_id: None,
+                provider_instance_id: seed.provider.clone(),
+                model_id: Some("gpt-5-codex".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+                provider_session_id: None,
+                title: "Other thread".to_owned(),
+                created_at_ms: 1_720,
+            },
+        )
         .await
         .unwrap();
 
@@ -244,6 +252,7 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
             thread_id: other_thr,
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "after project delete".to_owned(),
                 context: None,
             }),

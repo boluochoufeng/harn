@@ -275,6 +275,7 @@ fn thread_dtos_round_trip() {
         threads: vec![thread.clone()],
     });
     assert_json_round_trip(&ThreadCreateParams {
+        client_request_id: None,
         workspace_id,
         provider_instance_id: instance_id,
         model_id: Some("gpt-5-codex".to_owned()),
@@ -283,6 +284,7 @@ fn thread_dtos_round_trip() {
     });
     assert_json_round_trip(&ThreadCreateResult { thread });
     assert_json_round_trip(&ThreadSendMessageParams {
+        client_request_id: None,
         thread_id: thread_id.clone(),
         text: "Run cargo test".to_owned(),
         context: None,
@@ -293,6 +295,7 @@ fn thread_dtos_round_trip() {
         event_seq: EventSeq::new(10),
     });
     assert_json_round_trip(&ThreadCancelTurnParams {
+        target: harn_protocol::CancelTarget::ActiveTurn,
         thread_id: thread_id.clone(),
     });
     assert_json_round_trip(&ThreadCancelTurnResult { ok: true });
@@ -749,5 +752,67 @@ fn thread_deletion_round_trips_with_and_without_children() {
         };
         assert_json_round_trip(&change);
         assert_eq!(serde_json::to_value(change).unwrap(), expected);
+    }
+}
+
+#[test]
+fn single_use_requests_and_cancel_targets_have_explicit_wire_shapes() {
+    use harn_protocol::{
+        CancelTarget, ThreadReconcileRequestParams as Query,
+        ThreadReconcileRequestResult as Receipt, ThreadRequestTarget as Target,
+    };
+    let thread_id: ThreadId = "thread".parse().unwrap();
+    let turn_id: TurnId = "turn".parse().unwrap();
+    assert!(
+        serde_json::from_value::<ThreadCancelTurnParams>(json!({"thread_id":"thread"})).is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(CancelTarget::ActiveTurn).unwrap(),
+        json!({"kind":"active_turn"})
+    );
+    assert_eq!(
+        serde_json::to_value(CancelTarget::Turn {
+            turn_id: turn_id.clone()
+        })
+        .unwrap(),
+        json!({"kind":"turn","turn_id":"turn"})
+    );
+    for target in [
+        Target::Create {
+            workspace_id: "workspace".parse().unwrap(),
+        },
+        Target::SendMessage {
+            thread_id: thread_id.clone(),
+        },
+        Target::Enqueue {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+        },
+    ] {
+        assert_json_round_trip(&Query {
+            client_request_id: "request".parse().unwrap(),
+            target,
+        });
+    }
+    for (result, state) in [
+        (Receipt::NotCommitted, "not_committed"),
+        (Receipt::Created { thread_id }, "created"),
+        (
+            Receipt::Launching {
+                turn_id: turn_id.clone(),
+            },
+            "launching",
+        ),
+        (
+            Receipt::Persisted {
+                turn_id,
+                event_seq: EventSeq(42),
+            },
+            "persisted",
+        ),
+        (Receipt::Enqueued { revision: 3 }, "enqueued"),
+    ] {
+        assert_json_round_trip(&result);
+        assert_eq!(serde_json::to_value(result).unwrap()["state"], state);
     }
 }

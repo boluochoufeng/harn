@@ -1,5 +1,6 @@
 //! Exercises window-level dialogs against an independently driven subscription socket.
 
+mod composing;
 mod reading;
 mod reconnect;
 use super::*;
@@ -23,6 +24,10 @@ impl Desktop {
     }
 
     fn open_with_history(cx: &mut TestAppContext, manual: bool) -> Self {
+        Self::open_with_queries(cx, manual, false)
+    }
+
+    fn open_with_queries(cx: &mut TestAppContext, manual: bool, discovery: bool) -> Self {
         let socket = TempSocket::new("form");
         let (tx, requests) = std_mpsc::channel();
         let (frames, mut rx) = mpsc::unbounded_channel::<RpcFrame>();
@@ -44,6 +49,10 @@ impl Desktop {
                 tokio::select! {
                     () = async {
                         while let Some(req) = read_request(&mut reader).await {
+                            if !discovery && let Some(response) = discovery_response(&req) {
+                                replies.send(RpcFrame::Response(response)).unwrap();
+                                continue;
+                            }
                             if !manual && req.method == harn_protocol::METHOD_THREAD_EVENTS {
                                 replies.send(RpcFrame::Response(empty_history(req))).unwrap();
                                 continue;
@@ -1126,9 +1135,14 @@ fn live_reader_retries_latest_and_backfills_the_partial_tail(cx: &mut TestAppCon
     );
     d.ok(before,json!({"events":[milestone(1,"user_message",json!({"text":"question"})),milestone(2,"assistant_message",json!({"item_id":"answer","text":"saved"}))],"has_more":true}));
     d.assistant("saved");
-    assert!(!d.has("composer-send-circle"));
+    assert!(d.has("composer-send-circle"));
     d.primary("l");
-    d.cx.update(|w, cx| assert!(neutral(d.view.read(cx)).is_focused(w)));
+    d.cx.update(|w, cx| {
+        assert!(matches!(
+            w.focused_input(cx),
+            Some(gpui_kit::component::input::AnyInputState::Textarea(_))
+        ))
+    });
     assert!(d.requests.try_recv().is_err());
 }
 

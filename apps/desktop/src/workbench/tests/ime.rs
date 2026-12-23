@@ -286,7 +286,8 @@ fn ime_composition_blocks_enter_shortcuts_and_commits_cleanly(cx: &mut TestAppCo
     }
     cx.update(|window, cx| {
         view.update(cx, |wb, cx| {
-            wb.handle_composer_submit(SubmitTrigger::SendButton, window, cx);
+            let revision = wb.fixture().conversation.input_guard().revision();
+            wb.handle_composer_submit(SubmitTrigger::SendButton(revision), window, cx);
         });
     });
     draw_frame(&mut cx);
@@ -1393,7 +1394,8 @@ fn focus_return_blur_unlock_and_multi_turn_send_count_accuracy(cx: &mut TestAppC
     });
     cx.update(|window, cx| {
         view.update(cx, |wb, cx| {
-            wb.handle_composer_submit(SubmitTrigger::SendButton, window, cx);
+            let revision = wb.fixture().conversation.input_guard().revision();
+            wb.handle_composer_submit(SubmitTrigger::SendButton(revision), window, cx);
         });
     });
     draw_frame(&mut cx);

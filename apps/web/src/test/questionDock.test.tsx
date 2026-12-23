@@ -34,6 +34,7 @@ vi.mock("@/state/workbenchStore", () => ({
   useWorkbench: () => ({
     answerQuestion,
     cancelTurn,
+    activeThread: { id: "thr_1", status: { state: "needs_decision", turn_id: "turn_kb", approval_id: "apr_kb" } },
     updateQueue,
     activeQueue: mockActiveQueue,
     loadedThreadIds: new Set<string>(),
@@ -703,7 +704,7 @@ describe("QuestionDock interactions", () => {
 
     // Stop calls cancelTurn.
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    expect(cancelTurn).toHaveBeenCalledWith("thr_1");
+    expect(cancelTurn).toHaveBeenCalledWith("thr_1", "turn_kb");
   });
 
   it("advances on bare Enter inside input on non-final step without blind-submitting final step", () => {

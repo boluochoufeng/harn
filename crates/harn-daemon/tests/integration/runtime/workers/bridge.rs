@@ -209,6 +209,7 @@ async fn failed_start_revokes_unredeemed_pending_token() {
         client.call_err(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: parent.id.clone(),
                 text: "failed launch".into(),
                 context: None,
@@ -270,6 +271,7 @@ async fn cancellation_blocks_mutations_until_the_next_turn_on_the_same_bridge() 
         .call(
             METHOD_THREAD_CANCEL_TURN,
             Some(ThreadCancelTurnParams {
+                target: harn_protocol::CancelTarget::ActiveTurn,
                 thread_id: parent.id.clone(),
             }),
         )

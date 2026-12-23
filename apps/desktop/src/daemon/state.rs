@@ -217,8 +217,9 @@ pub(super) enum Event {
     Failed(DaemonErrorReport),
 }
 
+/// Distinguishes successive catalog snapshots on one socket.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-struct ProjectionGen(u64);
+pub(super) struct ProjectionGen(u64);
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct HistoryRequestId(u64);
 
@@ -250,7 +251,8 @@ pub(super) struct HistoryRequest {
 pub(crate) struct DaemonStatusModel {
     /// Owns durable history and ephemeral overlays on the UI thread.
     pub(crate) timeline: ThreadTimelineStore,
-    projection: ProjectionGen,
+    /// Scopes discovery and history to the committed snapshot.
+    pub(super) projection: ProjectionGen,
     request: HistoryRequestId,
     pending: HashMap<ThreadId, HistoryRequest>,
     recovery: HashMap<ThreadId, ThreadEventCursor>,

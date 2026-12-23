@@ -12,12 +12,16 @@ use crate::agent::{
 };
 use crate::domain::{ApprovalDecision, EventKind};
 use crate::error::ProtocolError;
-use crate::ids::{ApprovalId, TurnId};
+use crate::ids::{ApprovalId, ClientRequestId, TurnId};
 use crate::thread::PromptContext;
 
 /// Message authored by the user to start or continue a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UserMessageEvent {
+    /// Enables durable reconciliation of this single-use write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_request_id: Option<ClientRequestId>,
     /// Complete serialized user prompt text submitted to the agent.
     pub text: String,
     /// Original composer content for display, separate from the serialized agent prompt.

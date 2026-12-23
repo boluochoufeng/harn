@@ -122,6 +122,7 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
             thread_id: seed.thread.clone(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "hello".to_owned(),
                 context: None,
             }),
@@ -451,11 +452,11 @@ async fn reopen_preserves_state_and_unix_file_permissions() {
         approval_id: approval_id.clone(),
     };
     store
-        .transition_thread_status(&seed.thread, &ThreadStatus::Idle, running.clone())
+        .transition_thread_status(None, &seed.thread, &ThreadStatus::Idle, running.clone())
         .await
         .unwrap();
     store
-        .transition_thread_status(&seed.thread, &running, needs_decision.clone())
+        .transition_thread_status(None, &seed.thread, &running, needs_decision.clone())
         .await
         .unwrap();
 
@@ -538,6 +539,7 @@ async fn object_safe_arc_dyn_store_and_non_blocking_drop() {
     let turn_id = TurnId::try_new("trn_dyn").unwrap();
     store
         .transition_thread_status(
+            None,
             &seed.thread,
             &ThreadStatus::Idle,
             ThreadStatus::Running {
@@ -548,6 +550,7 @@ async fn object_safe_arc_dyn_store_and_non_blocking_drop() {
         .unwrap();
     store
         .transition_thread_status(
+            None,
             &seed.thread,
             &ThreadStatus::Running {
                 turn_id: turn_id.clone(),

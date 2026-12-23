@@ -6,7 +6,7 @@ mod controller;
 mod state;
 mod view;
 
-pub(crate) use controller::DaemonController;
+pub(crate) use controller::{Brief, DaemonController};
 #[cfg(test)]
 pub(crate) use state::ProtocolVersionMismatchInfo;
 pub(crate) use state::{ConnectedSyncState, DaemonBootstrap, DaemonConnectionState};

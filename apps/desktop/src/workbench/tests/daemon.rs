@@ -189,12 +189,31 @@ fn empty_history(req: RpcRequest) -> RpcResponse {
     RpcResponse::ok(req.id, json!({"events":[], "has_more": false}))
 }
 
+fn discovery_response(req: &RpcRequest) -> Option<RpcResponse> {
+    let params = req.params.as_ref()?;
+    let result = match req.method.as_str() {
+        "provider.probe_health" => {
+            json!({"instances":[{"instance_id":params["instance_id"],"driver_kind":"codex","label":"Codex","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"}}}]})
+        }
+        "workspace.diff" => {
+            assert_eq!(params["detail"], "summary");
+            json!({"workspace_id":params["workspace_id"],"detail":"summary","scope":"working_tree","base_ref":"main","files":[],"total_additions":0,"total_deletions":0,"is_truncated":false})
+        }
+        _ => return None,
+    };
+    Some(RpcResponse::ok(req.id.clone(), result))
+}
+
 async fn read_non_history(
     reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
     writer: &mut tokio::net::unix::WriteHalf<'_>,
 ) -> Option<RpcRequest> {
     loop {
         let req = read_request(reader).await?;
+        if let Some(response) = discovery_response(&req) {
+            write_response(writer, response).await;
+            continue;
+        }
         if req.method != harn_protocol::METHOD_THREAD_EVENTS {
             return Some(req);
         }

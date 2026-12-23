@@ -8,7 +8,8 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window, px};
 
-use super::submit_guard::{ComposerInputGuard, CompositionState, SubmitDecision, SubmitTrigger};
+use super::composer::ComposerView;
+use crate::composer::{ComposerInputGuard, SubmitTrigger};
 use crate::fixtures::{
     ReplayEvent, ReplayStepKind, SampleStepKind, SampleStepStatus, SampleThread, SampleTurn,
     SampleTurnStatus, SampleWorkStep,
@@ -40,8 +41,7 @@ pub(super) fn markdown_view<K: std::hash::Hash + Eq>(
 
 /// Encapsulated state for the center conversation reading stage and floating Composer input.
 pub(crate) struct ConversationState {
-    composer: Entity<TextareaState>,
-    input_guard: ComposerInputGuard,
+    pub(super) composer: ComposerView,
     stage_scroller: Entity<MessageScrollerState>,
     turn_views: HashMap<String, Entity<TextViewState>>,
     expanded_work_turns: HashSet<String>,
@@ -93,8 +93,7 @@ impl ConversationState {
 
         (
             Self {
-                composer,
-                input_guard: ComposerInputGuard::new(),
+                composer: ComposerView::new(composer),
                 stage_scroller,
                 turn_views: HashMap::new(),
                 expanded_work_turns: HashSet::new(),
@@ -113,19 +112,19 @@ impl ConversationState {
     /// Returns the Composer `TextareaState` entity.
     #[must_use]
     pub(crate) const fn composer(&self) -> &Entity<TextareaState> {
-        &self.composer
+        &self.composer.input
     }
 
     /// Returns a read-only reference to the Composer submission guard.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn input_guard(&self) -> &ComposerInputGuard {
-        &self.input_guard
+        &self.composer.guard
     }
 
     /// Returns a mutable reference to the Composer submission guard.
     pub(crate) fn input_guard_mut(&mut self) -> &mut ComposerInputGuard {
-        &mut self.input_guard
+        &mut self.composer.guard
     }
 
     /// Returns the virtualized stage scroller entity.
@@ -173,13 +172,14 @@ impl ConversationState {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.composer.update(cx, |input, cx| {
+        self.composer.input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
         });
     }
 
     /// Clears lazy turn views, stops streaming observers, and resets the scroller for `turn_count`.
     pub(crate) fn reset_for_thread(&mut self, turn_count: usize, cx: &mut App) {
+        self.composer.guard.on_draft_changed();
         self.stop_streaming_observer();
         self.turn_views.clear();
         self.stage_scroller
@@ -278,24 +278,12 @@ impl ConversationState {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let composition = self.composition_state(cx);
-        let draft = self.composer.read(cx).value().to_string();
-        let decision = self.input_guard.decide_submit(trigger, composition, &draft);
-        tracing::debug!(
-            ?trigger,
-            ?composition,
-            ?decision,
-            sent_count = self.input_guard.sent_count(),
-            "composer enter decision"
-        );
-
-        if decision != SubmitDecision::Submit {
+        let Some(prompt) = self.composer.accept(trigger, &[], cx) else {
             return false;
-        }
-
-        let trimmed = draft.trim();
-        let stats = self.input_guard.record_submission(trigger, trimmed);
-        let sent_count = self.input_guard.sent_count();
+        };
+        let trimmed = prompt.text.as_str();
+        let stats = self.composer.guard.record_submission(trigger, trimmed);
+        let sent_count = self.composer.guard.sent_count();
         tracing::debug!(
             sent_count,
             chars = stats.chars,
@@ -327,7 +315,7 @@ impl ConversationState {
             scroller.scroll_to_end(cx);
         });
 
-        self.composer.update(cx, |input, cx| {
+        self.composer.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
         true
@@ -498,14 +486,6 @@ impl ConversationState {
     #[must_use]
     pub(crate) fn materialized_turn_view_count(&self) -> usize {
         self.turn_views.len()
-    }
-
-    fn composition_state(&self, cx: &App) -> CompositionState {
-        if self.composer.read(cx).is_composing() {
-            CompositionState::Composing
-        } else {
-            CompositionState::Inactive
-        }
     }
 }
 

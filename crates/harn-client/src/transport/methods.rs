@@ -302,6 +302,13 @@ impl ClientHandle {
         ThreadSendMessageParams
     );
     rpc!(
+        thread_reconcile_request,
+        METHOD_THREAD_RECONCILE_REQUEST,
+        Extended,
+        ThreadReconcileRequestResult,
+        ThreadReconcileRequestParams
+    );
+    rpc!(
         thread_cancel_turn,
         METHOD_THREAD_CANCEL_TURN,
         Extended,

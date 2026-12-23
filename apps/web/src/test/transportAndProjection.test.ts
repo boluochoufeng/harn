@@ -2185,7 +2185,7 @@ describe("MockTransport thread deletion", () => {
         thread_id, revision: 0,
         action: { kind: "enqueue", turn_id: sent.turn_id, message: { text: "later" } },
       });
-      await transport.call(METHOD_THREAD_CANCEL_TURN, { thread_id });
+      await transport.call(METHOD_THREAD_CANCEL_TURN, { thread_id, target: { kind: "active_turn" } });
       await expect(transport.call(METHOD_THREAD_DELETE, { thread_id }))
         .rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
       const queue = await transport.call(METHOD_THREAD_QUEUE, { thread_id, revision: 0, action: { kind: "get" } });

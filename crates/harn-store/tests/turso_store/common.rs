@@ -107,18 +107,21 @@ pub(crate) async fn seed_minimal_chain(store: &dyn Store) -> SeedFixture {
         .expect("fixture provider instance should insert");
 
     store
-        .create_thread(NewThread {
-            role: harn_protocol::ThreadRole::User,
-            id: thread.clone(),
-            workspace_id: workspace.clone(),
-            parent_thread_id: None,
-            provider_instance_id: provider.clone(),
-            model_id: Some("gpt-5-codex".to_owned()),
-            permission_mode: Some("auto".to_owned()),
-            provider_session_id: None,
-            title: "Implement harn-store".to_owned(),
-            created_at_ms: 1_300,
-        })
+        .create_thread(
+            None,
+            NewThread {
+                role: harn_protocol::ThreadRole::User,
+                id: thread.clone(),
+                workspace_id: workspace.clone(),
+                parent_thread_id: None,
+                provider_instance_id: provider.clone(),
+                model_id: Some("gpt-5-codex".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+                provider_session_id: None,
+                title: "Implement harn-store".to_owned(),
+                created_at_ms: 1_300,
+            },
+        )
         .await
         .expect("fixture thread should insert");
 
@@ -135,18 +138,21 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
     let thr_error = ThreadId::try_new("thr_error").expect("static fixture id is valid");
     for (tid, title) in [(&thr_ready, "Ready thread"), (&thr_error, "Error thread")] {
         store
-            .create_thread(NewThread {
-                role: harn_protocol::ThreadRole::User,
-                id: tid.clone(),
-                workspace_id: seed.workspace.clone(),
-                parent_thread_id: None,
-                provider_instance_id: seed.provider.clone(),
-                model_id: Some("gpt-5-codex".to_owned()),
-                permission_mode: Some("auto".to_owned()),
-                provider_session_id: None,
-                title: title.to_owned(),
-                created_at_ms: 1_350,
-            })
+            .create_thread(
+                None,
+                NewThread {
+                    role: harn_protocol::ThreadRole::User,
+                    id: tid.clone(),
+                    workspace_id: seed.workspace.clone(),
+                    parent_thread_id: None,
+                    provider_instance_id: seed.provider.clone(),
+                    model_id: Some("gpt-5-codex".to_owned()),
+                    permission_mode: Some("auto".to_owned()),
+                    provider_session_id: None,
+                    title: title.to_owned(),
+                    created_at_ms: 1_350,
+                },
+            )
             .await
             .expect("focus bucket thread should insert");
     }
@@ -154,6 +160,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
     let turn_needs_decision = TurnId::try_new("trn_nd").expect("static fixture id is valid");
     store
         .transition_thread_status(
+            None,
             &seed.thread,
             &ThreadStatus::Idle,
             ThreadStatus::Running {
@@ -164,6 +171,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
         .expect("idle -> running should succeed");
     store
         .transition_thread_status(
+            None,
             &seed.thread,
             &ThreadStatus::Running {
                 turn_id: turn_needs_decision.clone(),
@@ -179,6 +187,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
     let turn_ready = TurnId::try_new("trn_rd").expect("static fixture id is valid");
     store
         .transition_thread_status(
+            None,
             &thr_ready,
             &ThreadStatus::Idle,
             ThreadStatus::Running {
@@ -189,6 +198,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
         .expect("idle -> running should succeed");
     store
         .transition_thread_status(
+            None,
             &thr_ready,
             &ThreadStatus::Running {
                 turn_id: turn_ready,
@@ -201,6 +211,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
     let turn_error = TurnId::try_new("trn_err").expect("static fixture id is valid");
     store
         .transition_thread_status(
+            None,
             &thr_error,
             &ThreadStatus::Idle,
             ThreadStatus::Running {
@@ -211,6 +222,7 @@ pub(crate) async fn seed_focus_buckets(store: &dyn Store, seed: &SeedFixture) ->
         .expect("idle -> running should succeed");
     store
         .transition_thread_status(
+            None,
             &thr_error,
             &ThreadStatus::Running {
                 turn_id: turn_error,

@@ -136,6 +136,7 @@ export const Composer = memo(function Composer({
   onJumpToDiff?: (req: StageDiffJumpInput) => void;
   onNewDraftFromSelection?: () => void;
 }) {
+  const stopTurn = activeThread && "turn_id" in activeThread.status ? activeThread.status.turn_id : null;
   const wb = useWorkbench();
   const selectedEffortLabel =
     reasoningEfforts.find((option) => option.id === selectedEffort)?.label ??
@@ -856,7 +857,8 @@ export const Composer = memo(function Composer({
                 {activeThread && (
                   <button
                     type="button"
-                    onClick={() => void wb.cancelTurn(activeThread.id)}
+                    disabled={!stopTurn}
+                    onClick={() => { if (stopTurn) void wb.cancelTurn(activeThread.id, stopTurn); }}
                     title="Stop running turn (Esc twice)"
                     aria-label="Stop"
                     className="inline-flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-[8px] transition-[background-color,transform] duration-100 active:scale-95 hover:bg-[var(--harn-hover)]"

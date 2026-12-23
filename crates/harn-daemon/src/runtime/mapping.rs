@@ -232,8 +232,12 @@ pub(crate) fn stored_event_to_dto(record: StoredEvent) -> ThreadEvent {
     }
 }
 
-pub(super) fn user_message_payload(message: &QueuedMessage) -> EventPayload {
+pub(super) fn user_message_payload(
+    message: &QueuedMessage,
+    client_request_id: Option<harn_protocol::ClientRequestId>,
+) -> EventPayload {
     EventPayload::UserMessage(UserMessageEvent {
+        client_request_id,
         text: message.text.clone(),
         context: message.context.clone(),
     })
@@ -408,6 +412,7 @@ mod tests {
             thread_id: ThreadId::try_new("thr_budget_1").unwrap(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: text.to_owned(),
                 context: None,
             }),

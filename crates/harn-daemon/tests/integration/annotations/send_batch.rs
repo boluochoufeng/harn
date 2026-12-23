@@ -92,6 +92,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id.clone(),
                 model_id: Some("gpt-5.4".to_owned()),
@@ -104,6 +105,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id.clone(),
                 model_id: Some("gpt-5.4".to_owned()),
@@ -116,6 +118,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: other_ws.workspace.id,
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
@@ -234,6 +237,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: busy_thread.thread.id.clone(),
                 text: "hold_turn".to_owned(),
                 context: None,
@@ -447,6 +451,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id.clone(),
                 model_id: Some("gpt-5.4".to_owned()),
@@ -459,6 +464,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
@@ -635,6 +641,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
@@ -823,6 +830,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
@@ -876,6 +884,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
         .call(
             METHOD_THREAD_SEND_MESSAGE,
             Some(ThreadSendMessageParams {
+                client_request_id: None,
                 thread_id: thread_b.thread.id.clone(),
                 text: "Manual reference to old_ann".to_owned(),
                 reasoning_effort: None,
@@ -1156,6 +1165,7 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),
@@ -1277,6 +1287,7 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: ws_id.clone(),
                 provider_instance_id: provider.instance.id,
                 model_id: Some("gpt-5.4".to_owned()),

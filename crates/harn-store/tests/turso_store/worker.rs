@@ -448,7 +448,7 @@ async fn unsent_and_uncertain_attempts_hold_the_parent_without_changing_status()
         1
     );
     store
-        .transition_thread_status(parent, &held.status, ThreadStatus::Idle)
+        .transition_thread_status(None, parent, &held.status, ThreadStatus::Idle)
         .await
         .unwrap();
     store
@@ -532,6 +532,7 @@ async fn retry_claim_requires_the_confirmed_uncertain_attempt_and_accepts_pendin
         .unwrap();
     store
         .transition_thread_status(
+            None,
             parent,
             &ThreadStatus::Running {
                 turn_id: attempt.clone(),
@@ -729,6 +730,7 @@ async fn teardown_preserves_history_after_child_and_account_deletion() {
     for run in &batch.runs {
         store
             .transition_thread_status(
+                None,
                 run.worker_thread_id.as_ref().unwrap(),
                 &ThreadStatus::Running {
                     turn_id: run.child_turn_id.clone(),
@@ -797,7 +799,7 @@ async fn boot_without_active_threads_settles_orphans_and_holds_pending_and_uncer
     for thread in store.list_threads(None).await.unwrap() {
         if thread.status.active_turn_id().is_some() {
             store
-                .transition_thread_status(&thread.id, &thread.status, ThreadStatus::Idle)
+                .transition_thread_status(None, &thread.id, &thread.status, ThreadStatus::Idle)
                 .await
                 .unwrap();
         }
@@ -987,26 +989,27 @@ async fn delete_checks_status_and_paused_queue_contents() {
             approval_id: ApprovalId::try_new("apr_1").unwrap(),
         };
         store
-            .transition_thread_status(id, &ThreadStatus::Idle, running.clone())
+            .transition_thread_status(None, id, &ThreadStatus::Idle, running.clone())
             .await
             .unwrap();
         assert_blocked(&store, id, "active turn").await;
         store
-            .transition_thread_status(id, &running, decision.clone())
+            .transition_thread_status(None, id, &running, decision.clone())
             .await
             .unwrap();
         assert_blocked(&store, id, "approval").await;
         store
-            .transition_thread_status(id, &decision, running.clone())
+            .transition_thread_status(None, id, &decision, running.clone())
             .await
             .unwrap();
         store
-            .transition_thread_status(id, &running, status)
+            .transition_thread_status(None, id, &running, status)
             .await
             .unwrap();
         for paused in [false, true] {
             store
                 .save_thread_queue(
+                    None,
                     id,
                     ThreadQueue {
                         revision: 1,
@@ -1024,6 +1027,7 @@ async fn delete_checks_status_and_paused_queue_contents() {
         }
         store
             .save_thread_queue(
+                None,
                 id,
                 ThreadQueue {
                     revision: 2,
@@ -1053,7 +1057,12 @@ async fn delete_checks_both_worker_roles_and_reloads_reused_child_batches() {
     assert_blocked(&store, &seed.thread, "1 running worker").await;
     let second = settlement(&batch.runs[1]);
     store
-        .transition_thread_status(&second.thread_id, &second.expected, ThreadStatus::Idle)
+        .transition_thread_status(
+            None,
+            &second.thread_id,
+            &second.expected,
+            ThreadStatus::Idle,
+        )
         .await
         .unwrap();
     assert_blocked(&store, &second.thread_id, "assignment").await;
@@ -1128,7 +1137,12 @@ async fn delete_worker_delivery_matrix_and_sorted_detach() {
         for run in &batch.runs {
             let commit = settlement(run);
             store
-                .transition_thread_status(&commit.thread_id, &commit.expected, ThreadStatus::Idle)
+                .transition_thread_status(
+                    None,
+                    &commit.thread_id,
+                    &commit.expected,
+                    ThreadStatus::Idle,
+                )
                 .await
                 .unwrap();
             store

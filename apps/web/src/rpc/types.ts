@@ -35,7 +35,9 @@ import type {
   METHOD_SYSTEM_STATUS,
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
   METHOD_THREAD_ANSWER_QUESTION,
+  ThreadReconcileRequestParams, ThreadReconcileRequestResult,
   METHOD_THREAD_CANCEL_TURN,
+  METHOD_THREAD_RECONCILE_REQUEST,
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_LIST,
@@ -237,6 +239,7 @@ export interface RpcMethodMap {
     params: ThreadSendMessageParams;
     result: ThreadSendMessageResult;
   };
+  [METHOD_THREAD_RECONCILE_REQUEST]: { params: ThreadReconcileRequestParams; result: ThreadReconcileRequestResult };
   [METHOD_THREAD_CANCEL_TURN]: {
     params: ThreadCancelTurnParams;
     result: ThreadCancelTurnResult;

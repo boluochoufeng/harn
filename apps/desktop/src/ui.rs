@@ -14,6 +14,7 @@ pub(crate) use chrome::{
 };
 pub(crate) use markdown::{
     highlight_code_4hue, read_only_code_drawer, read_only_diff_drawer, read_only_markdown,
+    selectable_markdown,
 };
 pub(crate) use theme::{
     HarnAppearance, HarnFonts, HarnPalette, ThreadBadgeState, apply_harn_theme,

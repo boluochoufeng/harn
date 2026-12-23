@@ -23,6 +23,7 @@ let listening = false;
 
 function handleWindowKeyDown(event: KeyboardEvent) {
   if (event.key !== "Escape" || event.defaultPrevented || entries.length === 0) return;
+  if (event.isComposing || event.keyCode === 229 || event.repeat) return;
   const sorted = [...entries].sort((a, b) => b.priority - a.priority || b.order - a.order);
   for (const entry of sorted) {
     const handled = entry.onEscape();

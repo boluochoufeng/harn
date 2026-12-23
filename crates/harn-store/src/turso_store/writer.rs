@@ -2,6 +2,7 @@
 
 mod annotation;
 mod catalog;
+mod request;
 mod thread;
 mod worker;
 
@@ -220,6 +221,7 @@ mod tests {
             thread_id: ThreadId::try_new("thr_1").unwrap(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: format!("message {created_at_ms}"),
                 context: None,
             }),
@@ -262,6 +264,91 @@ mod tests {
             assert_eq!(row.get::<i64>(1).unwrap(), timestamp);
         }
         assert!(events.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn receipt_checks_and_boot_validation_reject_inconsistent_rows() {
+        let mut conn = seeded_connection().await;
+        exec_migrate(&mut conn).await.unwrap();
+        for invalid in [
+            "'create','created',NULL,NULL,NULL,NULL",
+            "'enqueue','not_committed',NULL,NULL,NULL,NULL",
+            "'send_message','persisted',NULL,'turn',NULL,NULL",
+            "'send_message','enqueued',NULL,NULL,NULL,1",
+            "'send_message','not_committed',NULL,'turn',NULL,NULL",
+        ] {
+            let sql = format!(
+                "INSERT INTO client_requests (client_request_id,target_id,kind,state,created_thread_id,turn_id,event_seq,queue_revision) VALUES ('req','thr_1',{invalid})"
+            );
+            assert!(conn.execute(&sql, ()).await.is_err(), "{invalid}");
+        }
+        conn.execute("INSERT INTO client_requests (client_request_id,target_id,kind,state,turn_id) VALUES ('req','thr_1','send_message','launching','orphan')",()).await.unwrap();
+        assert!(matches!(
+            immediate(&mut conn, async |tx| request::recover(tx).await).await,
+            Err(StoreError::CorruptedData { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_event_batch_rolls_back_receipt_and_reuses_the_correct_sequence() {
+        use harn_protocol::{
+            ThreadReconcileRequestParams, ThreadReconcileRequestResult as Receipt,
+            ThreadRequestTarget,
+        };
+        let mut conn = seeded_connection().await;
+        let mut user = event(1);
+        let query = ThreadReconcileRequestParams {
+            client_request_id: "req".parse().unwrap(),
+            target: ThreadRequestTarget::SendMessage {
+                thread_id: user.thread_id.clone(),
+            },
+        };
+        let turn_id: TurnId = "turn".parse().unwrap();
+        user.turn_id = Some(turn_id.clone());
+        if let EventPayload::UserMessage(message) = &mut user.payload {
+            message.client_request_id = Some(query.client_request_id.clone());
+        }
+        let (reply, rx) = oneshot::channel();
+        dispatch_thread(
+            &mut conn,
+            ThreadWrite::TransitionThreadStatus {
+                request: Some(query.client_request_id.clone()),
+                thread_id: user.thread_id.clone(),
+                expected: ThreadStatus::Idle,
+                next: ThreadStatus::Running {
+                    turn_id: turn_id.clone(),
+                },
+                reply,
+            },
+        )
+        .await;
+        rx.await.unwrap().unwrap();
+        let missing = NewEvent {
+            thread_id: "missing".parse().unwrap(),
+            ..event(2)
+        };
+        assert!(
+            exec_append_events(&mut conn, &[user.clone(), missing])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            immediate(&mut conn, async |tx| request::reconcile(tx, query.clone())
+                .await)
+            .await
+            .unwrap(),
+            Receipt::Launching {
+                turn_id: turn_id.clone()
+            }
+        );
+        let event_seq = exec_append_events(&mut conn, &[user]).await.unwrap();
+        assert_eq!(event_seq, EventSeq(1));
+        assert_eq!(
+            immediate(&mut conn, async |tx| request::reconcile(tx, query).await)
+                .await
+                .unwrap(),
+            Receipt::Persisted { turn_id, event_seq }
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 import {
+  METHOD_THREAD_RECONCILE_REQUEST,
   METHOD_THREAD_CREATE,
   METHOD_THREAD_EVENTS,
   METHOD_THREAD_SEND_MESSAGE,
@@ -13,6 +14,8 @@ import {
   type Thread,
   type ThreadEvent,
   type ThreadId,
+  type ThreadReconcileRequestParams,
+  type ThreadReconcileRequestResult,
   type ThreadStreamDeltaNotification,
   type ThreadStreamSnapshotNotification,
   type TurnId,
@@ -237,8 +240,12 @@ export class ThreadStreamStore {
   private readonly threadScrollTops = new Map<ThreadId, number>();
   private readonly markReadSentSeq = new Map<ThreadId, EventSeq>();
 
+  // Retain only lost create/enqueue responses. Reconnect may verify them but must never repeat them.
+  private readonly unresolved = new Map<string, {
+    query: ThreadReconcileRequestParams;
+    settle: (result: ThreadReconcileRequestResult) => void;
+  }>();
   private readonly persistedLocalSendIds = new Set<string>();
-  private localSendSeq = 0;
   private readonly inFlightSendKeys = new Set<string>();
   private maxKnownSeq: EventSeq = 0;
 
@@ -300,8 +307,8 @@ export class ThreadStreamStore {
   ): Promise<boolean> => {
     const draftKey = threadDraftKey(threadId);
     const queueKey = `queue:${draftKey}`;
-    if (this.hasInFlightSend(queueKey)) return false;
-    if (!queueForTurn && this.hasInFlightSend(draftKey)) return false;
+    if (this.hasInFlightSend(queueKey) || this.unresolved.has(queueKey)) return false;
+    if (!queueForTurn && (this.getPendingThreadSend(threadId) || this.hasInFlightSend(draftKey))) return false;
 
     const currentDraft = this.getDraft(draftKey);
     const rawText = textOverride ?? currentDraft.text;
@@ -310,10 +317,12 @@ export class ThreadStreamStore {
     if (!fullText) return false;
 
     if (queueForTurn) {
+      const requestId = crypto.randomUUID();
       this.addInFlightSend(queueKey);
       try {
         const ok = await this.host.updateQueue(threadId, this.host.getQueueRevision(threadId), {
           kind: "enqueue",
+          client_request_id: requestId,
           turn_id: queueForTurn,
           message: {
             text: fullText,
@@ -321,10 +330,22 @@ export class ThreadStreamStore {
             reasoning_effort: reasoningEffort?.trim() || undefined,
           },
         });
+        const clearOriginal = () => this.updateDraft(draftKey, (draft) =>
+          draft === currentDraft ? EMPTY_DRAFT : draft,
+        );
         if (ok) {
-          this.updateDraft(draftKey, (draft) =>
-            draft === currentDraft ? EMPTY_DRAFT : draft,
-          );
+          clearOriginal();
+        } else if (this.host.hasThread(threadId)) {
+          this.unresolved.set(queueKey, {
+            query: {
+              client_request_id: requestId,
+              target: { kind: "enqueue", thread_id: threadId, turn_id: queueForTurn },
+            },
+            settle: (result) => {
+              if (result.state === "enqueued") clearOriginal();
+            },
+          });
+          await this.verifyWrite(queueKey, this.host.getTransport());
         }
         return ok;
       } finally {
@@ -334,14 +355,13 @@ export class ThreadStreamStore {
 
     const thread = this.host.findThread(threadId);
     const existingEvents = this.getThreadEventsSnapshot(threadId);
-    // Use the global DB high-water mark (`hello.latest_event_seq` + all observed seqs) so
-    // still-paginating historical pages with an identical prompt text can never false-match.
+    // Bound the history fetch after a lost response to events newer than this submission.
     const baselineSeq = Math.max(
       this.maxKnownSeq,
       existingEvents[existingEvents.length - 1]?.seq ?? 0,
     );
     const pending: PendingTurnSend = {
-      localId: this.nextLocalSendId(),
+      localId: crypto.randomUUID(),
       workspaceId: thread?.workspace_id ?? this.host.getActiveWorkspaceId() ?? "",
       threadId,
       stage: "sending",
@@ -372,7 +392,7 @@ export class ThreadStreamStore {
     text?: string;
   }): Promise<boolean> => {
     const draftKey = newThreadDraftKey(params.workspaceId);
-    if (this.hasInFlightSend(draftKey)) return false;
+    if (this.hasInFlightSend(draftKey) || this.unresolved.has(draftKey)) return false;
 
     const currentDraft = this.getDraft(draftKey);
     const rawText = params.text ?? currentDraft.text;
@@ -386,7 +406,7 @@ export class ThreadStreamStore {
         ? truncateCodePoints(trimmed, 26, "...")
         : chips[0]?.label || "New session";
 
-    const localId = this.nextLocalSendId();
+    const localId = crypto.randomUUID();
     const pendingNew: PendingTurnSend = {
       localId,
       workspaceId: params.workspaceId,
@@ -418,9 +438,11 @@ export class ThreadStreamStore {
       }
     });
 
+    const createId = crypto.randomUUID();
     let created: Thread;
     try {
       const res = await callTransport.call(METHOD_THREAD_CREATE, {
+        client_request_id: createId,
         workspace_id: params.workspaceId,
         provider_instance_id: params.providerInstanceId,
         model_id: params.modelId ?? null,
@@ -429,21 +451,32 @@ export class ThreadStreamStore {
       });
       created = res.thread;
     } catch (err) {
-      this.host.batch(() => {
-        this.deleteInFlightSend(draftKey);
-        this.clearPendingNewSend(params.workspaceId, localId);
-        this.updateDraft(draftKey, (cur) =>
-          prependDraftContent(cur, { text: rawText, chips }),
-        );
-        if (
-          pinnedEmptyComposing &&
-          this.host.getActiveWorkspaceId() === params.workspaceId &&
-          !this.host.getActiveThreadId()
-        ) {
-          this.host.setComposingNewThread(false);
-        }
-        this.host.notify(err instanceof Error ? err.message : "Failed to create thread");
-      });
+      this.deleteInFlightSend(draftKey);
+      this.host.notify(err instanceof Error ? err.message : "Failed to create thread");
+      if (this.host.hasWorkspace(params.workspaceId)) {
+        this.unresolved.set(draftKey, {
+          query: {
+            client_request_id: createId,
+            target: { kind: "create", workspace_id: params.workspaceId },
+          },
+          settle: (result) => {
+            if (this.state.pendingNewSendByWs[params.workspaceId]?.localId !== localId) return;
+            this.clearPendingNewSend(params.workspaceId, localId);
+            const recovered = result.state === "created" && this.host.hasThread(result.thread_id)
+              ? result.thread_id : null;
+            this.updateDraft(recovered ? threadDraftKey(recovered) : draftKey,
+              (cur) => prependDraftContent(cur, pendingNew));
+            if (this.host.getActiveWorkspaceId() === params.workspaceId) {
+              if (recovered && (this.host.isComposingNewThread() || !this.host.getActiveThreadId())) {
+                this.host.selectThread(params.workspaceId, recovered);
+              } else if (pinnedEmptyComposing && !this.host.getActiveThreadId()) {
+                this.host.setComposingNewThread(false);
+              }
+            }
+          },
+        });
+        await this.verifyWrite(draftKey, this.host.getTransport());
+      }
       return false;
     }
 
@@ -451,17 +484,13 @@ export class ThreadStreamStore {
     if (this.host.getTransport() !== callTransport || !hasWorkspace || !this.host.hasThread(created.id)) {
       this.host.batch(() => {
         this.deleteInFlightSend(draftKey);
-        if (this.state.pendingNewSendByWs[params.workspaceId]?.localId === localId) {
-          this.clearPendingNewSend(params.workspaceId, localId);
-          if (hasWorkspace) {
-            this.updateDraft(draftKey, (cur) => prependDraftContent(cur, { text: rawText, chips }));
-            if (pinnedEmptyComposing && this.host.getActiveWorkspaceId() === params.workspaceId &&
-                !this.host.getActiveThreadId()) {
-              this.host.setComposingNewThread(false);
-            }
-          }
+        if (this.state.pendingNewSendByWs[params.workspaceId]?.localId !== localId) return;
+        this.clearPendingNewSend(params.workspaceId, localId);
+        if (hasWorkspace) {
+          const key = this.host.hasThread(created.id) ? threadDraftKey(created.id) : draftKey;
+          this.updateDraft(key, (cur) => prependDraftContent(cur, pendingNew));
         }
-        this.host.notify("The new thread is no longer available. Message was not sent.");
+        this.host.notify("Connection or thread changed. Message was not sent.");
       });
       return false;
     }
@@ -500,6 +529,32 @@ export class ThreadStreamStore {
     return this.executePendingSendOnThread(pendingOnThread);
   };
 
+  verifyUnresolvedWrites(transport: RpcTransport): void {
+    for (const key of this.unresolved.keys()) void this.verifyWrite(key, transport);
+  }
+
+  private async verifyWrite(key: string, transport: RpcTransport): Promise<void> {
+    const write = this.unresolved.get(key);
+    if (!write) return;
+    let result: ThreadReconcileRequestResult;
+    try {
+      result = await transport.call(METHOD_THREAD_RECONCILE_REQUEST, write.query);
+    } catch (error) {
+      if (this.host.getTransport() === transport && this.unresolved.get(key) === write) {
+        this.host.notify(error instanceof Error ? error.message : "Could not verify request");
+      }
+      return;
+    }
+    if (this.host.getTransport() !== transport || this.unresolved.get(key) !== write) return;
+    if (result.state !== "not_committed" &&
+        result.state !== (write.query.target.kind === "create" ? "created" : "enqueued")) return;
+    this.host.batch(() => {
+      this.unresolved.delete(key);
+      write.settle(result);
+      this.host.onStateChange();
+    });
+  }
+
   private async executePendingSendOnThread(pending: PendingTurnSend): Promise<boolean> {
     const threadId = pending.threadId;
     if (!threadId) return false;
@@ -508,6 +563,7 @@ export class ThreadStreamStore {
 
     try {
       const res = await callTransport.call(METHOD_THREAD_SEND_MESSAGE, {
+        client_request_id: pending.localId,
         thread_id: threadId,
         text: pending.fullText,
         context: promptContext(pending.text, pending.chips),
@@ -525,12 +581,12 @@ export class ThreadStreamStore {
         const alreadyInStream = currentEvents.some(
           (ev) =>
             ev.kind === "user_message" &&
-            (ev.seq === res.event_seq || ev.turn_id === res.turn_id),
+            ev.payload.client_request_id === pending.localId,
         );
 
         if (alreadyInStream || this.isLocalSendPersisted(pending.localId)) {
           this.markLocalSendPersisted(pending.localId);
-          this.clearPendingThreadSend(threadId);
+          this.clearPendingThreadSend(threadId, pending.localId);
         } else {
           const curPending = this.getPendingThreadSend(threadId);
           if (curPending?.localId === pending.localId) {
@@ -550,7 +606,7 @@ export class ThreadStreamStore {
           (ev) =>
             ev.kind === "user_message" &&
             ev.seq > pending.baselineSeq &&
-            ev.payload.text === pending.fullText,
+            ev.payload.client_request_id === pending.localId,
         );
       };
 
@@ -572,7 +628,16 @@ export class ThreadStreamStore {
             if (res.events.length) this.commitEvents(threadId, res.events);
             persistedBeforeFailure = hasPersistedLocally();
             if (persistedBeforeFailure || !res.has_more) {
-              verificationSucceeded = true;
+              if (persistedBeforeFailure) {
+                verificationSucceeded = true;
+              } else {
+                const receipt = await callTransport.call(METHOD_THREAD_RECONCILE_REQUEST, {
+                  client_request_id: pending.localId,
+                  target: { kind: "send_message", thread_id: threadId },
+                });
+                persistedBeforeFailure = receipt.state === "persisted";
+                verificationSucceeded = persistedBeforeFailure || receipt.state === "not_committed";
+              }
               break;
             }
             const lastSeq = res.events.at(-1)?.seq;
@@ -584,6 +649,7 @@ export class ThreadStreamStore {
         }
       }
 
+      persistedBeforeFailure ||= hasPersistedLocally();
       const errMessage = err instanceof Error ? err.message : "Failed to send message";
 
       if (!verificationSucceeded && !persistedBeforeFailure) {
@@ -611,10 +677,6 @@ export class ThreadStreamStore {
     } finally {
       this.deleteInFlightSend(draftKey);
     }
-  }
-
-  private nextLocalSendId(): string {
-    return `pending_${Date.now()}_${++this.localSendSeq}`;
   }
 
   hasInFlightSendForThread(threadId: ThreadId): boolean {
@@ -873,8 +935,7 @@ export class ThreadStreamStore {
     }
   }
 
-  // Restore an unverified disconnected send only once full authoritative replay has completed
-  // AND the thread is no longer mid-launch (`running` without a post-baseline terminal event).
+  // Only a durable fence can prove absence, even after a complete history replay.
   restoreUnverifiedPendingSendIfAbsent(
     threadId: ThreadId,
     activeTransport: RpcTransport,
@@ -885,19 +946,27 @@ export class ThreadStreamStore {
     const loadedSet = this.loadedThreadsByTransport.get(activeTransport);
     if (!loadedSet?.has(threadId)) return;
 
-    const isStillLaunching =
-      thread?.status.state === "running" &&
-      !(this.eventsByThreadId[threadId] ?? []).some(
-        (ev) =>
-          ev.seq > unverified.baselineSeq &&
-          (ev.kind === "turn_cancelled" ||
-            ev.kind === "turn_completed" ||
-            (ev.kind === "error" && !ev.payload.transient)),
-      );
-    if (isStillLaunching) return;
-
-    this.clearPendingThreadSend(threadId);
-    this.updateDraft(threadDraftKey(threadId), (cur) => prependDraftContent(cur, unverified));
+    if (!thread) return;
+    void activeTransport.call(METHOD_THREAD_RECONCILE_REQUEST, {
+      client_request_id: unverified.localId,
+      target: { kind: "send_message", thread_id: threadId },
+    }).then((receipt) => {
+      if (this.host.getTransport() !== activeTransport ||
+          this.getPendingThreadSend(threadId) !== unverified) return;
+      if (receipt.state === "persisted") {
+        this.recordVisualTurnIdentity(`turn:${receipt.turn_id}`, `seq:${receipt.event_seq}`, unverified.localId);
+        this.clearPendingThreadSend(threadId, unverified.localId);
+      } else if (receipt.state === "not_committed") {
+        this.host.batch(() => {
+          this.clearPendingThreadSend(threadId, unverified.localId);
+          this.updateDraft(threadDraftKey(threadId), (cur) => prependDraftContent(cur, unverified));
+        });
+      }
+    }).catch((error: unknown) => {
+      if (this.host.getTransport() === activeTransport && this.getPendingThreadSend(threadId) === unverified) {
+        this.host.notify(error instanceof Error ? error.message : "Could not verify send");
+      }
+    });
   }
 
   private getDraft(key: string): ThreadDraftState {
@@ -1035,6 +1104,8 @@ export class ThreadStreamStore {
     removedWorkspaceIds: ReadonlySet<WorkspaceId>,
     removedThreadIds: ReadonlySet<ThreadId>,
   ): void {
+    for (const tid of removedThreadIds) this.unresolved.delete(`queue:${threadDraftKey(tid)}`);
+    for (const ws of removedWorkspaceIds) this.unresolved.delete(newThreadDraftKey(ws));
     const patch: Partial<ThreadStreamSnapshot> = {};
     let remainingLoaded: Set<ThreadId> | undefined;
     const loaded = this.loadedThreadsByTransport.get(this.host.getTransport());
@@ -1114,13 +1185,7 @@ export class ThreadStreamStore {
   private reconcileIncomingUserMessage(ev: Extract<ThreadEvent, { kind: "user_message" }>): void {
     const pending = this.state.pendingSendsByThreadId[ev.thread_id];
     if (!pending || ev.seq <= pending.baselineSeq) return;
-    const hasCanonicalId =
-      pending.reconciledEventSeq != null || pending.reconciledTurnId != null;
-    const matchesById =
-      (pending.reconciledEventSeq != null && ev.seq === pending.reconciledEventSeq) ||
-      (pending.reconciledTurnId != null && ev.turn_id === pending.reconciledTurnId);
-    const matches = hasCanonicalId ? matchesById : ev.payload.text === pending.fullText;
-    if (!matches) return;
+    if (ev.payload.client_request_id !== pending.localId) return;
 
     this.markLocalSendPersisted(pending.localId);
     const turnKey = ev.turn_id ? `turn:${ev.turn_id}` : `seq:${ev.seq}`;

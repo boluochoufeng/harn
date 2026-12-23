@@ -44,6 +44,7 @@ pub(super) struct TextUpdate {
 
 /// Owns virtual layout and lazily materialized text for the selected thread.
 pub(crate) struct LiveReader {
+    pub(super) selection: Option<Rc<super::selection::SelectionActionsOverlay>>,
     pub(super) drawers: HashMap<(TurnKey, Key), super::find::Drawer>,
     pub(super) bar: Entity<LiveStatusBar>,
     pub(super) placement: StatusPlacement,
@@ -67,6 +68,8 @@ pub(crate) struct LiveReader {
     pub(super) rows: Vec<Arc<ProjectedTurn>>,
     pub(super) positions: Rc<RefCell<HashMap<TurnKey, usize>>>,
     pub(super) preamble: bool,
+    pending: bool,
+    pending_changed: bool,
     cold: bool,
     pub(super) active_row: Option<usize>,
     pub(super) revisions: (u64, u64),
@@ -81,6 +84,7 @@ impl LiveReader {
     pub(crate) fn new(cx: &mut App) -> Self {
         let scroller = new_scroller(0, cx);
         Self {
+            selection: None,
             drawers: HashMap::new(),
             bar: cx.new(|_| LiveStatusBar::new(scroller.clone())),
             placement: StatusPlacement::Hidden,
@@ -104,6 +108,8 @@ impl LiveReader {
             rows: vec![],
             positions: Rc::default(),
             preamble: false,
+            pending: false,
+            pending_changed: false,
             cold: false,
             active_row: None,
             revisions: (0, 0),
@@ -119,9 +125,20 @@ impl LiveReader {
         &self.scroller
     }
 
+    /// Shares one trailing slot with a cold active turn until the authoritative prompt arrives.
+    pub(crate) fn set_pending(&mut self, pending: bool) {
+        self.pending_changed = self.pending != pending;
+        self.pending = pending;
+    }
+
+    /// Locates the temporary prompt without assigning a synthetic sequence number.
+    pub(crate) fn pending_row(&self, index: usize) -> bool {
+        self.pending && index == self.rows.len() + usize::from(self.preamble)
+    }
+
     /// Includes preambles and active turns with no committed milestones.
     pub(crate) fn is_empty(&self) -> bool {
-        self.rows.is_empty() && !self.preamble && !self.cold
+        self.rows.is_empty() && !self.preamble && !self.cold && !self.pending
     }
 
     /// Updates layout before list rendering, outside the scroller's row borrow.
@@ -138,7 +155,7 @@ impl LiveReader {
         let timeline = id.and_then(|id| store.get(id));
         let revisions = timeline.map_or((0, 0), ThreadTimeline::revisions);
         let status = thread.filter(|_| synced).map(|t| &t.status);
-        let state_changed = self.status.as_ref() != status;
+        let state_changed = self.status.as_ref() != status || self.pending_changed;
         if !changed && !state_changed && revisions == self.revisions && self.width == width {
             return;
         }
@@ -157,6 +174,7 @@ impl LiveReader {
             self.anchor = None;
             self.viewport.set(None);
             self.drawers.clear();
+            self.selection = None;
             self.views.clear();
             self.sources.clear();
             self.positions = Rc::default();
@@ -197,7 +215,8 @@ impl LiveReader {
                 positions.get(&key).copied()
             });
         }
-        let count = self.rows.len() + usize::from(self.preamble) + usize::from(self.cold);
+        let count =
+            self.rows.len() + usize::from(self.preamble) + usize::from(self.cold || self.pending);
         let old = self.scroller.read(cx).item_count();
         let before = previous
             .as_ref()
@@ -208,6 +227,10 @@ impl LiveReader {
             .min(count.saturating_sub(old));
         let prepended_turns = before.saturating_sub(usize::from(self.preamble && !old_preamble));
         let mut dirty = Vec::new();
+        if self.pending_changed && count > 0 {
+            dirty.push(count - 1);
+        }
+        self.pending_changed = false;
         if let Some(previous) = previous {
             if self.preamble != old_preamble && count > 0 {
                 dirty.push(0);
@@ -447,11 +470,17 @@ impl LiveReader {
         }
         self.highlight(&key.0, Some(&key.1), None, &view, cx);
         let content = div()
+            .id(("selectable-markdown", view.entity_id()))
+            .test_support()
             .w_full()
             .text_size(px(if commentary { 13. } else { 14. }))
             .line_height(px(if commentary { 20. } else { 23. }))
             .text_color(if commentary { p.fg_2 } else { p.fg })
-            .child(crate::ui::read_only_markdown(&view, &p));
+            .child(crate::ui::selectable_markdown(
+                &view,
+                &p,
+                self.selection_handler(key.clone(), view.entity_id()),
+            ));
         if commentary {
             h_flex()
                 .w_full()

@@ -582,3 +582,24 @@ fn markdown_only_opens_absolute_web_links() {
         assert!(!external(link), "{link}");
     }
 }
+
+/// Exposes only finished, pointer-positioned selections to a conversation owner.
+pub(crate) fn selectable_markdown(
+    view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
+    palette: &HarnPalette,
+    report: impl Fn(
+        Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::App,
+    ) + 'static,
+) -> gpui_kit::base::TextView {
+    read_only_markdown(view, palette).on_selection_change(move |selection, w, cx| {
+        report(
+            selection
+                .filter(|s| !s.text.is_empty())
+                .and_then(|s| Some((s.text.clone(), s.position?))),
+            w,
+            cx,
+        );
+    })
+}

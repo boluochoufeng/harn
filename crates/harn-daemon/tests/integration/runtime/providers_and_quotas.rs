@@ -800,6 +800,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
             c.call::<_, ThreadCreateResult>(
                 METHOD_THREAD_CREATE,
                 Some(ThreadCreateParams {
+                    client_request_id: None,
                     workspace_id: wid,
                     provider_instance_id: pid,
                     model_id: None,
@@ -859,6 +860,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call_err(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id.clone(),
                 provider_instance_id: unsafe_provider.id.clone(),
                 model_id: None,
@@ -875,6 +877,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id.clone(),
                 provider_instance_id: unsafe_provider.id.clone(),
                 model_id: None,
@@ -909,6 +912,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id.clone(),
                 provider_instance_id: unsafe_provider.id,
                 model_id: Some("  ".to_owned()),
@@ -944,6 +948,7 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
         .call_err(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id,
                 provider_instance_id: unauth_provider.id,
                 model_id: None,
@@ -1078,6 +1083,7 @@ async fn provider_uniqueness_and_removal_lifecycle() {
         .call(
             METHOD_THREAD_CREATE,
             Some(ThreadCreateParams {
+                client_request_id: None,
                 workspace_id: project.workspace.id,
                 provider_instance_id: default_codex.id.clone(),
                 model_id: None,

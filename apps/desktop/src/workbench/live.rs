@@ -136,7 +136,19 @@ impl WorkbenchView {
         let super::WorkbenchContent::Live { reader, .. } = &mut self.content else {
             return div().into_any_element();
         };
-        reader.row(index, &self.daemon.status().timeline, palette, cx)
+        let pending = reader.pending_row(index);
+        let row = reader.row(index, &self.daemon.status().timeline, palette, cx);
+        if pending {
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .children(self.pending_prompt(palette))
+                .child(row)
+                .into_any_element()
+        } else {
+            row
+        }
     }
 
     pub(super) fn render_live_stage(
@@ -163,6 +175,14 @@ impl WorkbenchView {
                     }
                 }),
             )
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                if this
+                    .reader_mut()
+                    .is_some_and(|reader| reader.has_selection())
+                {
+                    cx.notify();
+                }
+            }))
             .child(self.render_stage_header(palette, cx));
         if !status.synced {
             let (message, offline) = match status.connection() {
@@ -355,15 +375,17 @@ impl WorkbenchView {
                         .child(reader.container(list, palette, cx))
                         .children(reader.dock());
                 }
-            } else {
+            } else if let Some(prompt) = self.pending_prompt(palette) {
                 body = body.child(
-                    div()
-                        .px_6()
-                        .py_6()
-                        .id("live-empty-workspace")
-                        .test_support()
-                        .child("No threads in this workspace."),
+                    v_flex()
+                        .id("pending-container")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(prompt),
                 );
+            } else {
+                body = body.child(self.new_canvas(palette, cx));
             }
         } else if c.projects.is_empty() {
             body = body.child(
@@ -387,7 +409,14 @@ impl WorkbenchView {
         } else {
             body = body.child(div().px_6().py_6().child("No workspaces available."));
         }
-        stage.child(body).into_any_element()
+        let super::WorkbenchContent::Live { reader, .. } = &self.content else {
+            unreachable!()
+        };
+        stage
+            .child(body)
+            .child(self.live_composer(palette, cx))
+            .children(reader.selection_overlay(palette, cx))
+            .into_any_element()
     }
 
     pub(super) fn render_live_diff(
@@ -502,6 +531,17 @@ impl WorkbenchView {
             return;
         };
         match action {
+            ReadingAction::Selection(source, report) => reader.selected(source, report, cx),
+            ReadingAction::DismissSelection => {
+                reader.dismiss_selection();
+            }
+            ReadingAction::UseSelection(snapshot, command) => {
+                if let Some((thread, turn, text)) = reader.take_selected(&snapshot, cx)
+                    && self.daemon.status().navigation.active_thread() == Some(&thread)
+                {
+                    self.use_selection(command, thread, turn, text, w, cx);
+                }
+            }
             ReadingAction::Toggle(t, k, value) => reader.toggle(t, k, value, cx),
             ReadingAction::Earlier => {
                 reader.remember_anchor(cx);

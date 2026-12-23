@@ -14,6 +14,7 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui-kit = "1"
+uuid = { version = "1", features = ["v4"] }
 url = "2"
 serde_json.workspace = true
 harn-client = { path = "../../crates/harn-client" }

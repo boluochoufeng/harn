@@ -1,11 +1,11 @@
 //! Stages complete subscription snapshots and reduces ordered catalog changes.
 
 use harn_protocol::{
-    CatalogChangedNotification as Change, CatalogSnapshotNotification, FocusCounts, Project,
-    ProjectId, ProviderInstance, QuotaUpdatedNotification, Thread, ThreadId,
-    ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification, ThreadStatus,
-    ThreadStatusChangedNotification, WorkerBatchChangedNotification, WorkerBatchSummary,
-    WorkerRunWorkspace, Workspace, WorkspaceId,
+    CatalogChangedNotification as Change, CatalogSnapshotNotification, FocusCounts, ModelInfo,
+    Project, ProjectId, ProviderInstance, ProviderInstanceId, QuotaUpdatedNotification, Thread,
+    ThreadId, ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
+    ThreadStatus, ThreadStatusChangedNotification, WorkerBatchChangedNotification,
+    WorkerBatchSummary, WorkerRunWorkspace, Workspace, WorkspaceId,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +20,7 @@ pub(crate) struct CatalogState {
     pub(crate) threads: Vec<Thread>,
     /// Resolves account labels for thread metadata.
     pub(crate) provider_instances: Vec<ProviderInstance>,
+    session_models: HashMap<ThreadId, ModelInfo>,
     focus_counts: FocusCounts,
     pub(super) queues: HashMap<ThreadId, ThreadQueue>,
     pub(super) worker_batches: HashMap<ThreadId, Vec<WorkerBatchSummary>>,
@@ -175,6 +176,30 @@ impl CatalogState {
         self.threads.iter().find(|t| t.id == *id)
     }
 
+    /// Resolves a configured account from the current snapshot.
+    pub(crate) fn provider(&self, id: &ProviderInstanceId) -> Option<&ProviderInstance> {
+        self.provider_instances.iter().find(|p| p.id == *id)
+    }
+
+    /// Returns the last accepted queue revision for a thread.
+    pub(crate) fn queue(&self, id: &ThreadId) -> Option<&ThreadQueue> {
+        self.queues.get(id)
+    }
+
+    /// Lists batches owned by the parent thread.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "worker cards are not yet interactive")
+    )]
+    pub(crate) fn worker_batches(&self, id: &ThreadId) -> &[WorkerBatchSummary] {
+        self.worker_batches.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the live session override separately from the immutable thread settings.
+    pub(crate) fn session_model(&self, id: &ThreadId) -> Option<&ModelInfo> {
+        self.session_models.get(id)
+    }
+
     /// Computes invalidations across an atomic replacement.
     pub(crate) fn removed_by(&self, next: &Self) -> CatalogRemovals {
         let projects: HashSet<_> = next.projects.iter().map(|p| &p.id).collect();
@@ -213,8 +238,12 @@ impl CatalogState {
                 }
             }
             Update::Model(n) => {
-                if let Some(t) = self.threads.iter_mut().find(|t| t.id == n.thread_id) {
-                    t.model_id = n.model.map(|m| m.id)
+                if self.thread(&n.thread_id).is_some() {
+                    if let Some(model) = n.model {
+                        self.session_models.insert(n.thread_id, model);
+                    } else {
+                        self.session_models.remove(&n.thread_id);
+                    }
                 }
             }
             Update::Quota(n) => {
@@ -371,6 +400,7 @@ impl CatalogState {
                 !removed.threads.contains(&t.id)
             });
             for id in &removed.threads {
+                self.session_models.remove(id);
                 self.queues.remove(id);
                 self.worker_batches.remove(id);
             }

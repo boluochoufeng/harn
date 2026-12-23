@@ -94,7 +94,7 @@ async fn thread_status_state_machine_valid_paths_and_focus_counts() {
 
     for (expected, next, expected_focus) in steps {
         store
-            .transition_thread_status(tid, &expected, next.clone())
+            .transition_thread_status(None, tid, &expected, next.clone())
             .await
             .unwrap();
         assert_eq!(store.get_thread(tid).await.unwrap().unwrap().status, next);
@@ -125,7 +125,7 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
     let missing_tid = ThreadId::try_new("thr_missing").unwrap();
     assert!(matches!(
         store
-            .transition_thread_status(&missing_tid, &ThreadStatus::Idle, running_1.clone())
+            .transition_thread_status(None, &missing_tid, &ThreadStatus::Idle, running_1.clone())
             .await,
         Err(StoreError::NotFound {
             entity: "thread",
@@ -136,13 +136,13 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
     // Illegal from idle: idle -> ready.
     assert!(matches!(
         store
-            .transition_thread_status(tid, &ThreadStatus::Idle, ThreadStatus::Ready)
+            .transition_thread_status(None, tid, &ThreadStatus::Idle, ThreadStatus::Ready)
             .await,
         Err(StoreError::InvalidStateTransition { .. })
     ));
 
     store
-        .transition_thread_status(tid, &ThreadStatus::Idle, running_1.clone())
+        .transition_thread_status(None, tid, &ThreadStatus::Idle, running_1.clone())
         .await
         .unwrap();
 
@@ -150,6 +150,7 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
     assert!(matches!(
         store
             .transition_thread_status(
+                None,
                 tid,
                 &running_1,
                 ThreadStatus::Running {
@@ -164,7 +165,7 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
     // under the transition matrix, proving rejection comes from CAS comparison itself.
     assert!(matches!(
         store
-            .transition_thread_status(tid, &ThreadStatus::Ready, ThreadStatus::Idle)
+            .transition_thread_status(None, tid, &ThreadStatus::Ready, ThreadStatus::Idle)
             .await,
         Err(StoreError::InvalidStateTransition { .. })
     ));
@@ -173,6 +174,7 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
     assert!(matches!(
         store
             .transition_thread_status(
+                None,
                 tid,
                 &ThreadStatus::Running {
                     turn_id: turn_2.clone(),
@@ -187,6 +189,7 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
     assert!(matches!(
         store
             .transition_thread_status(
+                None,
                 tid,
                 &running_1,
                 ThreadStatus::NeedsDecision {
@@ -204,17 +207,17 @@ async fn thread_status_rejects_invalid_transitions_cas_and_missing_thread() {
         approval_id: approval_1,
     };
     store
-        .transition_thread_status(tid, &running_1, needs_1.clone())
+        .transition_thread_status(None, tid, &running_1, needs_1.clone())
         .await
         .unwrap();
     assert!(matches!(
         store
-            .transition_thread_status(tid, &running_1, ThreadStatus::Ready)
+            .transition_thread_status(None, tid, &running_1, ThreadStatus::Ready)
             .await,
         Err(StoreError::InvalidStateTransition { .. })
     ));
     store
-        .transition_thread_status(tid, &needs_1, ThreadStatus::Ready)
+        .transition_thread_status(None, tid, &needs_1, ThreadStatus::Ready)
         .await
         .unwrap();
 
@@ -236,8 +239,8 @@ async fn concurrent_cas_race_allows_exactly_one_winner() {
     let next_b = ThreadStatus::Running { turn_id: turn_b };
 
     let (res_a, res_b) = tokio::join!(
-        store.transition_thread_status(&seed.thread, &ThreadStatus::Idle, next_a.clone()),
-        store.transition_thread_status(&seed.thread, &ThreadStatus::Idle, next_b.clone()),
+        store.transition_thread_status(None, &seed.thread, &ThreadStatus::Idle, next_a.clone()),
+        store.transition_thread_status(None, &seed.thread, &ThreadStatus::Idle, next_b.clone()),
     );
 
     let winner = match (res_a, res_b) {
@@ -266,6 +269,7 @@ fn message_event(thread_id: &ThreadId, created_at_ms: i64) -> NewEvent {
         thread_id: thread_id.clone(),
         turn_id: None,
         payload: EventPayload::UserMessage(UserMessageEvent {
+            client_request_id: None,
             text: format!("message {created_at_ms}"),
             context: None,
         }),
@@ -413,6 +417,7 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
             thread_id: seed.thread.clone(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "first".to_owned(),
                 context: None,
             }),
@@ -480,18 +485,21 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
 
     let thread2 = ThreadId::try_new("thr_after_delete").unwrap();
     reopened
-        .create_thread(NewThread {
-            role: harn_protocol::ThreadRole::User,
-            id: thread2.clone(),
-            workspace_id: seed.workspace.clone(),
-            parent_thread_id: None,
-            provider_instance_id: seed.provider.clone(),
-            model_id: Some("gpt-5-codex".to_owned()),
-            permission_mode: Some("auto".to_owned()),
-            provider_session_id: None,
-            title: "After cascade delete".to_owned(),
-            created_at_ms: 2_200,
-        })
+        .create_thread(
+            None,
+            NewThread {
+                role: harn_protocol::ThreadRole::User,
+                id: thread2.clone(),
+                workspace_id: seed.workspace.clone(),
+                parent_thread_id: None,
+                provider_instance_id: seed.provider.clone(),
+                model_id: Some("gpt-5-codex".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+                provider_session_id: None,
+                title: "After cascade delete".to_owned(),
+                created_at_ms: 2_200,
+            },
+        )
         .await
         .unwrap();
 
@@ -500,6 +508,7 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
             thread_id: thread2.clone(),
             turn_id: None,
             payload: EventPayload::UserMessage(UserMessageEvent {
+                client_request_id: None,
                 text: "second".to_owned(),
                 context: None,
             }),
@@ -548,23 +557,23 @@ async fn thread_status_five_column_hygiene_and_corrupted_data_detection() {
     // Exercise needs_decision -> running -> error -> idle so every companion column is written
     // and then cleared back to NULL.
     store
-        .transition_thread_status(tid, &ThreadStatus::Idle, running_1.clone())
+        .transition_thread_status(None, tid, &ThreadStatus::Idle, running_1.clone())
         .await
         .unwrap();
     store
-        .transition_thread_status(tid, &running_1, needs_1.clone())
+        .transition_thread_status(None, tid, &running_1, needs_1.clone())
         .await
         .unwrap();
     store
-        .transition_thread_status(tid, &needs_1, running_1.clone())
+        .transition_thread_status(None, tid, &needs_1, running_1.clone())
         .await
         .unwrap();
     store
-        .transition_thread_status(tid, &running_1, errored.clone())
+        .transition_thread_status(None, tid, &running_1, errored.clone())
         .await
         .unwrap();
     store
-        .transition_thread_status(tid, &errored, ThreadStatus::Idle)
+        .transition_thread_status(None, tid, &errored, ThreadStatus::Idle)
         .await
         .unwrap();
     store.close().await.unwrap();
@@ -839,11 +848,11 @@ async fn thread_settings_accept_null_and_reject_blank_values() {
             ..thread.clone()
         };
         assert!(matches!(
-            store.create_thread(invalid).await,
+            store.create_thread(None, invalid).await,
             Err(StoreError::ConstraintViolation { .. })
         ));
     }
-    let created = store.create_thread(thread).await.unwrap();
+    let created = store.create_thread(None, thread).await.unwrap();
     let stored = store.get_thread(&created.id).await.unwrap().unwrap();
     assert_eq!((stored.model_id, stored.permission_mode), (None, None));
     store.close().await.unwrap();
@@ -903,6 +912,7 @@ async fn append_text_event(
 ) -> EventSeq {
     let payload = match kind {
         EventKind::UserMessage => EventPayload::UserMessage(UserMessageEvent {
+            client_request_id: None,
             text: text.to_owned(),
             context: None,
         }),
@@ -981,18 +991,21 @@ async fn thread_and_workspace_event_queries_filter_correctly() {
         .unwrap();
     let thr2 = ThreadId::try_new("thr_2").unwrap();
     store
-        .create_thread(NewThread {
-            role: harn_protocol::ThreadRole::User,
-            id: thr2.clone(),
-            workspace_id: ws2.clone(),
-            parent_thread_id: None,
-            provider_instance_id: seed.provider.clone(),
-            model_id: Some("gpt-5-codex".to_owned()),
-            permission_mode: Some("auto".to_owned()),
-            provider_session_id: None,
-            title: "Second thread".to_owned(),
-            created_at_ms: 1_600,
-        })
+        .create_thread(
+            None,
+            NewThread {
+                role: harn_protocol::ThreadRole::User,
+                id: thr2.clone(),
+                workspace_id: ws2.clone(),
+                parent_thread_id: None,
+                provider_instance_id: seed.provider.clone(),
+                model_id: Some("gpt-5-codex".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+                provider_session_id: None,
+                title: "Second thread".to_owned(),
+                created_at_ms: 1_600,
+            },
+        )
         .await
         .unwrap();
 
@@ -1088,17 +1101,17 @@ async fn seed_boot_reconcile_threads(
     };
 
     let t_run = store
-        .create_thread(make("thr_run"))
+        .create_thread(None, make("thr_run"))
         .await
         .expect("create thr_run")
         .id;
     let t_dec = store
-        .create_thread(make("thr_dec"))
+        .create_thread(None, make("thr_dec"))
         .await
         .expect("create thr_dec")
         .id;
     let t_ready = store
-        .create_thread(make("thr_ready"))
+        .create_thread(None, make("thr_ready"))
         .await
         .expect("create thr_ready")
         .id;
@@ -1107,7 +1120,7 @@ async fn seed_boot_reconcile_threads(
         turn_id: TurnId::try_new("trn_run").expect("static id valid"),
     };
     store
-        .transition_thread_status(&t_run, &ThreadStatus::Idle, run_status)
+        .transition_thread_status(None, &t_run, &ThreadStatus::Idle, run_status)
         .await
         .expect("transition thr_run");
 
@@ -1116,11 +1129,12 @@ async fn seed_boot_reconcile_threads(
         turn_id: trn_dec.clone(),
     };
     store
-        .transition_thread_status(&t_dec, &ThreadStatus::Idle, dec_running.clone())
+        .transition_thread_status(None, &t_dec, &ThreadStatus::Idle, dec_running.clone())
         .await
         .expect("transition thr_dec running");
     store
         .transition_thread_status(
+            None,
             &t_dec,
             &dec_running,
             ThreadStatus::NeedsDecision {
@@ -1135,11 +1149,11 @@ async fn seed_boot_reconcile_threads(
         turn_id: TurnId::try_new("trn_ready").expect("static id valid"),
     };
     store
-        .transition_thread_status(&t_ready, &ThreadStatus::Idle, ready_running.clone())
+        .transition_thread_status(None, &t_ready, &ThreadStatus::Idle, ready_running.clone())
         .await
         .expect("transition thr_ready running");
     store
-        .transition_thread_status(&t_ready, &ready_running, ThreadStatus::Ready)
+        .transition_thread_status(None, &t_ready, &ready_running, ThreadStatus::Ready)
         .await
         .expect("transition thr_ready ready");
 
@@ -1164,7 +1178,7 @@ async fn reconcile_interrupted_threads_on_boot_recovers_running_and_needs_decisi
         }],
     };
     store
-        .save_thread_queue(&t_run, queue.clone())
+        .save_thread_queue(None, &t_run, queue.clone())
         .await
         .unwrap();
     store.close().await.unwrap();
@@ -1266,7 +1280,7 @@ async fn atomic_status_and_usage_event_transactions_commit_and_roll_back_cleanly
     };
 
     store
-        .transition_thread_status(&seed.thread, &ThreadStatus::Idle, running.clone())
+        .transition_thread_status(None, &seed.thread, &ThreadStatus::Idle, running.clone())
         .await
         .unwrap();
 

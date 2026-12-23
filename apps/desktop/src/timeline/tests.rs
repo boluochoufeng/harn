@@ -51,6 +51,7 @@ fn latest(events: &[ThreadEvent], more: bool) -> ThreadTimelineStore {
 }
 fn prompt() -> EventPayload {
     EventPayload::UserMessage(UserMessageEvent {
+        client_request_id: None,
         text: "prompt".into(),
         context: None,
     })

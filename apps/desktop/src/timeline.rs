@@ -80,6 +80,7 @@ pub(crate) struct ThreadTimeline {
     completions: Completions,
     stream: Option<LiveThreadStream>,
     revision: u64,
+    context: Option<(EventSeq, u64)>,
     persisted_revision: u64,
     replacement_revision: u64,
     auto_pages: usize,
@@ -99,6 +100,16 @@ impl ThreadTimeline {
     /// Reports how far history requests have verified this thread.
     pub(crate) fn coverage(&self) -> HistoryCoverage {
         self.coverage
+    }
+
+    /// Returns the latest known window occupancy independently of output token totals.
+    pub(crate) fn context_percent(&self) -> Option<u64> {
+        self.context.map(|(_, pct)| pct)
+    }
+
+    /// Visits durable messages, tool calls and usage in reverse chronological order.
+    pub(crate) fn recent(&self) -> impl Iterator<Item = &ThreadEvent> {
+        self.events.values().rev().map(AsRef::as_ref)
     }
 
     /// Iterates immutable turns in display order.
@@ -196,6 +207,17 @@ impl ThreadTimeline {
             .map(|((&a, _), (&b, _))| (a, b));
         let mut added = Vec::with_capacity(fresh.len());
         for (seq, event) in fresh {
+            if let harn_protocol::EventPayload::UsageReported(report) = &event.payload
+                && self.context.is_none_or(|(last, _)| seq > last)
+                && let (Some(used), Some(window)) = (
+                    report.usage.context_used_tokens,
+                    report.usage.context_window_tokens,
+                )
+                && window != 0
+            {
+                let pct = (u128::from(used) * 100 + u128::from(window) / 2) / u128::from(window);
+                self.context = Some((seq, pct.min(100) as u64));
+            }
             self.completions.record(&event, &mut self.stream);
             self.events.insert(seq, event.clone());
             added.push(event);

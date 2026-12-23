@@ -1,9 +1,9 @@
 //! Center conversation stage header and scrollable reading shell.
 
-use super::composer::render_composer_dock;
+use super::composer::{ComposerAction, ComposerPresentation, SubmitMode};
 use super::state::ConversationState;
-use super::submit_guard::SubmitTrigger;
 use super::turn::render_turn;
+use crate::composer::SubmitTrigger;
 use crate::fixtures::{SampleThread, SampleTurn};
 use crate::ui::HarnPalette;
 use gpui_kit::base::{ElementExt as _, TextViewState};
@@ -95,14 +95,36 @@ pub(crate) fn render_stage<V: 'static>(
                 .w_full()
                 .child(scroller),
         )
-        .child(render_composer_dock(
-            conversation,
-            chrome.composer_focused,
-            chrome.active_thread,
-            palette,
-            on_action,
-            cx,
-        ))
+        .child(
+            conversation.composer.render(
+                ComposerPresentation {
+                    live: false,
+                    editable: false,
+                    usage: None,
+                    model: chrome
+                        .active_thread
+                        .map_or("Local", |thread| thread.driver_label.as_str()),
+                    effort: None,
+                    permission: None,
+                    mode: SubmitMode::Send,
+                    attachments: &[],
+                    focused: chrome.composer_focused,
+                },
+                palette,
+                move |this, action, window, cx| match action {
+                    ComposerAction::Submit(SubmitMode::Send, trigger) => on_action(
+                        this,
+                        ConversationAction::SubmitComposer(trigger),
+                        window,
+                        cx,
+                    ),
+                    _ => {
+                        unreachable!("local samples have no queue")
+                    }
+                },
+                cx,
+            ),
+        )
 }
 
 /// Renders one centered turn row inside the reading stage's virtualized list.
