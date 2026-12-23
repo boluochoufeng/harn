@@ -1,11 +1,11 @@
 # Harn Phase 0 垂直切片实施计划
 
 > **关联文档**：[harn-architecture.md](harn-architecture.md) · [harn-mvp-spec.md](harn-mvp-spec.md) · [harn-conversation-ux-spec.md](harn-conversation-ux-spec.md) · [harn-agy-acp-plan.md](harn-agy-acp-plan.md) · [harn-worker-dispatch-design.md](harn-worker-dispatch-design.md) · [harn-domain-refactor-plan.md](harn-domain-refactor-plan.md) · [harn-protocol-and-schema.md](harn-protocol-and-schema.md)（v0 初始参考草图） · 根工程校验与 Rust 品味见 [AGENTS.md](../../AGENTS.md)
-> **版本**：v1.21（2026-12-23 · 同步 Track D 工作台、会话阅读与实机验收记录）
+> **版本**：v1.22（2026-12-23 · 同步 Track D D4 Composer、人工决策、队列与 Worker 交互验收记录）
 >
-> **当前进展**：已交付 Spike 1–4、Slice 0、A1–A2.4（PGID）、Web B1–B4.1、对话 UX Phase 1/2/3A、领域重构 Tier 1/2、W1、Agy A5、工作区与线程生命周期、W2（隔离开发与 `harn worker` CLI）；Track D 已完成 **D0**（D0.1 `de16262`..D0.5 `4a36cdd`）与 **D1**（D1.1 `c6a7028` `crates/harn-client` + D1.2 `dade550` 桌面端 `harnd` 状态页与后台单线程 Tokio 桥接 + `e3396e9` 桌面领域模块重组，已合入 `main` 并通过 Linux/macOS/Web 全量 CI `run 50964047024`；微动效打磨与 Linux 图形实机暂缓）。**D2** 工作台和 **D3** 可恢复会话阅读也已完成，macOS 隔离实机验证覆盖跨端同步及深浅主题双尺寸阅读界面。Checkpoint 和 Linux cgroups v2 延后。
+> **当前进展**：已交付 Spike 1–4、Slice 0、A1–A2.4（PGID）、Web B1–B4.1、对话 UX Phase 1/2/3A、领域重构 Tier 1/2、W1、Agy A5、工作区与线程生命周期、W2（隔离开发与 `harn worker` CLI）；Track D 已完成 **D0**（D0.1 `de16262`..D0.5 `4a36cdd`）、**D1**（D1.1 `c6a7028` `crates/harn-client` + D1.2 `dade550` 桌面端 `harnd` 状态页与后台单线程 Tokio 桥接 + `e3396e9` 桌面领域模块重组，已合入 `main` 并通过 Linux/macOS/Web 全量 CI `run 50964047024`；微动效打磨与 Linux 图形实机暂缓）、**D2**（工作台与跨端同步）、**D3**（`96cd86e`、`51de12c` 可恢复会话阅读）与 **D4**（D4.1 `5524589` Composer 与请求核对 + D4.2 `9b2a7bd` 审批/追问/队列 + D4.3 `b164546` Worker 交互与跨区跳转；macOS 全工作区门禁、隔离真机 Codex 首轮回合及 15 张 2× Retina 实机截图验收通过）。Checkpoint 和 Linux cgroups v2 延后。
 >
-> **下一步**：推进 [Track D](#track-d) 的 **D4 Composer、人工决策、队列与 Worker 交互**，实施细节、验证证据与遗留项见 [harn-gpui-plan.md](harn-gpui-plan.md)。
+> **下一步**：推进 [Track D](#track-d) 的 **D5 结构化 Diff 审阅与跨线程批注**，实施细节、验证证据与遗留项见 [harn-gpui-plan.md](harn-gpui-plan.md)。
 
 
 ---
@@ -110,7 +110,7 @@ B1–B4.1 已由 React Web 交付，保留现有功能与协议回归。B4.2 和
 
 ### Track D
 
-**GPUI 原生桌面与共享 Rust 客户端（D0–D3 已完成，当前推进 D4）**。从 [D0 原生窗口验证](harn-gpui-plan.md#d0) 起步已完成 macOS 验证与 Linux CI 无显示门禁（Linux 图形实机暂缓），D1 起随实际 RPC 用例引入 `harn-client`。各端职责见[多客户端架构](harn-client-architecture.md)。子任务、联调步骤与验收记录统一维护在 [GPUI 桌面端开发计划](harn-gpui-plan.md)。
+**GPUI 原生桌面与共享 Rust 客户端（D0–D4 已完成，当前推进 D5）**。从 [D0 原生窗口验证](harn-gpui-plan.md#d0) 起步已完成 macOS 验证与 Linux CI 无显示门禁（Linux 图形实机暂缓），D1 起随实际 RPC 用例引入 `harn-client`。各端职责见[多客户端架构](harn-client-architecture.md)。子任务、联调步骤与验收记录统一维护在 [GPUI 桌面端开发计划](harn-gpui-plan.md)。
 
 | 切片 | 交付 | 如何验收 |
 | --- | --- | --- |
@@ -118,7 +118,7 @@ B1–B4.1 已由 React Web 交付，保留现有功能与协议回归。B4.2 和
 | D1 · 连接 | 已完成（已合入 `main`，macOS 本地与驱动实测及 Linux/macOS/Web 全量 CI `run 50964047024` 均通过；Linux 图形实机暂缓）。新增 `harn-client`，从 CLI 提取 Unix Socket、握手、类型化请求和错误处理。桌面端显示连接状态。 | 使用隔离数据目录启动 `harnd`，关闭 WebSocket 仍可读取状态。协议不匹配、连接断开可见，I/O 不阻塞窗口。 |
 | D2 · 工作台 | 已完成（`67c17ff`、`14c0a3d`、`7516427`、`bf849ed`）。侧栏、工作区、线程标签、Catalog 订阅、并发请求分发。CLI 切换到共享库并移除重复实现。 | 并发响应按 ID 分发，订阅响应前的推送不丢失。跨端增删同步，CLI 的 `--json`、`--follow` 与退出行为通过回归。 |
 | D3 · 会话 | 已完成（`96cd86e`、`51de12c`）。隔离实机采集 6 张 Retina 截图，覆盖搜索、离线历史保留、深浅主题和窄窗布局，详见[验证记录](harn-gpui-plan.md#d3)。历史分页、流式增量、Markdown、工具轨迹与断线重同步。 | 重连恢复进行中的回合，已持久化消息和实时文本不重复。切换线程后阅读位置稳定。 |
-| D4 · 交互 | Composer、模型与权限选择、审批、追问、取消、Queue next、Worker 状态与操作。 | 可完成一次真实 Agent 回合。另一端处理审批后本地不再重复提交，断线后能核对发送结果。 |
+| D4 · 交互 | 已完成（`5524589`、`9b2a7bd`、`b164546`）。macOS 全工作区门禁（`839 passed`）、隔离真机 Codex 回合及可控 Socket 15 张 2× Retina 截图通过，详见[验证记录](harn-gpui-plan.md#d4)。Composer、请求核对、精确取消、内联审批、QuestionDock、队列、Worker 批次/控制与跨区跳转。 | 可完成一次真实 Agent 回合。另一端处理审批后本地不再重复提交，断线后能核对发送结果。 |
 | D5 · 审阅 | Working tree / Against base、双侧范围批注、批量发送和双向跳转。 | 跨线程发送批注可回跳原位置。改写或歧义时提示失效，避免错误定位。 |
 | D6 · 桌面交付 | Provider、配额、设置、原生菜单、窗口与 daemon 生命周期、打包。 | 安装产物可启动并连接守护进程，关闭窗口后任务继续。Desktop 构建无需 Web 产物，CLI 与 daemon 可在无图形依赖环境独立构建。 |
 
