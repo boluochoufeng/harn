@@ -12,7 +12,8 @@ use gpui_kit::{
     deferred, div, px,
 };
 
-fn button(
+/// Renders an action without taking focus from an active text field.
+pub(in crate::workbench) fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     p: HarnPalette,
@@ -213,13 +214,7 @@ impl WorkbenchView {
         let cfg = &e.config;
         let pending = e.pending.get(key);
         let state = self.daemon.status();
-        let mode = match &cfg.turn {
-            Some(pair) if state.synced && !e.stopping.contains(pair) => {
-                SubmitMode::Stop(pair.0.clone(), pair.1.clone())
-            }
-            None if cfg.enabled && pending.is_none() && e.paste.is_none() => SubmitMode::Send,
-            _ => SubmitMode::Disabled,
-        };
+        let mode = self.submit_mode();
         let attachments = e.draft().map_or(&[][..], |d| d.attachments.as_slice());
         let mut shell = v_flex()
             .w_full()
@@ -228,6 +223,14 @@ impl WorkbenchView {
             .text_color(p.fg_2)
             .text_size(px(12.));
         let mut header_stack = v_flex().w_full().max_w(px(760.)).relative().gap_1();
+        if pending.is_some_and(delivery::Delivery::enqueuing) {
+            header_stack = header_stack.child(
+                div()
+                    .id("enqueuing")
+                    .test_support()
+                    .child("Adding to queue…"),
+            );
+        }
         if let Some(warning) = &cfg.warning {
             let mut line = h_flex()
                 .id("provider-guidance")
@@ -578,6 +581,9 @@ impl WorkbenchView {
     pub(in crate::workbench) fn pending_prompt(&self, p: HarnPalette) -> Option<AnyElement> {
         let e = self.editor();
         let key = e.active.as_ref()?;
+        if e.pending.get(key)?.enqueuing() {
+            return None;
+        }
         let prompt = e.pending.get(key)?.draft()?;
         let status = match key {
             DraftKey::New(_) => "Creating thread…",

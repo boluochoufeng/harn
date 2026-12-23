@@ -688,3 +688,89 @@ fn recover_creation(cx: &mut TestAppContext, order: CatalogOrder) {
     let send = d.request("thread.send_message");
     assert_eq!(send.params.unwrap()["thread_id"], "recovered");
 }
+
+fn interrupted_enqueue(cx: &mut TestAppContext, receipt: Value) -> (Desktop, Peer) {
+    let (mut d, peer) = open(cx, vec![live(1, "running"), live(2, "idle")]);
+    initial(&mut d, vec![reading::prompt(1)]);
+    d.wait("composer-queue");
+    d.primary("l");
+    d.input("next task");
+    d.click("composer-queue");
+    let req = d.request("thread.queue");
+    let params = req.params.unwrap();
+    let request_id = &params["action"]["client_request_id"];
+    assert!(request_id.is_string());
+    d.wait("enqueuing");
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    let page = after(&mut d, 1);
+    assert!(d.requests.try_recv().is_err());
+    d.ok(page, json!({"events":[usage(2)],"has_more":false}));
+    let check = d.request("thread.reconcile_request");
+    assert_eq!(
+        check.params.as_ref().unwrap(),
+        &json!({"client_request_id":request_id,"target":{"kind":"enqueue","thread_id":"Build","turn_id":"t"}})
+    );
+    d.ok(check, receipt);
+    d.gone("enqueuing");
+    (d, peer)
+}
+
+#[gpui_kit::test]
+fn committed_enqueue_reconciles_after_automatic_dequeue_without_replay(cx: &mut TestAppContext) {
+    let (mut d, _peer) = interrupted_enqueue(cx, json!({"state":"enqueued","revision":1}));
+    let get = d.request("thread.queue");
+    assert_eq!(get.params.as_ref().unwrap()["action"]["kind"], "get");
+    d.ok(get, json!({"revision":2,"items":[],"paused":false}));
+    d.wait("composer-send-circle");
+    assert_eq!(d.text(), "");
+    assert!(!d.has("queue-toggle") && d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn fenced_enqueue_restores_the_original_draft(cx: &mut TestAppContext) {
+    let (mut d, _peer) = interrupted_enqueue(cx, json!({"state":"not_committed"}));
+    assert_eq!(d.text(), "next task");
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn connection_loss_drops_private_field_and_disables_queue_writes(cx: &mut TestAppContext) {
+    let session = || {
+        let mut next = live(1, "idle");
+        let Session::Live { catalog, .. } = &mut next else {
+            unreachable!()
+        };
+        catalog["threads"][0]["status"] =
+            json!({"state":"needs_decision","turn_id":"t","approval_id":"q"});
+        next
+    };
+    let (mut d, peer) = open(cx, vec![session(), session()]);
+    initial(
+        &mut d,
+        vec![milestone(
+            1,
+            "question_asked",
+            json!({"approval_id":"q","is_blocking":true,"questions":[{"id":"secret","question":"Private","is_secret":true}]}),
+        )],
+    );
+    d.wait("answer-0");
+    d.click("answer-0");
+    d.input("temporary");
+    let old =
+        d.cx.update(|w, cx| w.focused_input(cx).unwrap().as_input().unwrap().downgrade());
+    d.queue(4, json!([{"text":"first"}]));
+    d.wait("queue-pause");
+    offline(&mut d, &peer);
+    d.gone("question-dock");
+    draw_frame(&mut d.cx);
+    assert!(old.upgrade().is_none());
+    d.click("queue-pause");
+    d.click("queue-edit-0");
+    assert!(!d.has("queue-save") && d.requests.try_recv().is_err());
+    tick(cx, &mut d);
+    synced(&mut d);
+    d.wait("answer-0");
+    d.click("answer-0");
+    d.cx.update(|w, cx| assert!(w.focused_input(cx).unwrap().value(cx).is_empty()));
+}

@@ -41,7 +41,7 @@ impl Desktop {
             cx.update(|w, _| w.try_find(id).is_none())
         });
     }
-    fn paste(&mut self, text: String) {
+    pub(super) fn paste(&mut self, text: String) {
         self.cx
             .update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
         self.primary("v");

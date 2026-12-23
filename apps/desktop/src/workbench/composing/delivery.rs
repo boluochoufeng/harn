@@ -68,6 +68,13 @@ impl Delivery {
         matches!(self.state, Submission::Confirmed(..))
     }
 
+    /// Keeps queued drafts out of the canonical conversation tail.
+    pub(super) fn enqueuing(&self) -> bool {
+        self.state
+            .request()
+            .is_some_and(|q| matches!(q.target, Target::Enqueue { .. }))
+    }
+
     /// Borrows the exact draft frozen at submission.
     pub(super) fn draft(&self) -> Option<&Draft> {
         match &self.state {
@@ -89,6 +96,53 @@ impl Delivery {
 }
 
 impl WorkbenchView {
+    /// Derives the same permitted action for keyboard and pointer submission.
+    pub(super) fn submit_mode(&self) -> SubmitMode {
+        let e = self.editor();
+        let s = self.daemon.status();
+        let Some(key) = e.active.as_ref() else {
+            return SubmitMode::Disabled;
+        };
+        if !s.synced || Some(key) != self.destination().as_ref() {
+            return SubmitMode::Disabled;
+        }
+        let writable = !e.pending.contains_key(key) && e.paste.is_none();
+        if let DraftKey::Thread(id) = key {
+            let Some(c) = s.catalog.as_ref() else {
+                return SubmitMode::Disabled;
+            };
+            let Some(thread) = c.thread(id) else {
+                return SubmitMode::Disabled;
+            };
+            if let Some(turn) = thread.status.active_turn_id() {
+                if e.stopping.contains(&(id.clone(), turn.clone())) {
+                    return SubmitMode::Disabled;
+                }
+                if writable
+                    && matches!(thread.status, harn_protocol::ThreadStatus::Running { .. })
+                    && !self.queue_busy(id)
+                {
+                    let q = c.queue(id);
+                    return SubmitMode::Queue {
+                        thread: id.clone(),
+                        turn: turn.clone(),
+                        revision: q.map_or(0, |q| q.revision),
+                        paused: q.is_some_and(|q| q.paused),
+                    };
+                }
+                return SubmitMode::Stop(id.clone(), turn.clone());
+            }
+            if !thread.status.is_launchable() {
+                return SubmitMode::Disabled;
+            }
+        }
+        if writable && e.config.enabled {
+            SubmitMode::Send
+        } else {
+            SubmitMode::Disabled
+        }
+    }
+
     /// Freezes one eligible draft and dispatches its first write.
     pub(super) fn submit_live(
         &mut self,
@@ -99,21 +153,9 @@ impl WorkbenchView {
         let Some(key) = self.destination() else {
             return;
         };
+        let mode = self.submit_mode();
         let e = self.editor();
-        let status = self.daemon.status();
-        if let DraftKey::Thread(id) = &key
-            && status
-                .catalog
-                .as_ref()
-                .and_then(|c| c.thread(id))
-                .is_none_or(|t| !t.status.is_launchable())
-        {
-            return;
-        }
-        if !status.synced
-            || e.active.as_ref() != Some(&key)
-            || !e.config.enabled
-            || e.pending.contains_key(&key)
+        if !matches!(mode, SubmitMode::Queue { .. } | SubmitMode::Send)
             || e.paste.is_some()
             || e.selector.is_some()
             || e.mention.is_some()
@@ -140,7 +182,11 @@ impl WorkbenchView {
             return;
         }
         let revision = *revision;
-        let effort = e.config.direct.clone();
+        let effort = if matches!(mode, SubmitMode::Queue { .. }) {
+            e.config.effective.clone()
+        } else {
+            e.config.direct.clone()
+        };
         let account = e.config.account.clone();
         let permission = e.config.permission.clone();
         let model = e.config.model.clone();
@@ -231,11 +277,99 @@ impl WorkbenchView {
                         .book
                         .update(key.clone(), |d| d.effort = Some(level));
                 }
-                self.send(id.clone(), frozen, effort, cx);
+                if let SubmitMode::Queue { turn, revision, .. } = mode {
+                    self.enqueue(id.clone(), turn, revision, frozen, effort, cx);
+                } else {
+                    self.send(id.clone(), frozen, effort, cx);
+                }
             }
         }
         self.focus_composer(w, cx);
         cx.notify();
+    }
+
+    fn enqueue(
+        &mut self,
+        id: ThreadId,
+        turn: TurnId,
+        revision: u64,
+        draft: FrozenDraft,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        use harn_protocol::{QueueAction, QueuedMessage, ThreadQueueParams};
+        let state = Submission::begin(
+            Target::Enqueue {
+                thread_id: id.clone(),
+                turn_id: turn.clone(),
+            },
+            draft,
+        );
+        let Submission::Pending(q, d) = &state else {
+            unreachable!("a fresh enqueue owns its draft")
+        };
+        let q = q.clone();
+        let params = ThreadQueueParams {
+            thread_id: id.clone(),
+            revision,
+            action: QueueAction::Enqueue {
+                turn_id: turn,
+                client_request_id: Some(q.client_request_id.clone()),
+                message: QueuedMessage {
+                    text: d.prompt.text.clone(),
+                    context: d.prompt.context.clone(),
+                    reasoning_effort: effort,
+                },
+            },
+        };
+        let key = DraftKey::Thread(id.clone());
+        let session = self.daemon.status().session;
+        self.editor_mut().pending.insert(
+            key.clone(),
+            Delivery {
+                state,
+                session,
+                observed_revision: None,
+                verification: Verification::Idle,
+                effort: None,
+            },
+        );
+        let Some((_, rx)) = self.daemon.request(Operation::Write, move |h| async move {
+            h.thread_queue(&params).await
+        }) else {
+            self.uncertain(&key, None);
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.owns(&key, &q, session) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(queue)) => {
+                        let revision = queue.revision;
+                        v.daemon.merge_queue(id, queue);
+                        v.settle(key, q, Receipt::Enqueued { revision }, true, cx);
+                    }
+                    Ok(Err(e))
+                        if e.rpc_error().is_some_and(|e| {
+                            e.code == harn_protocol::RPC_CODE_INVALID_STATE_TRANSITION
+                        }) =>
+                    {
+                        v.settle(key.clone(), q, Receipt::NotCommitted, true, cx);
+                        v.editor_mut().notices.insert(
+                            key,
+                            "Queue changed. Review your draft before retrying.".into(),
+                        );
+                        v.refresh_queue(id, cx);
+                    }
+                    _ => v.uncertain(&key, None),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn send(
@@ -411,6 +545,19 @@ impl WorkbenchView {
                 }
             }
             Submission::Enqueued(revision) => {
+                self.editor_mut().notices.remove(&key);
+                if !direct
+                    && let DraftKey::Thread(id) = key
+                    && self
+                        .daemon
+                        .status()
+                        .catalog
+                        .as_ref()
+                        .and_then(|c| c.queue(&id))
+                        .is_none_or(|q| q.revision < revision)
+                {
+                    self.refresh_queue(id, cx);
+                }
                 tracing::debug!(revision, "prompt enqueued");
             }
             Submission::Confirmed(turn_id, event_seq) => {
@@ -566,7 +713,12 @@ impl WorkbenchView {
     }
 
     /// Revalidates the captured pair before sending a single targeted Stop.
-    pub(super) fn cancel_exact(&mut self, id: ThreadId, turn: TurnId, cx: &mut Context<Self>) {
+    pub(in crate::workbench) fn cancel_exact(
+        &mut self,
+        id: ThreadId,
+        turn: TurnId,
+        cx: &mut Context<Self>,
+    ) {
         let state = self.daemon.status();
         if !state.synced
             || state.navigation.active_thread() != Some(&id)

@@ -1,6 +1,7 @@
 //! Exercises window-level dialogs against an independently driven subscription socket.
 
 mod composing;
+mod interaction;
 mod reading;
 mod reconnect;
 use super::*;

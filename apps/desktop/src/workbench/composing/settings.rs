@@ -41,6 +41,8 @@ pub(super) struct Configuration {
     pub(super) model: Option<String>,
     /// Preserves the native permission identifier without assuming list order.
     pub(super) permission: Option<String>,
+    /// Freezes the displayed level for managed messages.
+    pub(super) effective: Option<String>,
     /// Omits inherited ACP effort from the wire.
     pub(super) direct: Option<String>,
     /// Combines account, model and quota information.
@@ -305,6 +307,7 @@ impl WorkbenchView {
         }
         cfg.model = resolved.model.map(str::to_owned);
         cfg.permission = resolved.permission.map(str::to_owned);
+        cfg.effective = resolved.effort.map(str::to_owned);
         cfg.direct = resolved.direct_effort.map(str::to_owned);
         let model = selected
             .map(model_name)

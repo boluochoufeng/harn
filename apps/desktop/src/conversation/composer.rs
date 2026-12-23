@@ -33,6 +33,17 @@ pub(crate) enum SubmitMode {
     Send,
     /// Allows local edits without writing to the daemon.
     Disabled,
+    /// Enqueues against the revision and turn displayed on the button.
+    Queue {
+        /// Identifies the queue owner.
+        thread: harn_protocol::ThreadId,
+        /// Pins both enqueue and stop to the running turn.
+        turn: harn_protocol::TurnId,
+        /// Protects against concurrent edits during a click.
+        revision: u64,
+        /// Distinguishes adding to a paused queue.
+        paused: bool,
+    },
     /// Targets the exact generation visible on the button.
     Stop(harn_protocol::ThreadId, harn_protocol::TurnId),
 }
@@ -130,10 +141,24 @@ impl ComposerView {
         let revision = self.guard.revision();
         let editor = composer.read(cx);
         // Avoid encoding and cloning all attachment payloads on every paint.
-        let stopping = matches!(mode, SubmitMode::Stop(..));
+        let stopping = matches!(mode, SubmitMode::Stop(..) | SubmitMode::Queue { .. });
+        let stop_mode = match &mode {
+            SubmitMode::Queue { thread, turn, .. } => {
+                SubmitMode::Stop(thread.clone(), turn.clone())
+            }
+            _ => mode.clone(),
+        };
+        let can_queue = !editor.is_composing()
+            && (!presentation.attachments.is_empty() || !editor.value().trim().is_empty());
         // A mouse-up must not complete a press begun on a different turn or draft.
         let action_scope = match &mode {
             SubmitMode::Stop(thread, turn) => format!("stop-{thread:?}-{turn:?}"),
+            SubmitMode::Queue {
+                thread,
+                turn,
+                revision: queue_rev,
+                ..
+            } => format!("queue-{thread:?}-{turn:?}-{queue_rev}-{revision:?}"),
             SubmitMode::Send => format!("send-{revision:?}"),
             SubmitMode::Disabled => "send-disabled".to_owned(),
         };
@@ -253,6 +278,51 @@ impl ComposerView {
                                     .id(gpui_kit::SharedString::from(action_scope))
                                     .gap(px(8.))
                                     .child(render_context_ring(&palette, presentation.usage))
+                                    .when_some(
+                                        match &mode {
+                                            SubmitMode::Queue { paused, .. } => Some(*paused),
+                                            _ => None,
+                                        },
+                                        |r, paused| {
+                                            let submit = on_action.clone();
+                                            let label = if paused {
+                                                "Add to paused queue"
+                                            } else {
+                                                "Queue next ↵"
+                                            };
+                                            r.child(
+                                                h_flex()
+                                                    .id("composer-queue")
+                                                    .test_support()
+                                                    .aria_label(label)
+                                                    .rounded(px(14.))
+                                                    .h(px(28.))
+                                                    .px_2()
+                                                    .text_size(px(12.))
+                                                    .bg(palette.ink_bg)
+                                                    .text_color(palette.ink_fg)
+                                                    .when(!can_queue, |e| e.opacity(0.4))
+                                                    .when(can_queue, |e| {
+                                                        e.cursor_pointer().on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                submit(
+                                                                    this,
+                                                                    ComposerAction::Submit(
+                                                                        mode.clone(),
+                                                                        SubmitTrigger::SendButton(
+                                                                            revision,
+                                                                        ),
+                                                                    ),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(label),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         h_flex()
                                             .id(if stopping {
@@ -278,7 +348,7 @@ impl ComposerView {
                                                 on_action(
                                                     this,
                                                     ComposerAction::Submit(
-                                                        mode.clone(),
+                                                        stop_mode.clone(),
                                                         SubmitTrigger::SendButton(revision),
                                                     ),
                                                     window,

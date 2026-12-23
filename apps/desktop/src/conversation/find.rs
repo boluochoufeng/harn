@@ -339,7 +339,8 @@ impl Index {
     }
 }
 
-fn drawer_source(text: &str) -> String {
+/// Fences a driver-provided preview as literal code.
+pub(crate) fn drawer_source(text: &str) -> String {
     // Outlength every embedded fence so tool output remains literal.
     let fence = "`".repeat(
         text.split(|c| c != '`')

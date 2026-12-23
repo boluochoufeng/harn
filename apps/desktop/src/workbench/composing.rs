@@ -1,6 +1,8 @@
 //! Binds a single live editor to versioned drafts, navigation and daemon capabilities.
 
+mod band;
 mod controls;
+pub(super) use controls::button;
 mod delivery;
 mod settings;
 
@@ -50,6 +52,7 @@ struct Mention {
 pub(super) struct Editor {
     /// Exposes the shared focus target to workbench shortcuts.
     pub(super) view: ComposerView,
+    bands: HashMap<ThreadId, band::QueueBand>,
     follow_created: Option<ThreadId>,
     active: Option<DraftKey>,
     book: DraftBook,
@@ -86,6 +89,7 @@ impl Editor {
         (
             Box::new(Self {
                 view: ComposerView::new(input),
+                bands: HashMap::new(),
                 follow_created: None,
                 active: None,
                 book: Default::default(),
@@ -109,11 +113,35 @@ impl Editor {
         )
     }
 
+    /// Preserves the queue keyboard scope across decision changes.
+    pub(super) fn editing_active_queue(&self) -> bool {
+        matches!(&self.active,Some(DraftKey::Thread(id)) if self.bands.get(id).is_some_and(band::QueueBand::editing))
+    }
+
+    /// Reports the Stop confirmation for a replacement dock.
+    pub(super) fn armed(&self) -> bool {
+        self.escape.is_some()
+    }
+
+    /// Keeps Stop disabled for the exact turn already being cancelled.
+    pub(super) fn stopping(&self, id: &ThreadId, turn: &TurnId) -> bool {
+        self.stopping.contains(&(id.clone(), turn.clone()))
+    }
+
+    /// Retires hidden transient controls without touching the composer draft.
+    pub(super) fn hide_controls(&mut self) {
+        self.selector = None;
+        self.mention = None;
+        self.expanded = None;
+        self.paste = None;
+        self.escape = None;
+    }
+
     /// Reserves the virtual tail only for an existing thread.
     pub(super) fn has_pending(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|k| matches!(k, DraftKey::Thread(_)) && self.pending.contains_key(k))
+        self.active.as_ref().is_some_and(|k| {
+            matches!(k, DraftKey::Thread(_)) && self.pending.get(k).is_some_and(|d| !d.enqueuing())
+        })
     }
 
     fn draft(&self) -> Option<&Draft> {
@@ -357,6 +385,7 @@ impl WorkbenchView {
     /// Brings the input, capabilities and delivery state to the same frame.
     pub(super) fn sync_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.daemon.sync_discovery();
+        self.sync_bands();
         self.sync_delivery(cx);
         self.switch_draft(w, cx);
         let Some(ws) = self.daemon.status().navigation.active_workspace.clone() else {
@@ -452,6 +481,11 @@ impl WorkbenchView {
             ComposerAction::Submit(SubmitMode::Stop(thread, turn), _) => {
                 self.cancel_exact(thread, turn, cx)
             }
+            ComposerAction::Submit(mode @ SubmitMode::Queue { .. }, trigger) => {
+                if self.submit_mode() == mode {
+                    self.submit_live(trigger, w, cx);
+                }
+            }
             ComposerAction::Submit(SubmitMode::Send, trigger) => self.submit_live(trigger, w, cx),
             ComposerAction::Submit(SubmitMode::Disabled, _) => return,
             ComposerAction::Select(selector) => {
@@ -539,10 +573,34 @@ impl WorkbenchView {
         let weak = cx.weak_entity();
         self._subscriptions
             .push(cx.intercept_keystrokes(move |event, w, cx| {
-                if w.window_handle().window_id() != id || event.keystroke.modifiers.modified() {
+                if w.window_handle().window_id() != id {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
+                let mods = event.keystroke.modifiers;
+                let submit = key == "enter"
+                    && !mods.alt
+                    && !mods.shift
+                    && if cfg!(target_os = "macos") {
+                        mods.platform && !mods.control
+                    } else {
+                        mods.control && !mods.platform
+                    };
+                if (submit || !mods.modified())
+                    && (matches!(key, "enter" | "left" | "right" | "up" | "down")
+                        || matches!(key.as_bytes(), [b'1'..=b'9']))
+                    && weak
+                        .update(cx, |v, cx| {
+                            v.question_key(if submit { "submit" } else { key }, w, cx)
+                        })
+                        .unwrap_or(false)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if mods.modified() {
+                    return;
+                }
                 if !matches!(key, "up" | "down" | "tab" | "enter") {
                     return;
                 }
@@ -566,6 +624,9 @@ impl WorkbenchView {
         let WorkbenchContent::Live { editor, .. } = &mut self.content else {
             return false;
         };
+        if editor.selector.is_some() {
+            return false;
+        }
         if !editor.view.input.focus_handle(cx).is_focused(w)
             || editor.view.input.read(cx).is_composing()
         {

@@ -133,11 +133,12 @@ impl WorkbenchView {
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let card = self.approval_card(index, palette, cx);
         let super::WorkbenchContent::Live { reader, .. } = &mut self.content else {
             return div().into_any_element();
         };
         let pending = reader.pending_row(index);
-        let row = reader.row(index, &self.daemon.status().timeline, palette, cx);
+        let row = reader.row(index, &self.daemon.status().timeline, card, palette, cx);
         if pending {
             v_flex()
                 .w_full()
@@ -414,7 +415,11 @@ impl WorkbenchView {
         };
         stage
             .child(body)
-            .child(self.live_composer(palette, cx))
+            .children(self.queue_band(palette, cx))
+            .child(
+                self.question_dock(palette, cx)
+                    .unwrap_or_else(|| self.live_composer(palette, cx)),
+            )
             .children(reader.selection_overlay(palette, cx))
             .into_any_element()
     }

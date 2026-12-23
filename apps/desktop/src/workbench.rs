@@ -3,6 +3,7 @@
 
 mod bindings;
 mod composing;
+mod interaction;
 mod layout;
 mod lifecycle;
 mod live;
@@ -103,6 +104,7 @@ pub(crate) struct WorkbenchView {
 
 enum WorkbenchContent {
     Live {
+        decisions: Box<interaction::Decisions>,
         editor: Box<composing::Editor>,
         neutral_stage_focus: FocusHandle,
         reader: Box<crate::conversation::LiveReader>,
@@ -179,6 +181,7 @@ impl WorkbenchView {
         let (editor, input) = composing::Editor::new(window, cx);
         let mut view = Self::shell(
             WorkbenchContent::Live {
+                decisions: Default::default(),
                 editor,
                 neutral_stage_focus: cx.focus_handle(),
                 reader: Box::new(crate::conversation::LiveReader::new(cx)),
@@ -645,6 +648,11 @@ impl WorkbenchView {
             ..
         } = &self.content
         {
+            if self.has_questions() {
+                window.focus(neutral_stage_focus, cx);
+                cx.notify();
+                return;
+            }
             if self.daemon.status().navigation.active_workspace.is_some() {
                 self.layout.set_focused_pane(PaneId::Composer);
                 window.focus(&editor.view.input.focus_handle(cx), cx);
@@ -867,6 +875,9 @@ impl WorkbenchView {
             self.reading_action(crate::conversation::ReadingAction::CloseFind, window, cx);
             return true;
         }
+        if self.escape_queue(window, cx) || self.escape_question(window, cx) {
+            return true;
+        }
         if self.stage_view == StageView::DaemonStatus {
             self.show_conversation_stage(window, cx);
             return true;
@@ -979,8 +990,10 @@ impl Render for WorkbenchView {
         let mono_font = self.fonts.mono.clone();
 
         if matches!(&self.content, WorkbenchContent::Live { .. }) {
+            self.sync_decisions(_window, cx);
             self.sync_editor(_window, cx);
         }
+        let questions = self.has_questions();
         if let WorkbenchContent::Live { reader, editor, .. } = &mut self.content {
             reader.set_pending(editor.has_pending());
             let mut width = f32::from(_window.viewport_size().width);
@@ -998,7 +1011,7 @@ impl Render for WorkbenchView {
             reader.sync(thread, &status.timeline, status.synced, width, cx);
             reader.prepare(
                 status,
-                self.stage_view == StageView::Conversation,
+                self.stage_view == StageView::Conversation && !questions,
                 palette,
                 cx,
             );

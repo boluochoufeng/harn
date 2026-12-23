@@ -3,6 +3,7 @@
 mod composer;
 mod edits;
 mod find;
+pub(crate) use find::drawer_source;
 mod live;
 mod live_status;
 mod navigation;
@@ -25,4 +26,4 @@ pub(crate) use read_receipt::Visibility;
 pub(crate) use stage::reading_scroller;
 pub(crate) use stage::{ConversationAction, StageChrome, render_stage, render_turn_row};
 pub(crate) use state::ConversationState;
-pub(crate) use work_rail::attachment_meta;
+pub(crate) use work_rail::{attachment_meta, tool_review_note};

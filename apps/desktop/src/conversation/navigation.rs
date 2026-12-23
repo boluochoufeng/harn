@@ -381,7 +381,13 @@ impl LiveReader {
             }
         });
     }
-    pub(super) fn invalidate(&self, key: &TurnKey, cx: &mut App) {
+    /// Matches an external control to its stable virtual row.
+    pub(crate) fn row_for(&self, key: &TurnKey) -> Option<usize> {
+        self.positions.borrow().get(key).copied()
+    }
+
+    /// Remeasures only the affected turn when controls outside the timeline change.
+    pub(crate) fn invalidate(&self, key: &TurnKey, cx: &mut App) {
         if let Some(&index) = self.positions.borrow().get(key) {
             self.scroller.update(cx, |list, cx| {
                 if index < list.item_count() {

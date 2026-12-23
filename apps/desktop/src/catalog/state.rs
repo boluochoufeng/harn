@@ -186,11 +186,15 @@ impl CatalogState {
         self.queues.get(id)
     }
 
+    /// Accepts only newer daemon revisions, including empty queues after a final removal.
+    pub(crate) fn merge_queue(&mut self, id: ThreadId, queue: ThreadQueue) {
+        if self.thread(&id).is_some() && self.queue(&id).is_none_or(|q| queue.revision > q.revision)
+        {
+            self.queues.insert(id, queue);
+        }
+    }
+
     /// Lists batches owned by the parent thread.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "worker cards are not yet interactive")
-    )]
     pub(crate) fn worker_batches(&self, id: &ThreadId) -> &[WorkerBatchSummary] {
         self.worker_batches.get(id).map_or(&[], Vec::as_slice)
     }
@@ -257,16 +261,7 @@ impl CatalogState {
                     p.quota_updated_at_ms = n.updated_at_ms;
                 }
             }
-            Update::Queue(n) => {
-                if self.thread(&n.thread_id).is_some()
-                    && self
-                        .queues
-                        .get(&n.thread_id)
-                        .is_none_or(|q| n.queue.revision > q.revision)
-                {
-                    self.queues.insert(n.thread_id, n.queue);
-                }
-            }
+            Update::Queue(n) => self.merge_queue(n.thread_id, n.queue),
             Update::Batch(n) => {
                 if self.thread(&n.parent_thread_id).is_some() {
                     upsert(

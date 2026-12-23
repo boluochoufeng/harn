@@ -1,4 +1,4 @@
-//! Presents read-only virtual conversation rows from committed milestones and live buffers.
+//! Presents virtual conversation rows from committed milestones, pending decisions and live buffers.
 
 use super::find::FindSession;
 use super::live_status::{HEIGHT, LiveStatusBar, StatusPlacement};
@@ -26,8 +26,8 @@ use gpui_kit::{
     TestSupportExt as _, div, px,
 };
 use harn_protocol::{
-    ApprovalDecision, ApprovalResolution, AssistantMessagePhase, EventPayload,
-    SubAgentActivityKind, Thread, ThreadId, ThreadStatus, ToolCallStatus,
+    AssistantMessagePhase, EventPayload, SubAgentActivityKind, Thread, ThreadId, ThreadStatus,
+    ToolCallStatus,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -509,6 +509,7 @@ impl LiveReader {
         &mut self,
         index: usize,
         store: &ThreadTimelineStore,
+        mut card: Option<(harn_protocol::EventSeq, AnyElement)>,
         p: HarnPalette,
         cx: &mut Context<V>,
     ) -> AnyElement {
@@ -561,7 +562,7 @@ impl LiveReader {
             });
             let t = turn.as_deref();
             let durable = |k: &BlockKey| t?.block(k).map(|e| &e.payload);
-            let blocks: Vec<_> = if let Some(a) = &active {
+            let mut blocks: Vec<_> = if let Some(a) = &active {
                 a.blocks()
                     .map(|b| match b {
                         ActiveBlock::Committed(k, live) => Block {
@@ -586,6 +587,9 @@ impl LiveReader {
                     })
                     .collect()
             };
+            if let Some((seq, _)) = &card {
+                super::work_rail::place_approval(&mut blocks, *seq);
+            }
             let rail = Rail::new(self, &key, t, &blocks, active.is_some());
             let latest = rail.latest_activity(&blocks, t);
             let settled = t.is_some_and(|t| t.outcome.is_some());
@@ -663,6 +667,11 @@ impl LiveReader {
                     .decision()
                     .is_some_and(|id| t.is_some_and(|t| t.pending.contains_key(id)));
                 let item = match &b.key {
+                    BlockKey::Event(seq)
+                        if card.as_ref().is_some_and(|(target, _)| target == seq) =>
+                    {
+                        card.take().map(|(_, element)| element)
+                    }
                     BlockKey::Item(crate::timeline::StreamItemKey::ToolOutput(_)) => {
                         Some(self.tool(&key, t, b, rail.primary(i), p, cx))
                     }
@@ -767,7 +776,7 @@ impl LiveReader {
                     ));
                 }
             }
-            if active.is_some() {
+            if active.is_some() && self.placement != StatusPlacement::Hidden {
                 body = body.pb(px(0.)).child(match self.placement {
                     StatusPlacement::Inline => self.bar.clone().into_any_element(),
                     _ => div().h(px(HEIGHT)).flex_none().into_any_element(),
@@ -1185,109 +1194,60 @@ impl LiveReader {
                     ApprovalAction::ToolCall { title, .. } => title.clone(),
                     _ => "Tool access".into(),
                 };
-                if is_pending {
-                    v_flex()
-                        .id("approval-card")
-                        .test_support()
-                        .aria_label(title)
-                        .w_full()
-                        .rounded(px(12.))
-                        .bg(p.elevated)
-                        .border_1()
-                        .border_color(p.decision_bd)
-                        .p(px(14.))
-                        .gap(px(10.))
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .text_size(px(13.))
-                                .font_semibold()
-                                .text_color(p.decision_fg)
-                                .child(
-                                    Icon::new(LucideIcon::Zap)
-                                        .size(px(13.))
-                                        .text_color(p.decision_fg),
-                                )
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(px(8.))
-                                .bg(p.code_bg)
-                                .border_1()
-                                .border_color(p.border)
-                                .px_3()
-                                .py_2()
-                                .font_family(mono_font)
-                                .text_size(px(12.))
-                                .text_color(p.fg)
-                                .child(action),
-                        )
-                        .into_any_element()
-                } else {
-                    h_flex()
-                        .id("approval-card")
-                        .test_support()
-                        .aria_label(title)
-                        .py(px(2.))
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .child(
-                            Icon::new(LucideIcon::Zap)
-                                .size(px(12.))
-                                .text_color(p.fg_muted),
-                        )
-                        .child(div().font_medium().text_color(p.fg_2).child(title))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(mono_font)
-                                .text_size(px(11.5))
-                                .text_color(p.fg_muted)
-                                .child(action),
-                        )
-                        .into_any_element()
-                }
-            }
-            ApprovalResolved(r) => {
-                let (denied, detail) = match &r.resolution {
-                    ApprovalResolution::User {
-                        decision: ApprovalDecision::Deny { reason },
-                    } => (
-                        true,
-                        reason
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("Denied"),
-                    ),
-                    ApprovalResolution::User { .. } => (false, "Approved"),
-                    _ => (false, "Resolved"),
-                };
                 h_flex()
+                    .id("approval-card")
+                    .test_support()
+                    .aria_label(title)
                     .py(px(2.))
                     .gap(px(6.))
                     .text_size(px(12.))
                     .child(
-                        Icon::new(if denied {
-                            LucideIcon::ShieldX
-                        } else {
-                            LucideIcon::ShieldCheck
-                        })
-                        .size(px(12.5))
-                        .text_color(if denied {
-                            p.error
-                        } else {
-                            p.ready
-                        }),
+                        Icon::new(LucideIcon::Zap)
+                            .size(px(12.))
+                            .text_color(p.fg_muted),
                     )
-                    .child(div().font_medium().text_color(p.fg).child(if denied {
-                        "Denied"
-                    } else {
-                        "Approved"
-                    }))
+                    .child(div().font_medium().text_color(p.fg_2).child(title))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(mono_font)
+                            .text_size(px(11.5))
+                            .text_color(p.fg_muted)
+                            .child(action),
+                    )
+                    .into_any_element()
+            }
+            ApprovalResolved(r) => {
+                let options = t
+                    .events
+                    .iter()
+                    .find_map(|e| match &e.payload {
+                        ApprovalRequested(a) if a.approval_id == r.approval_id => {
+                            Some(a.options.as_slice())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                use crate::decision::Audit;
+                let (outcome, detail) = crate::decision::audit(&r.resolution, options);
+                let (label, icon, color) = match outcome {
+                    Audit::Approved => ("Approved", LucideIcon::ShieldCheck, p.ready),
+                    Audit::Denied => ("Denied", LucideIcon::ShieldX, p.error),
+                    Audit::Cancelled => ("Cancelled", LucideIcon::ShieldX, p.error),
+                    Audit::Native => ("Selected native option", LucideIcon::CircleDot, p.fg_muted),
+                    Audit::Resolved => ("Resolved", LucideIcon::CircleDot, p.fg_muted),
+                };
+                h_flex()
+                    .id(SharedString::from(format!("audit-{}", r.approval_id)))
+                    .test_support()
+                    .aria_label(label)
+                    .py(px(2.))
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .child(Icon::new(icon).size(px(12.5)).text_color(color))
+                    .child(div().font_medium().text_color(p.fg).child(label))
                     .child(
                         div()
                             .min_w_0()

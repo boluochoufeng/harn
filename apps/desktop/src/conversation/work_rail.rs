@@ -86,6 +86,28 @@ impl Block<'_> {
     }
 }
 
+/// Places the actionable block next to its tool without reordering durable history.
+pub(super) fn place_approval(blocks: &mut Vec<Block<'_>>, seq: harn_protocol::EventSeq) {
+    let Some(index) = blocks.iter().position(|b| b.key == BlockKey::Event(seq)) else {
+        return;
+    };
+    let Some(E::ApprovalRequested(request)) = blocks[index].event else {
+        return;
+    };
+    let id = request.tool_call_id.as_ref().or(match &request.action {
+        harn_protocol::ApprovalAction::ToolCall { tool_call_id, .. } => Some(tool_call_id),
+        _ => None,
+    });
+    let Some(id) = id else { return };
+    if let Some(tool) = blocks
+        .iter()
+        .position(|b| matches!(&b.key, BlockKey::Item(StreamItemKey::ToolOutput(t)) if t == id))
+    {
+        let block = blocks.remove(index);
+        blocks.insert(if index < tool { tool } else { tool + 1 }, block);
+    }
+}
+
 /// Chooses the live window without disturbing the provider's order.
 pub(super) struct Rail {
     pub(super) count: usize,
@@ -177,6 +199,54 @@ impl Rail {
     pub(super) fn primary(&self, i: usize) -> bool {
         self.primary == Some(i)
     }
+}
+
+/// Describes native review outcomes consistently on requests and completed tools.
+pub(crate) fn tool_review_note(
+    review: &harn_protocol::ToolAutoReview,
+    p: HarnPalette,
+) -> AnyElement {
+    use harn_protocol::ToolAutoReview::*;
+    let (label, color, mode, detail, rationale) = match review {
+        Approved { mode } => ("Auto-approved", p.ready, mode, None, None),
+        Denied {
+            mode,
+            reason,
+            rationale,
+        } => (
+            "Auto-denied",
+            p.error_fg,
+            mode,
+            reason.as_ref(),
+            rationale.as_ref(),
+        ),
+        Escalated {
+            mode,
+            trigger,
+            rationale,
+        } => (
+            "Sent for review",
+            p.decision_fg,
+            mode,
+            trigger.as_ref(),
+            rationale.as_ref(),
+        ),
+        _ => return div().into_any_element(),
+    };
+    let description = std::iter::once(mode)
+        .chain(detail)
+        .chain(rationale)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    h_flex()
+        .items_start()
+        .gap_2()
+        .text_size(px(11.5))
+        .child(div().flex_shrink_0().text_color(color).child(label))
+        .child(div().min_w_0().text_color(p.fg_muted).child(description))
+        .into_any_element()
 }
 
 /// Extracted display metadata for a [`PromptAttachment`].
@@ -942,6 +1012,9 @@ impl LiveReader {
             );
 
         let mut row = v_flex().w_full().gap(px(4.)).child(header);
+        if let Some(review) = result_event.and_then(|r| r.auto_review.as_deref()) {
+            row = row.child(tool_review_note(review, p));
+        }
         if open {
             row = row.child(self.render_tool_drawer(
                 ToolDrawerSpec {

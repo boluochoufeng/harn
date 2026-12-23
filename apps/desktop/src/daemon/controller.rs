@@ -337,6 +337,17 @@ impl<V: 'static> DaemonController<V> {
         self.sync_history(cx);
     }
 
+    /// Applies a queue reply through the same revision gate as a notification.
+    pub(crate) fn merge_queue(
+        &mut self,
+        id: harn_protocol::ThreadId,
+        queue: harn_protocol::ThreadQueue,
+    ) {
+        if let Some(c) = self.status.catalog.as_mut() {
+            c.merge_queue(id, queue);
+        }
+    }
+
     /// Makes a successful create navigable if its push has not yet arrived.
     pub(crate) fn include_created(&mut self, thread: harn_protocol::Thread) {
         if let Some(c) = &mut self.status.catalog
