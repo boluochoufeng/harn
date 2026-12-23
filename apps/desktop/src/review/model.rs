@@ -87,19 +87,6 @@ pub(crate) enum DiffFileKind {
     Renamed,
 }
 
-impl DiffFileKind {
-    /// Returns the single-letter status badge rendered in compact edit summaries.
-    #[must_use]
-    pub(crate) const fn short_badge(self) -> &'static str {
-        match self {
-            Self::Added => "A",
-            Self::Modified => "M",
-            Self::Deleted => "D",
-            Self::Renamed => "R",
-        }
-    }
-}
-
 /// Classification of a single row inside a unified Diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DiffLineKind {
@@ -994,10 +981,6 @@ mod tests {
     #[test]
     fn truncated_binary_control_paths_and_span_limits_behave_consistently() {
         assert_eq!(DiffRevision::default(), DiffRevision::initial());
-        assert_eq!(DiffFileKind::Added.short_badge(), "A");
-        assert_eq!(DiffFileKind::Modified.short_badge(), "M");
-        assert_eq!(DiffFileKind::Deleted.short_badge(), "D");
-        assert_eq!(DiffFileKind::Renamed.short_badge(), "R");
 
         let truncated = DiffFileData {
             status: DiffFileKind::Modified,

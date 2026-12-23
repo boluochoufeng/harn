@@ -1,5 +1,4 @@
-//! Conversation reading stage and Composer runtime state, and turn view
-//! cache.
+//! Owns conversation scrolling, lazy Markdown views and Fixture Composer state.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -17,6 +16,27 @@ use crate::fixtures::{
 
 /// Estimated height per unmeasured turn row (including inter-row spacing) for scrollbar sizing.
 const STAGE_ROW_ESTIMATE_HEIGHT_PX: f32 = 220.0;
+
+/// Uses a common estimate for unmeasured conversation rows.
+pub(super) fn new_scroller(count: usize, cx: &mut App) -> Entity<MessageScrollerState> {
+    cx.new(|cx| {
+        MessageScrollerState::new(count, cx)
+            .with_uniform_item_height(px(STAGE_ROW_ESTIMATE_HEIGHT_PX))
+    })
+}
+
+/// Materializes Markdown only when its virtual row is requested.
+pub(super) fn markdown_view<K: std::hash::Hash + Eq>(
+    views: &mut HashMap<K, Entity<TextViewState>>,
+    key: K,
+    source: &str,
+    cx: &mut App,
+) -> Entity<TextViewState> {
+    views
+        .entry(key)
+        .or_insert_with(|| cx.new(|cx| TextViewState::markdown(source, cx)))
+        .clone()
+}
 
 /// Encapsulated state for the center conversation reading stage and floating Composer input.
 pub(crate) struct ConversationState {
@@ -45,10 +65,7 @@ impl ConversationState {
         cx: &mut Context<V>,
     ) -> (Self, Vec<Subscription>) {
         let stage_focus = cx.focus_handle();
-        let stage_scroller = cx.new(|cx| {
-            MessageScrollerState::new(initial_turn_count, cx)
-                .with_uniform_item_height(px(STAGE_ROW_ESTIMATE_HEIGHT_PX))
-        });
+        let stage_scroller = new_scroller(initial_turn_count, cx);
 
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -183,12 +200,12 @@ impl ConversationState {
         response_markdown: &str,
         cx: &mut App,
     ) -> Entity<TextViewState> {
-        if let Some(existing) = self.turn_views.get(turn_id) {
-            return existing.clone();
-        }
-        let state = cx.new(|cx| TextViewState::markdown(response_markdown, cx));
-        self.turn_views.insert(turn_id.to_owned(), state.clone());
-        state
+        markdown_view(
+            &mut self.turn_views,
+            turn_id.to_owned(),
+            response_markdown,
+            cx,
+        )
     }
 
     /// Requests item remeasurement for `turn_id` in the virtualized stage scroller.

@@ -17,7 +17,7 @@ use gpui_kit::Entity;
 use gpui_kit::base::TextViewState;
 #[cfg(test)]
 use gpui_kit::component::diff::DiffState;
-use gpui_kit::component::input::{Enter as InputEnter, InputEvent};
+use gpui_kit::component::input::{Enter as InputEnter, Escape as InputEscape, InputEvent};
 #[cfg(test)]
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -92,7 +92,8 @@ pub(crate) struct WorkbenchView {
     layout: WorkbenchLayout,
     stage_view: StageView,
     content: WorkbenchContent,
-    daemon: DaemonController,
+    daemon: DaemonController<Self>,
+    copy_feedback: Option<Task<()>>,
     modal: Option<(DialogId, Entity<lifecycle::Modal>)>,
     root_focus: FocusHandle,
     sidebar_focus: FocusHandle,
@@ -100,7 +101,10 @@ pub(crate) struct WorkbenchView {
 }
 
 enum WorkbenchContent {
-    Live { neutral_stage_focus: FocusHandle },
+    Live {
+        neutral_stage_focus: FocusHandle,
+        reader: Box<crate::conversation::LiveReader>,
+    },
     Fixture(Box<Fixture>),
 }
 
@@ -173,12 +177,14 @@ impl WorkbenchView {
         let mut view = Self::shell(
             WorkbenchContent::Live {
                 neutral_stage_focus: cx.focus_handle(),
+                reader: Box::new(crate::conversation::LiveReader::new(cx)),
             },
             bootstrap,
             vec![],
             window,
             cx,
         );
+        view.mount_reader(window, cx);
         let _ = view.layout.toggle_diff();
         view.focus_active_center(window, cx);
         view
@@ -365,6 +371,7 @@ impl WorkbenchView {
             layout: WorkbenchLayout::new(),
             stage_view: StageView::Conversation,
             daemon,
+            copy_feedback: None,
             modal: None,
             content,
             root_focus,
@@ -617,6 +624,7 @@ impl WorkbenchView {
     fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let WorkbenchContent::Live {
             neutral_stage_focus,
+            ..
         } = &self.content
         {
             self.layout.set_focused_pane(PaneId::Stage);
@@ -824,6 +832,26 @@ impl WorkbenchView {
         }
     }
 
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if crate::ui::composing(window, cx) || window.has_active_dialog(cx) || self.modal.is_some()
+        {
+            return false;
+        }
+        if self.reader_mut().is_some_and(|r| r.find_input().is_some()) {
+            self.reading_action(crate::conversation::ReadingAction::CloseFind, window, cx);
+            return true;
+        }
+        if self.stage_view == StageView::DaemonStatus {
+            self.show_conversation_stage(window, cx);
+            return true;
+        }
+        if self.layout.escape_returns_to_composer() {
+            self.focus_composer(window, cx);
+            return true;
+        }
+        false
+    }
+
     fn handle_daemon_page_action(
         &mut self,
         action: DaemonPageAction,
@@ -896,6 +924,7 @@ impl WorkbenchView {
                 .conversation
                 .ensure_turn_view(&turn.id, &turn.response_markdown, cx);
         render_turn_row(
+            index,
             &fixture.conversation,
             turn,
             text_view,
@@ -920,6 +949,28 @@ impl Render for WorkbenchView {
         let diff_visible = self.layout.diff().is_visible();
         let mono_font = self.fonts.mono.clone();
 
+        if let WorkbenchContent::Live { reader, .. } = &mut self.content {
+            let mut width = f32::from(_window.viewport_size().width);
+            if sidebar_visible {
+                width -= self.layout.sidebar_width_px();
+            }
+            if diff_visible {
+                width -= self.layout.diff_width_px();
+            }
+            let status = self.daemon.status();
+            let thread = status
+                .navigation
+                .active_thread()
+                .and_then(|id| status.catalog.as_ref()?.thread(id));
+            reader.sync(thread, &status.timeline, status.synced, width, cx);
+            reader.prepare(
+                status,
+                self.stage_view == StageView::Conversation,
+                palette,
+                cx,
+            );
+            reader.refresh_find(&status.timeline, Self::reader_mut, cx);
+        }
         let view = cx.entity().downgrade();
         let mut split =
             h_resizable(self.layout.split_layout_key()).on_resize(move |state, _, cx| {
@@ -950,6 +1001,7 @@ impl Render for WorkbenchView {
                     StageView::Conversation => match &self.content {
                         WorkbenchContent::Live {
                             neutral_stage_focus,
+                            ..
                         } => self.render_live_stage(neutral_stage_focus, palette, cx),
                         WorkbenchContent::Fixture(f) => {
                             let chrome = StageChrome {
@@ -1005,6 +1057,9 @@ impl Render for WorkbenchView {
         div()
             .id("harn-workbench-root")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &bindings::FindInThread, window, cx| {
+                this.open_find(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &bindings::OpenPalette, window, cx| {
                 this.open_palette(window, cx)
             }))
@@ -1025,6 +1080,11 @@ impl Render for WorkbenchView {
             }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| {
                 window.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if !this.handle_escape(window, cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &InputEnter, window, cx| {
                 // Consume `submit_on_enter`'s propagated Enter so macOS does not forward it back
@@ -1103,12 +1163,8 @@ impl Render for WorkbenchView {
                     this.select_tab(index - 1, window, cx);
                     cx.stop_propagation();
                 }
-                if event.keystroke.key == "escape" && !crate::ui::composing(window, cx) {
-                    if this.stage_view == StageView::DaemonStatus {
-                        this.show_conversation_stage(window, cx);
-                    } else if this.layout.escape_returns_to_composer() {
-                        this.focus_composer(window, cx);
-                    }
+                if event.keystroke.key == "escape" && this.handle_escape(window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {

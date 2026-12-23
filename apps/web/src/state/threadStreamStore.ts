@@ -4,6 +4,7 @@ import {
   METHOD_THREAD_SEND_MESSAGE,
   type EventAppendedNotification,
   type EventSeq,
+  type MarkReadMode,
   type PromptAttachment,
   type ProviderInstanceId,
   type QueueAction,
@@ -559,17 +560,25 @@ export class ThreadStreamStore {
       let verificationSucceeded = persistedBeforeFailure;
       if (!persistedBeforeFailure && this.host.getTransport() === callTransport) {
         try {
-          const verifyRes = await callTransport.call(METHOD_THREAD_EVENTS, {
-            thread_id: threadId,
-            after_seq: pending.baselineSeq > 0 ? pending.baselineSeq : null,
-            limit: 50,
-          });
-          if (!this.host.hasThread(threadId)) return false;
-          verificationSucceeded = true;
-          if (this.host.getTransport() === callTransport && verifyRes.events.length > 0) {
-            this.commitEvents(threadId, verifyRes.events);
+          let afterSeq = pending.baselineSeq;
+          while (this.host.getTransport() === callTransport) {
+            const res = await callTransport.call(METHOD_THREAD_EVENTS, {
+              thread_id: threadId,
+              cursor: { kind: "after", seq: afterSeq },
+              limit: 50,
+            });
+            if (!this.host.hasThread(threadId)) return false;
+            if (this.host.getTransport() !== callTransport) break;
+            if (res.events.length) this.commitEvents(threadId, res.events);
+            persistedBeforeFailure = hasPersistedLocally();
+            if (persistedBeforeFailure || !res.has_more) {
+              verificationSucceeded = true;
+              break;
+            }
+            const lastSeq = res.events.at(-1)?.seq;
+            if (lastSeq === undefined || lastSeq <= afterSeq) break;
+            afterSeq = lastSeq;
           }
-          persistedBeforeFailure = hasPersistedLocally();
         } catch {
           verificationSucceeded = false;
         }
@@ -719,15 +728,14 @@ export class ThreadStreamStore {
         while (true) {
           const res = await fetchTransport.call(METHOD_THREAD_EVENTS, {
             thread_id: threadId,
-            after_seq: afterSeq > 0 ? afterSeq : null,
+            cursor: { kind: "after", seq: afterSeq },
             limit: THREAD_EVENTS_PAGE_LIMIT,
           });
           if (!isCurrentTransport() || !this.host.hasThread(threadId)) return;
-          if (res.events.length === 0) break;
-
-          this.commitEvents(threadId, res.events);
+          if (res.events.length) this.commitEvents(threadId, res.events);
+          if (!res.has_more) break;
           const lastSeq = res.events[res.events.length - 1]?.seq ?? afterSeq;
-          if (lastSeq <= afterSeq) break;
+          if (lastSeq <= afterSeq) return;
           afterSeq = lastSeq;
         }
 
@@ -972,7 +980,7 @@ export class ThreadStreamStore {
     threadId: ThreadId,
     thread: Thread | undefined,
     isConnected: boolean,
-    markRead: (id: ThreadId) => Promise<void>,
+    markRead: (id: ThreadId, mode: MarkReadMode) => Promise<void>,
   ): void {
     if (!isConnected) return;
     if (
@@ -984,15 +992,28 @@ export class ThreadStreamStore {
     }
     if (!thread || thread.status.state !== "ready") return;
     const events = this.eventsByThreadId[threadId] ?? [];
-    const latestSeq = events[events.length - 1]?.seq ?? 0;
-    if (
-      this.markReadSentSeq.get(threadId) === latestSeq &&
-      this.markReadSentSeq.has(threadId)
-    ) {
-      return;
+    let latestSeq: EventSeq | undefined;
+    let newestTurn: TurnId | undefined;
+    // Ready can precede its completion. Allow trailing metadata only for the same turn.
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]!;
+      if (event.kind === "turn_completed") {
+        if (newestTurn !== undefined && newestTurn !== event.payload.turn_id) return;
+        latestSeq = event.seq;
+        break;
+      }
+      if (
+        event.kind === "user_message" || event.kind === "turn_started" ||
+        event.kind === "worker_brief" || event.kind === "worker_wake"
+      ) return;
+      if (event.turn_id != null) {
+        if (newestTurn !== undefined && newestTurn !== event.turn_id) return;
+        newestTurn = event.turn_id;
+      }
     }
+    if (latestSeq === undefined || this.markReadSentSeq.get(threadId) === latestSeq) return;
     this.markReadSentSeq.set(threadId, latestSeq);
-    void markRead(threadId).catch(() => {
+    void markRead(threadId, { kind: "visible_completion", completed_seq: latestSeq }).catch(() => {
       if (this.markReadSentSeq.get(threadId) === latestSeq) {
         this.markReadSentSeq.delete(threadId);
       }

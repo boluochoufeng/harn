@@ -471,7 +471,7 @@ export function useStageScroll(
       window.removeEventListener("focus", onFocusOrVisible);
       document.removeEventListener("visibilitychange", onFocusOrVisible);
     };
-  }, [checkOutcomeVisibilityAndMarkRead, isFollowing, activeThreadId, projection.turns.length]);
+  }, [checkOutcomeVisibilityAndMarkRead, isFollowing, activeThreadId, projection.turns]);
 
   useEffect(() => {
     return () => {

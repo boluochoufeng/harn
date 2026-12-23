@@ -1018,7 +1018,9 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thread_b.thread.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )

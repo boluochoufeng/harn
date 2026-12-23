@@ -151,7 +151,7 @@ impl WorkbenchView {
                     .hover(|s| s.bg(palette.hover))
                     .on_click(cx.listener(move |this, _, window, cx| match &tab.id {
                         TabId::Live(id) => {
-                            this.daemon.select_thread(id);
+                            this.daemon.select_thread(id, cx);
                             this.show_conversation_stage(window, cx);
                         }
                         TabId::Fixture(id) => {

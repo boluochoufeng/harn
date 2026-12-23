@@ -551,6 +551,28 @@ pub trait Store: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>>;
 
+    /// Reads events in descending sequence order strictly before the bound, or from the end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding events fails.
+    fn list_thread_events_before(
+        &self,
+        thread_id: &ThreadId,
+        before: Option<EventSeq>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>>;
+
+    /// Finds the newest persisted turn completion in the thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding events fails.
+    fn latest_turn_completed_seq(
+        &self,
+        thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<Option<EventSeq>, StoreError>>;
+
     /// Reads canonical events joined with their owning [`WorkspaceId`] strictly after `after`,
     /// optionally filtered to a single workspace, in ascending `seq` order up to `limit` rows.
     ///

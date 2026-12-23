@@ -1454,13 +1454,13 @@ class FakeGate1LiveTransport implements RpcTransport {
         if (gate) {
           await gate;
         }
-        const after = p.after_seq ?? 0;
+        const after = p.cursor.kind === "after" ? p.cursor.seq : 0;
         const limit = Math.min(p.limit ?? 100, this.maxEventsPerPage);
         const matched = this.events
           .filter((e) => e.thread_id === p.thread_id && e.seq > after)
           .sort((a, b) => a.seq - b.seq)
-          .slice(0, limit);
-        return { events: matched } as RpcMethodMap[M]["result"];
+          .slice(0, limit + 1);
+        return { events: matched.slice(0, limit), has_more: matched.length > limit } as RpcMethodMap[M]["result"];
       }
       default:
         throw new Error(`Unexpected RPC call in test: ${method}`);
@@ -2241,8 +2241,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
       expect(screen.getByText(/cargo test --workspace/i)).toBeInTheDocument();
     });
-    // 30 + 30 + 15 + 0 (empty EOF page) = 4 paginated calls
-    expect(transport.calls.filter((m) => m === METHOD_THREAD_EVENTS).length).toBe(4);
+    // The third page carries the end of history.
+    expect(transport.calls.filter((m) => m === METHOD_THREAD_EVENTS).length).toBe(3);
     // Persisted model_id absent from probe list renders honestly instead of falling back to gpt-5.4
     expect(screen.getByRole("button", { name: "o3-pro-legacy" })).toBeDisabled();
   });
@@ -6725,7 +6725,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       provider_session_id: null,
       model_id: "gpt-5.4",
       permission_mode: "read-only",
-      title: "Round 2 UI Thread",
+      title: "Pending decision thread",
       status: { state: "running", turn_id: "trn_1" },
       total_input_tokens: 0,
       total_output_tokens: 0,
@@ -7010,7 +7010,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     fireEvent.click(
       within(screen.getByLabelText("Spatial Sidebar")).getByRole("button", {
-        name: /Round 2 UI Thread/i,
+        name: /Pending decision thread/i,
       }),
     );
     expect(

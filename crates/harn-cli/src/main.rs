@@ -424,7 +424,9 @@ async fn run_thread(
             let res = client
                 .thread_events(&ThreadEventsParams {
                     thread_id,
-                    after_seq,
+                    cursor: harn_protocol::ThreadEventCursor::After {
+                        seq: after_seq.unwrap_or(harn_protocol::EventSeq::ZERO),
+                    },
                     limit,
                 })
                 .await?;
@@ -472,7 +474,10 @@ async fn run_thread(
         }
         ThreadCommand::MarkRead { thread_id } => {
             let res = client
-                .thread_mark_read(&ThreadMarkReadParams { thread_id })
+                .thread_mark_read(&ThreadMarkReadParams {
+                    thread_id,
+                    mode: harn_protocol::MarkReadMode::Explicit,
+                })
                 .await?;
             print_ok_or_json(format, &res, "thread marked read")?;
         }

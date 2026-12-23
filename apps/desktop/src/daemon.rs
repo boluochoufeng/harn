@@ -1,6 +1,7 @@
 //! Daemon connection state model, background Tokio bridge, lifecycle controller, and status page.
 
 mod bridge;
+mod coalesce;
 mod controller;
 mod state;
 mod view;
@@ -9,7 +10,7 @@ pub(crate) use controller::DaemonController;
 #[cfg(test)]
 pub(crate) use state::ProtocolVersionMismatchInfo;
 pub(crate) use state::{ConnectedSyncState, DaemonBootstrap, DaemonConnectionState};
-pub(crate) use state::{DaemonStatusModel, SessionGen};
+pub(crate) use state::{DaemonStatusModel, HistoryMode, SessionGen};
 pub(crate) use view::{DaemonPageAction, DaemonPageChrome, render_status_page};
 
 /// Describes cancellation and locking for an operation on the subscription socket.

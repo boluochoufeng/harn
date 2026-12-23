@@ -102,6 +102,11 @@ impl NavigationState {
             .get(self.active_workspace.as_ref()?)
     }
 
+    /// Prioritizes the preserved return destination during history recovery.
+    pub(crate) fn jump_thread(&self) -> Option<&ThreadId> {
+        self.jump_origin.as_ref()?.1.as_ref()
+    }
+
     /// Restores a remembered tab or prioritizes a decision, then a user conversation.
     pub(crate) fn select_workspace(&mut self, c: &CatalogState, id: &WorkspaceId) {
         if c.workspace(id).is_none() {

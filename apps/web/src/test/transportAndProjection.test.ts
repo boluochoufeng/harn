@@ -261,7 +261,18 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const { turn_id } = await transport.call(METHOD_THREAD_SEND_MESSAGE, { thread_id, text: "Review docs" });
     await done;
     expect(chunks.map((chunk) => chunk.kind)).toEqual(["reasoning", "assistant_message", "assistant_message"]);
-    const history = await transport.call(METHOD_THREAD_EVENTS, { thread_id });
+    const history = await transport.call(METHOD_THREAD_EVENTS, { thread_id, cursor: { kind: "after", seq: 0 } });
+    const latest = await transport.call(METHOD_THREAD_EVENTS, {
+      thread_id, cursor: { kind: "latest" }, limit: 2,
+    });
+    expect(latest).toEqual({ events: history.events.slice(-2), has_more: true });
+    const earlier = await transport.call(METHOD_THREAD_EVENTS, {
+      thread_id, cursor: { kind: "before", seq: latest.events[0]!.seq },
+    });
+    expect(earlier).toEqual({ events: history.events.slice(0, -2), has_more: false });
+    await expect(transport.call(METHOD_THREAD_EVENTS, {
+      thread_id, cursor: { kind: "latest" }, limit: 0,
+    })).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
     const items = history.events.filter((ev) =>
       ev.turn_id === turn_id && (ev.kind === "reasoning" || ev.kind === "assistant_message"),
     );
@@ -277,7 +288,12 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const pushed: RpcNotificationEvent[] = [];
     transport.onNotification((n) => pushed.push(n));
 
-    await transport.call(METHOD_THREAD_MARK_READ, { thread_id: "thr_chore_docs" });
+    expect(await transport.call(METHOD_THREAD_MARK_READ, {
+      thread_id: "thr_chore_docs", mode: { kind: "visible_completion", completed_seq: 0 },
+    })).toEqual({ outcome: "superseded" });
+    expect(await transport.call(METHOD_THREAD_MARK_READ, {
+      thread_id: "thr_chore_docs", mode: { kind: "explicit" },
+    })).toEqual({ outcome: "marked_read" });
 
     expect(pushed.some((e) => e.method === NOTIF_EVENT_APPENDED)).toBe(false);
     expect(
@@ -1235,7 +1251,7 @@ describe("projectThreadTimeline delta merging and phase projection", () => {
 
   it("projects durable messages and pairs active approval", async () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
-    const res = await transport.call(METHOD_THREAD_EVENTS, { thread_id: "thr_auth_codex" });
+    const res = await transport.call(METHOD_THREAD_EVENTS, { thread_id: "thr_auth_codex", cursor: { kind: "after", seq: 0 } });
     const projected = projectThreadTimeline(res.events, {
       state: "needs_decision",
       turn_id: "turn_auth_1",

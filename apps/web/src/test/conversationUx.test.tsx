@@ -65,7 +65,7 @@ class Phase1TestTransport implements RpcTransport {
   readonly mode = "websocket" as const;
   readonly endpoint = "ws://localhost:5173/ws";
   readonly sentMessages: { thread_id: string; text: string }[] = [];
-  readonly markReadThreadIds: string[] = [];
+  readonly receipts: RpcMethodMap[typeof METHOD_THREAD_MARK_READ]["params"][] = [];
 
   historicalBatches: WorkerBatchSummary[] = [];
   private projects: Project[];
@@ -293,7 +293,7 @@ class Phase1TestTransport implements RpcTransport {
           });
         }
         const p = params as RpcMethodMap[typeof METHOD_THREAD_EVENTS]["params"];
-        const afterSeq = p.after_seq ?? 0;
+        const afterSeq = p.cursor.kind === "after" ? p.cursor.seq : 0;
         if (afterSeq > 0 && this.deferredEventsSecondPageGate) {
           const gate = this.deferredEventsSecondPageGate;
           this.deferredEventsSecondPageGate = null;
@@ -302,8 +302,8 @@ class Phase1TestTransport implements RpcTransport {
         const limit = Math.min(p.limit ?? this.maxEventsPerPage, this.maxEventsPerPage);
         const list = this.events
           .filter((e) => e.thread_id === p.thread_id && e.seq > afterSeq)
-          .slice(0, limit);
-        return { events: list } as RpcMethodMap[M]["result"];
+          .slice(0, limit + 1);
+        return { events: list.slice(0, limit), has_more: list.length > limit } as RpcMethodMap[M]["result"];
       }
       case METHOD_WORKSPACE_DIFF: {
         const p = params as RpcMethodMap[typeof METHOD_WORKSPACE_DIFF]["params"];
@@ -544,7 +544,7 @@ class Phase1TestTransport implements RpcTransport {
       }
       case METHOD_THREAD_MARK_READ: {
         const p = params as RpcMethodMap[typeof METHOD_THREAD_MARK_READ]["params"];
-        this.markReadThreadIds.push(p.thread_id);
+        this.receipts.push(p);
         const thread = this.threads.find((t) => t.id === p.thread_id);
         if (thread) {
           thread.status = { state: "idle" };
@@ -557,7 +557,7 @@ class Phase1TestTransport implements RpcTransport {
             },
           });
         }
-        return { ok: true } as RpcMethodMap[M]["result"];
+        return { outcome: "marked_read" } as RpcMethodMap[M]["result"];
       }
       case METHOD_THREAD_CANCEL_TURN: {
         const p = params as RpcMethodMap[typeof METHOD_THREAD_CANCEL_TURN]["params"];
@@ -1079,6 +1079,18 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           payload: { turn_id: "t2", duration_ms: 1000 },
           created_at_ms: now - 2000,
         },
+        {
+          seq: 7,
+          thread_id: readyThread.id,
+          turn_id: "t2",
+          kind: "usage_reported",
+          payload: {
+            delta_input_tokens: 1,
+            delta_output_tokens: 2,
+            usage: { scope: "incremental", input_tokens: 1, output_tokens: 2 },
+          },
+          created_at_ms: now - 1900,
+        },
       ],
     });
 
@@ -1092,7 +1104,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     await waitFor(() => {
       expect(screen.getByText("Final delivery conclusion")).toBeInTheDocument();
     });
-    expect(transport.markReadThreadIds).toHaveLength(0);
+    expect(transport.receipts).toHaveLength(0);
 
     // Side Turn Tick Rail appears for multi-turn thread and reveals Turn index on hover.
     const rail = screen.getByRole("navigation", { name: /Turn 2 of 2/i });
@@ -1111,7 +1123,9 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
     });
     fireEvent(document, new Event("visibilitychange"));
     await waitFor(() => {
-      expect(transport.markReadThreadIds).toEqual(["thr_ready"]);
+      expect(transport.receipts).toEqual([{
+        thread_id: "thr_ready", mode: { kind: "visible_completion", completed_seq: 6 },
+      }]);
     });
 
     // ContextRing `New draft from selection` opens a new draft tab with quoted continuation chip.
@@ -1538,6 +1552,14 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
           payload: { item_id: "a1", text: "Page 2 final outcome", phase: "final_answer" },
           created_at_ms: now - 1000,
         },
+        {
+          seq: 3,
+          thread_id: readyThread.id,
+          turn_id: "t1",
+          kind: "turn_completed",
+          payload: { turn_id: "t1", duration_ms: 3000 },
+          created_at_ms: now - 1000,
+        },
       ],
     });
     transport.setMaxEventsPerPage(1);
@@ -1558,7 +1580,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         expect(screen.getByText("Page 1 prompt")).toBeInTheDocument();
       });
       // Only page 1 loaded -> MUST NOT mark read yet.
-      expect(transport.markReadThreadIds).toHaveLength(0);
+      expect(transport.receipts).toHaveLength(0);
 
       await act(async () => {
         releasePage2();
@@ -1567,13 +1589,15 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
         expect(screen.getByText("Page 2 final outcome")).toBeInTheDocument();
       });
       // Loaded, but window lacks focus -> STILL MUST NOT mark read!
-      expect(transport.markReadThreadIds).toHaveLength(0);
+      expect(transport.receipts).toHaveLength(0);
 
       // Once window gains focus, mark_read fires.
       focused = true;
       fireEvent(window, new Event("focus"));
       await waitFor(() => {
-        expect(transport.markReadThreadIds).toEqual(["thr_paged"]);
+        expect(transport.receipts).toEqual([{
+          thread_id: "thr_paged", mode: { kind: "visible_completion", completed_seq: 3 },
+        }]);
       });
     } finally {
       document.hasFocus = origHasFocus;
@@ -2109,6 +2133,35 @@ describe("Phase 2 conversation traces", () => {
     };
     return { ...seed, thread };
   }
+
+  it.each([
+    { kind: "user_message", payload: { text: "Next question" }, turn_id: null },
+    { kind: "turn_started", payload: { turn_id: "next" }, turn_id: "next" },
+    { kind: "assistant_message", payload: { item_id: "answer", text: "Next answer" }, turn_id: "next" },
+  ] as const)("waits for completion when ready follows $kind from a newer turn", async (newer) => {
+    const { project, workspace, instance, thread, now } = traceSeed({ state: "running", turn_id: "next" });
+    const base = { thread_id: thread.id, created_at_ms: now };
+    const transport = new Phase1TestTransport({
+      projects: [project], workspaces: [workspace], instances: [instance], threads: [thread],
+      events: [
+        { ...base, seq: 1, turn_id: "old", kind: "user_message", payload: { text: "Previous question" } },
+        { ...base, seq: 2, turn_id: "old", kind: "turn_completed", payload: { turn_id: "old" } },
+        { ...base, seq: 3, ...newer },
+      ],
+    });
+    render(<App transport={transport} />);
+    await screen.findByText("Previous question");
+    act(() => transport.pushThreadStatus(thread.id, { state: "ready" }));
+    fireEvent(document, new Event("visibilitychange"));
+    expect(transport.receipts).toEqual([]);
+
+    act(() => {
+      transport.emitEvent({ ...base, turn_id: "next", kind: "turn_completed", payload: { turn_id: "next" } });
+    });
+    await waitFor(() => expect(transport.receipts).toEqual([{
+      thread_id: thread.id, mode: { kind: "visible_completion", completed_seq: 4 },
+    }]));
+  });
 
   it("keeps the worker batch visible after WorkRail collapse and jumps to the exact approval turn", async () => {
     const { project, workspace, instance, thread } = traceSeed({ state: "idle" });

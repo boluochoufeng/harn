@@ -64,9 +64,9 @@ Review these changes       Run project tests       Trace a symbol…
 ## 4. Turn 视觉结构与思考/工具交替规则
 
 ### 4.1 用户提问块（Prompt Anchor）
-- 取消右对齐 IM 气泡，改为**全列宽、低对比度左对齐浅底块**（`--harn-elevated`，圆角 `8px`，内边距 `10px 14px`）。*（⏳ 当前 `TimelineStream.tsx` 仍为右对齐 `justify-end`、`w-fit max-w-[80%]`、`rounded-[14px]` 气泡。）*
-- **无常驻 `You + 时间` 标题行**（保留 `sr-only` `"You"` 语义标签），时间与 Copy 在 hover / 键盘 focus-within 时显现。
-- 保留换行、粘贴代码与链接；超过 8 行在发送后自动折叠并提供 `Show all N lines`（保持首行指令与附件可见）。
+- Web 与 Desktop 统一采用**右对齐紧凑气泡**（`justify-end`、`w-fit max-w-[80%]`，760px 阅读列内上限 `608px`、`--harn-elevated`、圆角 `14px`、`1px --harn-border`、内边距 `10px 14px`），与左侧 Agent 输出及工作轨形成清晰扫视锚点。
+- **无常驻 `You + 时间` 标题行**（保留 `sr-only` `"You"` 语义标签），时间（`HH:MM`）与 Copy 按钮停靠在气泡左侧底部并在 hover / 键盘 focus-within 时显现。
+- 保留换行、粘贴代码与链接；超过 8 行在发送后自动折叠并提供 `Show all N lines` / `Collapse prompt`（保持首行指令与附件可见）。
 - 附带上下文（Diff 批注批次、Preview DOM 选区、文件片段、划词引用、长粘贴）在发送前与发送后复用**同一套结构化胶囊**（最多显 2 个 + `+N more`；*⏳ 当前 `Composer` 发送前上限为 4 个，仅已发送为 2 个*），支持就地展开查验精确内容或直跳来源。其中 `diff_note` 胶囊携带结构化批注引用（`annotation_id`、`scope`、`side`、`start_line`/`end_line`、`hunk_fingerprint` 与锚点代码上下文快照），区分批量发送（`annotation.send_batch`）与手工附加草稿，保留原始代码摘录且避免与正文重复渲染，点击直达 Diff 对应侧与行区间。
 
 ### 4.2 单槽位活跃状态条（消灭空白卡死感）

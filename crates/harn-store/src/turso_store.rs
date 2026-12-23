@@ -817,6 +817,22 @@ impl Store for TursoStore {
         self.list_thread_events_read(thread_id, after_seq, limit)
     }
 
+    fn list_thread_events_before(
+        &self,
+        thread_id: &ThreadId,
+        before: Option<EventSeq>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>> {
+        self.list_thread_events_before_read(thread_id, before, limit)
+    }
+
+    fn latest_turn_completed_seq(
+        &self,
+        thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<Option<EventSeq>, StoreError>> {
+        self.latest_turn_completed_seq_read(thread_id)
+    }
+
     fn list_workspace_events_after(
         &self,
         after: EventSeq,

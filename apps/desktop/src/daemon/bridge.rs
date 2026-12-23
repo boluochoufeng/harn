@@ -3,16 +3,20 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread;
 use std::time::Duration;
 
+use super::coalesce::Buffer;
 use harn_client::{
     ClientConfig, ClientError, ClientHandle, DaemonClient, NotificationReceiver, ServerNotification,
 };
-use harn_protocol::SystemSubscribeEventsParams;
+use harn_protocol::{
+    CatalogChangedNotification, EventAppendedNotification, SystemSubscribeEventsParams,
+    ThreadStreamSnapshotNotification,
+};
 use tokio::runtime::Builder as RuntimeBuilder;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time;
 
@@ -38,6 +42,9 @@ pub(super) enum DaemonBridgeError {
 
 /// Bounds queued UI changes independently of the client's wire queue.
 const EVENT_CAPACITY: usize = 256;
+
+/// Limits ordinary stream delivery to roughly thirty updates per second.
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 
 type RpcTask = Pin<Box<dyn Future<Output = Result<Completion, ClientError>> + Send>>;
 type Rpc = Box<dyn FnOnce(ClientHandle) -> RpcTask + Send>;
@@ -295,6 +302,9 @@ async fn run_bridge_loop(
                             client: &client,
                             commands: &mut commands,
                             tasks: JoinSet::new(),
+                            buffer: Buffer::default(),
+                            milestones: Vec::new(),
+                            streams: Vec::new(),
                         };
                         let result = active.run(op, &mut notifications).await;
                         close_bounded(client).await;
@@ -339,6 +349,7 @@ fn projection_error(detail: impl Into<String>) -> DaemonErrorReport {
         detail,
     );
     report.category = harn_client::ClientErrorCategory::Protocol;
+    report.disposition = super::state::ErrorDisposition::ConnectionLost;
     report
 }
 
@@ -346,6 +357,9 @@ struct ActiveSession<'a> {
     session: SessionGen,
     events: &'a mpsc::Sender<DaemonEvent>,
     projection: Projection,
+    buffer: Buffer,
+    milestones: Vec<EventAppendedNotification>,
+    streams: Vec<ThreadStreamSnapshotNotification>,
     client: &'a DaemonClient,
     commands: &'a mut mpsc::UnboundedReceiver<DaemonCommand>,
     tasks: JoinSet<Result<Completion, ClientError>>,
@@ -366,6 +380,48 @@ impl ActiveSession<'_> {
     }
 
     async fn emit(&mut self, event: Event) -> Result<Option<DaemonCommand>, DaemonErrorReport> {
+        let event = if !self.buffer.is_empty()
+            && (self.projection.live() || matches!(event, Event::Resyncing))
+            && matches!(
+                event,
+                Event::Appended(_)
+                    | Event::StreamSnapshot(_)
+                    | Event::Update(Update::Catalog(_) | Update::Status(_))
+                    | Event::Resyncing
+                    | Event::RpcCompleted(..)
+            ) {
+            let mut chunks = self.buffer.take();
+            chunks.retain(|chunk| {
+                let n = &chunk.notification;
+                match &event {
+                    Event::StreamSnapshot(snapshot) => {
+                        n.thread_id != snapshot.thread_id || n.turn_id != snapshot.turn_id
+                    }
+                    Event::Update(Update::Catalog(change)) => match &**change {
+                        CatalogChangedNotification::ThreadRemoved { thread_id, .. } => {
+                            thread_id != &n.thread_id
+                        }
+                        CatalogChangedNotification::WorkspacesRemoved {
+                            removed_workspace_ids,
+                            ..
+                        }
+                        | CatalogChangedNotification::ProjectRemoved {
+                            removed_workspace_ids,
+                            ..
+                        } => !removed_workspace_ids.contains(&n.workspace_id),
+                        _ => true,
+                    },
+                    _ => true,
+                }
+            });
+            if chunks.is_empty() {
+                event
+            } else {
+                Event::Ordered(chunks, Box::new(event))
+            }
+        } else {
+            event
+        };
         loop {
             tokio::select! {
                 permit = self.events.reserve() => {
@@ -387,6 +443,10 @@ impl ActiveSession<'_> {
         op: DaemonOpId,
         notifications: &mut NotificationReceiver,
     ) -> Result<DaemonCommand, DaemonErrorReport> {
+        let permit = Arc::new(Semaphore::new(1));
+        let mut tick = time::interval(DELTA_FLUSH_INTERVAL);
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        tick.tick().await;
         let mut pending = Some(Event::Connected(DaemonSnapshot {
             socket_path: self.client.socket_path().to_path_buf(),
             hello: self.client.hello().clone(),
@@ -427,17 +487,37 @@ impl ActiveSession<'_> {
                     None
                 }
                 push = notifications.recv() => self.push(push)?,
+                _ = tick.tick() => {
+                    if self.projection.live() && !self.buffer.is_empty() {
+                        permit.clone().try_acquire_owned().ok()
+                            .map(|token| Event::StreamDeltaBatch(self.buffer.take(), token))
+                    } else {
+                        None
+                    }
+                }
+                Ok(token) = permit.clone().acquire_owned(), if self.projection.live() && self.buffer.urgent() => {
+                    Some(Event::StreamDeltaBatch(self.buffer.take(), token))
+                }
                 Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     let completion = done
                         .map_err(|error| projection_error(error.to_string()))?
                         .map_err(|error| DaemonErrorReport::from_client_error(&error))?;
                     match completion {
                         Completion::Cancelled => None,
-                        Completion::Subscribed => self.projection.acknowledge().map(Event::Snapshot),
+                        Completion::Subscribed => self.projection.acknowledge().map(|catalog| self.commit(catalog)),
                         Completion::Ready(event) => Some(event),
                     }
                 }
             };
+        }
+    }
+
+    fn commit(&mut self, catalog: Box<crate::catalog::CatalogState>) -> Event {
+        Event::Snapshot {
+            catalog,
+            events: std::mem::take(&mut self.milestones),
+            streams: std::mem::take(&mut self.streams),
+            tail: self.buffer.take(),
         }
     }
 
@@ -450,7 +530,30 @@ impl ActiveSession<'_> {
             .map_err(|e| DaemonErrorReport::from_client_error(&e))?
             .ok_or_else(|| projection_error("Notification stream ended"))?
         {
+            N::ThreadStreamDelta(n) => {
+                self.buffer.push(n).map_err(projection_error)?;
+                return Ok(None);
+            }
+            N::EventAppended(n) => {
+                if self.projection.live() {
+                    return Ok(Some(Event::Appended(n)));
+                }
+                self.milestones.push(*n);
+                return Ok(None);
+            }
+            N::ThreadStreamSnapshot(n) => {
+                if self.projection.live() {
+                    return Ok(Some(Event::StreamSnapshot(n)));
+                }
+                self.buffer.discard_turn(&n.thread_id, &n.turn_id);
+                self.streams.push(n);
+                return Ok(None);
+            }
             N::CatalogSnapshot(n) => {
+                self.streams.clear();
+                if !self.projection.live() {
+                    self.buffer = Buffer::default();
+                }
                 return Ok(self
                     .projection
                     .start(n)
@@ -462,7 +565,7 @@ impl ActiveSession<'_> {
                     .projection
                     .end()
                     .map_err(projection_error)?
-                    .map(Event::Snapshot));
+                    .map(|catalog| self.commit(catalog)));
             }
             N::CatalogChanged(n) => Update::Catalog(n),
             N::ThreadModelChanged(n) => Update::Model(n),
@@ -663,6 +766,279 @@ mod tests {
         });
     }
 
+    fn delta(text: &str) -> String {
+        push(
+            "thread.stream_delta",
+            json!({"thread_id":"a","turn_id":"turn","workspace_id":"ws","created_at_ms":3,
+            "delta":{"kind":"assistant_message","item_id":"m","delta":text}}),
+        )
+    }
+
+    fn turn_snapshot(thread: &str) -> String {
+        push(
+            "thread.stream_snapshot",
+            json!({"thread_id":thread,"workspace_id":"ws","turn_id":"turn","items":[],"updated_at_ms":3}),
+        )
+    }
+
+    #[test]
+    fn subscription_stages_replay_and_barriers_bypass_the_occupied_tick() {
+        build_test_rt().block_on(async {
+            time::timeout(Duration::from_secs(5), exercise_live_stream())
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn stress_parallel_streams_share_one_tick_and_reduce_without_foreground_repaints() {
+        build_test_rt().block_on(async {
+            time::timeout(Duration::from_secs(10), parallel_streams())
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn projection_loss_is_recoverable_with_a_fresh_snapshot() {
+        let report = projection_error("stream buffer exhausted");
+        assert_eq!(
+            report.disposition,
+            super::super::state::ErrorDisposition::ConnectionLost
+        );
+        assert_eq!(report.category, harn_client::ClientErrorCategory::Protocol);
+    }
+
+    async fn parallel_streams() {
+        use crate::timeline::LiveContent;
+        let socket = TempSocket::new();
+        let listener = socket.bind();
+        let (bridge, mut events) = DaemonBridge::spawn().unwrap();
+        let mut model =
+            DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected);
+        let (session, op) = model.begin_connect();
+        bridge.connect(
+            session,
+            op,
+            ClientConfig::new(socket.path(), ClientKind::Desktop),
+        );
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let (status, sub) = handshake(&mut reader, &mut wh).await;
+        let threads=(0..=32).map(|i| json!({
+            "id":format!("t{i}"),"workspace_id":"ws","title":"stream","provider_instance_id":"account",
+            "hold_auto_wake":false,"role":{"kind":"user"},
+            "status":{"state":"running","turn_id":"turn"},"total_input_tokens":0,
+            "total_output_tokens":0,"created_at_ms":1,"updated_at_ms":1
+        })).collect::<Vec<_>>();
+        let start = push(
+            "catalog.snapshot",
+            json!({"projects":[],"threads":threads,"workspaces":[],"provider_instances":[]}),
+        );
+        wh.write_all((start + &push("projection.snapshot_end", json!({}))).as_bytes())
+            .await
+            .unwrap();
+        send_ok(&mut wh, status.id, json!(sample_status(32))).await;
+        send_ok(
+            &mut wh,
+            sub.id,
+            json!({"subscribed":true,"latest_event_seq":10}),
+        )
+        .await;
+        for _ in 0..3 {
+            assert!(model.apply_event(events.recv().await.unwrap()));
+        }
+        model
+            .navigation
+            .select_thread(&model.catalog.as_ref().unwrap().threads[0]);
+        let fragment = |i: usize, text: &str| {
+            push(
+                "thread.stream_delta",
+                json!({
+                    "thread_id":format!("t{i}"),"workspace_id":"ws","turn_id":"turn","created_at_ms":3,
+                    "delta":{"kind":"assistant_message","item_id":"m","delta":text}
+                }),
+            )
+        };
+        wh.write_all(fragment(1, "first").as_bytes()).await.unwrap();
+        let held = events.recv().await.unwrap();
+        assert!(matches!(held.1, Event::StreamDeltaBatch(..)));
+        let mut round = String::new();
+        for i in 1..=32 {
+            round.push_str(&fragment(i, &"x".repeat(64)));
+        }
+        for _ in 0..256 {
+            wh.write_all(round.as_bytes()).await.unwrap();
+        }
+        let barrier = push(
+            "event.appended",
+            json!({"thread_id":"t1","turn_id":"turn","workspace_id":"ws","created_at_ms":4,"seq":11,"kind":"user_message","payload":{"text":"prompt"}}),
+        );
+        wh.write_all(barrier.as_bytes()).await.unwrap();
+        let batch = events.recv().await.unwrap();
+        let Event::Ordered(chunks, _) = &batch.1 else {
+            panic!("expected one coalesced barrier")
+        };
+        assert_eq!(chunks.len(), 32);
+        assert!(events.is_empty());
+        assert!(!model.apply_event(held));
+        let start = std::time::Instant::now();
+        assert!(!model.apply_event(batch));
+        let reduction = start.elapsed();
+        assert!(reduction < Duration::from_secs(1));
+        let mut bytes = 0;
+        for t in &model.catalog.as_ref().unwrap().threads[1..] {
+            let stream = model
+                .timeline
+                .get(&t.id)
+                .unwrap()
+                .active(&t.status)
+                .unwrap()
+                .stream
+                .unwrap();
+            assert_eq!(stream.items().len(), 1);
+            let LiveContent::Assistant { text, .. } = &stream.items()[0].content else {
+                unreachable!()
+            };
+            let prefix = if t.id.as_str() == "t1" { "first" } else { "" };
+            assert_eq!(text, &format!("{prefix}{}", "x".repeat(64 * 256)));
+            bytes += text.len();
+        }
+        assert_eq!(bytes, 524293);
+        eprintln!(
+            "32 background streams, 8192 deltas -> 32 runs, retained {bytes} text bytes, zero foreground notifications, barrier reduction {reduction:?}"
+        );
+    }
+
+    async fn exercise_live_stream() {
+        let socket = TempSocket::new();
+        let listener = socket.bind();
+        let (bridge, mut events) = DaemonBridge::spawn().unwrap();
+        let mut model =
+            DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected);
+        let (session, op) = model.begin_connect();
+        bridge.connect(
+            session,
+            op,
+            ClientConfig::new(socket.path(), ClientKind::Desktop),
+        );
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let (status, sub) = handshake(&mut reader, &mut wh).await;
+        let replay = push(
+            "event.appended",
+            json!({"thread_id":"a","turn_id":"turn","workspace_id":"ws","created_at_ms":2,"seq":10,"kind":"user_message","payload":{"text":"prompt"}}),
+        );
+        let start = push(
+            "catalog.snapshot",
+            json!({"projects":[],"threads":[],"workspaces":[],"provider_instances":[]}),
+        );
+        let end = push("projection.snapshot_end", json!({}));
+        wh.write_all(format!("{replay}{start}{}{end}", turn_snapshot("a")).as_bytes())
+            .await
+            .unwrap();
+        send_ok(&mut wh, status.id, json!(sample_status(1))).await;
+        for _ in 0..2 {
+            assert!(model.apply_event(events.recv().await.unwrap()));
+        }
+        assert!(!model.synced);
+        send_ok(
+            &mut wh,
+            sub.id,
+            json!({"subscribed":true,"latest_event_seq":10}),
+        )
+        .await;
+        let initial = events.recv().await.unwrap();
+        assert!(
+            matches!(&initial.1,Event::Snapshot{events,streams,..} if events.len()==1 && streams.len()==1)
+        );
+        assert!(model.apply_event(initial));
+        wh.write_all(delta("first").as_bytes()).await.unwrap();
+        let held = events.recv().await.unwrap();
+        assert!(matches!(&held.1,Event::StreamDeltaBatch(chunks,_) if chunks.len()==1));
+        wh.write_all(delta(&"a".repeat(256 * 1024)).as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            time::timeout(DELTA_FLUSH_INTERVAL * 3, events.recv())
+                .await
+                .is_err()
+        );
+        wh.write_all(format!("{}{replay}", delta("last")).as_bytes())
+            .await
+            .unwrap();
+        let Event::Ordered(chunks, barrier) = events.recv().await.unwrap().1 else {
+            panic!("expected one barrier")
+        };
+        assert!(matches!(*barrier, Event::Appended(_)));
+        assert_eq!(chunks.len(), 1);
+        assert!(
+            matches!(&chunks[0].notification.delta,harn_protocol::StreamDelta::AssistantMessage{delta,..} if delta.ends_with("last") && delta.len()==256*1024+4)
+        );
+        for removal in [
+            json!({"kind":"workspaces_removed","removed_workspace_ids":["ws"],"detached_child_ids":[]}),
+            json!({"kind":"project_removed","project_id":"p","removed_workspace_ids":["ws"]}),
+        ] {
+            let surviving = push(
+                "thread.stream_delta",
+                json!({"thread_id":"b","turn_id":"turn","workspace_id":"other","created_at_ms":3,
+                "delta":{"kind":"assistant_message","item_id":"m","delta":"kept"}}),
+            );
+            wh.write_all(
+                (delta("removed") + &surviving + &push("catalog.changed", removal)).as_bytes(),
+            )
+            .await
+            .unwrap();
+            let Event::Ordered(chunks, barrier) = events.recv().await.unwrap().1 else {
+                panic!("missing removal barrier")
+            };
+            assert!(matches!(*barrier, Event::Update(Update::Catalog(_))));
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].notification.workspace_id.as_str(), "other");
+        }
+        wh.write_all(format!("{}{}", delta("superseded"), turn_snapshot("a")).as_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await.unwrap().1,
+            Event::StreamSnapshot(_)
+        ));
+        wh.write_all(
+            format!(
+                "{}{start}{}{}",
+                delta("old"),
+                turn_snapshot("a"),
+                turn_snapshot("b")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let resync = events.recv().await.unwrap();
+        assert!(
+            matches!(&resync.1,Event::Ordered(chunks,b) if chunks.len()==1 && matches!(**b,Event::Resyncing))
+        );
+        assert!(model.apply_event(resync));
+        assert!(!model.synced);
+        wh.write_all(end.as_bytes()).await.unwrap();
+        let next = events.recv().await.unwrap();
+        assert!(
+            matches!(&next.1,Event::Snapshot{streams,events,..} if streams.len()==2 && events.is_empty())
+        );
+        assert!(model.apply_event(next));
+        wh.write_all(delta("resume").as_bytes()).await.unwrap();
+        drop(held);
+        let tick = events.recv().await.unwrap();
+        assert!(matches!(tick.1, Event::StreamDeltaBatch(..)));
+        wh.write_all(delta("pending").as_bytes()).await.unwrap();
+        bridge.disconnect(model.begin_disconnect());
+        assert!(model.apply_event(events.recv().await.unwrap()));
+        assert!(read_req(&mut reader).await.is_none());
+        bridge.close().await;
+    }
+
     async fn exercise_ordered_session() {
         let socket = TempSocket::new();
         let listener = socket.bind();
@@ -726,8 +1102,13 @@ mod tests {
         for _ in 0..32 {
             frames += &push("catalog.changed", changed.clone());
         }
+        frames += &delta("before reply");
         frames += &encode_ndjson_line(&RpcFrame::Response(response)).unwrap();
         wh.write_all(frames.as_bytes()).await.unwrap();
+        assert!(matches!(
+            events.recv().await.unwrap().1,
+            Event::StreamSnapshot(_)
+        ));
         for _ in 0..32 {
             let event = events.recv().await.unwrap();
             assert!(matches!(event.1, Event::Update(Update::Catalog(_))));
@@ -737,7 +1118,19 @@ mod tests {
             reply.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        assert!(model.apply_event(events.recv().await.unwrap()));
+        let event = events.recv().await.unwrap();
+        let completion = match &event.1 {
+            Event::StreamDeltaBatch(chunks, _) => {
+                assert_eq!(chunks.len(), 1);
+                events.recv().await.unwrap()
+            }
+            Event::Ordered(chunks, barrier) if matches!(**barrier, Event::RpcCompleted(..)) => {
+                assert_eq!(chunks.len(), 1);
+                event
+            }
+            _ => panic!("reply overtook the notification prefix"),
+        };
+        assert!(model.apply_event(completion));
         assert_eq!(reply.await.unwrap().unwrap().thread_id.as_str(), "gone");
 
         let reply = bridge.request(

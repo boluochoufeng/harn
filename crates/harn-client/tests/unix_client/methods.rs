@@ -174,16 +174,16 @@ async fn all_post_handshake_methods() {
         thread_events,
         "thread.events",
         ThreadEventsResult,
-        json!({"events":[]}),
-        json!({"thread_id":"t","after_seq":2})
+        json!({"events":[],"has_more":false}),
+        json!({"thread_id":"t","cursor":{"kind":"after","seq":2}})
     );
     rpc!(
         10,
         thread_mark_read,
         "thread.mark_read",
         ThreadMarkReadResult,
-        json!({"ok":true}),
-        json!({"thread_id":"t"})
+        json!({"outcome":"superseded"}),
+        json!({"thread_id":"t","mode":{"kind":"visible_completion","completed_seq":2}})
     );
 
     rpc!(

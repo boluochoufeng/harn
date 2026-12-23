@@ -103,6 +103,23 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
         "thread read should include completed assistant output"
     );
 
+    assert!(!read_res.has_more);
+    let page: ThreadEventsResult = run_harn_json(
+        &sock,
+        &[
+            "thread",
+            "read",
+            tid,
+            "--after",
+            &read_res.events[0].seq.to_string(),
+            "--limit",
+            "1",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(page.events, read_res.events[1..2]);
+    assert!(page.has_more);
     let read_human = run_harn(&sock, &["thread", "read", tid]).await;
     assert!(read_human.status.success());
     assert!(
@@ -113,7 +130,10 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
 
     let marked: ThreadMarkReadResult =
         run_harn_json(&sock, &["thread", "mark-read", tid, "--json"]).await;
-    assert!(marked.ok);
+    assert_eq!(marked.outcome, harn_protocol::MarkReadOutcome::MarkedRead);
+    let again = run_harn(&sock, &["thread", "mark-read", tid]).await;
+    assert!(again.status.success());
+    assert_eq!(again.stdout, b"thread marked read\n");
 
     let human = run_harn(&sock, &["thread", "send", tid, "hello", "--follow"]).await;
     assert!(human.status.success());

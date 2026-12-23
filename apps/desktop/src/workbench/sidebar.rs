@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    WindowControlArea, div, px,
+    WindowControlArea, div, px, relative,
 };
 
 use super::{StageView, WorkbenchContent, WorkbenchView};
@@ -72,63 +72,198 @@ impl WorkbenchView {
                     .overflow_y_scrollbar()
                     .px_2()
                     .py_2p5()
-                    .child(
-                        h_flex()
-                            .mb(px(4.))
-                            .px(px(6.))
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .id("sidebar-env-local")
-                                    .aria_label("Local daemon")
-                                    .test_support()
-                                    .gap(px(6.))
-                                    .px(px(4.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(palette.hover))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_daemon_status(window, cx);
-                                    }))
-                                    .child(div().size(px(6.)).rounded_full().bg(
-                                        daemon_status_dot_color(
-                                            self.daemon.status().connection(),
-                                            palette,
-                                        ),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_medium()
-                                            .text_color(palette.fg_muted)
-                                            .child(if fixture {
-                                                self.fixture().catalog.environment_name.clone()
-                                            } else {
-                                                "Local".to_owned()
-                                            }),
-                                    ),
-                            )
-                            .when(fixture, |el| {
-                                el.child(micro_icon_button(
-                                    "env-add-project",
-                                    IconName::Plus,
-                                    palette,
-                                ))
-                            }),
-                    )
+                    .child(self.render_env_header(fixture, palette, cx))
                     .child(if fixture {
                         self.fixture_rows(palette, cx)
                     } else {
+                        let empty_projects = self
+                            .daemon
+                            .status()
+                            .catalog
+                            .as_ref()
+                            .is_some_and(|c| c.projects.is_empty());
                         v_flex()
                             .w_full()
                             .child(self.live_rows(palette, cx))
-                            .child(self.add_button("env-add-project", cx))
+                            .when(empty_projects && self.daemon.status().synced, |el| {
+                                el.child(self.add_button("sidebar-empty-add-project", cx))
+                            })
                             .into_any_element()
                     }),
             )
-            .child(self.render_sidebar_daemon_card(palette, cx))
-            .when(fixture, |el| el.child(self.render_quota_hud(palette, cx)))
+            .child(self.render_quota_hud(palette, cx))
+    }
+
+    fn render_env_header(
+        &self,
+        fixture: bool,
+        palette: HarnPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let status = self.daemon.status();
+        let connection = status.connection();
+        let is_reconnecting = !fixture && status.retry_label().is_some();
+        let is_offline = !fixture
+            && matches!(
+                connection,
+                DaemonConnectionState::Error(_) | DaemonConnectionState::Disconnected
+            );
+        let can_reconnect = self.daemon.can_quick_refresh();
+        let env_status_tag = if fixture {
+            None
+        } else if status.retry_label().is_some() {
+            Some(("reconnecting", palette.decision_fg))
+        } else {
+            match connection {
+                DaemonConnectionState::Error(_) => Some(("offline", palette.error_fg)),
+                DaemonConnectionState::Disconnected => Some(("offline", palette.fg_muted)),
+                DaemonConnectionState::Connecting => Some(("connecting", palette.running_fg)),
+                DaemonConnectionState::Connected { .. } => None,
+            }
+        };
+        let env_aria = if fixture {
+            format!("Local daemon · {}", self.fixture().catalog.environment_name)
+        } else {
+            match connection {
+                DaemonConnectionState::Connected { snapshot, sync } => match sync {
+                    ConnectedSyncState::Idle => format!(
+                        "Local · harnd v{} · {}/{} · {} active",
+                        snapshot.hello.harnd_version,
+                        snapshot.hello.host_os,
+                        snapshot.hello.host_arch,
+                        snapshot
+                            .status
+                            .as_ref()
+                            .map_or_else(|| "—".to_owned(), |s| s.active_turns.to_string())
+                    ),
+                    ConnectedSyncState::Refreshing => {
+                        format!(
+                            "Local · harnd v{} · Refreshing status…",
+                            snapshot.hello.harnd_version
+                        )
+                    }
+                },
+                DaemonConnectionState::Connecting => format!(
+                    "Local · {}",
+                    status
+                        .retry_label()
+                        .unwrap_or_else(|| "Connecting to harnd…".to_owned())
+                ),
+                DaemonConnectionState::Error(report) => format!(
+                    "Local · {}: {}",
+                    report.failure_kind(),
+                    status
+                        .retry_label()
+                        .unwrap_or_else(|| report.headline.clone())
+                ),
+                DaemonConnectionState::Disconnected => "Local · Disconnected".to_owned(),
+            }
+        };
+
+        h_flex()
+            .mb(px(4.))
+            .px(px(6.))
+            .gap(px(4.))
+            .justify_between()
+            .child(
+                h_flex()
+                    .id("sidebar-env-local")
+                    .aria_label(env_aria)
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(palette.hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_daemon_status(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(daemon_status_dot_color(connection, palette)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .font_medium()
+                            .text_color(palette.fg_muted)
+                            .child(if fixture {
+                                self.fixture().catalog.environment_name.clone()
+                            } else {
+                                "Local".to_owned()
+                            }),
+                    )
+                    .when_some(env_status_tag, |el, (tag, color)| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(color)
+                                .child(tag),
+                        )
+                    }),
+            )
+            .when(fixture, |el| {
+                el.child(micro_icon_button(
+                    "env-add-project",
+                    IconName::Plus,
+                    palette,
+                ))
+            })
+            .when(!fixture && (is_offline || is_reconnecting), |el| {
+                el.child(
+                    h_flex()
+                        .id("sidebar-env-reconnect")
+                        .aria_label("Reconnect")
+                        .test_support()
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(palette.decision_bg)
+                        .border_1()
+                        .border_color(palette.decision_bd)
+                        .text_size(px(11.))
+                        .font_medium()
+                        .text_color(palette.decision_fg)
+                        .when(can_reconnect, |btn| {
+                            btn.cursor_pointer().hover(|s| s.bg(palette.hover))
+                        })
+                        .when(!can_reconnect, |btn| btn.opacity(0.45))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if can_reconnect {
+                                this.refresh_daemon_status(cx);
+                            }
+                        }))
+                        .child("Reconnect"),
+                )
+            })
+            .when(!fixture && !is_offline && !is_reconnecting, |el| {
+                let synced = status.synced;
+                el.child(
+                    micro_icon_button("env-add-project", IconName::Plus, palette)
+                        .aria_label("Add project")
+                        .test_support()
+                        .when(!synced, |btn| btn.opacity(0.4))
+                        .when(synced, |btn| {
+                            btn.on_click(cx.listener(|this, _, window, cx| {
+                                this.open_add_project(window, cx);
+                            }))
+                        }),
+                )
+            })
     }
 
     fn fixture_rows(&self, palette: HarnPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -238,13 +373,16 @@ impl WorkbenchView {
         bar.child(
             h_flex()
                 .gap(px(1.))
-                .when(matches!(self.content, WorkbenchContent::Fixture(_)), |el| {
-                    el.child(icon_action_button(
-                        "sidebar-search",
-                        IconName::Search,
-                        palette,
-                    ))
-                })
+                .child(
+                    icon_action_button("sidebar-search", IconName::Search, palette).when(
+                        matches!(self.content, WorkbenchContent::Live { .. }),
+                        |btn| {
+                            btn.on_click(cx.listener(|this, _, window, cx| {
+                                this.open_palette(window, cx);
+                            }))
+                        },
+                    ),
+                )
                 .child(
                     icon_action_button(
                         "sidebar-theme-toggle",
@@ -329,6 +467,7 @@ impl WorkbenchView {
 
         h_flex()
             .id(SharedString::from(format!("ws-row-{id}")))
+            .group(SharedString::from(format!("ws-row-group-{id}")))
             .aria_label(format!("{title} · {subtitle} · {state:?}"))
             .relative()
             .w_full()
@@ -400,171 +539,64 @@ impl WorkbenchView {
             .child(render_status_glyph(state, palette))
     }
 
-    fn render_sidebar_daemon_card(
-        &self,
-        palette: HarnPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let connection = self.daemon.status().connection();
-        let is_selected = self.stage_view == StageView::DaemonStatus;
-        let dot_color = daemon_status_dot_color(connection, palette);
-        let (title, summary, summary_color) = match connection {
-            DaemonConnectionState::Connected { snapshot, sync } => {
-                let summary = match sync {
-                    ConnectedSyncState::Idle => format!(
-                        "{}/{} · {} active",
-                        snapshot.hello.host_os,
-                        snapshot.hello.host_arch,
-                        snapshot
-                            .status
-                            .as_ref()
-                            .map_or_else(|| "—".to_owned(), |s| s.active_turns.to_string())
-                    ),
-                    ConnectedSyncState::Refreshing => "Refreshing status…".to_owned(),
-                };
-                (
-                    format!("harnd v{}", snapshot.hello.harnd_version),
-                    summary,
-                    palette.fg_muted,
-                )
-            }
-            DaemonConnectionState::Connecting => (
-                "Local daemon".to_owned(),
-                "Connecting to harnd…".to_owned(),
-                palette.running_fg,
-            ),
-            DaemonConnectionState::Error(report) => (
-                "Local daemon".to_owned(),
-                report.headline.clone(),
-                palette.error_fg,
-            ),
-            DaemonConnectionState::Disconnected => (
-                "Local daemon".to_owned(),
-                "Disconnected".to_owned(),
-                palette.fg_muted,
-            ),
-        };
-        let card_aria = format!("{title}: {summary}");
-        let can_refresh = self.daemon.can_quick_refresh();
-
-        div()
-            .w_full()
-            .px(px(10.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(palette.border)
-            .child(
-                v_flex()
-                    .id("sidebar-daemon-card")
-                    .aria_label(card_aria)
-                    .test_support()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .gap(px(3.))
-                    .rounded(px(8.))
-                    .bg(if is_selected {
-                        palette.active
-                    } else {
-                        palette.elevated
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        palette.border_strong
-                    } else {
-                        palette.border
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(palette.border_strong))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_daemon_status(window, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(dot_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(self.fonts.mono.clone())
-                                            .text_size(px(11.5))
-                                            .font_medium()
-                                            .text_color(palette.fg)
-                                            .child(title),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("sidebar-daemon-refresh")
-                                    .aria_label("Refresh daemon status")
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if can_refresh {
-                                            this.refresh_daemon_status(cx);
-                                        }
-                                    }))
-                                    .test_support()
-                                    .size(px(20.))
-                                    .flex_shrink_0()
-                                    .justify_center()
-                                    .rounded(px(5.))
-                                    .when(can_refresh, |el| {
-                                        el.cursor_pointer().hover(|style| style.bg(palette.hover))
-                                    })
-                                    .when(!can_refresh, |el| el.opacity(0.4))
-                                    .child(
-                                        Icon::new(LucideIcon::RefreshCw)
-                                            .size(px(11.5))
-                                            .text_color(palette.fg_2),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-daemon-summary")
-                            .aria_label(summary.clone())
-                            .test_support()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(summary_color)
-                            .child(summary),
-                    ),
-            )
-    }
-
     fn render_quota_hud(&self, palette: HarnPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_daemon_status = self.stage_view == StageView::DaemonStatus;
+        let (title, metric, primary_pct, any_attention) = match &self.content {
+            WorkbenchContent::Fixture(_) => (
+                "Codex (Local)".to_owned(),
+                "42%".to_owned(),
+                Some(42u32),
+                false,
+            ),
+            WorkbenchContent::Live { .. } => {
+                let status = self.daemon.status();
+                let catalog = status.catalog.as_deref();
+                let providers = catalog.map_or(&[][..], |c| c.provider_instances.as_slice());
+                let active_provider_id = catalog.and_then(|c| {
+                    let thread_id = status.navigation.active_thread()?;
+                    Some(&c.thread(thread_id)?.provider_instance_id)
+                });
+                let active_inst =
+                    active_provider_id.and_then(|pid| providers.iter().find(|p| &p.id == pid));
+                let hud_inst = active_inst
+                    .filter(|p| p.quota_snapshot.is_some())
+                    .or_else(|| providers.iter().find(|p| p.quota_snapshot.is_some()))
+                    .or(active_inst)
+                    .or_else(|| providers.first());
+                let primary_pct = hud_inst
+                    .and_then(|p| p.quota_snapshot.as_ref())
+                    .and_then(|q| q.buckets.first())
+                    .and_then(|b| b.primary.as_ref())
+                    .map(|w| w.used_percent);
+                let any_attention = providers
+                    .iter()
+                    .any(|p| p.quota_availability.is_rate_limited());
+                let label = hud_inst.map_or_else(|| "Providers".to_owned(), |p| p.label.clone());
+                let metric = primary_pct
+                    .map_or_else(|| providers.len().to_string(), |pct| format!("{pct}%"));
+                (label, metric, primary_pct, any_attention)
+            }
+        };
+        let card_aria = format!("{title} · {metric}");
+
         h_flex()
             .w_full()
             .px(px(10.))
             .py(px(8.))
             .gap(px(6.))
             .items_center()
+            .border_t_1()
+            .border_color(palette.border)
             .child(
                 v_flex()
                     .id("quota-hud-card")
+                    .aria_label(card_aria)
+                    .test_support()
                     .flex_1()
                     .min_w_0()
-                    .h(px(42.))
+                    .min_h(px(42.))
                     .px(px(10.))
+                    .py(px(7.))
                     .justify_center()
                     .gap(px(5.))
                     .rounded(px(8.))
@@ -578,22 +610,38 @@ impl WorkbenchView {
                             .justify_between()
                             .gap(px(6.))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .font_medium()
-                                    .text_color(palette.fg)
-                                    .child("Codex (Local)"),
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_medium()
+                                            .text_color(palette.fg)
+                                            .child(title),
+                                    )
+                                    .when(any_attention, |el| {
+                                        el.child(
+                                            div()
+                                                .size(px(6.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(palette.decision),
+                                        )
+                                    }),
                             )
                             .child(
                                 h_flex()
+                                    .flex_shrink_0()
                                     .gap(px(4.))
                                     .font_family(self.fonts.mono.clone())
                                     .text_size(px(11.))
                                     .text_color(palette.fg_2)
-                                    .child("42%")
+                                    .child(metric)
                                     .child(
                                         Icon::new(IconName::ChevronUp)
                                             .size(px(12.))
@@ -601,15 +649,24 @@ impl WorkbenchView {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(palette.border_strong)
-                            .overflow_hidden()
-                            .child(div().h_full().w_2_5().rounded_full().bg(palette.fg)),
-                    ),
+                    .when_some(primary_pct, |el, pct| {
+                        let fill = if pct >= 95 { palette.error } else { palette.fg };
+                        el.child(
+                            div()
+                                .h(px(4.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(palette.border_strong)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(pct.min(100) as f32 / 100.0))
+                                        .rounded_full()
+                                        .bg(fill),
+                                ),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -621,9 +678,17 @@ impl WorkbenchView {
                     .flex_shrink_0()
                     .justify_center()
                     .rounded(px(8.))
-                    .bg(palette.elevated)
+                    .bg(if is_daemon_status {
+                        palette.active
+                    } else {
+                        palette.elevated
+                    })
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(if is_daemon_status {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    })
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.hover).border_color(palette.border_strong))
                     .on_click(cx.listener(|this, _, window, cx| {

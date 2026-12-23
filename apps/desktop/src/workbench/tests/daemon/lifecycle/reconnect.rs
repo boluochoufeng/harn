@@ -1,0 +1,528 @@
+//! Exercises recovery through independent socket sessions and a controlled UI clock.
+use super::*;
+
+enum Session {
+    Live {
+        high: i64,
+        catalog: Value,
+        streams: Vec<Value>,
+    },
+    Eof,
+    Incompatible,
+}
+fn live(high: i64, state: &str) -> Session {
+    let mut catalog = live_snapshot();
+    catalog["threads"][0]["status"] = if state == "running" {
+        json!({"state":state,"turn_id":"t"})
+    } else {
+        json!({"state":state})
+    };
+    Session::Live {
+        high,
+        catalog,
+        streams: vec![],
+    }
+}
+
+struct Peer {
+    drop_socket: mpsc::UnboundedSender<()>,
+    accepts: Arc<AtomicUsize>,
+    window: AnyWindowHandle,
+}
+
+const DELAY: Duration = Duration::from_millis(100);
+
+fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
+    let socket = TempSocket::new("recovery");
+    let (tx, requests) = std_mpsc::channel();
+    let (frames, mut rx) = mpsc::unbounded_channel::<RpcFrame>();
+    let (drop_socket, mut close) = mpsc::unbounded_channel();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let seen = accepts.clone();
+    let server = MockServerHandle::spawn(socket.path().to_owned(), move |listener| async move {
+        for session in sessions {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
+            let (rh, mut wh) = stream.split();
+            let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+            let req = read_request(&mut reader).await.unwrap();
+            assert_eq!(req.method, METHOD_SYSTEM_HELLO);
+            let Session::Live {
+                high,
+                catalog,
+                streams,
+            } = session
+            else {
+                if matches!(session, Session::Incompatible) {
+                    let mut error = RpcErrorObject::new(
+                        RPC_CODE_INVALID_PARAMS,
+                        "unsupported protocol_version 1",
+                    );
+                    error.data = Some(RpcErrorData::Raw(
+                        json!({"expected_protocol_version":99,"actual_protocol_version":1}),
+                    ));
+                    write_response(&mut wh, RpcResponse::err(Some(req.id), error)).await;
+                }
+                continue;
+            };
+            let mut hello = sample_hello();
+            hello.latest_event_seq = EventSeq::new(high);
+            write_response(&mut wh, RpcResponse::ok(req.id, json!(hello))).await;
+            for _ in 0..2 {
+                let req = read_request(&mut reader).await.unwrap();
+                if req.method == METHOD_SYSTEM_STATUS {
+                    write_response(
+                        &mut wh,
+                        RpcResponse::ok(req.id, json!(sample_status(0, FocusCounts::default()))),
+                    )
+                    .await;
+                } else {
+                    assert_eq!(req.method, harn_protocol::METHOD_SYSTEM_SUBSCRIBE_EVENTS);
+                    assert_eq!(req.params.unwrap()["after_seq"], high);
+                    write_response(
+                        &mut wh,
+                        RpcResponse::ok(req.id, json!({"subscribed":true,"latest_event_seq":high})),
+                    )
+                    .await;
+                }
+            }
+            push(&mut wh, "catalog.snapshot", catalog).await;
+            for snapshot in streams {
+                push(&mut wh, "thread.stream_snapshot", snapshot).await;
+            }
+            push(&mut wh, "projection.snapshot_end", json!({})).await;
+            tokio::select! {
+                _ = close.recv() => {},
+                () = async {
+                    while let Some(req) = read_request(&mut reader).await {
+                        if tx.send(req).is_err() {
+                            return;
+                        }
+                    }
+                } => {},
+                () = async {
+                    while let Some(frame) = rx.recv().await {
+                        wh.write_all(encode_ndjson_line(&frame).unwrap().as_bytes()).await.unwrap();
+                    }
+                } => {}
+            }
+        }
+    });
+    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let (view, mut cx, window) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    cx.update(|_, cx| view.update(cx, |v, _| v.daemon.set_retry_delay(DELAY)));
+    let mut d = Desktop {
+        view,
+        cx,
+        requests,
+        frames,
+        _server: server,
+        _socket: socket,
+    };
+    d.wait("tab-Build");
+    (
+        d,
+        Peer {
+            drop_socket,
+            accepts,
+            window,
+        },
+    )
+}
+
+fn offline(d: &mut Desktop, peer: &Peer) {
+    peer.drop_socket.send(()).unwrap();
+    d.contains("live-connection", "Connection lost · Reconnecting (1/5)");
+    assert!(!d.has("live-activity"));
+    d.contains("sidebar-env-local", "Reconnecting (1/5)");
+    d.cx.run_until_parked();
+}
+fn tick(cx: &mut TestAppContext, d: &mut Desktop) {
+    cx.executor().advance_clock(DELAY);
+    d.cx.run_until_parked();
+}
+fn synced(d: &mut Desktop) {
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "committed snapshot", |cx| {
+        cx.update(|_, cx| d.view.read(cx).daemon_state().synced)
+    });
+}
+fn delta(d: &Desktop, s: &str) {
+    d.push("thread.stream_delta",json!({"thread_id":"Build","workspace_id":"main","turn_id":"t","created_at_ms":42,"delta":{"kind":"assistant_message","item_id":"m","delta":s}}));
+}
+fn after(d: &mut Desktop, seq: i64) -> RpcRequest {
+    let req = d.request("thread.events");
+    assert_eq!(
+        req.params.as_ref().unwrap()["cursor"],
+        json!({"kind":"after","seq":seq})
+    );
+    req
+}
+fn usage(seq: i64) -> Value {
+    milestone(
+        seq,
+        "usage_reported",
+        json!({"usage":{},"delta_input_tokens":3,"delta_output_tokens":4}),
+    )
+}
+fn initial(d: &mut Desktop, events: Vec<Value>) {
+    let req = d.request("thread.events");
+    assert_eq!(
+        req.params.as_ref().unwrap()["cursor"],
+        json!({"kind":"latest"})
+    );
+    d.ok(req, json!({"events":events,"has_more":false}));
+}
+
+#[gpui_kit::test]
+fn resumed_stream_replaces_live_prefix_and_reuses_the_materialized_view(cx: &mut TestAppContext) {
+    let mut replacement = live(42, "running");
+    let Session::Live { streams, .. } = &mut replacement else {
+        unreachable!()
+    };
+    streams.push(json!({"thread_id":"Build","workspace_id":"main","turn_id":"t","updated_at_ms":41,"items":[{"kind":"assistant_message","item_id":"m","started_at_ms":40,"text":"ab"}]}));
+    let (mut d, peer) = open(cx, vec![live(40, "running"), replacement]);
+    let mut events = (1..40).map(reading::prompt).collect::<Vec<_>>();
+    events.push(milestone(40, "user_message", json!({"text":"start"})));
+    initial(&mut d, events);
+    delta(&d, "a");
+    let view = d.assistant("a");
+    let list = reading::list(&mut d);
+    d.cx.update(|_, cx| list.update(cx, |s, cx| s.scroll_to_item(5, cx)));
+    draw_frame(&mut d.cx);
+    let anchor = d.cx.update(|_, cx| list.read(cx).logical_scroll_top());
+    assert_eq!(anchor.item_ix, 5);
+    offline(&mut d, &peer);
+    d.cx.update(|_, cx| assert_eq!(list.read(cx).logical_scroll_top(), anchor));
+    tick(cx, &mut d);
+    let req = after(&mut d, 40);
+    assert_eq!(view, d.assistant("ab"));
+    d.ok(req, json!({"events":[usage(42)],"has_more":false}));
+    delta(&d, "c");
+    assert_eq!(view, d.assistant("abc"));
+    d.cx.update(|_, cx| assert_eq!(list.read(cx).logical_scroll_top(), anchor));
+    assert!(!d.has("live-recovery"));
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn completion_while_offline_waits_for_final_page_and_visible_outcome(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(cx, vec![live(2, "running"), live(6, "ready")]);
+    initial(
+        &mut d,
+        vec![
+            milestone(1, "user_message", json!({"text":"prompt"})),
+            milestone(
+                2,
+                "tool_call",
+                json!({"tool_call_id":"x","kind":"command_execution","input":{"kind":"command","command":"pwd"}}),
+            ),
+        ],
+    );
+    delta(&d, "partial");
+    let view = d.assistant("partial");
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    let req = after(&mut d, 2);
+    d.ok(req,json!({"events":[milestone(3,"tool_result",json!({"tool_call_id":"x","kind":"command_execution","status":"completed","output":"done"})),milestone(4,"assistant_message",json!({"item_id":"m","text":"final"})),milestone(5,"turn_completed",json!({"turn_id":"t"}))],"has_more":true}));
+    let last = after(&mut d, 5);
+    d.wait("copy-turn-1");
+    assert_eq!(view, d.assistant("final"));
+    assert!(!d.has("live-activity"));
+    d.cx.update(|w, cx| w.simulate_next_frame(cx));
+    assert!(d.requests.try_recv().is_err());
+    d.cx.simulate_visibility_change(gpui_kit::WindowVisibility::Hidden);
+    d.ok(last, json!({"events":[usage(6)],"has_more":false}));
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "verified history", |cx| {
+        cx.update(|_, cx| {
+            !d.view
+                .read(cx)
+                .daemon_state()
+                .is_recovering(&"Build".parse().unwrap())
+        })
+    });
+    d.cx.update(|w, cx| w.simulate_next_frame(cx));
+    assert!(d.requests.try_recv().is_err());
+    d.cx.simulate_visibility_change(gpui_kit::WindowVisibility::Visible);
+    draw_frame(&mut d.cx);
+    d.cx.update(|w, cx| w.simulate_next_frame(cx));
+    let receipt = d.request("thread.mark_read");
+    assert_eq!(
+        receipt.params.as_ref().unwrap()["mode"],
+        json!({"kind":"visible_completion","completed_seq":5})
+    );
+    d.ok(receipt, json!({"outcome":"marked_read"}));
+    d.click("view-work");
+    d.contains("tool-x", "Completed");
+}
+
+#[gpui_kit::test]
+fn external_mark_read_converges_without_a_page_or_receipt_and_keeps_disclosures(
+    cx: &mut TestAppContext,
+) {
+    let (mut d, peer) = open(cx, vec![live(44, "ready"), live(44, "idle")]);
+    let mut events = (1..41).map(reading::prompt).collect::<Vec<_>>();
+    events.extend([milestone(41,"user_message",json!({"text":"prompt"})),milestone(42,"tool_result",json!({"tool_call_id":"x","kind":"command_execution","status":"completed","output":"example"})),milestone(44,"turn_completed",json!({"turn_id":"t"}))]);
+    initial(&mut d, events);
+    d.wait("view-work");
+    d.click("view-work");
+    d.click("tool-x");
+    d.wait("output-x");
+    let list = reading::list(&mut d);
+    d.cx.update(|_, cx| list.update(cx, |s, cx| s.scroll_to_item(7, cx)));
+    draw_frame(&mut d.cx);
+    let anchor = d.cx.update(|_, cx| list.read(cx).logical_scroll_top());
+    assert_eq!(anchor.item_ix, 7);
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    synced(&mut d);
+    d.cx.update(|w, cx| {
+        let m = d.view.read(cx).daemon_state();
+        let catalog = m.catalog.as_ref().unwrap();
+        assert_eq!(catalog.focus_counts().ready, 1);
+        assert_eq!(
+            catalog.thread(&"Build".parse().unwrap()).unwrap().status,
+            harn_protocol::ThreadStatus::Idle
+        );
+        assert_eq!(list.read(cx).logical_scroll_top(), anchor);
+        list.update(cx, |s, cx| s.scroll_to_item(40, cx));
+        w.simulate_next_frame(cx);
+    });
+    d.wait("output-x");
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn five_failed_handshakes_exhaust_the_budget_until_manual_reconnect(cx: &mut TestAppContext) {
+    let mut sessions = vec![live(1, "idle")];
+    sessions.extend((0..5).map(|_| Session::Eof));
+    sessions.push(live(1, "idle"));
+    let (mut d, peer) = open(cx, sessions);
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    offline(&mut d, &peer);
+    for attempt in 2..=5 {
+        tick(cx, &mut d);
+        d.contains("live-connection", &format!("Reconnecting ({attempt}/5)"));
+    }
+    tick(cx, &mut d);
+    d.contains("live-connection", "Connection lost · Offline");
+    assert!(!d.has("live-disconnect"));
+    cx.executor().advance_clock(Duration::from_secs(60));
+    d.cx.run_until_parked();
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 6);
+    d.click("live-reconnect");
+    synced(&mut d);
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 7);
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn stopped_listener_stops_retries_and_keeps_manual_reconnect(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(cx, vec![live(1, "idle")]);
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    d.contains("live-connection", "Daemon unavailable");
+    assert!(d.has("live-reconnect") && !d.has("live-disconnect"));
+    assert!(d.cx.update(|_, cx| d.view.read(cx).daemon_state().retry_label().is_none()));
+}
+
+#[gpui_kit::test]
+fn incompatible_replacement_stops_retries_and_preserves_diagnostics(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(
+        cx,
+        vec![live(1, "idle"), Session::Incompatible, live(2, "idle")],
+    );
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    d.contains("live-connection", "Protocol incompatible");
+    d.contains("sidebar-env-local", "Protocol version mismatch");
+    tick(cx, &mut d);
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 2);
+    assert!(d.has("live-reconnect") && !d.has("live-disconnect"));
+}
+
+#[gpui_kit::test]
+fn manual_disconnect_and_immediate_reconnect_cancel_pending_timers(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(cx, vec![live(1, "idle"), live(1, "idle"), live(1, "idle")]);
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    offline(&mut d, &peer);
+    d.click("live-disconnect");
+    d.contains("live-connection", "Disconnected");
+    d.wait("live-reconnect");
+    tick(cx, &mut d);
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 1);
+    d.click("live-reconnect");
+    synced(&mut d);
+    offline(&mut d, &peer);
+    d.click("live-reconnect");
+    synced(&mut d);
+    tick(cx, &mut d);
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 3);
+    assert!(!d.has("live-connection"));
+}
+
+#[gpui_kit::test]
+fn closing_while_waiting_for_backoff_stops_the_bridge_without_advancing_clock(
+    cx: &mut TestAppContext,
+) {
+    let (mut d, peer) = open(cx, vec![live(1, "idle"), live(1, "idle")]);
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    offline(&mut d, &peer);
+    let stopped =
+        d.cx.update(|_, cx| d.view.read(cx).daemon_stopped_watcher().unwrap());
+    peer.window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    let start = Instant::now();
+    while !*stopped.borrow() {
+        cx.run_until_parked();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        thread::yield_now();
+    }
+    cx.executor().advance_clock(DELAY);
+    cx.run_until_parked();
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn deleted_thread_is_pruned_and_remaining_loaded_threads_recover_in_bounded_waves(
+    cx: &mut TestAppContext,
+) {
+    let mut initial_session = live(2, "idle");
+    let mut replacement = live(5, "idle");
+    for session in [&mut initial_session, &mut replacement] {
+        let Session::Live { catalog, .. } = session else {
+            unreachable!()
+        };
+        let threads = catalog["threads"].as_array_mut().unwrap();
+        for name in ["Alpha", "Beta", "Gamma", "Delta", "Unvisited"] {
+            let mut t = threads[0].clone();
+            t["id"] = json!(name);
+            t["title"] = json!(name);
+            t["updated_at_ms"] = json!(0);
+            threads.push(t);
+        }
+    }
+    let Session::Live { catalog, .. } = &mut replacement else {
+        unreachable!()
+    };
+    catalog["threads"].as_array_mut().unwrap().remove(1);
+    let (mut d, peer) = open(cx, vec![initial_session, replacement]);
+    for name in ["Build", "Review", "Alpha", "Beta", "Gamma", "Delta"] {
+        if name != "Build" {
+            d.cx.update(|_, cx| {
+                d.view.update(cx, |v, cx| {
+                    v.daemon.select_thread(&name.parse().unwrap(), cx);
+                    cx.notify();
+                })
+            });
+        }
+        let req = d.request("thread.events");
+        assert_eq!(req.params.as_ref().unwrap()["thread_id"], name);
+        d.ok(req, json!({"events":[],"has_more":false}));
+        d.wait("live-empty-thread");
+    }
+    let review = "Review".parse().unwrap();
+    d.cx.update(|_, cx| {
+        d.view.update(cx, |v, _| {
+            assert!(v.daemon.receipts().begin(&review, EventSeq::new(2)));
+            assert!(v.reader_mut().unwrap().has_reading(&review));
+        })
+    });
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    let mut served = std::collections::HashSet::new();
+    let mut take = |d: &mut Desktop| {
+        let req = after(d, 2);
+        assert!(
+            served.insert(
+                req.params.as_ref().unwrap()["thread_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        req
+    };
+    let active = take(&mut d);
+    assert_eq!(active.params.as_ref().unwrap()["thread_id"], "Delta");
+    let first = take(&mut d);
+    let second = take(&mut d);
+    d.cx.update(|_, cx| {
+        d.view.update(cx, |v, _| {
+            assert!(v.daemon_state().timeline.get(&review).is_none());
+            assert!(v.daemon.receipts().begin(&review, EventSeq::new(2)));
+            assert!(!v.reader_mut().unwrap().has_reading(&review));
+            assert_eq!(
+                v.daemon_state()
+                    .navigation
+                    .active_thread()
+                    .unwrap()
+                    .as_str(),
+                "Delta"
+            );
+        })
+    });
+    assert!(d.requests.try_recv().is_err());
+    let empty = json!({"events":[],"has_more":false});
+    d.ok(first, empty.clone());
+    let third = take(&mut d);
+    d.ok(second, empty.clone());
+    let fourth = take(&mut d);
+    for req in [third, fourth, active] {
+        d.ok(req, empty.clone());
+    }
+    assert_eq!(served.len(), 5);
+    assert!(!served.contains("Review") && !served.contains("Unvisited"));
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "background recovery", |cx| {
+        cx.update(|_, cx| {
+            let state = d.view.read(cx).daemon_state();
+            served
+                .iter()
+                .all(|id| !state.is_recovering(&id.parse().unwrap()))
+        })
+    });
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn replay_before_lag_snapshot_supplies_the_watermark_and_retired_pages_cannot_commit(
+    cx: &mut TestAppContext,
+) {
+    let (mut d, peer) = open(cx, vec![live(1, "idle")]);
+    initial(
+        &mut d,
+        vec![milestone(1, "user_message", json!({"text":"start"}))],
+    );
+    d.wait("live-turn-t");
+    let resync = |d: &Desktop, seq| {
+        d.push("event.appended", usage(seq));
+        let Session::Live { catalog, .. } = live(1, "idle") else {
+            unreachable!()
+        };
+        d.push("catalog.snapshot", catalog);
+        d.push("projection.snapshot_end", json!({}));
+    };
+    resync(&d, 3);
+    let stale = after(&mut d, 1);
+    resync(&d, 5);
+    let first = after(&mut d, 1);
+    d.ok(stale,json!({"events":[milestone(2,"assistant_message",json!({"item_id":"m","text":"retired"}))],"has_more":false}));
+    d.ok(first,json!({"events":[milestone(2,"assistant_message",json!({"item_id":"m","text":"verified"})),usage(3)],"has_more":true}));
+    let next = after(&mut d, 3);
+    d.ok(next, json!({"events":[usage(5)],"has_more":false}));
+    d.assistant("verified");
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "lag catch-up", |cx| {
+        cx.update(|_, cx| {
+            let m = d.view.read(cx).daemon_state();
+            !m.is_recovering(&"Build".parse().unwrap())
+                && m.history_error(&"Build".parse().unwrap()).is_none()
+        })
+    });
+    assert_eq!(peer.accepts.load(Ordering::SeqCst), 1);
+    assert!(d.requests.try_recv().is_err());
+}

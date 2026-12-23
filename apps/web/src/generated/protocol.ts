@@ -1185,6 +1185,20 @@ value: string, };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 /**
+ * Identifies the intent behind a read receipt.
+ */
+export type MarkReadMode = { "kind": "explicit" } | { "kind": "visible_completion",
+/**
+ * Identifies the persisted completion that was visible.
+ */
+completed_seq: EventSeq, };
+
+/**
+ * Reports whether a receipt changed thread state.
+ */
+export type MarkReadOutcome = "marked_read" | "already_idle" | "superseded";
+
+/**
  * Shared MCP server transport specification overlaid onto agent sessions at launch time.
  */
 export type McpServerSpec = { "transport": "stdio",
@@ -2678,6 +2692,19 @@ turn_id?: TurnId | null,
 created_at_ms: number, } & ({ "kind": "user_message", "payload": UserMessageEvent } | { "kind": "assistant_message", "payload": AssistantMessageEvent } | { "kind": "reasoning", "payload": ReasoningEvent } | { "kind": "plan_updated", "payload": PlanUpdatedEvent } | { "kind": "agent_activity", "payload": AgentActivityEvent } | { "kind": "tool_call", "payload": ToolCallEvent } | { "kind": "tool_result", "payload": ToolResultEvent } | { "kind": "approval_requested", "payload": ApprovalRequestedEvent } | { "kind": "approval_resolved", "payload": ApprovalResolvedEvent } | { "kind": "question_asked", "payload": QuestionAskedEvent } | { "kind": "question_answered", "payload": QuestionAnsweredEvent } | { "kind": "turn_started", "payload": TurnStartedEvent } | { "kind": "turn_completed", "payload": TurnCompletedEvent } | { "kind": "turn_cancelled", "payload": TurnCancelledEvent } | { "kind": "handoff_in", "payload": HandoffInEvent } | { "kind": "worker_dispatched", "payload": WorkerDispatchedEvent } | { "kind": "worker_brief", "payload": WorkerBriefEvent } | { "kind": "worker_wake", "payload": WorkerWakeEvent } | { "kind": "usage_reported", "payload": UsageReportedEvent } | { "kind": "error", "payload": ErrorEvent });
 
 /**
+ * Selects a page relative to an exclusive event boundary.
+ */
+export type ThreadEventCursor = { "kind": "latest" } | { "kind": "before",
+/**
+ * Excludes this event and all newer events.
+ */
+seq: EventSeq, } | { "kind": "after",
+/**
+ * Excludes this event and all older events.
+ */
+seq: EventSeq, };
+
+/**
  * Parameters for `thread.events`.
  */
 export type ThreadEventsParams = {
@@ -2686,11 +2713,11 @@ export type ThreadEventsParams = {
  */
 thread_id: ThreadId,
 /**
- * Optional exclusive lower bound (`seq > after_seq`).
+ * Selects the direction and starting point of the query.
  */
-after_seq?: EventSeq | null,
+cursor: ThreadEventCursor,
 /**
- * Optional maximum number of events to return.
+ * Limits the page to a positive number of events.
  */
 limit?: number | null, };
 
@@ -2701,7 +2728,11 @@ export type ThreadEventsResult = {
 /**
  * Canonical events ordered by ascending `seq`.
  */
-events: Array<ThreadEvent>, };
+events: Array<ThreadEvent>,
+/**
+ * Indicates additional events in the requested direction, including byte-limited pages.
+ */
+has_more: boolean, };
 
 /**
  * Unique identifier for a conversation thread within a workspace.
@@ -2731,6 +2762,10 @@ threads: Array<Thread>, };
  */
 export type ThreadMarkReadParams = {
 /**
+ * Selects explicit acknowledgement or a conditional receipt.
+ */
+mode: MarkReadMode,
+/**
  * Target thread identifier.
  */
 thread_id: ThreadId, };
@@ -2740,9 +2775,9 @@ thread_id: ThreadId, };
  */
 export type ThreadMarkReadResult = {
 /**
- * Confirms the thread is now marked read (`Idle`).
+ * Reports the disposition of the receipt.
  */
-ok: boolean, };
+outcome: MarkReadOutcome, };
 
 /**
  * Replaces the model options for a single live thread.

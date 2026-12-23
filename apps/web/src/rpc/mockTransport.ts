@@ -1558,11 +1558,25 @@ export class MockTransport implements RpcTransport {
       case METHOD_THREAD_MARK_READ: {
         const p = params as RpcMethodMap[typeof METHOD_THREAD_MARK_READ]["params"];
         const thread = this.requireThread(p.thread_id);
-        if (thread.status.state === "ready" || thread.status.state === "error") {
-          // Strict Gate 1 contract: NO event.appended, ONLY thread.status_changed + focus.counts_changed
-          this.setThreadStatus(thread, { state: "idle" });
+        const state = thread.status.state;
+        if (state === "idle") return { outcome: "already_idle" } as RpcMethodMap[M]["result"];
+        if (p.mode.kind === "visible_completion") {
+          const latest = this.events.filter((e) =>
+            e.thread_id === p.thread_id && e.kind === "turn_completed"
+          ).at(-1);
+          if (state !== "ready" || latest?.seq !== p.mode.completed_seq) {
+            return { outcome: "superseded" } as RpcMethodMap[M]["result"];
+          }
         }
-        return { ok: true } as RpcMethodMap[M]["result"];
+        if (state !== "ready" && state !== "error") {
+          throw new HarnRpcError({
+            code: RPC_CODE_INVALID_STATE_TRANSITION,
+            message: "Cannot mark an active thread read",
+            data: { kind: "invalid_state_transition" },
+          });
+        }
+        this.setThreadStatus(thread, { state: "idle" });
+        return { outcome: "marked_read" } as RpcMethodMap[M]["result"];
       }
 
       case METHOD_THREAD_RESOLVE_APPROVAL: {
@@ -1633,12 +1647,17 @@ export class MockTransport implements RpcTransport {
       case METHOD_THREAD_EVENTS: {
         const p = params as RpcMethodMap[typeof METHOD_THREAD_EVENTS]["params"];
         this.requireThread(p.thread_id);
-        const afterSeq = p.after_seq ?? 0;
-        let list = this.events.filter((e) => e.thread_id === p.thread_id && e.seq > afterSeq);
-        if (p.limit && p.limit > 0) {
-          list = list.slice(0, p.limit);
+        const { cursor } = p;
+        const limit = Math.min(p.limit ?? 100, 1000);
+        if (limit <= 0) {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: "limit must be positive" });
         }
-        return { events: list } as RpcMethodMap[M]["result"];
+        const list = this.events.filter((e) => e.thread_id === p.thread_id && (
+          cursor.kind === "latest" ||
+          (cursor.kind === "after" ? e.seq > cursor.seq : e.seq < cursor.seq)
+        ));
+        const events = cursor.kind === "after" ? list.slice(0, limit) : list.slice(-limit);
+        return { events, has_more: list.length > limit } as RpcMethodMap[M]["result"];
       }
 
       default:

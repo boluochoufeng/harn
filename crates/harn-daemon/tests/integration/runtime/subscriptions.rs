@@ -157,6 +157,7 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
         .call(
             METHOD_THREAD_MARK_READ,
             Some(ThreadMarkReadParams {
+                mode: harn_protocol::MarkReadMode::Explicit,
                 thread_id: thr.id.clone(),
             }),
         )
@@ -255,7 +256,9 @@ async fn initial_subscribe_reconnect_resyncs_offline_mark_read_without_new_event
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thr.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -267,6 +270,7 @@ async fn initial_subscribe_reconnect_resyncs_offline_mark_read_without_new_event
         .call(
             METHOD_THREAD_MARK_READ,
             Some(ThreadMarkReadParams {
+                mode: harn_protocol::MarkReadMode::Explicit,
                 thread_id: thr.id.clone(),
             }),
         )
@@ -480,7 +484,9 @@ async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_d
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: t1.id,
-                after_seq: Some(first_send.event_seq),
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: first_send.event_seq,
+                },
                 limit: Some(100),
             }),
         )

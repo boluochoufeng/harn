@@ -777,7 +777,7 @@ export function TimelineStream({
   const handleSwitchAccount = useCallback(
     (threadId: string, providerId: string, label: string) => {
       updateThreadLocalConfig(threadId, { provider_instance_id: providerId });
-      void markThreadRead(threadId);
+      void markThreadRead(threadId, { kind: "explicit" });
       notify(`Switched thread account to ${label}`);
     },
     [updateThreadLocalConfig, markThreadRead, notify],

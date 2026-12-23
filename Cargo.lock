@@ -3789,6 +3789,7 @@ dependencies = [
 name = "harn-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui-kit",
  "harn-client",
  "harn-protocol",
@@ -3797,6 +3798,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

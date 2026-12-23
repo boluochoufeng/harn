@@ -331,6 +331,15 @@ impl WorkbenchView {
         )
     }
 
+    /// Opens the project registration dialog when the daemon catalog is synchronized.
+    pub(in crate::workbench) fn open_add_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute(PaletteCommand::Add, window, cx);
+    }
+
     /// Disables registration while the subscription is read-only.
     pub(in crate::workbench) fn add_button(
         &self,
@@ -394,7 +403,7 @@ impl WorkbenchView {
             && let Some(c) = &status.catalog
             && let Some((t, _)) = c.tabs(id).get(index)
         {
-            self.daemon.select_thread(&t.id.clone());
+            self.daemon.select_thread(&t.id.clone(), cx);
             self.show_conversation_stage(window, cx);
         }
     }
@@ -421,7 +430,7 @@ impl WorkbenchView {
     /// Consumes the current jump origin and focuses the neutral stage.
     pub(in crate::workbench) fn jump_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_navigate(window, cx) && self.daemon.status().navigation.can_return() {
-            self.daemon.navigate(|c, n| n.jump_back(c));
+            self.daemon.navigate(|c, n| n.jump_back(c), cx);
             self.show_conversation_stage(window, cx);
         }
     }
@@ -439,15 +448,18 @@ impl WorkbenchView {
         let title = cmd.label();
         match cmd {
             PaletteCommand::Thread(id) => {
-                self.daemon.navigate(|c, n| {
-                    if let Some(t) = c.thread(&id) {
-                        n.jump(t)
-                    }
-                });
+                self.daemon.navigate(
+                    |c, n| {
+                        if let Some(t) = c.thread(&id) {
+                            n.jump(t)
+                        }
+                    },
+                    cx,
+                );
                 self.show_conversation_stage(window, cx);
             }
             PaletteCommand::Workspace(id) => {
-                self.daemon.select_workspace(&id);
+                self.daemon.select_workspace(&id, cx);
                 self.show_conversation_stage(window, cx);
             }
             PaletteCommand::Add => {

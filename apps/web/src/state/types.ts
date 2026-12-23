@@ -14,6 +14,7 @@ import type {
   FsListDirParams,
   FsListDirResult,
   HomeIsolation,
+  MarkReadMode,
   ModelInfo,
   ProbeFreshness,
   Project,
@@ -346,7 +347,7 @@ export interface WorkbenchContextValue {
     text?: string;
   }) => Promise<boolean>;
   cancelTurn: (threadId: ThreadId) => Promise<void>;
-  markThreadRead: (threadId: ThreadId) => Promise<void>;
+  markThreadRead: (threadId: ThreadId, mode: MarkReadMode) => Promise<void>;
   resolveApproval: (
     threadId: ThreadId,
     approvalId: ApprovalId,

@@ -12,7 +12,10 @@ path = "src/main.rs"
 driver = ["gpui-kit/driver"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui-kit = "1"
+url = "2"
+serde_json.workspace = true
 harn-client = { path = "../../crates/harn-client" }
 harn-protocol = { path = "../../crates/harn-protocol" }
 thiserror.workspace = true
@@ -23,7 +26,6 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 gpui-kit = { version = "1", features = ["test-support"] }
 harn-protocol = { path = "../../crates/harn-protocol", features = ["framing"] }
-serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [lints]

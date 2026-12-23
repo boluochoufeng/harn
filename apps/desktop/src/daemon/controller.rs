@@ -1,21 +1,26 @@
-//! GPUI-side daemon lifecycle controller owning the status model, background bridge, and
-//! subscriptions.
+//! Owns daemon session tasks, reconnect timers and history requests on the UI thread.
+
+use std::collections::HashMap;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Context, FocusHandle, Subscription, Task, Window};
 use harn_client::{ClientConfig, ClientError};
+use harn_protocol::ThreadId;
 use tokio::sync::{mpsc, watch};
 
 use super::bridge::DaemonBridge;
 use super::state::{
     DaemonBootstrap, DaemonConnectionState, DaemonErrorReport, DaemonEvent, DaemonStatusModel,
+    HistoryRequest,
 };
-
-use super::Operation;
+use super::{HistoryMode, Operation};
 use crate::catalog::DaemonOpId;
 
 /// Bounds the number of ordered daemon events processed per GPUI update.
 const EVENT_BATCH_SIZE: usize = 128;
+
+/// Matches the daemon's default count for a directional history page.
+const HISTORY_PAGE_SIZE: u32 = 100;
 
 fn apply_batch(
     status: &mut DaemonStatusModel,
@@ -34,19 +39,22 @@ type BridgePair = (DaemonBridge, mpsc::Receiver<DaemonEvent>);
 
 /// Encapsulated desktop controller managing `harnd` connection state and background Tokio bridge
 /// teardown.
-pub(crate) struct DaemonController {
+pub(crate) struct DaemonController<V> {
+    project: fn(&mut V) -> &mut Self,
     target: Option<ClientConfig>,
     status: DaemonStatusModel,
     bridge: Option<DaemonBridge>,
     stopped_rx: Option<watch::Receiver<bool>>,
     event_task: Option<Task<()>>,
+    history_tasks: HashMap<ThreadId, (HistoryRequest, Task<()>)>,
+    reconnect_task: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
 
-impl DaemonController {
+impl<V: 'static> DaemonController<V> {
     /// Initializes daemon connectivity from `bootstrap` and attaches window/application teardown
     /// subscriptions onto `V`.
-    pub(crate) fn new<V: 'static>(
+    pub(crate) fn new(
         bootstrap: DaemonBootstrap,
         project: fn(&mut V) -> &mut Self,
         window: &mut Window,
@@ -71,6 +79,8 @@ impl DaemonController {
                                     apply_batch(status, event, &mut event_rx)
                                 };
                                 if changed {
+                                    project(view).sync_history(cx);
+                                    project(view).schedule_reconnect(cx);
                                     cx.notify();
                                 }
                             })
@@ -109,15 +119,55 @@ impl DaemonController {
 
         (
             Self {
+                project,
                 target,
                 status,
                 bridge,
                 stopped_rx,
                 event_task,
+                history_tasks: HashMap::new(),
+                reconnect_task: None,
                 focus_handle,
             },
             subscriptions,
         )
+    }
+
+    /// Keeps the error visible while a single session-scoped timer is pending.
+    fn schedule_reconnect(&mut self, cx: &mut Context<V>) {
+        let Some(delay) = self.status.reconnect_delay() else {
+            return;
+        };
+        if self.reconnect_task.is_some() {
+            return;
+        }
+        let session = self.status.session;
+        let project = self.project;
+        self.reconnect_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                let controller = project(view);
+                if controller.status.session != session
+                    || controller.status.reconnect_delay().is_none()
+                {
+                    return;
+                }
+                controller.reconnect_task = None;
+                if let (Some(bridge), Some(config)) =
+                    (&controller.bridge, controller.target.clone())
+                {
+                    let (session, op) = controller.status.dial();
+                    bridge.connect(session, op, config);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    #[cfg(test)]
+    /// Uses a fixed virtual-clock interval for socket lifecycle tests.
+    pub(crate) fn set_retry_delay(&mut self, delay: std::time::Duration) {
+        self.status.set_retry_delay(delay);
     }
 
     /// Initiates a fresh connect/reconnect attempt, returning `true` if state transitioned.
@@ -128,6 +178,8 @@ impl DaemonController {
         let Some(bridge) = &self.bridge else {
             return false;
         };
+        self.history_tasks.clear();
+        self.reconnect_task = None;
         let (session, op_id) = self.status.begin_connect();
         bridge.connect(session, op_id, config);
         true
@@ -182,6 +234,97 @@ impl DaemonController {
         Some((op, bridge.request(self.status.session, op, lifetime, call)))
     }
 
+    /// Dispatches the active page first, then fills remaining recovery slots.
+    fn sync_history(&mut self, cx: &mut Context<V>) {
+        let active = self.status.begin_history();
+        self.history_tasks
+            .retain(|_, (tag, _)| self.status.owns_page(tag));
+        if let Some(tag) = active {
+            self.fetch_page(tag, cx);
+        }
+        for tag in self.status.background_pages() {
+            self.fetch_page(tag, cx);
+        }
+    }
+
+    /// Starts a user-requested page or a cancellable backward search.
+    pub(crate) fn load_earlier(&mut self, mode: HistoryMode, cx: &mut Context<V>) {
+        if let Some(tag) = self.status.reserve_page(mode) {
+            self.fetch_page(tag, cx);
+        }
+    }
+
+    /// Drops the search receiver and invalidates its tag.
+    pub(crate) fn cancel_search(&mut self) {
+        if self.status.page_mode() == Some(HistoryMode::Search) {
+            self.status.stop_search();
+            self.history_tasks
+                .retain(|_, (tag, _)| self.status.owns_page(tag));
+        }
+    }
+
+    fn fetch_page(&mut self, tag: super::state::HistoryRequest, cx: &mut Context<V>) {
+        let project = self.project;
+        let params = harn_protocol::ThreadEventsParams {
+            thread_id: tag.thread.clone(),
+            cursor: tag.cursor,
+            limit: Some(HISTORY_PAGE_SIZE),
+        };
+        let Some((_, rx)) = self.request(Operation::Query, move |handle| async move {
+            handle.thread_events(&params).await
+        }) else {
+            self.status
+                .finish_history(tag, Err("History connection unavailable".into()));
+            return;
+        };
+        self.history_tasks.insert(
+            tag.thread.clone(),
+            (
+                tag.clone(),
+                cx.spawn(async move |this, cx| {
+                    let result = match rx.await {
+                        Ok(result) => result.map_err(|e| e.to_string()),
+                        Err(_) => Err("History request interrupted".into()),
+                    };
+                    let _ = this.update(cx, |view, cx| {
+                        let controller = project(view);
+                        let mode = tag.mode;
+                        let selected =
+                            controller.status.navigation.active_thread() == Some(&tag.thread);
+                        if controller.status.finish_history(tag, result) {
+                            if mode == HistoryMode::Search {
+                                controller.load_earlier(mode, cx);
+                            }
+                            controller.sync_history(cx);
+                            if selected {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+            ),
+        );
+    }
+
+    /// Immediately retries the failed boundary of the selected thread.
+    pub(crate) fn retry_history(&mut self, id: &harn_protocol::ThreadId, cx: &mut Context<V>) {
+        self.status.retry(id);
+        if self.status.is_recovering(id) {
+            self.sync_history(cx);
+            return;
+        }
+        if self
+            .status
+            .timeline
+            .get(id)
+            .is_some_and(|t| t.earlier().is_some())
+        {
+            self.load_earlier(HistoryMode::Earlier, cx);
+        } else {
+            self.sync_history(cx);
+        }
+    }
+
     /// Exposes navigation for explicit workspace and tab clicks.
     pub(crate) fn navigation_mut(&mut self) -> &mut crate::catalog::NavigationState {
         &mut self.status.navigation
@@ -191,25 +334,33 @@ impl DaemonController {
     pub(crate) fn navigate(
         &mut self,
         change: impl FnOnce(&crate::catalog::CatalogState, &mut crate::catalog::NavigationState),
+        cx: &mut Context<V>,
     ) {
         if let Some(c) = self.status.catalog.as_deref() {
             change(c, &mut self.status.navigation);
+            self.sync_history(cx);
         }
     }
 
     /// Resolves a clicked row against the latest committed snapshot.
-    pub(crate) fn select_workspace(&mut self, id: &harn_protocol::WorkspaceId) {
+    pub(crate) fn select_workspace(
+        &mut self,
+        id: &harn_protocol::WorkspaceId,
+        cx: &mut Context<V>,
+    ) {
         if let Some(catalog) = &self.status.catalog {
             self.status.navigation.select_workspace(catalog, id);
+            self.sync_history(cx);
         }
     }
 
     /// Ignores stale tab clicks after removal or a workspace switch.
-    pub(crate) fn select_thread(&mut self, id: &harn_protocol::ThreadId) {
+    pub(crate) fn select_thread(&mut self, id: &harn_protocol::ThreadId, cx: &mut Context<V>) {
         if let Some(thread) = self.status.catalog.as_ref().and_then(|c| c.thread(id))
             && Some(&thread.workspace_id) == self.status.navigation.active_workspace.as_ref()
         {
             self.status.navigation.select_thread(thread);
+            self.sync_history(cx);
         }
     }
 
@@ -218,6 +369,8 @@ impl DaemonController {
         let Some(bridge) = &self.bridge else {
             return false;
         };
+        self.history_tasks.clear();
+        self.reconnect_task = None;
         let session = self.status.begin_disconnect();
         bridge.disconnect(session);
         true
@@ -225,12 +378,20 @@ impl DaemonController {
 
     /// Cancels the UI daemon event task and initiates non-blocking bridge shutdown.
     pub(crate) fn initiate_shutdown(&mut self) -> Option<watch::Receiver<bool>> {
+        self.history_tasks.clear();
+        self.reconnect_task = None;
         self.event_task = None;
         if let Some(mut bridge) = self.bridge.take() {
+            self.status.begin_disconnect();
             bridge.initiate_shutdown();
             self.stopped_rx = Some(bridge.stopped_watcher());
         }
         self.stopped_rx.clone()
+    }
+
+    /// Reserves and settles read receipts against the current timeline.
+    pub(crate) fn receipts(&mut self) -> &mut crate::timeline::ReceiptBook {
+        &mut self.status.timeline.receipts
     }
 
     /// Returns the pure daemon connection state model.
@@ -272,12 +433,13 @@ impl DaemonController {
 
     /// Returns `true` when an active or pending connection can be disconnected.
     #[must_use]
-    pub(super) const fn can_disconnect(&self) -> bool {
+    pub(super) fn can_disconnect(&self) -> bool {
         self.bridge.is_some()
-            && matches!(
-                self.status.connection(),
-                DaemonConnectionState::Connected { .. } | DaemonConnectionState::Connecting
-            )
+            && (self.status.reconnect_delay().is_some()
+                || matches!(
+                    self.status.connection(),
+                    DaemonConnectionState::Connected { .. } | DaemonConnectionState::Connecting
+                ))
     }
 
     /// Returns whether the background daemon event consumer task is still retained.
@@ -365,6 +527,33 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn startup_loss_and_late_disconnect_events_cannot_arm_a_retry() {
+        let mut status =
+            DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected);
+        let (session, _) = status.begin_connect();
+        let lost = || {
+            DaemonEvent(
+                session,
+                Event::Failed(DaemonErrorReport::from_client_error(&ClientError::Closed)),
+            )
+        };
+        let (_tx, mut rx) = mpsc::channel(EVENT_BATCH_SIZE);
+        assert!(apply_batch(&mut status, lost(), &mut rx));
+        assert!(matches!(
+            status.connection(),
+            DaemonConnectionState::Error(_)
+        ));
+        assert!(status.reconnect_delay().is_none());
+        status.begin_disconnect();
+        assert!(!apply_batch(&mut status, lost(), &mut rx));
+        assert!(status.reconnect_delay().is_none());
+        assert!(matches!(
+            status.connection(),
+            DaemonConnectionState::Disconnected
+        ));
+    }
+
+    #[test]
     fn batch_applies_every_ready_event_in_order_up_to_the_limit() {
         let mut status =
             DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected);
@@ -391,7 +580,15 @@ mod tests {
                 Box::new(move || seen.lock().unwrap().push(i)),
             )
         };
-        let first = DaemonEvent(session, Event::Snapshot(Box::default()));
+        let first = DaemonEvent(
+            session,
+            Event::Snapshot {
+                catalog: Box::default(),
+                events: vec![],
+                streams: vec![],
+                tail: vec![],
+            },
+        );
         for i in 0..EVENT_BATCH_SIZE {
             assert!(tx.try_send(DaemonEvent(session, record(i))).is_ok());
         }

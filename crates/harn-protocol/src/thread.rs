@@ -293,9 +293,38 @@ pub struct ThreadDeleteResult {
     pub detached_child_ids: Vec<ThreadId>,
 }
 
+/// Identifies the intent behind a read receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MarkReadMode {
+    /// Acknowledges the current ready or error state at the user's request.
+    Explicit,
+    /// Acknowledges only the observed ready result.
+    VisibleCompletion {
+        /// Identifies the persisted completion that was visible.
+        completed_seq: EventSeq,
+    },
+}
+
+/// Reports whether a receipt changed thread state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MarkReadOutcome {
+    /// Records a transition to idle.
+    MarkedRead,
+    /// Indicates the thread was already idle.
+    AlreadyIdle,
+    /// Leaves a different or newer state untouched.
+    Superseded,
+}
+
 /// Parameters for `thread.mark_read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadMarkReadParams {
+    /// Selects explicit acknowledgement or a conditional receipt.
+    pub mode: MarkReadMode,
     /// Target thread identifier.
     pub thread_id: ThreadId,
 }
@@ -303,8 +332,8 @@ pub struct ThreadMarkReadParams {
 /// Result returned by `thread.mark_read`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadMarkReadResult {
-    /// Confirms the thread is now marked read (`Idle`).
-    pub ok: bool,
+    /// Reports the disposition of the receipt.
+    pub outcome: MarkReadOutcome,
 }
 
 /// Parameters for `thread.resolve_approval`.
@@ -343,15 +372,33 @@ pub struct ThreadAnswerQuestionResult {
     pub ok: bool,
 }
 
+/// Selects a page relative to an exclusive event boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ThreadEventCursor {
+    /// Reads backward from the end of the thread.
+    Latest,
+    /// Reads toward earlier events.
+    Before {
+        /// Excludes this event and all newer events.
+        seq: EventSeq,
+    },
+    /// Reads toward later events.
+    After {
+        /// Excludes this event and all older events.
+        seq: EventSeq,
+    },
+}
+
 /// Parameters for `thread.events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadEventsParams {
     /// Target thread identifier.
     pub thread_id: ThreadId,
-    /// Optional exclusive lower bound (`seq > after_seq`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_seq: Option<EventSeq>,
-    /// Optional maximum number of events to return.
+    /// Selects the direction and starting point of the query.
+    pub cursor: ThreadEventCursor,
+    /// Limits the page to a positive number of events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
@@ -386,6 +433,8 @@ impl ThreadEvent {
 pub struct ThreadEventsResult {
     /// Canonical events ordered by ascending `seq`.
     pub events: Vec<ThreadEvent>,
+    /// Indicates additional events in the requested direction, including byte-limited pages.
+    pub has_more: bool,
 }
 
 /// JSON-RPC method for reading or changing a thread's pending follow-ups.

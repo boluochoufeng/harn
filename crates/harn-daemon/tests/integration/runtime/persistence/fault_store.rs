@@ -216,6 +216,8 @@ impl Store for FaultInjectingStore {
         reconcile_interrupted_threads_on_boot(error_code: &str, error_message: &str) -> ReconciledBoot;
         list_events_after(after: EventSeq, limit: usize) -> Vec<StoredEvent>;
         list_thread_events(thread_id: &ThreadId, after_seq: Option<EventSeq>, limit: usize) -> Vec<StoredEvent>;
+        list_thread_events_before(thread_id: &ThreadId, before: Option<EventSeq>, limit: usize) -> Vec<StoredEvent>;
+        latest_turn_completed_seq(thread_id: &ThreadId) -> Option<EventSeq>;
         list_workspace_events_after(after: EventSeq, workspace_id: Option<&WorkspaceId>, limit: usize) -> Vec<StoredWorkspaceEvent>;
         latest_event_seq() -> EventSeq;
         focus_counts() -> FocusCounts;

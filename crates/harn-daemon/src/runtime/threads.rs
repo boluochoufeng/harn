@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use harn_protocol::{
-    AuthStatus, CatalogChangedNotification, McpServerSpec, ProbeFreshness, ProviderHealthStatus,
-    RpcErrorKind, RpcErrorObject, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
-    ThreadDeleteResult, ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams,
-    ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadStatus,
+    AuthStatus, CatalogChangedNotification, MarkReadMode, MarkReadOutcome, McpServerSpec,
+    ProbeFreshness, ProviderHealthStatus, RpcErrorKind, RpcErrorObject, ThreadCreateParams,
+    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadEventCursor,
+    ThreadEventsParams, ThreadEventsResult, ThreadId, ThreadListParams, ThreadListResult,
+    ThreadMarkReadParams, ThreadMarkReadResult, ThreadStatus,
 };
 use harn_store::{NewThread, ProviderInstanceRecord, ThreadRecord};
 use serde::Deserialize;
@@ -248,8 +249,30 @@ impl DaemonRuntime {
         self.run_owned(move |runtime| async move {
             let _thread_guard = runtime.threads.lock_thread(&params.thread_id).await;
             let thread = runtime.load_thread(&params.thread_id).await?;
+            if thread.status == ThreadStatus::Idle {
+                return Ok(ThreadMarkReadResult {
+                    outcome: MarkReadOutcome::AlreadyIdle,
+                });
+            }
+            match params.mode {
+                MarkReadMode::Explicit => {}
+                MarkReadMode::VisibleCompletion { completed_seq } => {
+                    if thread.status != ThreadStatus::Ready
+                        || runtime
+                            .store
+                            .latest_turn_completed_seq(&thread.id)
+                            .await
+                            .map_err(|err| map_store_error(&err))?
+                            != Some(completed_seq)
+                    {
+                        return Ok(ThreadMarkReadResult {
+                            outcome: MarkReadOutcome::Superseded,
+                        });
+                    }
+                }
+                _ => return Err(RpcErrorObject::invalid_params("unsupported read mode")),
+            }
             match thread.status {
-                ThreadStatus::Idle => Ok(ThreadMarkReadResult { ok: true }),
                 ThreadStatus::Ready | ThreadStatus::Error { .. } => {
                     let publication = runtime.projections.mutation().await;
                     runtime
@@ -265,7 +288,9 @@ impl DaemonRuntime {
                             ThreadStatus::Idle,
                         )
                         .await;
-                    Ok(ThreadMarkReadResult { ok: true })
+                    Ok(ThreadMarkReadResult {
+                        outcome: MarkReadOutcome::MarkedRead,
+                    })
                 }
                 ThreadStatus::Running { .. } | ThreadStatus::NeedsDecision { .. } => {
                     Err(RpcErrorObject::from_kind(
@@ -289,6 +314,9 @@ impl DaemonRuntime {
         &self,
         params: ThreadEventsParams,
     ) -> Result<ThreadEventsResult, RpcErrorObject> {
+        if params.limit == Some(0) {
+            return Err(RpcErrorObject::invalid_params("limit must be positive"));
+        }
         let _ = self.load_thread(&params.thread_id).await?;
         let limit = params
             .limit
@@ -297,14 +325,30 @@ impl DaemonRuntime {
             })
             .min(MAX_THREAD_EVENTS_LIMIT);
 
-        let rows = self
-            .store
-            .list_thread_events(&params.thread_id, params.after_seq, limit)
-            .await
-            .map_err(|err| map_store_error(&err))?;
+        let id = &params.thread_id;
+        let mut rows = match params.cursor {
+            ThreadEventCursor::After { seq } => {
+                self.store.list_thread_events(id, Some(seq), limit + 1)
+            }
+            ThreadEventCursor::Before { seq } => {
+                self.store
+                    .list_thread_events_before(id, Some(seq), limit + 1)
+            }
+            ThreadEventCursor::Latest => self.store.list_thread_events_before(id, None, limit + 1),
+            _ => return Err(RpcErrorObject::invalid_params("unsupported event cursor")),
+        }
+        .await
+        .map_err(|err| map_store_error(&err))?;
 
-        let events = cap_thread_events_by_budget(rows, MAX_THREAD_EVENTS_RESPONSE_BYTES)?;
-        Ok(ThreadEventsResult { events })
+        let fetched = rows.len();
+        rows.truncate(limit);
+        // Keep the prefix nearest the requested boundary even when the byte budget binds.
+        let mut events = cap_thread_events_by_budget(rows, MAX_THREAD_EVENTS_RESPONSE_BYTES)?;
+        let has_more = events.len() < fetched;
+        if !matches!(params.cursor, ThreadEventCursor::After { .. }) {
+            events.reverse();
+        }
+        Ok(ThreadEventsResult { events, has_more })
     }
 
     pub(super) async fn load_thread(

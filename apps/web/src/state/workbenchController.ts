@@ -66,6 +66,7 @@ import {
   type SystemHelloResult,
   type SystemStatusResult,
   type Thread,
+  type MarkReadMode,
   type ThreadId,
   type ThreadQueue,
   type TurnId,
@@ -784,8 +785,8 @@ export class WorkbenchController {
     }
   };
 
-  readonly markThreadRead = async (threadId: ThreadId): Promise<void> => {
-    await this.transport.call(METHOD_THREAD_MARK_READ, { thread_id: threadId });
+  readonly markThreadRead = async (threadId: ThreadId, mode: MarkReadMode): Promise<void> => {
+    await this.transport.call(METHOD_THREAD_MARK_READ, { thread_id: threadId, mode });
   };
 
   readonly resolveApproval = async (

@@ -1,14 +1,14 @@
 # Harn 多客户端架构与状态归属
 
-> **已采纳 · 2026-12-18**（现状同步：2026-12-22）　[系统架构](harn-architecture.md) · [实施路线图](harn-roadmap-and-agents-guide.md) · [对话交互](harn-conversation-ux-spec.md)
+> **已采纳 · 2026-12-18**（现状同步：2026-12-23）　[系统架构](harn-architecture.md) · [实施路线图](harn-roadmap-and-agents-guide.md) · [对话交互](harn-conversation-ux-spec.md)
 
 **每个执行环境由一个独立的 `harnd` 管理。** 客户端通过 RPC 提交用户意图，根据服务端返回的数据和推送事件生成界面或命令行输出。关闭窗口、退出 CLI 或断开连接都不表示取消任务。取消正在执行的回合需要显式请求。
 
 ## 1. 客户端定位
 
-| 客户端 | 当前状态（2026-12-22） | 长期职责 |
+| 客户端 | 当前状态（2026-12-23） | 长期职责 |
 | --- | --- | --- |
-| Desktop · `apps/desktop` | 已完成 D0 原生窗口/IME/流式/50k Diff 验证与 D1 本地 `harnd` 状态页接入（经 `harn-client` + 后台单线程 Tokio 桥接） | 采用 GPUI + GPUI Kit 构建原生主力工作台，优先支持长会话、多面板、键盘操作、Diff 审阅和系统集成。取消 Tauri 桌面壳计划。 |
+| Desktop · `apps/desktop` | GPUI + GPUI Kit 原生工作台通过 `harn-client` 连接本地 `harnd`。支持项目与线程导航、只读实时对话、历史分页与搜索、可见结果已读确认。断线后保留已加载的历史与阅读位置，连接中断时有限次自动重连，按线程补齐缺失事件。 | 后续接入消息发送、审批与提问回复、Worker 操作和工作区 Diff 审阅。 |
 | Web · `apps/web` | 已有 React + TypeScript 工作台，可连接本机 `harnd` | 长期保留现有会话、工作区和审阅能力，逐步优化窄屏交互、跨设备查看与移动审批。 |
 | CLI · `crates/harn-cli` | 已有 `harn` 命令（含 `worker`）、`--json` 和 `thread send --follow` | 保持轻量，服务终端操作、脚本自动化和无头环境诊断。按实际需求增加命令。 |
 

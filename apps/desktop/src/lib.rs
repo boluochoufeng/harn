@@ -5,6 +5,7 @@ mod conversation;
 mod daemon;
 mod fixtures;
 mod review;
+mod timeline;
 mod ui;
 mod workbench;
 

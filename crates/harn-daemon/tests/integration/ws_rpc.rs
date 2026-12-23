@@ -479,6 +479,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             2,
             METHOD_THREAD_MARK_READ,
             Some(ThreadMarkReadParams {
+                mode: harn_protocol::MarkReadMode::Explicit,
                 thread_id: thread_id.clone(),
             }),
         )

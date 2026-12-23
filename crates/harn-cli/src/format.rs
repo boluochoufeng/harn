@@ -1684,6 +1684,7 @@ mod tests {
 
         let thr_id = harn_protocol::ThreadId::try_new("thr_q").unwrap();
         let events = ThreadEventsResult {
+            has_more: false,
             events: vec![harn_protocol::ThreadEvent {
                 seq: harn_protocol::EventSeq::new(1),
                 thread_id: thr_id,
@@ -1720,6 +1721,7 @@ mod tests {
         };
 
         let events = ThreadEventsResult {
+            has_more: false,
             events: vec![
                 mk(
                     2,

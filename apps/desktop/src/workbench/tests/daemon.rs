@@ -182,6 +182,26 @@ async fn read_request(
     }
 }
 
+fn empty_history(req: RpcRequest) -> RpcResponse {
+    let params = req.params.unwrap();
+    assert_eq!(params["cursor"], json!({"kind":"latest"}));
+    assert_eq!(params["limit"], 100);
+    RpcResponse::ok(req.id, json!({"events":[], "has_more": false}))
+}
+
+async fn read_non_history(
+    reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
+    writer: &mut tokio::net::unix::WriteHalf<'_>,
+) -> Option<RpcRequest> {
+    loop {
+        let req = read_request(reader).await?;
+        if req.method != harn_protocol::METHOD_THREAD_EVENTS {
+            return Some(req);
+        }
+        write_response(writer, empty_history(req)).await;
+    }
+}
+
 async fn write_response(writer: &mut tokio::net::unix::WriteHalf<'_>, response: RpcResponse) {
     let line = encode_ndjson_line(&RpcFrame::Response(response))
         .expect("mock server response should encode");
@@ -268,6 +288,7 @@ async fn subscribe(
 fn neutral(wb: &WorkbenchView) -> &gpui_kit::FocusHandle {
     let super::super::WorkbenchContent::Live {
         neutral_stage_focus,
+        ..
     } = &wb.content
     else {
         panic!("daemon workbench must be live")
@@ -432,16 +453,16 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
     });
 
     assert_eq!(
-        element_label(&mut visual_cx, "sidebar-daemon-card"),
-        "harnd v0.1.0-test: macos/aarch64 · 2 active"
+        element_label(&mut visual_cx, "sidebar-env-local"),
+        "Local · harnd v0.1.0-test · macos/aarch64 · 2 active"
     );
     assert_eq!(
-        element_label(&mut visual_cx, "sidebar-daemon-summary"),
-        "macos/aarch64 · 2 active"
+        element_label(&mut visual_cx, "quota-hud-card"),
+        "Providers · 0"
     );
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-card", cx);
+        window.click("quota-settings-btn", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -532,8 +553,8 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         "needs_decision=0 ready=4 error=1"
     );
     assert_eq!(
-        element_label(&mut visual_cx, "sidebar-daemon-summary"),
-        "macos/aarch64 · 5 active"
+        element_label(&mut visual_cx, "sidebar-env-local"),
+        "Local · harnd v0.1.0-test · macos/aarch64 · 5 active"
     );
 
     let _ = done_tx.send(());
@@ -563,10 +584,7 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
         },
     );
 
-    assert_eq!(
-        element_label(&mut visual_cx, "sidebar-daemon-summary"),
-        "Daemon socket not found"
-    );
+    assert!(element_label(&mut visual_cx, "sidebar-env-local").contains("Daemon socket not found"));
 
     let check_actions = |vcx: &mut VisualTestContext| {
         assert_eq!(element_label(vcx, "live-diagnostics"), "Daemon Status");
@@ -667,7 +685,7 @@ fn surfaces_protocol_version_mismatch_details(cx: &mut TestAppContext) {
     );
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-card", cx);
+        window.click("sidebar-env-local", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -760,7 +778,7 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
     );
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-card", cx);
+        window.click("sidebar-env-local", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -845,7 +863,7 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
     });
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-card", cx);
+        window.click("sidebar-env-local", cx);
     });
     draw_frame(&mut visual_cx);
     visual_cx.update(|window, cx| {
@@ -951,7 +969,7 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
     });
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-card", cx);
+        window.click("sidebar-env-local", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -970,11 +988,7 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
     });
 
     visual_cx.update(|window, cx| {
-        window.click("daemon-back-btn", cx);
-    });
-    draw_frame(&mut visual_cx);
-    visual_cx.update(|window, cx| {
-        window.click("sidebar-daemon-refresh", cx);
+        window.click("daemon-refresh-btn", cx);
     });
     wait_until(
         &mut visual_cx,
@@ -995,8 +1009,8 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
     );
     assert_eq!(accept_count.load(Ordering::SeqCst), 1);
     assert_eq!(
-        element_label(&mut visual_cx, "sidebar-daemon-summary"),
-        "macos/aarch64 · 3 active"
+        element_label(&mut visual_cx, "sidebar-env-local"),
+        "Local · harnd v0.1.0-test · macos/aarch64 · 3 active"
     );
 
     let _ = done_tx.send(());
@@ -1007,12 +1021,12 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
 fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     cx: &mut TestAppContext,
 ) {
-    // 1. Clicking a disabled `sidebar-daemon-refresh` must neither toggle the page nor steal focus.
+    // 1. Clicking a disabled `sidebar-env-reconnect` must neither toggle the page nor steal focus.
     {
         let (view, mut visual_cx, _window) = open_daemon_workbench(DaemonBootstrap::Disabled, cx);
         visual_cx.update(|window, cx| {
             assert!(neutral(view.read(cx)).is_focused(window));
-            window.click("sidebar-daemon-refresh", cx);
+            window.click("sidebar-env-reconnect", cx);
         });
         draw_frame(&mut visual_cx);
         visual_cx.update(|window, cx| {
@@ -1076,10 +1090,10 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         })
     });
 
-    // Clicking enabled `sidebar-daemon-refresh` must refresh without stealing stage focus or opening DaemonStatus.
+    // Triggering an in-place status refresh keeps stage focus and leaves Conversation visible.
     visual_cx.update(|window, cx| {
         assert!(neutral(view.read(cx)).is_focused(window));
-        window.click("sidebar-daemon-refresh", cx);
+        view.update(cx, |wb, cx| wb.refresh_daemon_status(cx));
     });
     wait_until(
         &mut visual_cx,
@@ -1161,8 +1175,8 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     );
     dispatch_key(&mut visual_cx, PRIMARY_B);
     assert_eq!(
-        element_label(&mut visual_cx, "sidebar-daemon-summary"),
-        "Disconnected"
+        element_label(&mut visual_cx, "sidebar-env-local"),
+        "Local · Disconnected"
     );
 
     let _ = done_tx.send(());
@@ -1330,7 +1344,7 @@ fn live_tabs_limit_hints_and_show_only_known_mixed_provider_labels(cx: &mut Test
         }
         push(&mut wh, "catalog.snapshot", snapshot).await;
         push(&mut wh, "projection.snapshot_end", json!({})).await;
-        assert!(read_request(&mut reader).await.is_none());
+        assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
     let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
     let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
@@ -1373,8 +1387,12 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
             return;
         }
         push(&mut wh, "projection.snapshot_end", json!({})).await;
-        if close.await.is_err() {
-            return;
+        tokio::select! {
+            result = close => if result.is_err() { return; },
+            req = read_non_history(&mut reader, &mut wh) => {
+                assert!(req.is_none());
+                return;
+            }
         }
         let mut replacement = live_snapshot();
         replacement["threads"] = json!([]);
@@ -1390,7 +1408,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
             RpcResponse::ok(status.id, json!(sample_status(0, FocusCounts::default()))),
         )
         .await;
-        assert!(read_request(&mut reader).await.is_none());
+        assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
     let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
     let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
@@ -1401,9 +1419,10 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
         assert!(neutral(view.read(cx)).is_focused(window));
         assert_eq!(view.read(cx).layout.diff(), PanelVisibility::Collapsed);
         assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        assert_eq!(window.find_all("quota-hud-card").len(), 1);
+        assert_eq!(window.find("quota-hud-card").label(), Some("Providers · 0"));
         for id in [
             "composer-send-circle",
-            "quota-hud-card",
             "sidebar-connect-ssh",
             "project-row-harn",
             "live-diff",
@@ -1451,18 +1470,41 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
         "Live repo / main"
     );
     dispatch_key(&mut vcx, PRIMARY_B);
+    let active_thread_summary = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let state = view.read(cx).daemon_state();
+            let id = state.navigation.active_thread().unwrap();
+            let t = state.catalog.as_ref().unwrap().thread(id).unwrap();
+            format!("{} · {}", t.title, t.status.as_str())
+        })
+    };
+    let active_workspace_path = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let state = view.read(cx).daemon_state();
+            let id = state.navigation.active_workspace.as_ref().unwrap();
+            state
+                .catalog
+                .as_ref()
+                .unwrap()
+                .workspace(id)
+                .unwrap()
+                .path
+                .clone()
+        })
+    };
+    assert_eq!(element_label(&mut vcx, "quota-hud-card"), "Codex · 1");
     vcx.update(|window, cx| window.click("tab-Review", cx));
     draw_frame(&mut vcx);
-    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    assert_eq!(active_thread_summary(&mut vcx), "Review · ready");
     vcx.update(|window, cx| window.click("ws-row-child", cx));
     draw_frame(&mut vcx);
-    assert!(element_label(&mut vcx, "live-workspace").contains("/repo/child"));
+    assert!(active_workspace_path(&mut vcx).contains("/repo/child"));
     vcx.update(|window, cx| {
         assert_eq!(window.find_all("live-empty-workspace").len(), 1);
         window.click("ws-row-main", cx);
     });
     draw_frame(&mut vcx);
-    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    assert_eq!(active_thread_summary(&mut vcx), "Review · ready");
     vcx.update(|window, cx| window.click("project-row-repo", cx));
     draw_frame(&mut vcx);
     vcx.update(|window, cx| {
@@ -1479,7 +1521,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
         })
     });
     assert!(element_label(&mut vcx, "live-connection").contains("read-only"));
-    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    assert_eq!(active_thread_summary(&mut vcx), "Review · ready");
     vcx.update(|window, cx| window.click("live-reconnect", cx));
     wait_until(&mut vcx, WAIT_TIMEOUT, "reconnected", |vcx| {
         vcx.update(|_, cx| view.read(cx).daemon_state().synced)
@@ -1515,7 +1557,7 @@ fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut
         }
         push(&mut wh, "catalog.snapshot", live_snapshot()).await;
         push(&mut wh, "projection.snapshot_end", json!({})).await;
-        let delete = read_request(&mut reader).await.unwrap();
+        let delete = read_non_history(&mut reader, &mut wh).await.unwrap();
         assert_eq!(delete.method, harn_protocol::METHOD_THREAD_DELETE);
         let mut next = live_snapshot();
         next["threads"][0]["title"] = json!("Replaced");
@@ -1535,7 +1577,7 @@ fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut
             json!({"thread_id":"Build","workspace_id":"main","status":{"state":"idle"}}),
         )
         .await;
-        let retry = read_request(&mut reader).await.unwrap();
+        let retry = read_non_history(&mut reader, &mut wh).await.unwrap();
         assert_eq!(retry.method, harn_protocol::METHOD_THREAD_DELETE);
         push(&mut wh,"catalog.changed",json!({"kind":"thread_removed","thread_id":"Build","workspace_id":"main","detached_child_ids":["Review"]})).await;
         write_response(
@@ -1546,7 +1588,7 @@ fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut
             ),
         )
         .await;
-        assert!(read_request(&mut reader).await.is_none());
+        assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
     let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
     let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
@@ -1573,21 +1615,32 @@ fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut
                     .await
             })
     };
+    let active_thread_summary = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let state = view.read(cx).daemon_state();
+            let id = state.navigation.active_thread()?;
+            let t = state.catalog.as_ref()?.thread(id)?;
+            Some(format!("{} · {}", t.title, t.status.as_str()))
+        })
+    };
     vcx.update(|_, cx| view.update(cx, |wb, _| drop(delete(wb).unwrap())));
     wait_until(&mut vcx, WAIT_TIMEOUT, "replacement while locked", |vcx| {
-        element_label(vcx, "live-thread").starts_with("Replaced")
+        active_thread_summary(vcx).is_some_and(|s| s.starts_with("Replaced"))
     });
     vcx.update(|_, cx| view.update(cx, |wb, _| assert!(delete(wb).is_none())));
     release.send(()).unwrap();
     wait_until(&mut vcx, WAIT_TIMEOUT, "post-error update", |vcx| {
-        element_label(vcx, "live-thread").ends_with("idle")
+        active_thread_summary(vcx).is_some_and(|s| s.ends_with("idle"))
     });
     let (_, mut result) = vcx.update(|_, cx| view.update(cx, |wb, _| delete(wb).unwrap()));
     wait_until(&mut vcx, WAIT_TIMEOUT, "ordered completion", |_| {
         result.try_recv().is_ok_and(|reply| reply.is_ok())
     });
     draw_frame(&mut vcx);
-    assert_eq!(element_label(&mut vcx, "live-thread"), "Review · ready");
+    assert_eq!(
+        active_thread_summary(&mut vcx).as_deref(),
+        Some("Review · ready")
+    );
     assert!(!element_label(&mut vcx, "tab-Review").contains("Worker"));
     vcx.update(|_, cx| view.update(cx, |wb, cx| wb.disconnect_daemon(cx)));
     server.join();

@@ -2,10 +2,18 @@
 
 use super::sidebar::WorkspaceRow;
 use super::{PaneId, StageView, WorkbenchView};
+use crate::conversation::{LiveReader, ReadingAction, Visibility};
 use crate::daemon::DaemonConnectionState;
+use crate::daemon::{HistoryMode, Operation};
 use crate::ui::{HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button};
+use gpui_kit::Focusable as _;
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{
+    WindowExt as _,
+    input::{InputEvent, InputState},
+};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     menu::{ContextMenuExt as _, DropdownMenu as _},
@@ -16,6 +24,8 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, div, px,
 };
+use gpui_kit::{AppContext as _, ClipboardItem, Window};
+use harn_protocol::{MarkReadMode, ThreadMarkReadParams};
 
 /// Keeps live titles readable without truncating logical tree depth.
 const MAX_DEPTH: usize = 4;
@@ -85,29 +95,48 @@ impl WorkbenchView {
                     selected: nav.active_workspace.as_ref() == Some(&id),
                     state: c.attention(&id).into(),
                 };
+                let row_group = SharedString::from(format!("ws-row-group-{id}"));
                 list = list.child(
                     self.workspace_row(row, palette)
                         .test_support()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.daemon.select_workspace(&id);
+                            this.daemon.select_workspace(&id, cx);
                             this.stage_view = StageView::Conversation;
                             this.layout.set_focused_pane(PaneId::Sidebar);
                             window.focus(&this.sidebar_focus, cx);
                             cx.notify();
                         }))
                         .child(
-                            Button::new(format!("workspace-menu-{}", w.id))
-                                .compact()
-                                .ghost()
-                                .icon(IconName::Ellipsis)
-                                .accessibility_label("Workspace actions")
-                                .dropdown_menu(Self::workspace_menu(&p.id, &w.id, cx)),
+                            div()
+                                .flex_shrink_0()
+                                .opacity(0.)
+                                .group_hover(row_group, |s| s.opacity(1.))
+                                .child(
+                                    Button::new(format!("workspace-menu-{}", w.id))
+                                        .compact()
+                                        .ghost()
+                                        .icon(IconName::Ellipsis)
+                                        .accessibility_label("Workspace actions")
+                                        .dropdown_menu(Self::workspace_menu(&p.id, &w.id, cx)),
+                                ),
                         )
                         .context_menu(Self::workspace_menu(&p.id, &w.id, cx)),
                 );
             }
         }
         list.into_any_element()
+    }
+
+    fn live_row(
+        &mut self,
+        index: usize,
+        palette: HarnPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let super::WorkbenchContent::Live { reader, .. } = &mut self.content else {
+            return div().into_any_element();
+        };
+        reader.row(index, &self.daemon.status().timeline, palette, cx)
     }
 
     pub(super) fn render_live_stage(
@@ -118,6 +147,7 @@ impl WorkbenchView {
     ) -> AnyElement {
         let status = self.daemon.status();
         let nav = &status.navigation;
+        let stage_focus = focus.clone();
         let mut stage = v_flex()
             .id("live-stage")
             .test_support()
@@ -126,20 +156,26 @@ impl WorkbenchView {
             .track_focus(focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if !window.default_prevented() {
-                        this.focus_active_center(window, cx)
+                cx.listener(move |this, _, window, cx| {
+                    this.layout.set_focused_pane(PaneId::Stage);
+                    if !window.default_prevented() && !stage_focus.contains_focused(window, cx) {
+                        window.focus(&stage_focus, cx);
                     }
                 }),
             )
             .child(self.render_stage_header(palette, cx));
         if !status.synced {
             let (message, offline) = match status.connection() {
-                DaemonConnectionState::Connecting => ("Connecting to harnd…".to_owned(), false),
+                DaemonConnectionState::Connecting => (
+                    status
+                        .retry_label()
+                        .unwrap_or_else(|| "Connecting to harnd…".to_owned()),
+                    false,
+                ),
                 DaemonConnectionState::Connected { .. } => {
                     ("Synchronizing workspaces…".to_owned(), false)
                 }
-                DaemonConnectionState::Error(e) => (e.headline.clone(), true),
+                DaemonConnectionState::Error(e) => (status.failure_label(e), true),
                 DaemonConnectionState::Disconnected => ("Disconnected".to_owned(), true),
             };
             let message = if status.catalog.is_some() {
@@ -168,6 +204,21 @@ impl WorkbenchView {
                     .hover(|s| s.bg(palette.hover))
                     .child(label)
             };
+            let (banner_bg, banner_bd, banner_fg, banner_icon) = if offline {
+                (
+                    palette.error_bg,
+                    palette.error_bd,
+                    palette.error_fg,
+                    LucideIcon::TriangleAlert,
+                )
+            } else {
+                (
+                    palette.decision_bg,
+                    palette.decision_bd,
+                    palette.decision_fg,
+                    LucideIcon::RefreshCw,
+                )
+            };
             stage = stage.child(
                 h_flex()
                     .id("live-connection")
@@ -177,16 +228,22 @@ impl WorkbenchView {
                     .px_3()
                     .py_2()
                     .gap_2()
-                    .bg(if offline {
-                        palette.error_bg
-                    } else {
-                        palette.running_bg
-                    })
+                    .bg(banner_bg)
+                    .border_b_1()
+                    .border_color(banner_bd)
                     .text_size(px(12.))
+                    .text_color(banner_fg)
+                    .child(Icon::new(banner_icon).size(px(13.)).text_color(banner_fg))
                     .child(div().flex_1().min_w_0().truncate().child(message))
                     .child(banner_button("live-diagnostics", "Daemon Status").on_click(
                         cx.listener(|this, _, window, cx| this.toggle_daemon_status(window, cx)),
                     ))
+                    .when(status.retry_label().is_some(), |el| {
+                        el.child(
+                            banner_button("live-disconnect", "Disconnect")
+                                .on_click(cx.listener(|this, _, _, cx| this.disconnect_daemon(cx))),
+                        )
+                    })
                     .when(offline && self.daemon.can_quick_refresh(), |el| {
                         el.child(
                             banner_button("live-reconnect", "Reconnect")
@@ -201,67 +258,134 @@ impl WorkbenchView {
         let mut body = v_flex()
             .flex_1()
             .min_w_0()
-            .justify_center()
-            .px_6()
-            .gap_2()
+            .min_h_0()
             .text_size(px(13.))
             .text_color(palette.fg_muted);
-        if let Some(w) = nav.active_workspace.as_ref().and_then(|id| c.workspace(id)) {
-            let location = format!("{} · {} · {}", w.name, w.branch_or_change, w.path);
-            body = body.child(
-                div()
-                    .id("live-workspace")
-                    .aria_label(location.clone())
-                    .test_support()
-                    .font_family(self.fonts.mono.clone())
-                    .truncate()
-                    .child(location),
-            );
+        if nav
+            .active_workspace
+            .as_ref()
+            .and_then(|id| c.workspace(id))
+            .is_some()
+        {
             if let Some(t) = nav.active_thread().and_then(|id| c.thread(id)) {
-                let label = format!("{} · {}", t.title, t.status.as_str());
-                let provider = c
-                    .provider_instances
-                    .iter()
-                    .find(|p| p.id == t.provider_instance_id)
-                    .map_or(t.provider_instance_id.as_str(), |p| p.label.as_str());
-                body = body
-                    .child(
+                let super::WorkbenchContent::Live { reader, .. } = &self.content else {
+                    unreachable!("live stage owns a reader")
+                };
+                let timeline = status.timeline.get(&t.id);
+                if let Some(error) = status.history_error(&t.id) {
+                    let id = t.id.clone();
+                    let mut notice = h_flex()
+                        .px_6()
+                        .py_2()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .id("live-history-error")
+                        .aria_label(error.to_owned())
+                        .test_support()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("Unable to load history · {error}")),
+                        );
+                    if status.synced {
+                        notice = notice.child(
+                            div()
+                                .id("live-history-retry")
+                                .test_support()
+                                .cursor_pointer()
+                                .child("Retry")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.daemon.retry_history(&id, cx);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    body = body.child(notice);
+                } else if status.is_recovering(&t.id) {
+                    body = body.child(
                         div()
-                            .id("live-thread")
-                            .aria_label(label.clone())
+                            .id("live-recovery")
                             .test_support()
-                            .truncate()
-                            .text_size(px(18.))
-                            .font_semibold()
-                            .text_color(palette.fg)
-                            .child(label),
-                    )
-                    .child(format!(
-                        "{provider} · {}",
-                        t.model_id.as_deref().unwrap_or("Default model")
-                    ))
-                    .child("Conversation history and sending are unavailable.");
+                            .px_6()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .child("Catching up on history…"),
+                    );
+                } else if timeline
+                    .is_none_or(|t| t.coverage() == crate::timeline::HistoryCoverage::Unloaded)
+                {
+                    body = body.child(
+                        div()
+                            .px_6()
+                            .py_6()
+                            .id("live-history-loading")
+                            .test_support()
+                            .child(if status.synced {
+                                "Loading conversation…"
+                            } else {
+                                "History is unavailable offline."
+                            }),
+                    );
+                } else if reader.is_empty() {
+                    body = body.child(
+                        div()
+                            .px_6()
+                            .py_6()
+                            .id("live-empty-thread")
+                            .test_support()
+                            .child("No messages yet."),
+                    );
+                }
+                body = body.children(reader.find_bar(
+                    status.page_mode() == Some(HistoryMode::Search),
+                    palette,
+                    cx,
+                ));
+                if !reader.is_empty() {
+                    let list = crate::conversation::reading_scroller(
+                        reader.scroller(),
+                        palette,
+                        Self::live_row,
+                        reader.layout(),
+                        cx,
+                    );
+                    body = body
+                        .child(reader.container(list, palette, cx))
+                        .children(reader.dock());
+                }
             } else {
                 body = body.child(
                     div()
+                        .px_6()
+                        .py_6()
                         .id("live-empty-workspace")
                         .test_support()
                         .child("No threads in this workspace."),
                 );
             }
         } else if c.projects.is_empty() {
-            body = body
-                .child(
-                    div()
-                        .id("live-empty-projects")
-                        .test_support()
-                        .text_color(palette.fg)
-                        .font_semibold()
-                        .child("No local projects"),
-                )
-                .child(self.add_button("empty-add-project", cx));
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .px_6()
+                    .py_12()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("live-empty-projects")
+                            .test_support()
+                            .text_size(px(16.))
+                            .text_color(palette.fg)
+                            .font_semibold()
+                            .child("No local projects"),
+                    )
+                    .child(self.add_button("empty-add-project", cx)),
+            );
         } else {
-            body = body.child("No workspaces available.");
+            body = body.child(div().px_6().py_6().child("No workspaces available."));
         }
         stage.child(body).into_any_element()
     }
@@ -306,5 +430,203 @@ impl WorkbenchView {
                     .child("Live workspace diffs are unavailable."),
             )
             .into_any_element()
+    }
+}
+
+impl WorkbenchView {
+    pub(super) fn reader_mut(&mut self) -> Option<&mut LiveReader> {
+        match &mut self.content {
+            super::WorkbenchContent::Live { reader, .. } => Some(reader),
+            _ => None,
+        }
+    }
+
+    pub(super) fn mount_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let Some(reader) = self.reader_mut() else {
+            return;
+        };
+        reader.bind(std::rc::Rc::new(move |action, w, cx| {
+            let _ = weak.update(cx, |this, cx| this.reading_action(action, w, cx));
+        }));
+        let list = reader.scroller().clone();
+        self._subscriptions
+            .push(cx.observe(&list, |_, _, cx| cx.notify()));
+        self._subscriptions
+            .push(cx.observe_window_activation(window, |this, w, cx| {
+                if w.is_window_active() {
+                    this.daemon.receipts().retry_failed();
+                }
+                cx.notify();
+            }));
+        self._subscriptions
+            .push(cx.observe_window_visibility(window, |_, _, _, cx| cx.notify()));
+    }
+
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stage_view != StageView::Conversation
+            || window.has_active_dialog(cx)
+            || self.modal.is_some()
+            || crate::ui::composing(window, cx)
+            || self.daemon.status().navigation.active_thread().is_none()
+        {
+            return;
+        }
+        let Some(reader) = self.reader_mut() else {
+            return;
+        };
+        if let Some(input) = reader.find_input() {
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread"));
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { shift, .. } if !crate::ui::composing(window, cx) => {
+                this.reading_action(ReadingAction::FindStep(!*shift), window, cx)
+            }
+            _ => {}
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        reader.start_find(input, sub, cx);
+        cx.notify();
+    }
+
+    pub(super) fn reading_action(
+        &mut self,
+        action: ReadingAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reader) = self.reader_mut() else {
+            return;
+        };
+        match action {
+            ReadingAction::Toggle(t, k, value) => reader.toggle(t, k, value, cx),
+            ReadingAction::Earlier => {
+                reader.remember_anchor(cx);
+                self.daemon.load_earlier(HistoryMode::Earlier, cx);
+            }
+            ReadingAction::SearchAll => self.daemon.load_earlier(HistoryMode::Search, cx),
+            ReadingAction::StopSearch => self.daemon.cancel_search(),
+            ReadingAction::FindStep(forward) => reader.find_step(forward, cx),
+            ReadingAction::CloseFind => {
+                reader.close_find(cx);
+                self.daemon.cancel_search();
+                self.focus_active_center(w, cx);
+            }
+            ReadingAction::Jump(key) => {
+                reader.show_rail(false);
+                reader.hover_rail(false);
+                reader.jump(&key, cx);
+            }
+            ReadingAction::Rail(show) => reader.show_rail(show),
+            ReadingAction::HoverRail(hover) => reader.hover_rail(hover),
+            ReadingAction::CopyTurn(id, key) => {
+                if let Some(text) = reader.turn_markdown(&key) {
+                    self.reading_action(ReadingAction::Copy(id, text), w, cx);
+                }
+                return;
+            }
+            ReadingAction::Copy(id, text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                reader.copied(Some(id));
+                self.copy_feedback = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1200))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(reader) = this.reader_mut() {
+                            reader.copied(None);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            ReadingAction::Layout(id, key, bounds, prompt, seq) => {
+                if self.stage_view != StageView::Conversation
+                    || self.daemon.status().navigation.active_thread() != Some(&id)
+                {
+                    return;
+                }
+                let Some(reader) = self.reader_mut() else {
+                    return;
+                };
+                if reader.breadcrumb(&key, bounds, prompt, cx) {
+                    cx.notify();
+                }
+                if let Some(seq) = seq {
+                    let intersects = reader.tail_visible(&key, bounds, cx);
+                    self.acknowledge(id, seq, intersects, w, cx);
+                }
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn acknowledge(
+        &mut self,
+        id: harn_protocol::ThreadId,
+        seq: harn_protocol::EventSeq,
+        intersects: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.daemon.status();
+        let Some(thread) = model.catalog.as_ref().and_then(|c| c.thread(&id)) else {
+            return;
+        };
+        let Some(timeline) = model.timeline.get(&id) else {
+            return;
+        };
+        let visibility = Visibility {
+            live: matches!(self.content, super::WorkbenchContent::Live { .. }),
+            active: window.is_window_active(),
+            visible: window.is_visible(),
+            conversation: self.stage_view == StageView::Conversation,
+            blocked: window.has_active_dialog(cx) || self.modal.is_some(),
+            selected: model.navigation.active_thread(),
+            connected: matches!(model.connection(), DaemonConnectionState::Connected { .. }),
+            synced: model.synced,
+            recovering: model.is_recovering(&id),
+            status: &thread.status,
+            timeline,
+            intersects,
+        };
+        let session = model.session;
+        if !visibility.eligible(&id, seq) || !self.daemon.receipts().begin(&id, seq) {
+            return;
+        }
+        let params = ThreadMarkReadParams {
+            thread_id: id.clone(),
+            mode: MarkReadMode::VisibleCompletion { completed_seq: seq },
+        };
+        let Some((_, rx)) = self
+            .daemon
+            .request(Operation::Write, move |handle| async move {
+                handle.thread_mark_read(&params).await
+            })
+        else {
+            self.daemon.receipts().finish(id, seq, None);
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|result| result.outcome);
+            let _ = this.update(cx, |this, cx| {
+                if this.daemon.status().session != session {
+                    return;
+                }
+                this.daemon.receipts().finish(id, seq, outcome);
+                if outcome == Some(harn_protocol::MarkReadOutcome::Superseded) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }

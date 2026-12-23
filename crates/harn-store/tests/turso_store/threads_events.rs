@@ -926,6 +926,35 @@ async fn append_text_event(
 }
 
 #[tokio::test]
+async fn zero_length_thread_pages_skip_sql_even_before_migration() {
+    let temp = TempDbDir::new("empty-pages");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    let id = ThreadId::try_new("empty").unwrap();
+    assert!(
+        store
+            .list_thread_events(&id, None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_thread_events_before(&id, None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_thread_events_before(&id, Some(EventSeq::new(5)), 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn thread_and_workspace_event_queries_filter_correctly() {
     let temp = TempDbDir::new("store-events");
     let store = TursoStore::open(temp.db_path()).await.unwrap();
@@ -984,6 +1013,22 @@ async fn thread_and_workspace_event_queries_filter_correctly() {
         .unwrap();
     assert_eq!(t1_all.len(), 2);
     assert_eq!((t1_all[0].seq, t1_all[1].seq), (s1, s3));
+
+    let latest = store
+        .list_thread_events_before(&seed.thread, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(latest, t1_all[1..]);
+    let descending = store
+        .list_thread_events_before(&seed.thread, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(descending, [t1_all[1].clone(), t1_all[0].clone()]);
+    let earlier = store
+        .list_thread_events_before(&seed.thread, Some(s3), 10)
+        .await
+        .unwrap();
+    assert_eq!(earlier, t1_all[..1]);
 
     let t1_after = store
         .list_thread_events(&seed.thread, Some(s1), 10)

@@ -1,9 +1,19 @@
 //! Pure daemon connection state machine, error projection, and display formatting helpers.
 
+mod history;
+mod reconnect;
+
+pub(super) use reconnect::ErrorDisposition;
+use reconnect::Reconnect;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::timeline::{HistoryCoverage, StreamChunk, ThreadTimelineStore};
 use harn_client::{ClientConfig, ClientError, ClientErrorCategory, ConnectionError, TimeoutStage};
-use harn_protocol::{SystemHelloResult, SystemStatusResult};
+use harn_protocol::{
+    EventAppendedNotification, EventSeq, SystemHelloResult, SystemStatusResult, ThreadEventCursor,
+    ThreadEventsResult, ThreadId, ThreadStreamSnapshotNotification,
+};
 
 use crate::catalog::{CatalogState, DaemonOpId, NavigationState, RemovalLocks, Update};
 
@@ -60,6 +70,8 @@ pub(crate) struct ProtocolVersionMismatchInfo {
 /// Cloneable, UI-ready projection of a daemon connection, protocol, timeout, or server error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonErrorReport {
+    /// Determines whether a failed transport can be retried automatically.
+    pub(super) disposition: ErrorDisposition,
     /// High-level failure category suitable for status badges and triage.
     pub(crate) category: ClientErrorCategory,
     /// Short summary headline displayed in the sidebar card and error banner.
@@ -78,6 +90,7 @@ impl DaemonErrorReport {
     #[must_use]
     pub(crate) fn from_client_error(err: &ClientError) -> Self {
         let mut report = Self {
+            disposition: ErrorDisposition::classify(err),
             category: err.category(),
             detail: err.to_string(),
             headline: String::new(),
@@ -127,6 +140,7 @@ impl DaemonErrorReport {
     #[must_use]
     pub(crate) fn configuration(headline: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
+            disposition: ErrorDisposition::Configuration,
             category: ClientErrorCategory::Configuration,
             headline: headline.into(),
             detail: detail.into(),
@@ -179,7 +193,20 @@ pub(super) enum Event {
     /// Freezes writes while a replacement snapshot is being staged.
     Resyncing,
     /// Commits a coordinated projection.
-    Snapshot(Box<CatalogState>),
+    Snapshot {
+        catalog: Box<CatalogState>,
+        events: Vec<EventAppendedNotification>,
+        streams: Vec<ThreadStreamSnapshotNotification>,
+        tail: Vec<StreamChunk>,
+    },
+    /// Retires unfinished items using durable milestones.
+    Appended(Box<EventAppendedNotification>),
+    /// Replaces a single turn after stream lag.
+    StreamSnapshot(ThreadStreamSnapshotNotification),
+    /// Holds the session's ordinary tick permit until reduction finishes.
+    StreamDeltaBatch(Vec<StreamChunk>, tokio::sync::OwnedSemaphorePermit),
+    /// Delivers preceding fragments and a causal boundary in one UI update.
+    Ordered(Vec<StreamChunk>, Box<Event>),
     /// Applies a single incremental push.
     Update(Update),
     /// Releases a typed result only after preceding UI updates.
@@ -190,10 +217,49 @@ pub(super) enum Event {
     Failed(DaemonErrorReport),
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct ProjectionGen(u64);
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryRequestId(u64);
+
+/// Selects how far a directional page request may continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryMode {
+    Automatic,
+    Earlier,
+    Search,
+    Recovery,
+}
+
+/// Binds one thread page to a transport, a committed snapshot and a unique request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HistoryRequest {
+    session: SessionGen,
+    projection: ProjectionGen,
+    request: HistoryRequestId,
+    target: EventSeq,
+    /// Distinguishes selection-bound pagination from background recovery.
+    pub(super) mode: HistoryMode,
+    /// Identifies the thread whose cursor can advance.
+    pub(super) thread: ThreadId,
+    /// Identifies the boundary the response must extend.
+    pub(super) cursor: ThreadEventCursor,
+}
+
 /// Tracks the connection and the last complete projection visible to the workbench.
 pub(crate) struct DaemonStatusModel {
+    /// Owns durable history and ephemeral overlays on the UI thread.
+    pub(crate) timeline: ThreadTimelineStore,
+    projection: ProjectionGen,
+    request: HistoryRequestId,
+    pending: HashMap<ThreadId, HistoryRequest>,
+    recovery: HashMap<ThreadId, ThreadEventCursor>,
+    target: EventSeq,
+    observed: Option<EventSeq>,
+    errors: HashMap<ThreadId, String>,
     target_socket: Option<PathBuf>,
     connection: DaemonConnectionState,
+    reconnect: Reconnect,
     /// Rejects events from retired sockets.
     pub(crate) session: SessionGen,
     /// Allocates IDs shared by diagnostics and lifecycle calls.
@@ -219,8 +285,17 @@ impl DaemonStatusModel {
         connection: DaemonConnectionState,
     ) -> Self {
         Self {
+            timeline: ThreadTimelineStore::default(),
+            projection: ProjectionGen::default(),
+            request: HistoryRequestId::default(),
+            pending: HashMap::new(),
+            recovery: HashMap::new(),
+            target: EventSeq::ZERO,
+            observed: None,
+            errors: HashMap::new(),
             target_socket,
             connection,
+            reconnect: Reconnect::default(),
             session: SessionGen::default(),
             ops: DaemonOpId::default(),
             status_request: None,
@@ -250,7 +325,40 @@ impl DaemonStatusModel {
             || matches!(self.connection, DaemonConnectionState::Connecting)
     }
 
+    /// Returns a local page failure without affecting other conversations.
+    pub(crate) fn history_error(&self, id: &ThreadId) -> Option<&str> {
+        self.errors.get(id).map(String::as_str)
+    }
+
+    /// Allows the user to repeat a failed page request.
+    pub(super) fn retry(&mut self, id: &ThreadId) {
+        self.errors.remove(id);
+    }
+
+    fn append(&mut self, n: EventAppendedNotification) {
+        let id = n.thread_id.clone();
+        if let Err(e) = self.timeline.appended(n) {
+            self.errors.insert(id, format!("History conflict: {e:?}"));
+        }
+    }
+
+    fn deltas(&mut self, chunks: Vec<StreamChunk>) -> bool {
+        let Some(catalog) = self.catalog.as_ref() else {
+            return false;
+        };
+        let changed = self
+            .timeline
+            .deltas(|id| catalog.thread(id).map(|t| &t.status), chunks);
+        self.navigation
+            .active_thread()
+            .is_some_and(|id| changed.contains(id))
+    }
+
     fn invalidate(&mut self) {
+        self.timeline.end_session();
+        self.pending.clear();
+        self.recovery.clear();
+        self.observed = None;
         self.session.0 += 1;
         self.synced = false;
         self.disconnecting = false;
@@ -261,6 +369,13 @@ impl DaemonStatusModel {
 
     /// Retires the old session before scheduling a new handshake.
     pub(super) fn begin_connect(&mut self) -> (SessionGen, DaemonOpId) {
+        self.reconnect.manual_disconnect = false;
+        self.reconnect.attempt = 0;
+        self.dial()
+    }
+
+    /// Keeps the attempt budget until a full snapshot commits.
+    pub(super) fn dial(&mut self) -> (SessionGen, DaemonOpId) {
         self.invalidate();
         self.connection = DaemonConnectionState::Connecting;
         let op = self.ops.next();
@@ -284,6 +399,9 @@ impl DaemonStatusModel {
     /// Makes outstanding events stale immediately while waiting for socket close.
     pub(super) fn begin_disconnect(&mut self) -> SessionGen {
         self.invalidate();
+        self.reconnect.ever_connected = false;
+        self.reconnect.manual_disconnect = true;
+        self.reconnect.attempt = 0;
         self.disconnecting = true;
         self.connection = DaemonConnectionState::Disconnected;
         self.session
@@ -303,6 +421,7 @@ impl DaemonStatusModel {
             Event::Connected(snapshot)
                 if matches!(self.connection, DaemonConnectionState::Connecting) =>
             {
+                self.reconnect.ever_connected = true;
                 self.connection = DaemonConnectionState::Connected {
                     snapshot,
                     sync: ConnectedSyncState::Refreshing,
@@ -311,6 +430,7 @@ impl DaemonStatusModel {
             Event::Disconnected if self.disconnecting => self.disconnecting = false,
             Event::Failed(error) if !self.disconnecting => {
                 self.invalidate();
+                self.reconnect.failed(error.disposition);
                 self.connection = DaemonConnectionState::Error(error);
             }
             _ if !matches!(self.connection, DaemonConnectionState::Connected { .. }) => {
@@ -329,7 +449,55 @@ impl DaemonStatusModel {
                     }
                 }
             }
-            Event::Snapshot(next) => {
+            Event::Ordered(chunks, barrier) => {
+                let changed = self.deltas(chunks);
+                return self.apply_event(DaemonEvent(session, *barrier)) || changed;
+            }
+            Event::StreamDeltaBatch(chunks, _permit) if self.synced => return self.deltas(chunks),
+            Event::Appended(n) if self.synced => {
+                // Lag replay can precede the catalog boundary on the live wire.
+                self.observe_seq(n.seq);
+                if self
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.thread(&n.thread_id))
+                    .is_none()
+                {
+                    return false;
+                }
+                let changed = self.navigation.active_thread() == Some(&n.thread_id);
+                self.append(*n);
+                return changed;
+            }
+            Event::StreamSnapshot(n) if self.synced => {
+                let Some(t) = self.catalog.as_ref().and_then(|c| c.thread(&n.thread_id)) else {
+                    return false;
+                };
+                self.timeline.snapshot(&t.status, n);
+                return self.navigation.active_thread() == Some(&t.id);
+            }
+            Event::Snapshot {
+                catalog: next,
+                events,
+                streams,
+                tail,
+            } => {
+                self.reconnect.attempt = 0;
+                self.projection.0 += 1;
+                self.pending.clear();
+                self.errors.clear();
+                let statuses = next
+                    .threads
+                    .iter()
+                    .map(|t| (t.id.clone(), t.status.clone()))
+                    .collect::<HashMap<_, _>>();
+                self.plan_recovery(&statuses, &events);
+                for event in events {
+                    if statuses.contains_key(&event.thread_id) {
+                        self.append(event);
+                    }
+                }
+                self.timeline.replace_streams(&statuses, streams);
                 let removed = self
                     .catalog
                     .as_ref()
@@ -338,19 +506,36 @@ impl DaemonStatusModel {
                 self.navigation
                     .reconcile(&next, &removed, preferred.as_ref());
                 self.catalog = Some(next);
+                self.deltas(tail);
                 self.synced = true;
             }
-            Event::Resyncing => self.synced = false,
+            Event::Resyncing => {
+                self.synced = false;
+                self.pending.clear();
+                self.recovery.clear();
+            }
             Event::Update(update) if self.synced => {
                 let catalog = self
                     .catalog
                     .as_mut()
                     .expect("a synchronized session owns a complete projection");
                 let membership = matches!(update, Update::Catalog(_));
+                if let Update::Status(n) = &update {
+                    self.timeline.status_changed(&n.thread_id, &n.status);
+                }
                 let removed = catalog.apply(update);
                 if membership {
+                    self.pending.retain(|id, _| !removed.threads.contains(id));
+                    self.recovery.retain(|id, _| !removed.threads.contains(id));
+                    self.timeline
+                        .prune_threads(|id| !removed.threads.contains(id));
+                    self.errors.retain(|id, _| !removed.threads.contains(id));
+                    for thread in &catalog.threads {
+                        self.timeline.status_changed(&thread.id, &thread.status);
+                    }
                     self.navigation
                         .reconcile(catalog, &removed, preferred.as_ref());
+                    self.cancel_stale();
                 }
             }
             Event::RpcCompleted(id, deliver) => {
@@ -392,6 +577,127 @@ mod tests {
     use harn_protocol::{EventSeq, FocusCounts, RpcErrorObject};
 
     use super::*;
+
+    fn running_catalog() -> Event {
+        let mut catalog = Box::<CatalogState>::default();
+        for id in ["a", "b"] {
+            catalog.threads.push(
+                serde_json::from_value(serde_json::json!({
+                    "id":id,"workspace_id":"ws","title":id,"provider_instance_id":"account",
+                    "hold_auto_wake":false,"role":{"kind":"user"},
+                    "status":{"state":"running","turn_id":"turn"},"total_input_tokens":0,
+                    "total_output_tokens":0,"created_at_ms":1,"updated_at_ms":1
+                }))
+                .unwrap(),
+            );
+        }
+        Event::Snapshot {
+            catalog,
+            events: vec![],
+            streams: vec![],
+            tail: vec![],
+        }
+    }
+
+    fn connected() -> DaemonStatusModel {
+        let mut model =
+            DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected);
+        let (session, _) = model.begin_connect();
+        assert!(model.apply_event(DaemonEvent(session, Event::Connected(sample_snapshot(2)))));
+        assert!(model.apply_event(DaemonEvent(session, running_catalog())));
+        model
+            .navigation
+            .select_thread(&model.catalog.as_ref().unwrap().threads[0]);
+        model
+    }
+
+    fn tick(thread: &str) -> Event {
+        let delta = harn_protocol::ThreadStreamDeltaNotification {
+            thread_id: thread.parse().unwrap(),
+            workspace_id: "ws".parse().unwrap(),
+            turn_id: "turn".parse().unwrap(),
+            created_at_ms: 3,
+            delta: harn_protocol::StreamDelta::AssistantMessage {
+                item_id: "m".into(),
+                delta: "x".into(),
+                phase: None,
+            },
+        };
+        let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        Event::StreamDeltaBatch(vec![delta.into()], permit)
+    }
+
+    #[test]
+    fn only_active_stream_changes_repaint_and_disconnect_keeps_history() {
+        let mut m = connected();
+        let session = m.session;
+        let tag = m.begin_history().unwrap();
+        assert!(m.finish_history(
+            tag,
+            Ok(ThreadEventsResult {
+                events: vec![],
+                has_more: false
+            })
+        ));
+        assert!(!m.apply_event(DaemonEvent(session, tick("b"))));
+        assert!(m.apply_event(DaemonEvent(session, tick("a"))));
+        let streamed = |m: &DaemonStatusModel, id: &str| {
+            let id = id.parse().unwrap();
+            let status = &m.catalog.as_ref().unwrap().thread(&id).unwrap().status;
+            m.timeline
+                .get(&id)
+                .unwrap()
+                .active(status)
+                .unwrap()
+                .stream
+                .is_some()
+        };
+        assert!(streamed(&m, "a") && streamed(&m, "b"));
+        let replacement=serde_json::from_value(serde_json::json!({"thread_id":"b","turn_id":"turn","workspace_id":"ws","updated_at_ms":4,"items":[]})).unwrap();
+        assert!(!m.apply_event(DaemonEvent(session, Event::StreamSnapshot(replacement))));
+        assert!(streamed(&m, "a") && !streamed(&m, "b"));
+        assert!(m.apply_event(DaemonEvent(session, running_catalog())));
+        assert!(!streamed(&m, "a"));
+        m.navigation
+            .select_thread(&m.catalog.as_ref().unwrap().threads[0]);
+        assert!(m.apply_event(DaemonEvent(session, tick("a"))));
+        m.begin_disconnect();
+        assert!(!streamed(&m, "a"));
+        assert!(matches!(
+            m.timeline.get(&"a".parse().unwrap()).unwrap().coverage(),
+            HistoryCoverage::Loaded { .. }
+        ));
+        assert!(!m.apply_event(DaemonEvent(session, tick("a"))));
+    }
+
+    #[test]
+    fn history_tags_reject_round_trip_selection_resync_and_retired_session() {
+        let mut m = connected();
+        let request = m.begin_history().unwrap();
+        m.navigation
+            .select_thread(&m.catalog.as_ref().unwrap().threads[1]);
+        let other = m.begin_history().unwrap();
+        m.navigation
+            .select_thread(&m.catalog.as_ref().unwrap().threads[0]);
+        let fresh = m.begin_history().unwrap();
+        assert_eq!(request.thread, fresh.thread);
+        assert_ne!(request.request, fresh.request);
+        for old in [request, other] {
+            assert!(!m.finish_history(old, Err("late".into())));
+        }
+        assert!(m.loading());
+        assert!(m.apply_event(DaemonEvent(m.session, running_catalog())));
+        m.navigation
+            .select_thread(&m.catalog.as_ref().unwrap().threads[0]);
+        let after = m.begin_history().unwrap();
+        assert_ne!(fresh.projection, after.projection);
+        assert!(!m.finish_history(fresh, Err("late".into())));
+        m.begin_disconnect();
+        assert!(!m.finish_history(after, Err("late".into())));
+        assert!(!m.loading() && m.errors.is_empty());
+    }
 
     fn sample_snapshot(active_turns: u32) -> DaemonSnapshot {
         DaemonSnapshot {
@@ -454,7 +760,15 @@ mod tests {
             session,
             Event::Failed(DaemonErrorReport::configuration("stale", "stale"))
         )));
-        assert!(!model.apply_event(DaemonEvent(session, Event::Snapshot(Box::default()))));
+        assert!(!model.apply_event(DaemonEvent(
+            session,
+            Event::Snapshot {
+                catalog: Box::default(),
+                events: vec![],
+                streams: vec![],
+                tail: vec![]
+            }
+        )));
         assert!(model.apply_event(DaemonEvent(closing, Event::Disconnected)));
         assert!(!model.is_busy());
         assert!(!model.apply_event(DaemonEvent(closing, Event::Disconnected)));
@@ -465,6 +779,7 @@ mod tests {
         let cfg = DaemonErrorReport::from_client_error(&ClientError::SocketPath(
             SocketPathError::Unresolved,
         ));
+        assert_eq!(cfg.disposition, ErrorDisposition::Configuration);
         assert_eq!(cfg.category, ClientErrorCategory::Configuration);
         assert_eq!(
             DaemonErrorReport::category_label(cfg.category),
@@ -477,6 +792,7 @@ mod tests {
             path: PathBuf::from("/missing.sock"),
             source: io::Error::from(io::ErrorKind::NotFound),
         });
+        assert_eq!(missing.disposition, ErrorDisposition::DaemonUnavailable);
         assert_eq!(missing.category, ClientErrorCategory::Connection);
         assert_eq!(missing.headline, "Daemon socket not found");
         assert!(missing.detail.contains("/missing.sock"));
@@ -485,6 +801,10 @@ mod tests {
             stage: TimeoutStage::Connect,
             timeout: Duration::from_millis(250),
         });
+        assert_eq!(
+            connect_timeout.disposition,
+            ErrorDisposition::ConnectionLost
+        );
         assert_eq!(connect_timeout.category, ClientErrorCategory::Timeout);
         assert_eq!(connect_timeout.headline, "Daemon connection timed out");
 
@@ -494,6 +814,7 @@ mod tests {
             },
             timeout: Duration::from_millis(250),
         });
+        assert_eq!(rpc_timeout.disposition, ErrorDisposition::ConnectionLost);
         assert_eq!(rpc_timeout.category, ClientErrorCategory::Timeout);
         assert_eq!(rpc_timeout.headline, "Daemon request timed out");
 
@@ -503,6 +824,7 @@ mod tests {
                 server_version: 4,
                 message: "upgrade required".to_owned(),
             });
+        assert_eq!(mismatch.disposition, ErrorDisposition::ProtocolIncompatible);
         assert_eq!(mismatch.category, ClientErrorCategory::Protocol);
         assert_eq!(mismatch.headline, "Protocol version mismatch");
         assert_eq!(
@@ -519,6 +841,7 @@ mod tests {
             method: "system.status",
             error: Box::new(RpcErrorObject::internal_error("boom")),
         });
+        assert_eq!(rpc_err.disposition, ErrorDisposition::Server);
         assert_eq!(rpc_err.category, ClientErrorCategory::Server);
         assert_eq!(rpc_err.rpc_code, Some(-32603));
         assert!(rpc_err.detail.contains("boom"));
@@ -529,11 +852,13 @@ mod tests {
         let report = |cause: ConnectionError| DaemonErrorReport::from_client_error(&cause.into());
         let eof = report(ConnectionError::UnexpectedEof);
         assert_eq!(eof.headline, "Daemon closed connection unexpectedly (EOF)");
+        assert_eq!(eof.disposition, ErrorDisposition::ConnectionLost);
         assert_eq!(eof.category, ClientErrorCategory::Connection);
 
         let rpc = report(ConnectionError::UncorrelatedRpcError {
             error: Box::new(RpcErrorObject::parse_error("bad frame")),
         });
+        assert_eq!(rpc.disposition, ErrorDisposition::Server);
         assert_eq!(rpc.category, ClientErrorCategory::Server);
         assert_eq!(rpc.rpc_code, Some(harn_protocol::RPC_CODE_PARSE_ERROR));
         assert_eq!(rpc.headline, "Daemon returned an RPC error");
@@ -543,6 +868,7 @@ mod tests {
             max: harn_protocol::MAX_FRAME_BYTES,
         });
         assert_eq!(protocol.headline, "Protocol error");
+        assert_eq!(protocol.disposition, ErrorDisposition::ProtocolIncompatible);
         assert_eq!(protocol.category, ClientErrorCategory::Protocol);
         for cause in [
             ConnectionError::NotificationOverflow {
@@ -551,8 +877,286 @@ mod tests {
             },
             ConnectionError::NotificationReceiverDropped,
         ] {
-            assert!(report(cause).headline.contains("Reconnect"));
+            let report = report(cause);
+            assert_eq!(report.disposition, ErrorDisposition::ConnectionLost);
+            assert!(report.headline.contains("Reconnect"));
         }
+    }
+
+    #[test]
+    fn socket_io_and_corrupt_payloads_have_distinct_retry_policies() {
+        use harn_client::IoOperation;
+        for error in [
+            ClientError::Io {
+                operation: IoOperation::Write,
+                source: io::ErrorKind::BrokenPipe.into(),
+            },
+            ConnectionError::Io {
+                operation: IoOperation::Read,
+                source: io::ErrorKind::ConnectionReset.into(),
+            }
+            .into(),
+            ConnectionError::TaskTerminated.into(),
+            ClientError::Closed,
+        ] {
+            assert_eq!(
+                DaemonErrorReport::from_client_error(&error).disposition,
+                ErrorDisposition::ConnectionLost
+            );
+        }
+        for error in [
+            ClientError::InvalidPayload {
+                method: "thread.events",
+                source: serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+            },
+            ConnectionError::InvalidUtf8(String::from_utf8(vec![0xff]).unwrap_err()).into(),
+        ] {
+            assert_eq!(
+                DaemonErrorReport::from_client_error(&error).disposition,
+                ErrorDisposition::ProtocolIncompatible
+            );
+        }
+    }
+
+    fn fail(m: &mut DaemonStatusModel, error: ClientError) {
+        let report = DaemonErrorReport::from_client_error(&error);
+        assert!(m.apply_event(DaemonEvent(m.session, Event::Failed(report))));
+        assert!(matches!(m.connection(), DaemonConnectionState::Error(_)));
+    }
+
+    #[test]
+    fn bounded_retry_budget_requires_a_live_transport_and_resets_only_on_sync_or_user_action() {
+        let mut m = connected();
+        for (i, seconds) in [1, 2, 4, 8, 16].into_iter().enumerate() {
+            fail(&mut m, ClientError::Closed);
+            assert_eq!(m.reconnect_delay(), Some(Duration::from_secs(seconds)));
+            assert_eq!(
+                m.retry_label().unwrap(),
+                format!("Reconnecting ({}/5)…", i + 1)
+            );
+            let (session, _) = m.dial();
+            m.apply_event(DaemonEvent(session, Event::Connected(sample_snapshot(0))));
+        }
+        fail(&mut m, ConnectionError::TaskTerminated.into());
+        assert_eq!(m.reconnect_delay(), None);
+        m.begin_connect();
+        fail(&mut m, ClientError::Closed);
+        assert_eq!(m.reconnect_delay(), Some(Duration::from_secs(1)));
+        let (s, _) = m.dial();
+        m.apply_event(DaemonEvent(s, Event::Connected(sample_snapshot(0))));
+        m.apply_event(DaemonEvent(s, running_catalog()));
+        assert!(m.retry_label().is_none());
+        fail(&mut m, ClientError::Closed);
+        assert_eq!(m.reconnect_delay(), Some(Duration::from_secs(1)));
+        m.begin_connect();
+        assert!(m.retry_label().is_none());
+        let session = m.begin_disconnect();
+        assert!(m.reconnect.manual_disconnect && !m.reconnect.ever_connected);
+        m.apply_event(DaemonEvent(session, Event::Disconnected));
+        m.begin_connect();
+        fail(&mut m, ClientError::Closed);
+        assert_eq!(m.reconnect_delay(), None);
+    }
+
+    #[test]
+    fn unreachable_and_incompatible_peers_stop_a_retry_immediately() {
+        for error in [
+            ClientError::ConnectionRefused {
+                path: "/socket".into(),
+                source: io::ErrorKind::ConnectionRefused.into(),
+            },
+            ClientError::Connect {
+                path: "/socket".into(),
+                source: io::ErrorKind::PermissionDenied.into(),
+            },
+            ClientError::ProtocolVersionMismatch {
+                client_version: 1,
+                server_version: 2,
+                message: String::new(),
+            },
+            ClientError::SocketPath(SocketPathError::Unresolved),
+            ConnectionError::UncorrelatedRpcError {
+                error: Box::new(RpcErrorObject::internal_error("error")),
+            }
+            .into(),
+        ] {
+            let mut m = connected();
+            fail(&mut m, ClientError::Closed);
+            assert!(m.reconnect_delay().is_some());
+            m.dial();
+            fail(&mut m, error);
+            assert!(m.reconnect_delay().is_none());
+        }
+    }
+
+    fn loaded(m: &mut DaemonStatusModel, id: &str, high: i64) {
+        m.timeline
+            .page(
+                &id.parse().unwrap(),
+                ThreadEventCursor::Latest,
+                EventSeq::new(high),
+                ThreadEventsResult {
+                    events: vec![],
+                    has_more: false,
+                },
+            )
+            .unwrap();
+    }
+    fn select(m: &mut DaemonStatusModel, id: &str) {
+        m.navigation.select_thread(
+            m.catalog
+                .as_ref()
+                .unwrap()
+                .thread(&id.parse().unwrap())
+                .unwrap(),
+        );
+    }
+    fn appended(seq: i64) -> serde_json::Value {
+        serde_json::json!({"thread_id":"a","workspace_id":"ws","turn_id":"turn","created_at_ms":seq,"seq":seq,"kind":"user_message","payload":{"text":"prompt"}})
+    }
+
+    #[test]
+    fn resync_pins_catch_up_to_replayed_watermark_across_pages_errors_and_live_events() {
+        let mut m = connected();
+        let id = "a".parse().unwrap();
+        loaded(&mut m, "a", 7);
+        let s = m.session;
+        m.apply_event(DaemonEvent(s, Event::Resyncing));
+        let mut snapshot = running_catalog();
+        let Event::Snapshot { events, .. } = &mut snapshot else {
+            unreachable!()
+        };
+        events.push(serde_json::from_value(appended(12)).unwrap());
+        m.apply_event(DaemonEvent(s, snapshot));
+        select(&mut m, "a");
+        let first = m.begin_history().unwrap();
+        assert_eq!(first.target, EventSeq::new(12));
+        assert_eq!(
+            first.cursor,
+            ThreadEventCursor::After {
+                seq: EventSeq::new(7)
+            }
+        );
+        assert!(m.is_recovering(&id));
+        assert!(m.background_pages().is_empty());
+        m.apply_event(DaemonEvent(
+            s,
+            Event::Appended(serde_json::from_value(appended(20)).unwrap()),
+        ));
+        let page = |seq| {
+            Ok(ThreadEventsResult {
+                events: vec![serde_json::from_value(appended(seq)).unwrap()],
+                has_more: true,
+            })
+        };
+        assert!(m.finish_history(first, page(9)));
+        let next = m.begin_history().unwrap();
+        assert_eq!(next.target, EventSeq::new(12));
+        assert_eq!(
+            next.cursor,
+            ThreadEventCursor::After {
+                seq: EventSeq::new(9)
+            }
+        );
+        assert!(m.finish_history(next.clone(), Err("interrupted".into())));
+        assert!(m.begin_history().is_none() && m.is_recovering(&id));
+        m.retry(&id);
+        let retry = m.begin_history().unwrap();
+        assert_eq!(retry.cursor, next.cursor);
+        assert!(!m.finish_history(next, page(12)));
+        assert!(m.finish_history(retry, page(12)));
+        assert!(!m.is_recovering(&id));
+        assert!(
+            matches!(m.timeline.get(&id).unwrap().coverage(), HistoryCoverage::Loaded{confirmed_through,..} if confirmed_through==EventSeq::new(12))
+        );
+    }
+
+    #[test]
+    fn regression_reloads_only_regressed_history_and_retires_its_receipts() {
+        let mut m = connected();
+        loaded(&mut m, "a", 10);
+        loaded(&mut m, "b", 7);
+        let (s, _) = m.begin_connect();
+        m.apply_event(DaemonEvent(s, Event::Connected(sample_snapshot(0))));
+        let seq = EventSeq::new(6);
+        let a = "a".parse().unwrap();
+        let b = "b".parse().unwrap();
+        assert!(m.timeline.receipts.begin(&a, seq) && m.timeline.receipts.begin(&b, seq));
+        m.apply_event(DaemonEvent(s, running_catalog()));
+        assert_eq!(
+            m.timeline.get(&a).unwrap().coverage(),
+            HistoryCoverage::Unloaded
+        );
+        assert!(m.timeline.receipts.begin(&a, seq));
+        assert!(!m.timeline.receipts.begin(&b, seq));
+        select(&mut m, "a");
+        assert_eq!(m.begin_history().unwrap().cursor, ThreadEventCursor::Latest);
+        assert!(m.background_pages().is_empty());
+    }
+
+    #[test]
+    fn active_and_attention_threads_precede_idle_history_without_duplicate_reads() {
+        let mut m = connected();
+        let mut snapshot = running_catalog();
+        let Event::Snapshot { catalog, .. } = &mut snapshot else {
+            unreachable!()
+        };
+        for id in ["c", "d", "e", "f"] {
+            let mut t = catalog.threads[0].clone();
+            t.id = id.parse().unwrap();
+            t.status = if matches!(id, "d" | "e") {
+                harn_protocol::ThreadStatus::Ready
+            } else {
+                harn_protocol::ThreadStatus::Idle
+            };
+            catalog.threads.push(t);
+        }
+        for id in ["a", "c", "d", "e", "f"] {
+            loaded(&mut m, id, 5);
+        }
+        m.apply_event(DaemonEvent(m.session, snapshot));
+        select(&mut m, "f");
+        let first = m.begin_history().unwrap();
+        assert_eq!(first.thread, "f".parse().unwrap());
+        let bg = m.background_pages();
+        assert_eq!(
+            bg.iter().map(|t| t.thread.to_string()).collect::<Vec<_>>(),
+            ["a", "d"]
+        );
+        assert!(m.background_pages().is_empty());
+        select(&mut m, "d");
+        assert!(m.begin_history().is_none() && m.owns_page(&bg[1]));
+        select(&mut m, "c");
+        assert_eq!(m.begin_history().unwrap().thread, "c".parse().unwrap());
+        assert_eq!(m.pending.len(), 3);
+        assert!(!m.owns_page(&first));
+        assert!(!m.is_recovering(&"b".parse().unwrap()));
+    }
+
+    #[test]
+    fn idle_jump_origin_precedes_other_idle_conversations() {
+        let mut m = connected();
+        let mut snapshot = running_catalog();
+        let Event::Snapshot { catalog, .. } = &mut snapshot else {
+            unreachable!()
+        };
+        for id in ["c", "z"] {
+            let mut thread = catalog.threads[0].clone();
+            thread.id = id.parse().unwrap();
+            thread.status = harn_protocol::ThreadStatus::Idle;
+            catalog.threads.push(thread);
+        }
+        for id in ["c", "z", "b"] {
+            loaded(&mut m, id, 3);
+        }
+        m.apply_event(DaemonEvent(m.session, snapshot));
+        select(&mut m, "z");
+        m.navigation.jump(&m.catalog.as_ref().unwrap().threads[0]);
+        let bg = m.background_pages();
+        assert_eq!(
+            bg.iter().map(|r| r.thread.as_str()).collect::<Vec<_>>(),
+            ["b", "z"]
+        );
     }
 
     #[test]

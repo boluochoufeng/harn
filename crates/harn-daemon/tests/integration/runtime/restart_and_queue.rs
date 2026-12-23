@@ -115,7 +115,9 @@ async fn restart_preserves_history_reconciles_interrupted_and_resumes_provider_s
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: resumed_thread_id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -139,7 +141,9 @@ async fn restart_preserves_history_reconciles_interrupted_and_resumes_provider_s
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: interrupted_thread_id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: None,
             }),
         )
@@ -334,7 +338,9 @@ async fn thread_queue_survives_disconnect_and_pauses_on_failure_and_stop() {
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: None,
             }),
         )

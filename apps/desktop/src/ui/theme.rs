@@ -181,26 +181,46 @@ pub(crate) struct HarnPalette {
     pub(crate) running_fg: Hsla,
     /// Running semantic pill fill.
     pub(crate) running_bg: Hsla,
+    /// Running semantic border accent.
+    #[expect(
+        dead_code,
+        reason = "semantic border token synced with tokens.css for upcoming active card borders"
+    )]
+    pub(crate) running_bd: Hsla,
     /// Needs-decision semantic badge color.
     pub(crate) decision: Hsla,
     /// Needs-decision semantic text color.
     pub(crate) decision_fg: Hsla,
     /// Needs-decision semantic pill fill.
     pub(crate) decision_bg: Hsla,
+    /// Needs-decision semantic border accent.
+    pub(crate) decision_bd: Hsla,
     /// Ready semantic badge color.
     pub(crate) ready: Hsla,
     /// Ready semantic text color.
     pub(crate) ready_fg: Hsla,
     /// Ready semantic pill fill.
     pub(crate) ready_bg: Hsla,
+    /// Ready semantic border accent.
+    #[expect(
+        dead_code,
+        reason = "semantic border token synced with tokens.css for upcoming ready card borders"
+    )]
+    pub(crate) ready_bd: Hsla,
     /// Error semantic badge color.
     pub(crate) error: Hsla,
     /// Error semantic text color.
     pub(crate) error_fg: Hsla,
     /// Error semantic pill fill.
     pub(crate) error_bg: Hsla,
+    /// Error semantic border accent.
+    pub(crate) error_bd: Hsla,
+    /// Diff added line background tint.
+    pub(crate) diff_add_bg: Hsla,
     /// Diff added line foreground accent.
     pub(crate) diff_add_fg: Hsla,
+    /// Diff deleted line background tint.
+    pub(crate) diff_del_bg: Hsla,
     /// Diff deleted line foreground accent.
     pub(crate) diff_del_fg: Hsla,
     /// Muted syntax keyword color (scoped to code surfaces).
@@ -256,16 +276,22 @@ impl HarnPalette {
             running: rgb(0x4c9aff).into(),
             running_fg: rgb(0x8cc2ff).into(),
             running_bg: rgba(0x4c9a_ff24).into(),
+            running_bd: rgba(0x4c9a_ff57).into(),
             decision: rgb(0xf2a93b).into(),
             decision_fg: rgb(0xffd285).into(),
             decision_bg: rgba(0xf2a9_3b1f).into(),
+            decision_bd: rgba(0xf2a9_3b61).into(),
             ready: rgb(0x34c77b).into(),
             ready_fg: rgb(0x84e6b2).into(),
             ready_bg: rgba(0x34c7_7b1f).into(),
+            ready_bd: rgba(0x34c7_7b57).into(),
             error: rgb(0xf15b5b).into(),
             error_fg: rgb(0xff9c9c).into(),
             error_bg: rgba(0xf15b_5b1f).into(),
+            error_bd: rgba(0xf15b_5b61).into(),
+            diff_add_bg: rgba(0x34c7_7b1c).into(),
             diff_add_fg: rgb(0x76e3a8).into(),
+            diff_del_bg: rgba(0xf15b_5b1c).into(),
             diff_del_fg: rgb(0xfa9494).into(),
             syn_kw: rgb(0xc1b2e7).into(),
             syn_type: rgb(0xa4c6df).into(),
@@ -303,16 +329,22 @@ impl HarnPalette {
             running: rgb(0x1c6ee6).into(),
             running_fg: rgb(0x1659bd).into(),
             running_bg: rgba(0x1c6e_e61a).into(),
+            running_bd: rgba(0x1c6e_e64d).into(),
             decision: rgb(0xc27600).into(),
             decision_fg: rgb(0x945800).into(),
             decision_bg: rgba(0xd986_001a).into(),
+            decision_bd: rgba(0xc276_0061).into(),
             ready: rgb(0x15804d).into(),
             ready_fg: rgb(0x11663d).into(),
             ready_bg: rgba(0x1580_4d1a).into(),
+            ready_bd: rgba(0x1580_4d52).into(),
             error: rgb(0xcc2b2b).into(),
             error_fg: rgb(0xa11f1f).into(),
             error_bg: rgba(0xcc2b_2b14).into(),
+            error_bd: rgba(0xcc2b_2b5c).into(),
+            diff_add_bg: rgba(0x1580_4d17).into(),
             diff_add_fg: rgb(0x126b40).into(),
+            diff_del_bg: rgba(0xcc2b_2b14).into(),
             diff_del_fg: rgb(0xb82323).into(),
             syn_kw: rgb(0x705496).into(),
             syn_type: rgb(0x365e83).into(),

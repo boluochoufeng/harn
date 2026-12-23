@@ -3,9 +3,9 @@
 use std::ops::Range;
 
 use gpui_kit::base::TextViewStyle;
-use gpui_kit::{FontStyle, HighlightStyle};
+use gpui_kit::{FontStyle, HighlightStyle, StyleRefinement, Styled as _, px};
 
-use super::theme::{HarnAppearance, HarnPalette};
+use super::theme::{HarnAppearance, HarnFonts, HarnPalette};
 
 /// Builds a [`TextViewStyle`] matching `apps/web/src/styles/index.css` Markdown tokens.
 #[must_use]
@@ -26,6 +26,80 @@ pub(super) fn harn_text_view_style(
             ..Default::default()
         })
         .with_dark(appearance == HarnAppearance::Dark)
+}
+
+/// Computes diff line foreground and background highlight runs for captured unified patches.
+#[must_use]
+pub(crate) fn highlight_diff_lines(
+    code: &str,
+    palette: HarnPalette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut runs = Vec::new();
+    let mut offset = 0usize;
+    let mut in_hunk = false;
+
+    for segment in code.split_inclusive('\n') {
+        let trimmed_end = segment.trim_end_matches(['\r', '\n']);
+        let line_len = trimmed_end.len();
+        let range = offset..(offset + line_len);
+        offset += segment.len();
+
+        if line_len == 0 {
+            continue;
+        }
+        if trimmed_end.starts_with("@@") {
+            in_hunk = true;
+            runs.push((
+                range,
+                HighlightStyle {
+                    color: Some(palette.fg_muted),
+                    background_color: Some(palette.elevated),
+                    ..Default::default()
+                },
+            ));
+        } else if !in_hunk
+            && (trimmed_end.starts_with("+++ ")
+                || trimmed_end.starts_with("--- ")
+                || trimmed_end.starts_with("diff ")
+                || trimmed_end.starts_with("index "))
+        {
+            runs.push((
+                range,
+                HighlightStyle {
+                    color: Some(palette.fg_muted),
+                    ..Default::default()
+                },
+            ));
+        } else if trimmed_end.starts_with('+') && !trimmed_end.starts_with("+++ ") {
+            runs.push((
+                range,
+                HighlightStyle {
+                    color: Some(palette.diff_add_fg),
+                    background_color: Some(palette.diff_add_bg),
+                    ..Default::default()
+                },
+            ));
+        } else if trimmed_end.starts_with('-') && !trimmed_end.starts_with("--- ") {
+            runs.push((
+                range,
+                HighlightStyle {
+                    color: Some(palette.diff_del_fg),
+                    background_color: Some(palette.diff_del_bg),
+                    ..Default::default()
+                },
+            ));
+        } else {
+            runs.push((
+                range,
+                HighlightStyle {
+                    color: Some(palette.fg_2),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+
+    runs
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,5 +401,198 @@ mod tests {
                 "expected string highlight for {lang}"
             );
         }
+    }
+}
+
+fn external(url: &str) -> bool {
+    let Some((scheme, authority)) = url.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !authority.starts_with(['/', '?', '#'])
+        && !url.contains(['\\', ' '])
+        && !url.chars().any(char::is_control)
+        && url::Url::parse(url).is_ok_and(|u| u.has_host())
+}
+
+/// Displays literal tool output with selection, compact borderless padding, and no code actions.
+pub(crate) fn read_only_code_drawer(
+    view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
+    palette: HarnPalette,
+) -> gpui_kit::base::TextView {
+    let appearance = appearance_from_palette(palette);
+    let style = harn_text_view_style(palette, appearance).with_code_block(
+        StyleRefinement::default()
+            .px(px(12.))
+            .py(px(8.))
+            .border_0()
+            .rounded(px(0.)),
+    );
+    gpui_kit::base::TextView::new(view)
+        .style(style)
+        .selectable(true)
+        .markdown_raw_html(false)
+        .link(|_, _| None)
+        .image_source(|_| gpui_kit::ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
+}
+
+/// Displays captured per-file unified diffs with red/green line highlighting, selection, and search
+/// highlight support.
+pub(crate) fn read_only_diff_drawer(
+    view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
+    palette: HarnPalette,
+) -> gpui_kit::base::TextView {
+    read_only_code_drawer(view, palette)
+        .code_block_highlighter(move |block| highlight_diff_lines(block.code().as_ref(), palette))
+}
+
+fn appearance_from_palette(palette: HarnPalette) -> HarnAppearance {
+    if palette.canvas.l < 0.5 {
+        HarnAppearance::Dark
+    } else {
+        HarnAppearance::Light
+    }
+}
+
+/// Applies Harn Markdown styling with top clearance for floating code-block actions and disables
+/// implicit resource access.
+pub(crate) fn read_only_markdown(
+    view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
+    palette: HarnPalette,
+) -> gpui_kit::base::TextView {
+    use gpui_kit::component::{Icon, IconName, h_flex};
+    use gpui_kit::{
+        ClipboardItem, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
+    };
+    let appearance = appearance_from_palette(palette);
+    let style = harn_text_view_style(palette, appearance).with_code_block(
+        StyleRefinement::default()
+            .pt(px(30.))
+            .pb(px(12.))
+            .px(px(14.))
+            .rounded(px(8.)),
+    );
+    gpui_kit::base::TextView::new(view)
+        .style(style)
+        .selectable(true)
+        .markdown_raw_html(false)
+        .link(|link, _| external(&link.url).then(|| link.clone()))
+        .on_link_click(|url, _, _, cx| {
+            if external(url) {
+                cx.open_url(url)
+            }
+        })
+        .image_source(|_| gpui_kit::ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
+        .code_block_actions(move |block, window, cx| {
+            let code = block.code();
+            let mono_font = HarnFonts::global(cx).mono;
+            let feedback =
+                window.use_keyed_state("copy-feedback", cx, |_, _| None::<gpui_kit::Task<()>>);
+            let copied = feedback.read(cx).is_some();
+            let lang = block
+                .lang()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.to_string());
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .children(lang.map(|lang| {
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(palette.fg_muted)
+                        .px(px(4.))
+                        .child(lang)
+                }))
+                .child(
+                    h_flex()
+                        .id("copy-code")
+                        .aria_label(if copied { "Copied" } else { "Copy code" })
+                        .test_support()
+                        .h(px(22.))
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(if copied {
+                            palette.ready_fg
+                        } else {
+                            palette.fg_muted
+                        })
+                        .hover(move |s| s.bg(palette.hover).text_color(palette.fg))
+                        .child(if copied {
+                            Icon::new(IconName::Check)
+                                .size(px(11.))
+                                .text_color(palette.ready_fg)
+                        } else {
+                            Icon::new(IconName::Copy)
+                                .size(px(11.))
+                                .text_color(palette.fg_muted)
+                        })
+                        .child(if copied { "Copied" } else { "Copy" })
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                            feedback.update(cx, |timer, cx| {
+                                *timer = Some(cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(1200))
+                                        .await;
+                                    let _ = this.update(cx, |timer, cx| {
+                                        *timer = None;
+                                        cx.notify()
+                                    });
+                                }));
+                                cx.notify();
+                            });
+                        }),
+                )
+        })
+}
+
+#[test]
+fn diff_highlighter_colors_hunks_additions_deletions_and_context() {
+    let palette = HarnPalette::dark();
+    let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n";
+    let runs = highlight_diff_lines(patch, palette);
+    assert!(runs.iter().any(|(range, style)| {
+        &patch[range.clone()] == "@@ -1,2 +1,2 @@"
+            && style.background_color == Some(palette.elevated)
+    }));
+    assert!(runs.iter().any(|(range, style)| {
+        &patch[range.clone()] == "+new"
+            && style.color == Some(palette.diff_add_fg)
+            && style.background_color == Some(palette.diff_add_bg)
+    }));
+    assert!(runs.iter().any(|(range, style)| {
+        &patch[range.clone()] == "-old"
+            && style.color == Some(palette.diff_del_fg)
+            && style.background_color == Some(palette.diff_del_bg)
+    }));
+    assert!(runs.iter().any(|(range, style)| {
+        &patch[range.clone()] == " ctx"
+            && style.color == Some(palette.fg_2)
+            && style.background_color.is_none()
+    }));
+}
+
+#[test]
+fn markdown_only_opens_absolute_web_links() {
+    for link in ["https://example.com/a?q=b", "HTTP://localhost:8090"] {
+        assert!(external(link));
+    }
+    for link in [
+        "data:text/html,x",
+        "javascript:alert(1)",
+        "file:///tmp/a",
+        "http:example.com",
+        "https:///example.com",
+        "https://",
+        "/relative",
+        "https://bad host",
+        "https://x\\y",
+    ] {
+        assert!(!external(link), "{link}");
     }
 }

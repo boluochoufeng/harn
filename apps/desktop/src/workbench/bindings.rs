@@ -6,6 +6,7 @@ use gpui_kit::{App, KeyBinding, Menu, MenuItem, actions};
 actions!(
     harn_desktop,
     [
+        FindInThread,
         OpenPalette,
         NextAttention,
         JumpBack,
@@ -23,6 +24,10 @@ actions!(
 /// Registers desktop keyboard shortcuts and native menus on the GPUI application.
 pub(crate) fn configure_app_bindings(cx: &mut App) {
     cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FindInThread, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", FindInThread, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-k", OpenPalette, None),
         #[cfg(not(target_os = "macos"))]

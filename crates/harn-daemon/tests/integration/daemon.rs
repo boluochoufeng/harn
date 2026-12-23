@@ -1,5 +1,6 @@
 //! Integration tests for `harn-daemon` and the `harnd` binary.
 
+mod history;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};

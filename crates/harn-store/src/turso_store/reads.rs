@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, EnvironmentId, EventSeq, FocusCounts, ProjectId,
+    AnnotationId, AnnotationStatus, EnvironmentId, EventKind, EventSeq, FocusCounts, ProjectId,
     ProviderInstanceId, ThreadId, ThreadQueue, WorkspaceId,
 };
 use turso::{IntoParams, Rows, Value};
@@ -462,30 +462,84 @@ impl TursoStore {
         after_seq: Option<EventSeq>,
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>> {
-        let thread_id = thread_id.as_str().to_owned();
-        let after = after_seq.unwrap_or(EventSeq::ZERO);
-        Box::pin(async move {
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
+        self.thread_page(
+            thread_id,
+            "SELECT seq, thread_id, turn_id, kind, payload_json, created_at_ms \
+             FROM events WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+            Some(after_seq.unwrap_or(EventSeq::ZERO)),
+            limit,
+        )
+    }
 
-            let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    pub(super) fn list_thread_events_before_read(
+        &self,
+        thread_id: &ThreadId,
+        before: Option<EventSeq>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>> {
+        let sql = if before.is_some() {
+            "SELECT seq, thread_id, turn_id, kind, payload_json, created_at_ms \
+             FROM events WHERE thread_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
+        } else {
+            "SELECT seq, thread_id, turn_id, kind, payload_json, created_at_ms \
+             FROM events WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2"
+        };
+        self.thread_page(thread_id, sql, before, limit)
+    }
+
+    pub(super) fn latest_turn_completed_seq_read(
+        &self,
+        thread_id: &ThreadId,
+    ) -> BoxFuture<'_, Result<Option<EventSeq>, StoreError>> {
+        let id = thread_id.as_str().to_owned();
+        Box::pin(async move {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
                 .query_cached(
-                    "SELECT seq, thread_id, turn_id, kind, payload_json, created_at_ms \
-                     FROM events \
-                     WHERE thread_id = ?1 AND seq > ?2 \
-                     ORDER BY seq ASC \
-                     LIMIT ?3",
+                    "SELECT seq FROM events WHERE thread_id = ?1 AND kind = ?2 \
+                     ORDER BY seq DESC LIMIT 1",
                     [
-                        Value::Text(thread_id),
-                        Value::Integer(after.as_i64()),
-                        Value::Integer(sql_limit),
+                        Value::Text(id),
+                        Value::Text(EventKind::TurnCompleted.as_str().to_owned()),
                     ],
                 )
                 .await
                 .map_err(map_turso_error)?;
+            let seq = rows
+                .next()
+                .await
+                .map_err(map_turso_error)?
+                .map(|row| req_i64(&row, 0, "events.seq").map(EventSeq::new))
+                .transpose()?;
+            drop(rows);
+            guard.recycle();
+            Ok(seq)
+        })
+    }
+
+    fn thread_page(
+        &self,
+        thread_id: &ThreadId,
+        sql: &'static str,
+        bound: Option<EventSeq>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<StoredEvent>, StoreError>> {
+        if limit == 0 {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        let thread_id = Value::Text(thread_id.as_str().to_owned());
+        Box::pin(async move {
+            let limit = Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX));
+            let guard = self.read_pool.acquire().await?;
+            let mut rows = match bound {
+                Some(seq) => {
+                    guard
+                        .query_cached(sql, [thread_id, Value::Integer(seq.as_i64()), limit])
+                        .await
+                }
+                None => guard.query_cached(sql, [thread_id, limit]).await,
+            }
+            .map_err(map_turso_error)?;
 
             let mut events = Vec::new();
             while let Some(row) = rows.next().await.map_err(map_turso_error)? {

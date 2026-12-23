@@ -45,7 +45,7 @@ pub(crate) struct DaemonPageChrome {
 /// Renders the full-stage Daemon Status diagnostics page from `daemon` and forwards interactions
 /// via `on_action`.
 pub(crate) fn render_status_page<V: 'static>(
-    daemon: &DaemonController,
+    daemon: &DaemonController<V>,
     chrome: DaemonPageChrome,
     palette: HarnPalette,
     mono_font: SharedString,
@@ -101,6 +101,12 @@ pub(crate) fn render_status_page<V: 'static>(
         ),
     };
 
+    let badge_label = match connection {
+        DaemonConnectionState::Error(report) => status.failure_label(report),
+        _ => status
+            .retry_label()
+            .unwrap_or_else(|| badge_label.to_owned()),
+    };
     let connect_label = match connection {
         DaemonConnectionState::Disconnected => "Connect",
         DaemonConnectionState::Connecting
@@ -236,7 +242,7 @@ pub(crate) fn render_status_page<V: 'static>(
                         .child(
                             h_flex()
                                 .id("daemon-status-badge")
-                                .aria_label(badge_label)
+                                .aria_label(badge_label.clone())
                                 .test_support()
                                 .h(px(22.))
                                 .px(px(8.))

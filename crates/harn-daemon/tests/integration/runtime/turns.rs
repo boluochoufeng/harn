@@ -87,11 +87,12 @@ async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions(
         .call(
             METHOD_THREAD_MARK_READ,
             Some(ThreadMarkReadParams {
+                mode: harn_protocol::MarkReadMode::Explicit,
                 thread_id: thread.id.clone(),
             }),
         )
         .await;
-    assert!(mark_res.ok);
+    assert_eq!(mark_res.outcome, harn_protocol::MarkReadOutcome::MarkedRead);
 
     let final_status: SystemStatusResult = client
         .call::<serde_json::Value, _>(METHOD_SYSTEM_STATUS, None)
@@ -104,7 +105,9 @@ async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions(
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thread.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -422,7 +425,9 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thread_id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -463,7 +468,9 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id,
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -723,7 +730,9 @@ async fn simultaneous_approvals_queue_in_order_with_strict_chronology() {
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thr.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -843,7 +852,9 @@ async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thr.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: None,
             }),
         )
@@ -930,7 +941,9 @@ async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_term
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thr.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(100),
             }),
         )
@@ -1072,7 +1085,9 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thread.id.clone(),
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: None,
             }),
         )
@@ -1218,7 +1233,9 @@ async fn live_chunks_resume_from_snapshot_and_only_milestones_consume_event_sequ
             METHOD_THREAD_EVENTS,
             Some(ThreadEventsParams {
                 thread_id: thread.id,
-                after_seq: None,
+                cursor: harn_protocol::ThreadEventCursor::After {
+                    seq: harn_protocol::EventSeq::ZERO,
+                },
                 limit: Some(200),
             }),
         )

@@ -30,7 +30,7 @@ pub(crate) struct CatalogState {
 pub(crate) struct CatalogRemovals {
     pub(super) projects: HashSet<ProjectId>,
     pub(super) workspaces: HashSet<WorkspaceId>,
-    pub(super) threads: HashSet<ThreadId>,
+    pub(crate) threads: HashSet<ThreadId>,
 }
 
 /// Represents the consumed subset of incremental projection messages.
@@ -70,6 +70,11 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    /// Reports whether incremental pushes can be published immediately.
+    pub(crate) fn live(&self) -> bool {
+        matches!(self.phase, ProjectionState::Live)
+    }
+
     /// Starts a fresh snapshot, reporting whether it replaces a live projection.
     pub(crate) fn start(
         &mut self,

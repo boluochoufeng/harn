@@ -6,25 +6,25 @@ use harn_protocol::{
     ApprovalDecision, ApprovalId, AssistantMessageEvent, AssistantMessagePhase, AuthStatus,
     DriverKind, EnvironmentId, EventAppendedNotification, EventPayload, EventSeq, FocusCounts,
     FocusCountsChangedNotification, HomeIsolation, METHOD_PROJECT_REMOVE, METHOD_WORKSPACE_CREATE,
-    METHOD_WORKSPACE_REMOVE, ModelInfo, PermissionModeOption, ProbeFreshness, Project,
-    ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
-    ProjectRemoveParams, ProjectRemoveResult, PromptAttachment, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
-    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, QuestionAskedEvent, QuestionItem, QuestionOption,
-    QuotaAvailability, QuotaUpdatedNotification, ReasoningEffortCatalog, ReasoningEffortOption,
-    RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
+    METHOD_WORKSPACE_REMOVE, MarkReadMode, MarkReadOutcome, ModelInfo, PermissionModeOption,
+    ProbeFreshness, Project, ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams,
+    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, PromptAttachment,
+    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
+    ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
+    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
+    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuestionAskedEvent, QuestionItem,
+    QuestionOption, QuotaAvailability, QuotaUpdatedNotification, ReasoningEffortCatalog,
+    ReasoningEffortOption, RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventsParams, ThreadEventsResult,
-    ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
-    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, ThreadStatus, ThreadStatusChangedNotification, TurnId, VcsKind,
-    Workspace, WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams,
-    WorkspaceCreatePreflightParams, WorkspaceCreatePreflightResult, WorkspaceCreateResult,
-    WorkspaceId, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
-    WorkspaceRemoveResult,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventCursor, ThreadEventsParams,
+    ThreadEventsResult, ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams,
+    ThreadMarkReadResult, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
+    ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
+    ThreadStatusChangedNotification, TurnId, VcsKind, Workspace, WorkspaceChildPolicy,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
+    WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use serde_json::json;
 
@@ -296,10 +296,37 @@ fn thread_dtos_round_trip() {
         thread_id: thread_id.clone(),
     });
     assert_json_round_trip(&ThreadCancelTurnResult { ok: true });
-    assert_json_round_trip(&ThreadMarkReadParams {
-        thread_id: thread_id.clone(),
-    });
-    assert_json_round_trip(&ThreadMarkReadResult { ok: true });
+    for (mode, wire) in [
+        (
+            MarkReadMode::Explicit,
+            serde_json::json!({"kind":"explicit"}),
+        ),
+        (
+            MarkReadMode::VisibleCompletion {
+                completed_seq: EventSeq::new(5),
+            },
+            serde_json::json!({"kind":"visible_completion","completed_seq":5}),
+        ),
+    ] {
+        let params = ThreadMarkReadParams {
+            thread_id: thread_id.clone(),
+            mode,
+        };
+        assert_eq!(serde_json::to_value(&params).unwrap()["mode"], wire);
+        assert_json_round_trip(&params);
+    }
+    for (outcome, wire) in [
+        (MarkReadOutcome::MarkedRead, "marked_read"),
+        (MarkReadOutcome::AlreadyIdle, "already_idle"),
+        (MarkReadOutcome::Superseded, "superseded"),
+    ] {
+        let result = ThreadMarkReadResult { outcome };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"outcome":wire})
+        );
+        assert_json_round_trip(&result);
+    }
     assert_json_round_trip(&ThreadResolveApprovalParams {
         thread_id: thread_id.clone(),
         approval_id: approval_id.clone(),
@@ -312,12 +339,31 @@ fn thread_dtos_round_trip() {
         answers: BTreeMap::from([("q1".to_owned(), vec!["yes".to_owned()])]),
     });
     assert_json_round_trip(&ThreadAnswerQuestionResult { ok: true });
-    assert_json_round_trip(&ThreadEventsParams {
-        thread_id: thread_id.clone(),
-        after_seq: Some(EventSeq::new(5)),
-        limit: Some(50),
-    });
+    let seq = EventSeq::new(5);
+    for (cursor, wire) in [
+        (
+            ThreadEventCursor::Latest,
+            serde_json::json!({"kind":"latest"}),
+        ),
+        (
+            ThreadEventCursor::Before { seq },
+            serde_json::json!({"kind":"before","seq":5}),
+        ),
+        (
+            ThreadEventCursor::After { seq },
+            serde_json::json!({"kind":"after","seq":5}),
+        ),
+    ] {
+        let params = ThreadEventsParams {
+            thread_id: thread_id.clone(),
+            cursor,
+            limit: Some(50),
+        };
+        assert_eq!(serde_json::to_value(&params).unwrap()["cursor"], wire);
+        assert_json_round_trip(&params);
+    }
     assert_json_round_trip(&ThreadEventsResult {
+        has_more: true,
         events: vec![ThreadEvent {
             seq: EventSeq::new(6),
             thread_id,

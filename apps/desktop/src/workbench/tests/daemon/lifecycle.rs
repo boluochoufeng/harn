@@ -1,5 +1,7 @@
 //! Exercises window-level dialogs against an independently driven subscription socket.
 
+mod reading;
+mod reconnect;
 use super::*;
 use gpui_kit::{EntityInputHandler as _, component::WindowExt as _};
 use harn_protocol::{RpcErrorKind, RpcNotification, WorkspaceId};
@@ -17,9 +19,14 @@ struct Desktop {
 
 impl Desktop {
     fn open(cx: &mut TestAppContext) -> Self {
+        Self::open_with_history(cx, false)
+    }
+
+    fn open_with_history(cx: &mut TestAppContext, manual: bool) -> Self {
         let socket = TempSocket::new("form");
         let (tx, requests) = std_mpsc::channel();
         let (frames, mut rx) = mpsc::unbounded_channel::<RpcFrame>();
+        let replies = frames.clone();
         let server = MockServerHandle::spawn(
             socket.path().to_path_buf(),
             move |listener| async move {
@@ -37,6 +44,10 @@ impl Desktop {
                 tokio::select! {
                     () = async {
                         while let Some(req) = read_request(&mut reader).await {
+                            if !manual && req.method == harn_protocol::METHOD_THREAD_EVENTS {
+                                replies.send(RpcFrame::Response(empty_history(req))).unwrap();
+                                continue;
+                            }
                             if tx.send(req).is_err() {
                                 return;
                             }
@@ -100,6 +111,40 @@ impl Desktop {
                 w.try_find(id)
                     .and_then(|el| el.label().map(|v| v.contains(text)))
                     .unwrap_or(false)
+            })
+        });
+    }
+    fn active_thread(&mut self, text: &str) {
+        wait_until(&mut self.cx, WAIT_TIMEOUT, text, |cx| {
+            cx.update(|w, cx| {
+                let state = self.view.read(cx).daemon_state();
+                let Some(id) = state.navigation.active_thread() else {
+                    return false;
+                };
+                let Some(t) = state.catalog.as_ref().and_then(|c| c.thread(id)) else {
+                    return false;
+                };
+                let summary = format!("{} · {}", t.title, t.status.as_str());
+                summary.contains(text)
+                    && w.try_find(gpui_kit::SharedString::from(format!("tab-{id}")))
+                        .is_some()
+            })
+        });
+    }
+    fn active_workspace(&mut self, text: &str) {
+        wait_until(&mut self.cx, WAIT_TIMEOUT, text, |cx| {
+            cx.update(|w, cx| {
+                let state = self.view.read(cx).daemon_state();
+                let Some(id) = state.navigation.active_workspace.as_ref() else {
+                    return false;
+                };
+                let Some(ws) = state.catalog.as_ref().and_then(|c| c.workspace(id)) else {
+                    return false;
+                };
+                let location = format!("{} · {} · {}", ws.name, ws.branch_or_change, ws.path);
+                location.contains(text)
+                    && w.try_find(gpui_kit::SharedString::from(format!("ws-row-{id}")))
+                        .is_some()
             })
         });
     }
@@ -180,13 +225,13 @@ impl Desktop {
 fn navigation_keeps_a_single_origin_and_palette_selection_across_reorder(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
     d.primary("j");
-    d.contains("live-thread", "Review");
+    d.active_thread("Review");
     d.cx.update(|w, cx| assert!(neutral(d.view.read(cx)).is_focused(w)));
     d.click("jump-back");
-    d.contains("live-thread", "Build");
+    d.active_thread("Build");
     assert!(!d.has("jump-back"));
     d.primary("2");
-    d.contains("live-thread", "Review");
+    d.active_thread("Review");
     d.primary("1");
     d.primary("k");
     d.key("down");
@@ -196,15 +241,15 @@ fn navigation_keeps_a_single_origin_and_palette_selection_across_reorder(cx: &mu
     d.contains("tab-Review", "Error");
     d.key("enter");
     d.closed();
-    d.contains("live-thread", "Review");
+    d.active_thread("Review");
     d.primary("[");
-    d.contains("live-thread", "Build");
+    d.active_thread("Build");
     d.command("review");
     d.closed();
-    d.contains("live-thread", "Review");
+    d.active_thread("Review");
     d.click("ws-row-child");
     d.primary("[");
-    d.contains("live-thread", "Build");
+    d.active_thread("Build");
 }
 
 #[gpui_kit::test]
@@ -440,7 +485,7 @@ fn directory_browser_rejects_stale_queries_and_preserves_canonical_spaces(cx: &m
     d.change(json!({"kind":"workspace_upserted","workspace":root}));
     d.ok(req, json!({"project":p,"workspace":root}));
     d.closed();
-    d.contains("live-workspace", "/canonical/Repo ");
+    d.active_workspace("/canonical/Repo ");
     d.cx.update(|w, _| assert_eq!(w.find_all("ws-row-root").len(), 1));
 }
 
@@ -497,7 +542,7 @@ fn create_checks_every_preflight_outcome_and_jumps_to_existing_branch(cx: &mut T
     d.wait("jump-conflict");
     d.click("jump-conflict");
     d.closed();
-    d.contains("live-workspace", "/repo/child");
+    d.active_workspace("/repo/child");
 }
 
 #[gpui_kit::test]
@@ -542,7 +587,7 @@ fn child_base_edits_invalidate_pending_checks_and_defer_selection_until_commit(
     assert!(!d.has("ws-row-devel"));
     d.push("projection.snapshot_end", json!({}));
     d.closed();
-    d.contains("live-workspace", "/repo/devel");
+    d.active_workspace("/repo/devel");
 }
 
 #[gpui_kit::test]
@@ -574,7 +619,7 @@ fn menu_buttons_and_context_menus_preserve_selection_and_focus(cx: &mut TestAppC
     draw_frame(&mut d.cx);
     d.key("down");
     d.key("enter");
-    d.contains("live-thread", "Build");
+    d.active_thread("Build");
     d.cx.update(|w, _| assert_eq!(w.find("form-cancel").focused(), Some(true)));
     d.click("form-confirm");
     let req = d.request("thread.delete");
@@ -617,7 +662,7 @@ fn no_resurrection_or_stolen_selection_after_late_create(cx: &mut TestAppContext
             d.key("escape");
         }
         d.closed();
-        d.contains("live-workspace", "/repo/child");
+        d.active_workspace("/repo/child");
     }
     assert!(!d.has("ws-row-late"));
 }
@@ -634,16 +679,16 @@ fn tabs_navigate_by_visible_order_and_deleted_origins_are_pruned(cx: &mut TestAp
     d.wait("tab-tab10");
     for i in 3..=9 {
         d.primary(&i.to_string());
-        d.contains("live-thread", &format!("tab{i}"));
+        d.active_thread(&format!("tab{i}"));
     }
     d.primary("j");
-    d.contains("live-thread", "tab10");
+    d.active_thread("tab10");
     d.change(json!({"kind":"thread_removed","thread_id":"tab9","workspace_id":"main","detached_child_ids":[]}));
     wait_until(&mut d.cx, WAIT_TIMEOUT, "origin removed", |cx| {
         cx.update(|w, _| w.try_find("jump-back").is_none())
     });
     d.primary("[");
-    d.contains("live-thread", "tab10");
+    d.active_thread("tab10");
     d.command("toggle sidebar");
     d.closed();
     assert!(d.has("stage-breadcrumb"));
@@ -717,7 +762,7 @@ fn no_attention_notifies_and_removal_locks_survive_cancel(cx: &mut TestAppContex
     d.wait("form-confirm");
     d.change(json!({"kind":"thread_removed","thread_id":"Build","workspace_id":"main","detached_child_ids":["Review"]}));
     d.closed();
-    d.contains("live-thread", "Review");
+    d.active_thread("Review");
     assert!(!element_label(&mut d.cx, "tab-Review").contains("Worker"));
 }
 
@@ -1032,4 +1077,274 @@ fn collapsing_focused_sidebar_returns_focus_so_shortcuts_keep_working(cx: &mut T
     d.cx.update(|w, cx| assert!(neutral(d.view.read(cx)).is_focused(w)));
     d.primary("b");
     assert!(d.has("ws-row-child"));
+}
+
+impl Desktop {
+    fn assistant(&mut self, text: &str) -> Entity<gpui_kit::base::TextViewState> {
+        let mut view = None;
+        wait_until(&mut self.cx, WAIT_TIMEOUT, text, |cx| {
+            cx.update(|_, cx| {
+                let crate::workbench::WorkbenchContent::Live { reader, .. } =
+                    &self.view.read(cx).content
+                else {
+                    panic!("expected live stage")
+                };
+                view = reader.assistant_view();
+                view.as_ref()
+                    .is_some_and(|v| v.read(cx).rendered_text().source() == text)
+            })
+        });
+        view.unwrap()
+    }
+}
+
+fn milestone(seq: i64, kind: &str, payload: Value) -> Value {
+    json!({"thread_id":"Build","workspace_id":"main","turn_id":"t","created_at_ms":seq,"seq":seq,"kind":kind,"payload":payload})
+}
+
+#[gpui_kit::test]
+fn live_reader_retries_latest_and_backfills_the_partial_tail(cx: &mut TestAppContext) {
+    let mut d = Desktop::open_with_history(cx, true);
+    let req = d.request("thread.events");
+    d.wait("live-history-loading");
+    d.error(req, RpcErrorKind::NotFound);
+    d.wait("live-history-error");
+    d.click("live-history-retry");
+    let req = d.request("thread.events");
+    assert_eq!(
+        req.params.as_ref().unwrap(),
+        &json!({"thread_id":"Build","cursor":{"kind":"latest"},"limit":100})
+    );
+    d.ok(
+        req,
+        json!({"events":[milestone(3,"turn_completed",json!({"turn_id":"t"}))],"has_more":true}),
+    );
+    let before = d.request("thread.events");
+    assert_eq!(
+        before.params.as_ref().unwrap()["cursor"],
+        json!({"kind":"before","seq":3})
+    );
+    d.ok(before,json!({"events":[milestone(1,"user_message",json!({"text":"question"})),milestone(2,"assistant_message",json!({"item_id":"answer","text":"saved"}))],"has_more":true}));
+    d.assistant("saved");
+    assert!(!d.has("composer-send-circle"));
+    d.primary("l");
+    d.cx.update(|w, cx| assert!(neutral(d.view.read(cx)).is_focused(w)));
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn live_reader_preserves_assistant_across_cold_stream_snapshot_and_commit(cx: &mut TestAppContext) {
+    let mut d = Desktop::open(cx);
+    d.wait("live-empty-thread");
+    d.push("thread.status_changed",json!({"thread_id":"Build","workspace_id":"main","status":{"state":"running","turn_id":"t"}}));
+    let delta = |s: &str| json!({"thread_id":"Build","workspace_id":"main","turn_id":"t","created_at_ms":5,"delta":{"kind":"assistant_message","item_id":"a","delta":s}});
+    d.push("thread.stream_delta", delta("a"));
+    d.contains("live-activity", "Writing");
+    let original = d.assistant("a");
+    d.push(
+        "event.appended",
+        milestone(1, "user_message", json!({"text":"start"})),
+    );
+    d.push("thread.stream_delta", delta("b"));
+    assert_eq!(original, d.assistant("ab"));
+    d.push("thread.stream_snapshot",json!({"thread_id":"Build","workspace_id":"main","turn_id":"t","updated_at_ms":6,"items":[{"kind":"assistant_message","item_id":"a","started_at_ms":4,"text":"xy"}]}));
+    assert_eq!(original, d.assistant("xy"));
+    d.push(
+        "event.appended",
+        milestone(2, "assistant_message", json!({"text":"xyz","item_id":"a"})),
+    );
+    d.push("thread.stream_delta", delta("late"));
+    d.push(
+        "event.appended",
+        milestone(3, "turn_completed", json!({"turn_id":"t"})),
+    );
+    assert_eq!(original, d.assistant("xyz"));
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "terminal turn", |cx| {
+        cx.update(|w, _| w.try_find("live-activity").is_none())
+    });
+    d.push("catalog.snapshot", live_snapshot());
+    d.push("projection.snapshot_end", json!({}));
+    d.active_thread("ready");
+    assert_eq!(original, d.assistant("xyz"));
+    d.change(json!({"kind":"thread_removed","thread_id":"Build","workspace_id":"main","detached_child_ids":["Review"]}));
+    d.active_thread("Review");
+    d.wait("live-empty-thread");
+    d.cx.update(|_, cx| {
+        assert!(
+            d.view
+                .read(cx)
+                .daemon_state()
+                .timeline
+                .get(&"Build".parse().unwrap())
+                .is_none()
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn live_reader_bounds_automatic_pages_even_when_trigger_is_missing(cx: &mut TestAppContext) {
+    let mut d = Desktop::open_with_history(cx, true);
+    for seq in (5..=10).rev() {
+        let page = d.request("thread.events");
+        let cursor = if seq == 10 {
+            json!({"kind":"latest"})
+        } else {
+            json!({"kind":"before","seq":seq+1})
+        };
+        assert_eq!(page.params.as_ref().unwrap()["cursor"], cursor);
+        d.ok(page,json!({"events":[milestone(seq,"assistant_message",json!({"item_id":format!("m{seq}"),"text":"partial"}))],"has_more":true}));
+    }
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "bounded history", |cx| {
+        cx.update(|_, cx| {
+            let timeline = &d.view.read(cx).daemon_state().timeline;
+            timeline.get(&"Build".parse().unwrap()).is_some_and(|t| {
+                t.turns().next().is_some_and(|t| t.blocks.len() == 6)
+                    && t.expand_tail().is_none()
+                    && t.earlier().is_some()
+            })
+        })
+    });
+    assert!(d.requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn live_reader_keeps_detached_scroll_anchor_through_appends(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    let mut d = Desktop::open_with_history(cx, true);
+    let req = d.request("thread.events");
+    let events = (1..=40)
+        .map(|seq| {
+            let mut event = milestone(
+                seq,
+                "user_message",
+                json!({"text":format!("message {seq}")}),
+            );
+            event["turn_id"] = json!(format!("turn{seq}"));
+            event
+        })
+        .collect::<Vec<_>>();
+    d.ok(req, json!({"events":events,"has_more":false}));
+    let list = d.cx.update(|_, cx| {
+        let crate::workbench::WorkbenchContent::Live { reader, .. } = &d.view.read(cx).content
+        else {
+            panic!("expected live reader")
+        };
+        reader.scroller().clone()
+    });
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "initial tail", |cx| {
+        cx.update(|_, cx| list.read(cx).item_count() == 40 && list.read(cx).is_following_tail())
+    });
+    d.cx.simulate_event(ScrollEvent {
+        position: point(px(560.), px(420.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(320.))),
+        ..Default::default()
+    });
+    draw_frame(&mut d.cx);
+    let anchor = d.cx.update(|_, cx| {
+        assert!(list.read(cx).is_scrolled_up());
+        list.read(cx).logical_scroll_top()
+    });
+    d.push("thread.status_changed",json!({"thread_id":"Build","workspace_id":"main","status":{"state":"running","turn_id":"t"}}));
+    d.push(
+        "event.appended",
+        milestone(41, "user_message", json!({"text":"next"})),
+    );
+    d.push("thread.stream_delta",json!({"thread_id":"Build","workspace_id":"main","turn_id":"t","created_at_ms":42,"delta":{"kind":"assistant_message","item_id":"m","delta":"next line\n".repeat(60)}}));
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "visible stream in model", |cx| {
+        cx.update(|_, cx| {
+            let status = d.view.read(cx).daemon_state();
+            let id = status.navigation.active_thread().unwrap();
+            let thread = status.catalog.as_ref().unwrap().thread(id).unwrap();
+            status
+                .timeline
+                .get(id)
+                .unwrap()
+                .active(&thread.status)
+                .is_some_and(|t| t.stream.is_some())
+        })
+    });
+    d.cx.update(|_, cx| {
+        assert_eq!(list.read(cx).item_count(), 41);
+        assert!(!list.read(cx).is_following_tail());
+        assert_eq!(list.read(cx).logical_scroll_top(), anchor);
+        list.update(cx, |list, cx| list.scroll_to_end(cx));
+    });
+    d.contains("live-activity", "Writing");
+}
+
+#[gpui_kit::test]
+fn live_stage_preserves_text_focus_and_accepts_empty_space_clicks(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, point};
+    let mut d = Desktop::open_with_history(cx, true);
+    let req = d.request("thread.events");
+    let source = "A selectable answer";
+    d.ok(req,json!({"events":[milestone(1,"assistant_message",json!({"item_id":"a","text":source}))],"has_more":false}));
+    let view = d.assistant(source);
+    let bounds = d.cx.update(|w, cx| {
+        w.focus(&d.view.read(cx).sidebar_focus.clone(), cx);
+        view.read(cx).bounds()
+    });
+    d.cx.simulate_click(bounds.origin + point(px(7.), px(9.)), Modifiers::default());
+    draw_frame(&mut d.cx);
+    d.cx.update(|w, cx| {
+        assert!(view.read(cx).focus_handle().is_focused(w));
+        assert_eq!(d.view.read(cx).layout.focused_pane(), PaneId::Stage);
+    });
+    d.primary("a");
+    d.primary("c");
+    d.cx.update(|w, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(source)
+        );
+        w.focus(&d.view.read(cx).sidebar_focus.clone(), cx);
+    });
+    d.cx.simulate_click(
+        point(bounds.origin.x + px(7.), bounds.bottom() + px(75.)),
+        Modifiers::default(),
+    );
+    draw_frame(&mut d.cx);
+    d.cx.update(|w, cx| {
+        assert!(neutral(d.view.read(cx)).is_focused(w));
+        assert_eq!(d.view.read(cx).layout.focused_pane(), PaneId::Stage);
+    });
+}
+
+#[gpui_kit::test]
+fn history_chains_and_switches_threads_without_drawing_a_frame(cx: &mut TestAppContext) {
+    fn next_page(d: &mut Desktop) -> RpcRequest {
+        let start = Instant::now();
+        loop {
+            d.cx.run_until_parked();
+            if let Ok(req) = d.requests.try_recv() {
+                assert_eq!(req.method, "thread.events");
+                return req;
+            }
+            assert!(start.elapsed() < WAIT_TIMEOUT, "history waited for a paint");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut d = Desktop::open_with_history(cx, true);
+    let latest = next_page(&mut d);
+    d.ok(
+        latest,
+        json!({"events":[milestone(2,"turn_completed",json!({"turn_id":"t"}))],"has_more":true}),
+    );
+    let page = next_page(&mut d);
+    assert_eq!(
+        page.params.as_ref().unwrap()["cursor"],
+        json!({"kind":"before","seq":2})
+    );
+    d.cx.update(|_, cx| {
+        d.view.update(cx, |wb, cx| {
+            wb.daemon.select_thread(&"Review".parse().unwrap(), cx)
+        })
+    });
+    let req = next_page(&mut d);
+    assert_eq!(req.params.as_ref().unwrap()["thread_id"], "Review");
+    d.ok(req, json!({"events":[],"has_more":false}));
+    d.wait("live-empty-thread");
+    d.active_thread("Review");
 }
