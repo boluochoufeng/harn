@@ -11,6 +11,7 @@ mod sidebar;
 mod stage_header;
 #[cfg(test)]
 mod tests;
+mod workers;
 
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,7 @@ pub(crate) struct WorkbenchView {
     stage_view: StageView,
     content: WorkbenchContent,
     daemon: DaemonController<Self>,
+    workers: workers::Workers,
     copy_feedback: Option<Task<()>>,
     modal: Option<(DialogId, Entity<lifecycle::Modal>)>,
     root_focus: FocusHandle,
@@ -379,6 +381,7 @@ impl WorkbenchView {
             layout: WorkbenchLayout::new(),
             stage_view: StageView::Conversation,
             daemon,
+            workers: Default::default(),
             copy_feedback: None,
             modal: None,
             content,
@@ -1017,6 +1020,7 @@ impl Render for WorkbenchView {
             );
             reader.refresh_find(&status.timeline, Self::reader_mut, cx);
         }
+        self.sync_workers(cx);
         let view = cx.entity().downgrade();
         let mut split =
             h_resizable(self.layout.split_layout_key()).on_resize(move |state, _, cx| {

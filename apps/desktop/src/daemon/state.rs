@@ -219,7 +219,7 @@ pub(super) enum Event {
 
 /// Distinguishes successive catalog snapshots on one socket.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ProjectionGen(u64);
+pub(crate) struct ProjectionGen(u64);
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct HistoryRequestId(u64);
 

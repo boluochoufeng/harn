@@ -504,12 +504,20 @@ impl LiveReader {
         }
     }
 
+    /// Exposes the same durable turn used by virtual row layout, including synthetic groups.
+    pub(crate) fn projected_row(&self, index: usize) -> Option<&ProjectedTurn> {
+        self.rows
+            .get(index.checked_sub(usize::from(self.preamble))?)
+            .map(Arc::as_ref)
+    }
+
     /// Renders one stable row, including a stream whose prompt has not loaded yet.
     pub(crate) fn row<V: 'static>(
         &mut self,
         index: usize,
         store: &ThreadTimelineStore,
-        mut card: Option<(harn_protocol::EventSeq, AnyElement)>,
+        approval: Option<(harn_protocol::EventSeq, AnyElement)>,
+        mut cards: HashMap<harn_protocol::EventSeq, AnyElement>,
         p: HarnPalette,
         cx: &mut Context<V>,
     ) -> AnyElement {
@@ -587,8 +595,9 @@ impl LiveReader {
                     })
                     .collect()
             };
-            if let Some((seq, _)) = &card {
-                super::work_rail::place_approval(&mut blocks, *seq);
+            if let Some((seq, card)) = approval {
+                super::work_rail::place_approval(&mut blocks, seq);
+                cards.insert(seq, card);
             }
             let rail = Rail::new(self, &key, t, &blocks, active.is_some());
             let latest = rail.latest_activity(&blocks, t);
@@ -667,11 +676,7 @@ impl LiveReader {
                     .decision()
                     .is_some_and(|id| t.is_some_and(|t| t.pending.contains_key(id)));
                 let item = match &b.key {
-                    BlockKey::Event(seq)
-                        if card.as_ref().is_some_and(|(target, _)| target == seq) =>
-                    {
-                        card.take().map(|(_, element)| element)
-                    }
+                    BlockKey::Event(seq) if cards.contains_key(seq) => cards.remove(seq),
                     BlockKey::Item(crate::timeline::StreamItemKey::ToolOutput(_)) => {
                         Some(self.tool(&key, t, b, rail.primary(i), p, cx))
                     }
@@ -1315,15 +1320,6 @@ impl LiveReader {
                         .child("Clarification answered"),
                 )
                 .into_any_element(),
-            WorkerBrief(b) => neutral_card("Worker task", &b.brief, p),
-            WorkerDispatched(w) => neutral_card(
-                "Workers dispatched",
-                &format!("{} assignments", w.runs.len()),
-                p,
-            ),
-            WorkerWake(w) => {
-                neutral_card("Worker results", &format!("{} results", w.runs.len()), p)
-            }
             HandoffIn(h) => render_handoff_card(h, p, mono_font),
             Error(err) => render_error_card(err, p),
             _ => return None,
@@ -1479,32 +1475,6 @@ fn agent_activity(activity: SubAgentActivityKind) -> &'static str {
         SubAgentActivityKind::Completed => "Agent completed",
         _ => "Agent activity",
     }
-}
-
-fn neutral_card(title: &str, text: &str, p: HarnPalette) -> AnyElement {
-    v_flex()
-        .w_full()
-        .rounded(px(10.))
-        .bg(p.elevated)
-        .border_1()
-        .border_color(p.border)
-        .px(px(14.))
-        .py(px(10.))
-        .gap_1()
-        .child(
-            div()
-                .font_semibold()
-                .text_size(px(12.))
-                .text_color(p.fg_muted)
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(p.fg_2)
-                .child(text.to_owned()),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]

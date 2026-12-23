@@ -337,6 +337,19 @@ impl<V: 'static> DaemonController<V> {
         self.sync_history(cx);
     }
 
+    /// Rejects stale worker lookups even when a newer push uses the same batch ID.
+    pub(crate) fn merge_worker_batch(
+        &mut self,
+        parent: &harn_protocol::ThreadId,
+        batch: harn_protocol::WorkerBatchSummary,
+        expected: u64,
+    ) -> bool {
+        self.status
+            .catalog
+            .as_mut()
+            .is_some_and(|c| c.merge_worker_batch(parent, batch, expected))
+    }
+
     /// Applies a queue reply through the same revision gate as a notification.
     pub(crate) fn merge_queue(
         &mut self,

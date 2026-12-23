@@ -4,6 +4,7 @@ mod composing;
 mod interaction;
 mod reading;
 mod reconnect;
+mod workers;
 use super::*;
 use gpui_kit::{EntityInputHandler as _, component::WindowExt as _};
 use harn_protocol::{RpcErrorKind, RpcNotification, WorkspaceId};

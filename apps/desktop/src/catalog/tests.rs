@@ -653,3 +653,39 @@ fn session_model_is_ephemeral_and_preserves_configured_model() {
     assert!(c.session_model(&id).is_none());
     assert!(c.worker_batches(&id).is_empty());
 }
+
+#[test]
+fn batch_generation_fences_late_lookups_and_wrong_parents() {
+    let mut c = catalog();
+    let Update::Batch(old) = batch("parent", Run::Running) else {
+        unreachable!()
+    };
+    let id = &old.parent_thread_id;
+    let key = &old.batch.batch_id;
+    let expected = c.batch_gen(id, key);
+    c.apply(batch("parent", settled(Delivery::Pending)));
+    assert!(!c.merge_worker_batch(id, old.batch.clone(), expected));
+    assert!(matches!(
+        c.worker_batch(id, key).unwrap().runs[0].status,
+        Run::Settled { .. }
+    ));
+    let next = c.batch_gen(id, key);
+    assert!(next > expected);
+    assert!(!c.merge_worker_batch(&"first".parse().unwrap(), old.batch.clone(), 0));
+    assert!(c.merge_worker_batch(id, old.batch.clone(), next));
+    assert!(!c.merge_worker_batch(id, old.batch.clone(), next));
+    let before_detach = c.batch_gen(id, key);
+    c.apply(Update::Catalog(Box::new(Change::ThreadRemoved {
+        thread_id: "worker".parse().unwrap(),
+        workspace_id: "branch".parse().unwrap(),
+        detached_child_ids: Vec::new(),
+    })));
+    assert!(!c.merge_worker_batch(id, old.batch.clone(), before_detach));
+    assert!(
+        c.worker_batch(id, key).unwrap().runs[0]
+            .worker_thread_id
+            .is_none()
+    );
+    c.threads.retain(|t| t.id != *id);
+    assert!(!c.merge_worker_batch(id, old.batch.clone(), c.batch_gen(id, key)));
+}

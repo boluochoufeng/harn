@@ -12,6 +12,7 @@ mod review;
 mod timeline;
 mod ui;
 mod workbench;
+mod worker;
 
 use gpui_kit::{
     App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,

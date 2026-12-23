@@ -10,7 +10,7 @@ pub(crate) use controller::{Brief, DaemonController};
 #[cfg(test)]
 pub(crate) use state::ProtocolVersionMismatchInfo;
 pub(crate) use state::{ConnectedSyncState, DaemonBootstrap, DaemonConnectionState};
-pub(crate) use state::{DaemonStatusModel, HistoryMode, SessionGen};
+pub(crate) use state::{DaemonStatusModel, HistoryMode, ProjectionGen, SessionGen};
 pub(crate) use view::{DaemonPageAction, DaemonPageChrome, render_status_page};
 
 /// Describes cancellation and locking for an operation on the subscription socket.

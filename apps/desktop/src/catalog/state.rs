@@ -4,7 +4,7 @@ use harn_protocol::{
     CatalogChangedNotification as Change, CatalogSnapshotNotification, FocusCounts, ModelInfo,
     Project, ProjectId, ProviderInstance, ProviderInstanceId, QuotaUpdatedNotification, Thread,
     ThreadId, ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
-    ThreadStatus, ThreadStatusChangedNotification, WorkerBatchChangedNotification,
+    ThreadStatus, ThreadStatusChangedNotification, WorkerBatchChangedNotification, WorkerBatchId,
     WorkerBatchSummary, WorkerRunWorkspace, Workspace, WorkspaceId,
 };
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,7 @@ pub(crate) struct CatalogState {
     session_models: HashMap<ThreadId, ModelInfo>,
     focus_counts: FocusCounts,
     pub(super) queues: HashMap<ThreadId, ThreadQueue>,
+    batch_generations: HashMap<ThreadId, HashMap<WorkerBatchId, u64>>,
     pub(super) worker_batches: HashMap<ThreadId, Vec<WorkerBatchSummary>>,
 }
 
@@ -194,6 +195,51 @@ impl CatalogState {
         }
     }
 
+    /// Resolves one live dispatch belonging to its original parent.
+    pub(crate) fn worker_batch(
+        &self,
+        parent: &ThreadId,
+        id: &WorkerBatchId,
+    ) -> Option<&WorkerBatchSummary> {
+        self.worker_batches(parent)
+            .iter()
+            .find(|b| b.batch_id == *id)
+    }
+
+    /// Returns the local write generation for one batch within this projection.
+    pub(crate) fn batch_gen(&self, parent: &ThreadId, id: &WorkerBatchId) -> u64 {
+        self.batch_generations
+            .get(parent)
+            .and_then(|m| m.get(id))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Applies a response only if no push or newer merge has intervened.
+    pub(crate) fn merge_worker_batch(
+        &mut self,
+        parent: &ThreadId,
+        batch: WorkerBatchSummary,
+        expected_gen: u64,
+    ) -> bool {
+        if batch.parent_thread_id != *parent
+            || self.thread(parent).is_none()
+            || self.batch_gen(parent, &batch.batch_id) != expected_gen
+        {
+            return false;
+        }
+        self.batch_generations
+            .entry(parent.clone())
+            .or_default()
+            .insert(batch.batch_id.clone(), expected_gen + 1);
+        upsert(
+            self.worker_batches.entry(parent.clone()).or_default(),
+            batch,
+            |a, b| a.batch_id == b.batch_id,
+        );
+        true
+    }
+
     /// Lists batches owned by the parent thread.
     pub(crate) fn worker_batches(&self, id: &ThreadId) -> &[WorkerBatchSummary] {
         self.worker_batches.get(id).map_or(&[], Vec::as_slice)
@@ -263,13 +309,8 @@ impl CatalogState {
             }
             Update::Queue(n) => self.merge_queue(n.thread_id, n.queue),
             Update::Batch(n) => {
-                if self.thread(&n.parent_thread_id).is_some() {
-                    upsert(
-                        self.worker_batches.entry(n.parent_thread_id).or_default(),
-                        n.batch,
-                        |a, b| a.batch_id == b.batch_id,
-                    );
-                }
+                let gen_before = self.batch_gen(&n.parent_thread_id, &n.batch.batch_id);
+                self.merge_worker_batch(&n.parent_thread_id, n.batch, gen_before);
             }
         }
         CatalogRemovals::default()
@@ -398,26 +439,36 @@ impl CatalogState {
                 self.session_models.remove(id);
                 self.queues.remove(id);
                 self.worker_batches.remove(id);
+                self.batch_generations.remove(id);
             }
-            for run in self
-                .worker_batches
-                .values_mut()
-                .flatten()
-                .flat_map(|b| &mut b.runs)
-            {
-                if run
-                    .worker_thread_id
-                    .as_ref()
-                    .is_some_and(|id| removed.threads.contains(id))
-                {
-                    run.worker_thread_id = None;
-                }
-                if let WorkerRunWorkspace::Isolated { workspace_id, .. } = &mut run.workspace
-                    && workspace_id
+            for batch in self.worker_batches.values_mut().flatten() {
+                let mut changed = false;
+                for run in &mut batch.runs {
+                    if run
+                        .worker_thread_id
                         .as_ref()
-                        .is_some_and(|id| removed.workspaces.contains(id))
-                {
-                    *workspace_id = None;
+                        .is_some_and(|id| removed.threads.contains(id))
+                    {
+                        run.worker_thread_id = None;
+                        changed = true;
+                    }
+                    if let WorkerRunWorkspace::Isolated { workspace_id, .. } = &mut run.workspace
+                        && workspace_id
+                            .as_ref()
+                            .is_some_and(|id| removed.workspaces.contains(id))
+                    {
+                        *workspace_id = None;
+                        changed = true;
+                    }
+                }
+                // A pre-removal lookup must not reattach a deleted child or worktree.
+                if changed {
+                    *self
+                        .batch_generations
+                        .entry(batch.parent_thread_id.clone())
+                        .or_default()
+                        .entry(batch.batch_id.clone())
+                        .or_default() += 1;
                 }
             }
         }

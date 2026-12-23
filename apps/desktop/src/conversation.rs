@@ -21,7 +21,7 @@ pub(crate) use composer::{
     ComposerAction, ComposerPresentation, ComposerView, Selector, SubmitMode,
 };
 pub(crate) use live::LiveReader;
-pub(crate) use navigation::{ReadingAction, ReadingLayout};
+pub(crate) use navigation::{DisclosureKey, ReadingAction, ReadingLayout};
 pub(crate) use read_receipt::Visibility;
 pub(crate) use stage::reading_scroller;
 pub(crate) use stage::{ConversationAction, StageChrome, render_stage, render_turn_row};

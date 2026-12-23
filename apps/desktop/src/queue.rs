@@ -1,10 +1,7 @@
 //! Captures revision-bound queue edits and derives scheduler-aware display state.
 
 use crate::composer::PreparedPrompt;
-use harn_protocol::{
-    QueueAction, QueuedMessage, ThreadId, ThreadQueue, WorkerBatchSummary, WorkerDeliveryState,
-    WorkerRunStatus, WorkerWakeMode,
-};
+use harn_protocol::{QueueAction, QueuedMessage, ThreadId, ThreadQueue, WorkerBatchSummary};
 
 /// Captures the index and message before a concurrent reorder can invalidate them.
 pub(crate) struct QueueEditDraft {
@@ -90,20 +87,7 @@ impl QueueEditDraft {
 
 /// Gives paused queues priority over automatic worker delivery in the heading.
 pub(crate) fn title(queue: &ThreadQueue, batches: &[WorkerBatchSummary]) -> String {
-    let waiting = batches.iter().any(|b| {
-        b.wake_mode == WorkerWakeMode::Auto
-            && b.runs.iter().any(|r| {
-                matches!(
-                    r.status,
-                    WorkerRunStatus::Running
-                        | WorkerRunStatus::Settled {
-                            delivery: WorkerDeliveryState::Pending
-                                | WorkerDeliveryState::UncertainDelivery { .. },
-                            ..
-                        }
-                )
-            })
-    });
+    let waiting = crate::worker::summarize_auto_workers(batches).has_waiting_auto_workers;
     let label = if queue.paused {
         "Queue paused"
     } else if waiting {

@@ -29,7 +29,8 @@ pub(super) struct Discovery {
 }
 
 impl<V: 'static> DaemonController<V> {
-    fn scope(&self) -> (SessionGen, ProjectionGen) {
+    /// Pins dependent requests to a single committed projection.
+    pub(crate) fn scope(&self) -> (SessionGen, ProjectionGen) {
         (self.status.session, self.status.projection)
     }
 

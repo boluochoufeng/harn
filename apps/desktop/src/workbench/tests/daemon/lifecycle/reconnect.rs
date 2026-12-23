@@ -774,3 +774,34 @@ fn connection_loss_drops_private_field_and_disables_queue_writes(cx: &mut TestAp
     d.click("answer-0");
     d.cx.update(|w, cx| assert!(w.focused_input(cx).unwrap().value(cx).is_empty()));
 }
+
+#[gpui_kit::test]
+fn worker_controls_are_read_only_offline_and_until_a_replacement_snapshot_commits(
+    cx: &mut TestAppContext,
+) {
+    let (mut d, peer) = open(cx, vec![live(1, "idle"), live(1, "idle")]);
+    let b = workers::batch("a", "auto", vec![json!({"state":"running"})]);
+    d.workers(&b);
+    initial(&mut d, vec![workers::dispatch(1, &b)]);
+    d.wait("worker-cancel-a0");
+    offline(&mut d, &peer);
+    d.click("worker-cancel-a0");
+    d.click("batch-a-stop");
+    assert!(d.requests.try_recv().is_err());
+    tick(cx, &mut d);
+    synced(&mut d);
+    let stale = d.request("worker.status");
+    d.push("catalog.snapshot", live_snapshot());
+    d.workers(&b);
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "snapshot staging", |cx| {
+        cx.update(|_, cx| !d.view.read(cx).daemon_state().synced)
+    });
+    assert!(!d.has("worker-cancel-a0"));
+    d.ok(stale, json!({"batches":[b]}));
+    d.push("projection.snapshot_end", json!({}));
+    synced(&mut d);
+    d.wait("worker-cancel-a0");
+    d.click("worker-cancel-a0");
+    let req = d.request("worker.cancel");
+    assert_eq!(req.params.unwrap()["run_id"], "a0");
+}

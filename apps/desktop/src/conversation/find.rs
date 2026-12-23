@@ -314,6 +314,11 @@ impl Index {
                     add(&details(&e.payload), Target::Text, &[Key::Plan])
                 }
                 E::PlanUpdated(_) => {}
+                E::WorkerWake(wake) => {
+                    for run in &wake.runs {
+                        add(&run.summary, Target::Text, &[Key::WorkerWake(e.seq)]);
+                    }
+                }
                 E::QuestionAsked(_)
                 | E::ApprovalRequested(_)
                 | E::AgentActivity(_)

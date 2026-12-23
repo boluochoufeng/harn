@@ -133,12 +133,20 @@ impl WorkbenchView {
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card = self.approval_card(index, palette, cx);
+        let cards = self.worker_cards(index, palette, cx);
+        let approval = self.approval_card(index, palette, cx);
         let super::WorkbenchContent::Live { reader, .. } = &mut self.content else {
             return div().into_any_element();
         };
         let pending = reader.pending_row(index);
-        let row = reader.row(index, &self.daemon.status().timeline, card, palette, cx);
+        let row = reader.row(
+            index,
+            &self.daemon.status().timeline,
+            approval,
+            cards,
+            palette,
+            cx,
+        );
         if pending {
             v_flex()
                 .w_full()
@@ -415,6 +423,7 @@ impl WorkbenchView {
         };
         stage
             .child(body)
+            .children(self.worker_footer(palette, cx))
             .children(self.queue_band(palette, cx))
             .child(
                 self.question_dock(palette, cx)
@@ -523,6 +532,7 @@ impl WorkbenchView {
         });
         window.focus(&input.read(cx).focus_handle(cx), cx);
         reader.start_find(input, sub, cx);
+        self.workers.destination = None;
         cx.notify();
     }
 
@@ -532,6 +542,15 @@ impl WorkbenchView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            action,
+            ReadingAction::Jump(_)
+                | ReadingAction::Earlier
+                | ReadingAction::SearchAll
+                | ReadingAction::FindStep(_)
+        ) {
+            self.workers.destination = None;
+        }
         let Some(reader) = self.reader_mut() else {
             return;
         };

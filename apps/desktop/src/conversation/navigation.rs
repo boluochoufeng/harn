@@ -28,6 +28,10 @@ pub(super) enum Disclosure {
 /// Identifies an independently expandable part of a stable turn.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum DisclosureKey {
+    /// Expands one durable delivery without affecting any other wake.
+    WorkerWake(harn_protocol::EventSeq),
+    /// Expands the final answer from one assignment.
+    WorkerAnswer(harn_protocol::WorkerRunId),
     Work,
     Earlier,
     Tool(BlockKey),
@@ -193,7 +197,8 @@ fn tick_color(
 }
 
 impl LiveReader {
-    pub(super) fn open(&self, turn: &TurnKey, key: &DisclosureKey, auto: bool) -> bool {
+    /// Resolves manual and temporary search expansions together.
+    pub(crate) fn open(&self, turn: &TurnKey, key: &DisclosureKey, auto: bool) -> bool {
         let id = (turn.clone(), key.clone());
         if self
             .find
