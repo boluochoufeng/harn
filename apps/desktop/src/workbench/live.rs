@@ -399,7 +399,7 @@ impl WorkbenchView {
             .id("live-diff")
             .test_support()
             .size_full()
-            .bg(palette.sidebar)
+            .bg(palette.drawer)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -523,7 +523,7 @@ impl WorkbenchView {
             ReadingAction::Rail(show) => reader.show_rail(show),
             ReadingAction::HoverRail(hover) => reader.hover_rail(hover),
             ReadingAction::CopyTurn(id, key) => {
-                if let Some(text) = reader.turn_markdown(&key) {
+                if let Some(text) = reader.response_markdown(&key) {
                     self.reading_action(ReadingAction::Copy(id, text), w, cx);
                 }
                 return;

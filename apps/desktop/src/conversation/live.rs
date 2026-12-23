@@ -451,7 +451,7 @@ impl LiveReader {
             .text_size(px(if commentary { 13. } else { 14. }))
             .line_height(px(if commentary { 20. } else { 23. }))
             .text_color(if commentary { p.fg_2 } else { p.fg })
-            .child(crate::ui::read_only_markdown(&view, p));
+            .child(crate::ui::read_only_markdown(&view, &p));
         if commentary {
             h_flex()
                 .w_full()
@@ -561,10 +561,10 @@ impl LiveReader {
             let latest = rail.latest_activity(&blocks, t);
             let settled = t.is_some_and(|t| t.outcome.is_some());
             let has_plan = t.is_some_and(|t| t.plan.is_some());
-            let show_duration_above = settled
-                && rail.count > 0
-                && !has_plan
-                && t.and_then(|t| t.duration_ms).is_some_and(|ms| ms > 0);
+            let turn_duration = t.and_then(|t| t.duration_ms).filter(|&ms| ms > 0);
+            let duration_above = (settled && rail.count > 0 && !has_plan)
+                .then_some(turn_duration)
+                .flatten();
 
             // Render the leading UserMessage first so `body.children.first()` remains the prompt
             // geometry anchor used by the 24px sticky breadcrumb.
@@ -596,41 +596,13 @@ impl LiveReader {
                 };
 
             if rail.count > 0 && !(settled && has_plan) {
-                let label = if active.is_some() {
-                    "Working".to_owned()
-                } else if show_duration_above {
-                    let dur = t.and_then(|t| t.duration_ms).unwrap_or(0);
-                    format!("Worked for {}", format_duration_compact(dur))
-                } else {
-                    "Work details".to_owned()
-                };
-                let dispatch = self.dispatch.clone();
-                let action = ReadingAction::Toggle(key.clone(), Key::Work, !rail.open);
-                body_items.push(
-                    h_flex()
-                        .w_full()
-                        .child(
-                            h_flex()
-                                .id("work-toggle")
-                                .test_support()
-                                .aria_label(label.clone())
-                                .px(px(6.))
-                                .py(px(2.))
-                                .gap(px(5.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .text_size(px(12.5))
-                                .text_color(p.fg_2)
-                                .hover(move |s| s.bg(p.hover))
-                                .on_click(move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    dispatch(action.clone(), w, cx);
-                                })
-                                .child(render_chevron(rail.open, 12., p.fg_muted))
-                                .child(label),
-                        )
-                        .into_any_element(),
-                );
+                body_items.push(self.render_work_toggle(
+                    &key,
+                    active.is_some(),
+                    duration_above,
+                    rail.open,
+                    p,
+                ));
             }
 
             let mut earlier_rendered = false;
@@ -648,31 +620,12 @@ impl LiveReader {
                 {
                     earlier_rendered = true;
                     flush_work_group(&mut body_items, &mut work_group);
-                    let label = format!("Earlier work · {}", rail.earlier);
-                    let dispatch = self.dispatch.clone();
-                    let action =
-                        ReadingAction::Toggle(key.clone(), Key::Earlier, !rail.show_earlier);
-                    body_items.push(
-                        h_flex()
-                            .id("earlier-work")
-                            .test_support()
-                            .aria_label(label.clone())
-                            .gap(px(4.))
-                            .px(px(4.))
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(p.fg_muted)
-                            .hover(move |s| s.bg(p.hover).text_color(p.fg_2))
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                dispatch(action.clone(), w, cx);
-                            })
-                            .child(render_chevron(rail.show_earlier, 12., p.fg_muted))
-                            .child(label)
-                            .into_any_element(),
-                    );
+                    body_items.push(self.render_earlier_work_toggle(
+                        &key,
+                        rail.earlier,
+                        rail.show_earlier,
+                        p,
+                    ));
                 }
                 if !rail.shown(i, b, t) {
                     continue;
@@ -772,86 +725,15 @@ impl LiveReader {
                     body = body.child(edits);
                 }
                 if t.outcome.is_some() {
-                    let show_footer_duration =
-                        !show_duration_above && t.duration_ms.is_some_and(|ms| ms > 0);
-                    let has_usage = t.usage.0 > 0 || t.usage.1 > 0;
-                    let mut left = h_flex().min_w_0().gap(px(6.)).items_center();
-                    let mut has_left_item = false;
-
-                    if rail.count > 0 {
-                        let work_label = if rail.open { "Hide work" } else { "View work" };
-                        let dispatch = self.dispatch.clone();
-                        let action = ReadingAction::Toggle(key.clone(), Key::Work, !rail.open);
-                        left = left.child(
-                            h_flex()
-                                .id("view-work")
-                                .test_support()
-                                .aria_label(work_label)
-                                .px(px(6.))
-                                .py(px(2.))
-                                .gap(px(4.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(p.fg_muted)
-                                .hover(move |s| s.bg(p.hover).text_color(p.fg_2))
-                                .on_click(move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    dispatch(action.clone(), w, cx);
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Wrench)
-                                        .size(px(11.))
-                                        .text_color(p.fg_muted),
-                                )
-                                .child(work_label),
-                        );
-                        has_left_item = true;
-                    }
-
-                    if show_footer_duration {
-                        if has_left_item {
-                            left = left.child("·");
-                        }
-                        let dur = format_duration_compact(t.duration_ms.unwrap_or(0));
-                        left = left.child(
-                            h_flex()
-                                .gap(px(4.))
-                                .font_family(mono_font.clone())
-                                .text_size(px(11.5))
-                                .child(
-                                    Icon::new(LucideIcon::Clock)
-                                        .size(px(11.))
-                                        .text_color(p.fg_muted),
-                                )
-                                .child(dur),
-                        );
-                        has_left_item = true;
-                    }
-
-                    if has_usage {
-                        if has_left_item {
-                            left = left.child("·");
-                        }
-                        left = left.child(
-                            div()
-                                .truncate()
-                                .font_family(mono_font)
-                                .text_size(px(11.5))
-                                .child(format!(
-                                    "{} in · {} out",
-                                    format_tokens_compact(t.usage.0),
-                                    format_tokens_compact(t.usage.1)
-                                )),
-                        );
-                    }
-
-                    let (copy_el, is_copied) = self.copy_turn(t, p);
-                    body = body.child(render_turn_footer_shell(
-                        left.into_any_element(),
-                        Some(copy_el),
+                    let footer_duration = turn_duration.filter(|_| duration_above.is_none());
+                    body = body.child(self.render_turn_footer(
+                        t,
+                        &key,
+                        rail.count > 0,
+                        rail.open,
+                        footer_duration,
                         turn_group.clone(),
-                        is_copied,
+                        mono_font,
                         p,
                     ));
                 }
@@ -891,46 +773,7 @@ impl LiveReader {
             .items_center();
 
         if index == 0 && self.earlier {
-            let dispatch = self.dispatch.clone();
-            let focus = self.earlier_focus.clone();
-            row = row.child(
-                div()
-                    .id("load-earlier")
-                    .test_support()
-                    .aria_label(if self.loading {
-                        "Loading earlier history…"
-                    } else {
-                        "Load earlier history"
-                    })
-                    .track_focus(&self.earlier_focus)
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .px_3()
-                    .py_2()
-                    .mb_4()
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .text_color(p.fg_muted)
-                    .hover(move |s| s.bg(p.hover).text_color(p.fg_2))
-                    .child(if self.loading {
-                        "Loading earlier history…"
-                    } else {
-                        "Load earlier history"
-                    })
-                    .on_key_down(move |e, w, cx| {
-                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | " ") {
-                            cx.stop_propagation();
-                            dispatch(ReadingAction::Earlier, w, cx)
-                        }
-                    })
-                    .on_click({
-                        let dispatch = self.dispatch.clone();
-                        move |_, w, cx| {
-                            w.focus(&focus, cx);
-                            dispatch(ReadingAction::Earlier, w, cx)
-                        }
-                    }),
-            );
+            row = row.child(self.render_load_earlier(p));
         }
 
         if let Some((key, _, completed, prompt)) = geometry
@@ -955,6 +798,216 @@ impl LiveReader {
             });
         }
         row.child(body).into_any_element()
+    }
+
+    fn render_work_toggle(
+        &self,
+        key: &TurnKey,
+        active: bool,
+        duration_above: Option<u64>,
+        open: bool,
+        p: HarnPalette,
+    ) -> AnyElement {
+        let label = if active {
+            "Working".to_owned()
+        } else if let Some(dur) = duration_above {
+            format!("Worked for {}", format_duration_compact(dur))
+        } else {
+            "Work details".to_owned()
+        };
+        let dispatch = self.dispatch.clone();
+        let action = ReadingAction::Toggle(key.clone(), Key::Work, !open);
+        h_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .id("work-toggle")
+                    .test_support()
+                    .aria_label(label.clone())
+                    .px(px(6.))
+                    .py(px(2.))
+                    .gap(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(p.fg_2)
+                    .hover(move |s| s.bg(p.hover))
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        dispatch(action.clone(), w, cx);
+                    })
+                    .child(render_chevron(open, 12., p.fg_muted))
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    fn render_earlier_work_toggle(
+        &self,
+        key: &TurnKey,
+        earlier: usize,
+        show_earlier: bool,
+        p: HarnPalette,
+    ) -> AnyElement {
+        let label = format!("Earlier work · {earlier}");
+        let dispatch = self.dispatch.clone();
+        let action = ReadingAction::Toggle(key.clone(), Key::Earlier, !show_earlier);
+        h_flex()
+            .id("earlier-work")
+            .test_support()
+            .aria_label(label.clone())
+            .gap(px(4.))
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(p.fg_muted)
+            .hover(move |s| s.bg(p.hover).text_color(p.fg_2))
+            .on_click(move |_, w, cx| {
+                cx.stop_propagation();
+                dispatch(action.clone(), w, cx);
+            })
+            .child(render_chevron(show_earlier, 12., p.fg_muted))
+            .child(label)
+            .into_any_element()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "localized turn footer helper passing turn state, toggle flags, and palette tokens"
+    )]
+    fn render_turn_footer(
+        &self,
+        t: &ProjectedTurn,
+        key: &TurnKey,
+        has_work: bool,
+        work_open: bool,
+        footer_duration: Option<u64>,
+        turn_group: SharedString,
+        mono_font: SharedString,
+        p: HarnPalette,
+    ) -> AnyElement {
+        let has_usage = t.usage.0 > 0 || t.usage.1 > 0;
+        let mut left = h_flex().min_w_0().gap(px(6.)).items_center();
+        let mut has_left_item = false;
+
+        if has_work {
+            let work_label = if work_open { "Hide work" } else { "View work" };
+            let dispatch = self.dispatch.clone();
+            let action = ReadingAction::Toggle(key.clone(), Key::Work, !work_open);
+            left = left.child(
+                h_flex()
+                    .id("view-work")
+                    .test_support()
+                    .aria_label(work_label)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .gap(px(4.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(p.fg_muted)
+                    .hover(move |s| s.bg(p.hover).text_color(p.fg_2))
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        dispatch(action.clone(), w, cx);
+                    })
+                    .child(
+                        Icon::new(LucideIcon::Wrench)
+                            .size(px(11.))
+                            .text_color(p.fg_muted),
+                    )
+                    .child(work_label),
+            );
+            has_left_item = true;
+        }
+
+        if let Some(ms) = footer_duration {
+            if has_left_item {
+                left = left.child("·");
+            }
+            left = left.child(
+                h_flex()
+                    .gap(px(4.))
+                    .font_family(mono_font.clone())
+                    .text_size(px(11.5))
+                    .child(
+                        Icon::new(LucideIcon::Clock)
+                            .size(px(11.))
+                            .text_color(p.fg_muted),
+                    )
+                    .child(format_duration_compact(ms)),
+            );
+            has_left_item = true;
+        }
+
+        if has_usage {
+            if has_left_item {
+                left = left.child("·");
+            }
+            left = left.child(
+                div()
+                    .truncate()
+                    .font_family(mono_font)
+                    .text_size(px(11.5))
+                    .child(format!(
+                        "{} in · {} out",
+                        format_tokens_compact(t.usage.0),
+                        format_tokens_compact(t.usage.1)
+                    )),
+            );
+        }
+
+        let (right, is_copied) = if super::find::response_markdown(t).is_some() {
+            let (copy_el, copied) = self.copy_turn(t, p);
+            (Some(copy_el), copied)
+        } else {
+            (None, false)
+        };
+        render_turn_footer_shell(left.into_any_element(), right, turn_group, is_copied, p)
+    }
+
+    fn render_load_earlier(&self, p: HarnPalette) -> AnyElement {
+        let dispatch = self.dispatch.clone();
+        let focus = self.earlier_focus.clone();
+        div()
+            .id("load-earlier")
+            .test_support()
+            .aria_label(if self.loading {
+                "Loading earlier history…"
+            } else {
+                "Load earlier history"
+            })
+            .track_focus(&self.earlier_focus)
+            .tab_index(0)
+            .cursor_pointer()
+            .px_3()
+            .py_2()
+            .mb_4()
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(p.fg_muted)
+            .hover(move |s| s.bg(p.hover).text_color(p.fg_2))
+            .child(if self.loading {
+                "Loading earlier history…"
+            } else {
+                "Load earlier history"
+            })
+            .on_key_down(move |e, w, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    dispatch(ReadingAction::Earlier, w, cx)
+                }
+            })
+            .on_click({
+                let dispatch = self.dispatch.clone();
+                move |_, w, cx| {
+                    w.focus(&focus, cx);
+                    dispatch(ReadingAction::Earlier, w, cx)
+                }
+            })
+            .into_any_element()
     }
 
     fn committed(

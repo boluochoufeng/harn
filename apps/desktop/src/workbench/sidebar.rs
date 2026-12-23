@@ -603,8 +603,6 @@ impl WorkbenchView {
                     .bg(palette.elevated)
                     .border_1()
                     .border_color(palette.border)
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(palette.border_strong))
                     .child(
                         h_flex()
                             .justify_between()
@@ -671,7 +669,7 @@ impl WorkbenchView {
             .child(
                 h_flex()
                     .id("quota-settings-btn")
-                    .aria_label("Open daemon status")
+                    .aria_label("Daemon status")
                     .test_support()
                     .h(px(42.))
                     .w(px(36.))

@@ -9,10 +9,7 @@ use super::theme::{HarnAppearance, HarnFonts, HarnPalette};
 
 /// Builds a [`TextViewStyle`] matching `apps/web/src/styles/index.css` Markdown tokens.
 #[must_use]
-pub(super) fn harn_text_view_style(
-    palette: HarnPalette,
-    appearance: HarnAppearance,
-) -> TextViewStyle {
+pub(super) fn harn_text_view_style(palette: &HarnPalette) -> TextViewStyle {
     TextViewStyle::default()
         .with_foreground(palette.fg)
         .with_muted_foreground(palette.fg_muted)
@@ -25,14 +22,14 @@ pub(super) fn harn_text_view_style(
             color: Some(palette.fg),
             ..Default::default()
         })
-        .with_dark(appearance == HarnAppearance::Dark)
+        .with_dark(palette.appearance == HarnAppearance::Dark)
 }
 
 /// Computes diff line foreground and background highlight runs for captured unified patches.
 #[must_use]
 pub(crate) fn highlight_diff_lines(
     code: &str,
-    palette: HarnPalette,
+    palette: &HarnPalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut runs = Vec::new();
     let mut offset = 0usize;
@@ -140,7 +137,7 @@ impl LineCommentSyntax {
 pub(crate) fn highlight_code_4hue(
     lang: Option<&str>,
     code: &str,
-    palette: HarnPalette,
+    palette: &HarnPalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let Some(comment_syntax) = lang.and_then(LineCommentSyntax::for_lang) else {
         return Vec::new();
@@ -304,7 +301,7 @@ mod tests {
         let palette = HarnPalette::dark();
         let code =
             "pub fn toggle(x: Option<usize>) -> bool { // ok\n    let s = \"hi\";\n    run(1)\n}";
-        let runs = highlight_code_4hue(Some("rust"), code, palette);
+        let runs = highlight_code_4hue(Some("rust"), code, &palette);
         assert!(
             runs.iter()
                 .any(|(_, style)| style.color == Some(palette.syn_kw))
@@ -331,7 +328,7 @@ mod tests {
     fn highlights_shell_and_toml_hash_comments_and_ignores_rust_hash_attributes() {
         let palette = HarnPalette::dark();
         let shell = "# run desktop tests\ncargo test --offline # inline";
-        let shell_runs = highlight_code_4hue(Some("sh"), shell, palette);
+        let shell_runs = highlight_code_4hue(Some("sh"), shell, &palette);
         let shell_comments: Vec<&str> = shell_runs
             .iter()
             .filter(|(_, style)| style.color == Some(palette.syn_comment))
@@ -340,7 +337,7 @@ mod tests {
         assert_eq!(shell_comments, vec!["# run desktop tests", "# inline"]);
 
         let toml = "[package]\nname = \"harn\" # crate name";
-        let toml_runs = highlight_code_4hue(Some("toml"), toml, palette);
+        let toml_runs = highlight_code_4hue(Some("toml"), toml, &palette);
         let toml_comments: Vec<&str> = toml_runs
             .iter()
             .filter(|(_, style)| style.color == Some(palette.syn_comment))
@@ -349,7 +346,7 @@ mod tests {
         assert_eq!(toml_comments, vec!["# crate name"]);
 
         let rust = "#[cfg(test)]\nmod tests {} // ok";
-        let rust_runs = highlight_code_4hue(Some("rust"), rust, palette);
+        let rust_runs = highlight_code_4hue(Some("rust"), rust, &palette);
         let rust_comments: Vec<&str> = rust_runs
             .iter()
             .filter(|(_, style)| style.color == Some(palette.syn_comment))
@@ -362,7 +359,7 @@ mod tests {
     fn highlights_sql_double_dash_comments_and_skips_unknown_languages() {
         let palette = HarnPalette::dark();
         let sql = "-- query active threads\nselect count(*) from threads;";
-        let sql_runs = highlight_code_4hue(Some("sql"), sql, palette);
+        let sql_runs = highlight_code_4hue(Some("sql"), sql, &palette);
         let sql_comments: Vec<&str> = sql_runs
             .iter()
             .filter(|(_, style)| style.color == Some(palette.syn_comment))
@@ -370,8 +367,8 @@ mod tests {
             .collect();
         assert_eq!(sql_comments, vec!["-- query active threads"]);
 
-        assert!(highlight_code_4hue(Some("plaintext"), "// not highlighted", palette).is_empty());
-        assert!(highlight_code_4hue(None, "fn main() {}", palette).is_empty());
+        assert!(highlight_code_4hue(Some("plaintext"), "// not highlighted", &palette).is_empty());
+        assert!(highlight_code_4hue(None, "fn main() {}", &palette).is_empty());
     }
 
     #[test]
@@ -384,7 +381,7 @@ mod tests {
             ("typescript", ts, "// ts comment"),
             ("javascript", js, "// js comment"),
         ] {
-            let runs = highlight_code_4hue(Some(lang), src, palette);
+            let runs = highlight_code_4hue(Some(lang), src, &palette);
             assert!(
                 !runs.is_empty(),
                 "expected syntax highlight runs for {lang}"
@@ -418,10 +415,9 @@ fn external(url: &str) -> bool {
 /// Displays literal tool output with selection, compact borderless padding, and no code actions.
 pub(crate) fn read_only_code_drawer(
     view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
-    palette: HarnPalette,
+    palette: &HarnPalette,
 ) -> gpui_kit::base::TextView {
-    let appearance = appearance_from_palette(palette);
-    let style = harn_text_view_style(palette, appearance).with_code_block(
+    let style = harn_text_view_style(palette).with_code_block(
         StyleRefinement::default()
             .px(px(12.))
             .py(px(8.))
@@ -440,39 +436,35 @@ pub(crate) fn read_only_code_drawer(
 /// highlight support.
 pub(crate) fn read_only_diff_drawer(
     view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
-    palette: HarnPalette,
+    palette: &HarnPalette,
 ) -> gpui_kit::base::TextView {
-    read_only_code_drawer(view, palette)
-        .code_block_highlighter(move |block| highlight_diff_lines(block.code().as_ref(), palette))
-}
-
-fn appearance_from_palette(palette: HarnPalette) -> HarnAppearance {
-    if palette.canvas.l < 0.5 {
-        HarnAppearance::Dark
-    } else {
-        HarnAppearance::Light
-    }
+    let palette = *palette;
+    read_only_code_drawer(view, &palette)
+        .code_block_highlighter(move |block| highlight_diff_lines(block.code().as_ref(), &palette))
 }
 
 /// Applies Harn Markdown styling with top clearance for floating code-block actions and disables
 /// implicit resource access.
 pub(crate) fn read_only_markdown(
     view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
-    palette: HarnPalette,
+    palette: &HarnPalette,
 ) -> gpui_kit::base::TextView {
     use gpui_kit::component::{Icon, IconName, h_flex};
     use gpui_kit::{
         ClipboardItem, InteractiveElement as _, ParentElement as _,
         StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
     };
-    let appearance = appearance_from_palette(palette);
-    let style = harn_text_view_style(palette, appearance).with_code_block(
+    let style = harn_text_view_style(palette).with_code_block(
         StyleRefinement::default()
             .pt(px(30.))
             .pb(px(12.))
             .px(px(14.))
             .rounded(px(8.)),
     );
+    let fg = palette.fg;
+    let fg_muted = palette.fg_muted;
+    let ready_fg = palette.ready_fg;
+    let hover = palette.hover;
     gpui_kit::base::TextView::new(view)
         .style(style)
         .selectable(true)
@@ -501,7 +493,7 @@ pub(crate) fn read_only_markdown(
                     div()
                         .font_family(mono_font.clone())
                         .text_size(px(11.))
-                        .text_color(palette.fg_muted)
+                        .text_color(fg_muted)
                         .px(px(4.))
                         .child(lang)
                 }))
@@ -516,20 +508,14 @@ pub(crate) fn read_only_markdown(
                         .rounded(px(5.))
                         .cursor_pointer()
                         .text_size(px(11.5))
-                        .text_color(if copied {
-                            palette.ready_fg
-                        } else {
-                            palette.fg_muted
-                        })
-                        .hover(move |s| s.bg(palette.hover).text_color(palette.fg))
+                        .text_color(if copied { ready_fg } else { fg_muted })
+                        .hover(move |s| s.bg(hover).text_color(fg))
                         .child(if copied {
                             Icon::new(IconName::Check)
                                 .size(px(11.))
-                                .text_color(palette.ready_fg)
+                                .text_color(ready_fg)
                         } else {
-                            Icon::new(IconName::Copy)
-                                .size(px(11.))
-                                .text_color(palette.fg_muted)
+                            Icon::new(IconName::Copy).size(px(11.)).text_color(fg_muted)
                         })
                         .child(if copied { "Copied" } else { "Copy" })
                         .on_click(move |_, _, cx| {
@@ -555,7 +541,7 @@ pub(crate) fn read_only_markdown(
 fn diff_highlighter_colors_hunks_additions_deletions_and_context() {
     let palette = HarnPalette::dark();
     let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n";
-    let runs = highlight_diff_lines(patch, palette);
+    let runs = highlight_diff_lines(patch, &palette);
     assert!(runs.iter().any(|(range, style)| {
         &patch[range.clone()] == "@@ -1,2 +1,2 @@"
             && style.background_color == Some(palette.elevated)

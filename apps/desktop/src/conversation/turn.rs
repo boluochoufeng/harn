@@ -74,7 +74,7 @@ pub(super) fn render_turn<V: 'static>(
                         .text_size(px(14.))
                         .line_height(px(23.))
                         .text_color(palette.fg)
-                        .child(read_only_markdown(&text_view, palette)),
+                        .child(read_only_markdown(&text_view, &palette)),
                 ),
         )
         .when(!turn.edited_files.is_empty(), |el| {

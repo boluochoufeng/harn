@@ -210,5 +210,5 @@ fn parse_diff_with_timing(doc: &DiffDocument) -> Vec<DiffFile> {
 fn make_diff_syntax_highlighter(
     palette: HarnPalette,
 ) -> impl Fn(&str, &str) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync + 'static {
-    move |lang, text| highlight_code_4hue(Some(lang), text, palette)
+    move |lang, text| highlight_code_4hue(Some(lang), text, &palette)
 }

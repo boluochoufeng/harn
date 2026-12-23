@@ -2,7 +2,7 @@
 
 use super::live::{LiveReader, TextKey};
 use super::navigation::{DisclosureKey as Key, ReadingAction, ReadingPosition};
-use super::work_rail::{attachment_meta, prompt_text, title, tool_input};
+use super::work_rail::{attachment_meta, prompt_text, tool_input};
 use crate::{
     timeline::{BlockKey, LiveContent, ProjectedTurn, StreamItemKey, ThreadTimelineStore, TurnKey},
     ui::{HarnFonts, HarnPalette},
@@ -159,33 +159,33 @@ fn details(event: &E) -> String {
     text
 }
 
-pub(super) fn turn_markdown(t: &ProjectedTurn) -> String {
-    let mut out = vec![];
+/// Extracts the copyable assistant response Markdown for a settled turn, preferring final answers
+/// and falling back to commentary when no final answer exists.
+pub(super) fn response_markdown(t: &ProjectedTurn) -> Option<String> {
+    let mut finals = Vec::new();
+    let mut commentaries = Vec::new();
     for key in &t.blocks {
         let Some(event) = t.block(key) else { continue };
-        match &event.payload {
-            E::UserMessage(m) => out.push(format!("**You**\n\n{}", prompt_text(m))),
-            E::AssistantMessage(a) => out.push(a.text.clone()),
-            E::Reasoning(r) => out.push(r.summary_parts.join("\n")),
-            E::ToolCall(_) | E::ToolResult(_) => {
-                if let BlockKey::Item(StreamItemKey::ToolOutput(id)) = key {
-                    let body = t
-                        .tools
-                        .get(id)
-                        .and_then(|tool| tool.output.as_deref())
-                        .unwrap_or_default();
-                    out.push(format!("**{}**\n\n{}", title(tool_input(t, id)), body));
-                }
+        if let E::AssistantMessage(a) = &event.payload {
+            let trimmed = a.text.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            e => {
-                let value = details(e);
-                if !value.is_empty() {
-                    out.push(value)
-                }
+            if a.phase == Some(harn_protocol::AssistantMessagePhase::Commentary) {
+                commentaries.push(trimmed);
+            } else {
+                finals.push(trimmed);
             }
         }
     }
-    out.join("\n\n")
+    let chosen = if !finals.is_empty() {
+        finals
+    } else if !commentaries.is_empty() {
+        commentaries
+    } else {
+        return None;
+    };
+    Some(chosen.join("\n\n"))
 }
 
 fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
@@ -678,8 +678,8 @@ impl LiveReader {
         let scroll = drawer.scroll.clone();
         self.highlight(turn, None, Some(&key), &view, cx);
         let text_view = match kind {
-            DrawerKind::Output => crate::ui::read_only_code_drawer(&view, p),
-            DrawerKind::Diff => crate::ui::read_only_diff_drawer(&view, p),
+            DrawerKind::Output => crate::ui::read_only_code_drawer(&view, &p),
+            DrawerKind::Diff => crate::ui::read_only_diff_drawer(&view, &p),
         };
         div()
             .id(gpui_kit::SharedString::from(format!("drawer-{key:?}")))
@@ -810,27 +810,55 @@ impl LiveReader {
             .child(bar);
 
         if self.earlier {
+            let history_pill =
+                |id: &'static str,
+                 label: &'static str,
+                 action: ReadingAction,
+                 dispatch: super::navigation::Dispatch| {
+                    h_flex()
+                        .id(id)
+                        .test_support()
+                        .aria_label(label)
+                        .h(px(22.))
+                        .px(px(8.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(px(11.5))
+                        .text_color(p.fg_2)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.fg))
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            dispatch(action.clone(), w, cx);
+                        })
+                        .child(label)
+                };
             let history = h_flex()
                 .w_full()
                 .justify_end()
                 .px_4()
                 .pb(px(6.))
                 .gap_2()
-                .text_size(px(11.5))
-                .child(self.button(
+                .child(history_pill(
                     "find-earlier",
                     "Searching loaded history · Load earlier",
                     ReadingAction::Earlier,
-                    p,
+                    self.dispatch.clone(),
                 ))
                 .child(if searching {
-                    self.button("cancel-search-all", "Cancel", ReadingAction::StopSearch, p)
+                    history_pill(
+                        "cancel-search-all",
+                        "Cancel",
+                        ReadingAction::StopSearch,
+                        self.dispatch.clone(),
+                    )
                 } else {
-                    self.button(
+                    history_pill(
                         "search-all",
                         "Search all history",
                         ReadingAction::SearchAll,
-                        p,
+                        self.dispatch.clone(),
                     )
                 });
             panel = panel.child(history);
@@ -866,6 +894,87 @@ mod tests {
             (second.clone(), Key::Prompt),
         ]);
         assert_eq!(affected_turns(keys), HashSet::from([first, second]));
+    }
+
+    #[test]
+    fn response_markdown_prefers_final_answers_and_falls_back_to_commentary() {
+        use harn_protocol::{EventSeq, ThreadEvent, ThreadEventCursor, ThreadEventsResult};
+        let tid: harn_protocol::ThreadId = "t".parse().unwrap();
+        let make = |seq: i64, kind: &str, payload: serde_json::Value| -> ThreadEvent {
+            serde_json::from_value(serde_json::json!({
+                "thread_id": "t",
+                "turn_id": "turn1",
+                "seq": seq,
+                "created_at_ms": seq,
+                "kind": kind,
+                "payload": payload,
+            }))
+            .unwrap()
+        };
+
+        let mut store = ThreadTimelineStore::default();
+        store
+            .page(
+                &tid,
+                ThreadEventCursor::Latest,
+                EventSeq::ZERO,
+                ThreadEventsResult {
+                    events: vec![
+                        make(1, "user_message", serde_json::json!({"text": "hi"})),
+                        make(
+                            2,
+                            "assistant_message",
+                            serde_json::json!({"item_id": "c1", "text": "thinking note", "phase": "commentary"}),
+                        ),
+                        make(
+                            3,
+                            "assistant_message",
+                            serde_json::json!({"item_id": "f1", "text": "final answer"}),
+                        ),
+                    ],
+                    has_more: false,
+                },
+            )
+            .unwrap();
+        let turn = store.get(&tid).unwrap().turns().next().unwrap();
+        assert_eq!(response_markdown(turn).as_deref(), Some("final answer"));
+
+        let mut commentary_only = ThreadTimelineStore::default();
+        commentary_only
+            .page(
+                &tid,
+                ThreadEventCursor::Latest,
+                EventSeq::ZERO,
+                ThreadEventsResult {
+                    events: vec![
+                        make(1, "user_message", serde_json::json!({"text": "hi"})),
+                        make(
+                            2,
+                            "assistant_message",
+                            serde_json::json!({"item_id": "c1", "text": "only commentary", "phase": "commentary"}),
+                        ),
+                    ],
+                    has_more: false,
+                },
+            )
+            .unwrap();
+        let turn2 = commentary_only.get(&tid).unwrap().turns().next().unwrap();
+        assert_eq!(response_markdown(turn2).as_deref(), Some("only commentary"));
+
+        let mut empty = ThreadTimelineStore::default();
+        empty
+            .page(
+                &tid,
+                ThreadEventCursor::Latest,
+                EventSeq::ZERO,
+                ThreadEventsResult {
+                    events: vec![make(1, "user_message", serde_json::json!({"text": "hi"}))],
+                    has_more: false,
+                },
+            )
+            .unwrap();
+        let turn3 = empty.get(&tid).unwrap().turns().next().unwrap();
+        assert_eq!(response_markdown(turn3), None);
     }
 
     #[gpui_kit::test]

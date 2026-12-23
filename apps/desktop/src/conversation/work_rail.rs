@@ -23,12 +23,26 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 use harn_protocol::{
-    EventPayload as E, PlanStepStatus, PromptAttachment, ToolCallInput, ToolCallKind,
-    ToolCallStatus, UserMessageEvent,
+    CommandAction, EventPayload as E, FileChangeEntry, PlanStepStatus, PromptAttachment,
+    ToolCallInput, ToolCallKind, ToolCallStatus, ToolResultEvent, UserMessageEvent,
 };
 
 /// Maximum attachment pills shown on a sent prompt before folding behind `+N more`.
 const MAX_VISIBLE_ATTACHMENTS: usize = 2;
+
+struct ToolDrawerSpec<'a> {
+    turn: &'a TurnKey,
+    block_key: &'a BlockKey,
+    tool_id: &'a str,
+    file_changes: &'a [FileChangeEntry],
+    actions: &'a [CommandAction],
+    cwd: Option<&'a str>,
+    full_command: Option<String>,
+    formatted_args: Option<String>,
+    output: &'a str,
+    mono_font: SharedString,
+    palette: HarnPalette,
+}
 
 pub(super) struct Block<'a> {
     pub(super) key: BlockKey,
@@ -301,15 +315,6 @@ fn tool_kind(t: Option<&ProjectedTurn>, id: &str) -> ToolCallKind {
         return r.kind;
     }
     ToolCallKind::Generic
-}
-
-pub(super) fn title(input: Option<&ToolCallInput>) -> String {
-    match input {
-        Some(ToolCallInput::Command { command, .. }) => command.clone(),
-        Some(ToolCallInput::Generic { title, .. }) => title.clone(),
-        Some(ToolCallInput::FileChange { changes }) => format!("File changes · {}", changes.len()),
-        _ => "Tool output".into(),
-    }
 }
 
 fn tail(text: &str) -> &str {
@@ -795,14 +800,15 @@ impl LiveReader {
         };
 
         let status_badge: Option<(String, bool)> = match result_event {
-            Some(r) if r.status == ToolCallStatus::Failed && r.exit_code.is_some() => Some((
-                format!("exit {}", r.exit_code.expect("checked is_some")),
-                true,
-            )),
-            Some(r) if r.duration_ms.is_some_and(|ms| ms > 0) => Some((
-                format_duration_compact(r.duration_ms.expect("checked is_some")),
-                false,
-            )),
+            Some(ToolResultEvent {
+                status: ToolCallStatus::Failed,
+                exit_code: Some(code),
+                ..
+            }) => Some((format!("exit {code}"), true)),
+            Some(ToolResultEvent {
+                duration_ms: Some(ms),
+                ..
+            }) if *ms > 0 => Some((format_duration_compact(*ms), false)),
             Some(r) if r.status == ToolCallStatus::Completed => None,
             Some(_) => Some((
                 status_label.to_ascii_lowercase(),
@@ -828,12 +834,18 @@ impl LiveReader {
             }
             _ => (None, &[][..]),
         };
+        let has_details = !file_changes.is_empty()
+            || actions.len() > 1
+            || cwd.is_some_and(|s| !s.is_empty())
+            || summary.full_command.is_some()
+            || formatted_args.is_some()
+            || !output.is_empty();
 
         let (step_icon, step_icon_color) = tool_icon_spec(summary.icon, p);
         let (status_icon, status_icon_color) = tool_status_icon(step_state, p);
 
         let disclosure = Key::Tool(block.key.clone());
-        let open = self.open(key, &disclosure, false);
+        let open = has_details && self.open(key, &disclosure, false);
         let dispatch = self.dispatch.clone();
         let toggle_action = ReadingAction::Toggle(key.clone(), disclosure, !open);
         let row_aria = format!("{} {} · {status_label}", summary.action, summary.target);
@@ -849,13 +861,15 @@ impl LiveReader {
             .gap_2()
             .justify_between()
             .rounded(px(6.))
-            .cursor_pointer()
             .text_size(px(12.5))
             .line_height(px(20.))
-            .hover(move |s| s.bg(p.hover))
-            .on_click(move |_, w, cx| {
-                cx.stop_propagation();
-                dispatch(toggle_action.clone(), w, cx);
+            .when(has_details, |btn| {
+                btn.cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        dispatch(toggle_action.clone(), w, cx);
+                    })
             })
             .child(
                 h_flex()
@@ -922,168 +936,22 @@ impl LiveReader {
 
         let mut row = v_flex().w_full().gap(px(4.)).child(header);
         if open {
-            let mut drawer_box = v_flex()
-                .ml_4()
-                .rounded(px(7.))
-                .bg(p.code_bg)
-                .border_1()
-                .border_color(p.border)
-                .overflow_hidden();
-
-            if !file_changes.is_empty() {
-                let mut paths = v_flex().px_3().pt(px(6.)).gap(px(2.));
-                for entry in file_changes {
-                    paths = paths.child(
-                        div()
-                            .font_family(mono_font.clone())
-                            .text_size(px(11.5))
-                            .text_color(p.fg_2)
-                            .child(entry.path.clone()),
-                    );
-                }
-                drawer_box = drawer_box.child(paths);
-            }
-
-            if actions.len() > 1 {
-                let mut breakdown = v_flex()
-                    .px_3()
-                    .py(px(6.))
-                    .gap(px(2.))
-                    .border_b_1()
-                    .border_color(p.border_subtle);
-                for act in actions {
-                    let (act_icon, act_verb, act_target) = describe_command_action(act);
-                    let (ic, color) = tool_icon_spec(act_icon, p);
-                    breakdown = breakdown.child(
-                        h_flex()
-                            .gap(px(6.))
-                            .text_size(px(11.5))
-                            .child(Icon::new(ic).size(px(12.)).text_color(color))
-                            .child(div().font_medium().text_color(p.fg).child(act_verb))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_family(mono_font.clone())
-                                    .text_color(p.fg_2)
-                                    .child(act_target),
-                            ),
-                    );
-                }
-                drawer_box = drawer_box.child(breakdown);
-            }
-
-            if let Some(dir) = cwd.filter(|s| !s.is_empty()) {
-                drawer_box = drawer_box.child(
-                    div()
-                        .px_3()
-                        .pt(px(6.))
-                        .font_family(mono_font.clone())
-                        .text_size(px(11.))
-                        .text_color(p.fg_muted)
-                        .child(dir.to_owned()),
-                );
-            }
-
-            if let Some(full_cmd) = summary.full_command {
-                let (copy_cmd_btn, _) = self.copy_icon_button(
-                    format!("command-{id}"),
-                    "Copy command",
-                    full_cmd.clone(),
-                    p,
-                );
-                let has_below = formatted_args.is_some() || !output.is_empty();
-                drawer_box = drawer_box.child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .py(px(6.))
-                        .when(has_below, |bar| {
-                            bar.border_b_1().border_color(p.border_subtle)
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .font_family(mono_font.clone())
-                                .text_size(px(11.5))
-                                .line_height(px(17.))
-                                .text_color(p.fg)
-                                .child(format!("$ {full_cmd}")),
-                        )
-                        .child(copy_cmd_btn),
-                );
-            }
-
-            if let Some(args) = formatted_args {
-                drawer_box = drawer_box.child(
-                    v_flex()
-                        .w_full()
-                        .when(!output.is_empty(), |box_el| {
-                            box_el.border_b_1().border_color(p.border_subtle)
-                        })
-                        .child(
-                            div()
-                                .px_3()
-                                .pt(px(6.))
-                                .text_size(px(10.5))
-                                .font_medium()
-                                .text_color(p.fg_muted)
-                                .child("ARGUMENTS"),
-                        )
-                        .child(
-                            div()
-                                .px_3()
-                                .py(px(6.))
-                                .font_family(mono_font.clone())
-                                .text_size(px(11.5))
-                                .line_height(px(17.))
-                                .text_color(p.fg_2)
-                                .child(args),
-                        ),
-                );
-            }
-
-            if !output.is_empty() {
-                drawer_box = drawer_box
-                    .child(self.drawer(
-                        key,
-                        Key::Tool(block.key.clone()),
-                        output,
-                        DrawerKind::Output,
-                        p,
-                        cx,
-                    ))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_3()
-                            .py(px(4.))
-                            .bg(p.code_bg)
-                            .border_t_1()
-                            .border_color(p.border_subtle)
-                            .child(self.copy_button(
-                                format!("output-{id}"),
-                                "Copy output",
-                                output.into(),
-                                p,
-                            )),
-                    );
-            } else {
-                drawer_box = drawer_box.child(self.drawer(
-                    key,
-                    Key::Tool(block.key.clone()),
+            row = row.child(self.render_tool_drawer(
+                ToolDrawerSpec {
+                    turn: key,
+                    block_key: &block.key,
+                    tool_id: id,
+                    file_changes,
+                    actions,
+                    cwd,
+                    full_command: summary.full_command,
+                    formatted_args,
                     output,
-                    DrawerKind::Output,
-                    p,
-                    cx,
-                ));
-            }
-            row = row.child(drawer_box);
+                    mono_font,
+                    palette: p,
+                },
+                cx,
+            ));
         } else if primary && !output.is_empty() {
             row = row.child(
                 div()
@@ -1098,6 +966,176 @@ impl LiveReader {
             );
         }
         row.into_any_element()
+    }
+
+    fn render_tool_drawer(&mut self, spec: ToolDrawerSpec<'_>, cx: &mut App) -> AnyElement {
+        let ToolDrawerSpec {
+            turn,
+            block_key,
+            tool_id,
+            file_changes,
+            actions,
+            cwd,
+            full_command,
+            formatted_args,
+            output,
+            mono_font,
+            palette: p,
+        } = spec;
+        let mut drawer_box = v_flex()
+            .ml_4()
+            .rounded(px(7.))
+            .bg(p.code_bg)
+            .border_1()
+            .border_color(p.border)
+            .overflow_hidden();
+
+        if !file_changes.is_empty() {
+            let mut paths = v_flex().px_3().pt(px(6.)).gap(px(2.));
+            for entry in file_changes {
+                paths = paths.child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_size(px(11.5))
+                        .text_color(p.fg_2)
+                        .child(entry.path.clone()),
+                );
+            }
+            drawer_box = drawer_box.child(paths);
+        }
+
+        if actions.len() > 1 {
+            let mut breakdown = v_flex()
+                .px_3()
+                .py(px(6.))
+                .gap(px(2.))
+                .border_b_1()
+                .border_color(p.border_subtle);
+            for act in actions {
+                let (act_icon, act_verb, act_target) = describe_command_action(act);
+                let (ic, color) = tool_icon_spec(act_icon, p);
+                breakdown = breakdown.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .child(Icon::new(ic).size(px(12.)).text_color(color))
+                        .child(div().font_medium().text_color(p.fg).child(act_verb))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(mono_font.clone())
+                                .text_color(p.fg_2)
+                                .child(act_target),
+                        ),
+                );
+            }
+            drawer_box = drawer_box.child(breakdown);
+        }
+
+        if let Some(dir) = cwd.filter(|s| !s.is_empty()) {
+            drawer_box = drawer_box.child(
+                div()
+                    .px_3()
+                    .pt(px(6.))
+                    .font_family(mono_font.clone())
+                    .text_size(px(11.))
+                    .text_color(p.fg_muted)
+                    .child(dir.to_owned()),
+            );
+        }
+
+        if let Some(full_cmd) = full_command {
+            let (copy_cmd_btn, _) = self.copy_icon_button(
+                format!("command-{tool_id}"),
+                "Copy command",
+                full_cmd.clone(),
+                p,
+            );
+            let has_below = formatted_args.is_some() || !output.is_empty();
+            drawer_box = drawer_box.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py(px(6.))
+                    .when(has_below, |bar| {
+                        bar.border_b_1().border_color(p.border_subtle)
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .font_family(mono_font.clone())
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(p.fg)
+                            .child(format!("$ {full_cmd}")),
+                    )
+                    .child(copy_cmd_btn),
+            );
+        }
+
+        if let Some(args) = formatted_args {
+            drawer_box = drawer_box.child(
+                v_flex()
+                    .w_full()
+                    .when(!output.is_empty(), |box_el| {
+                        box_el.border_b_1().border_color(p.border_subtle)
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .pt(px(6.))
+                            .text_size(px(10.5))
+                            .font_medium()
+                            .text_color(p.fg_muted)
+                            .child("ARGUMENTS"),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(6.))
+                            .font_family(mono_font)
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(p.fg_2)
+                            .child(args),
+                    ),
+            );
+        }
+
+        if !output.is_empty() {
+            drawer_box = drawer_box
+                .child(self.drawer(
+                    turn,
+                    Key::Tool(block_key.clone()),
+                    output,
+                    DrawerKind::Output,
+                    p,
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py(px(4.))
+                        .bg(p.code_bg)
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .child(self.copy_button(
+                            format!("output-{tool_id}"),
+                            "Copy output",
+                            output.into(),
+                            p,
+                        )),
+                );
+        }
+
+        drawer_box.into_any_element()
     }
 
     pub(super) fn plan(

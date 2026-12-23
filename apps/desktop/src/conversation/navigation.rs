@@ -211,34 +211,6 @@ impl LiveReader {
         }
     }
 
-    pub(super) fn button(
-        &self,
-        id: impl Into<SharedString>,
-        label: impl Into<SharedString>,
-        action: ReadingAction,
-        p: HarnPalette,
-    ) -> AnyElement {
-        let label = label.into();
-        let dispatch = self.dispatch.clone();
-        div()
-            .id(id.into())
-            .test_support()
-            .aria_label(label.clone())
-            .text_size(px(12.))
-            .text_color(p.fg_2)
-            .cursor_pointer()
-            .rounded(px(5.))
-            .px_1()
-            .py(px(2.))
-            .hover(move |s| s.bg(p.hover).text_color(p.fg))
-            .child(label)
-            .on_click(move |_, w, cx| {
-                cx.stop_propagation();
-                dispatch(action.clone(), w, cx)
-            })
-            .into_any_element()
-    }
-
     pub(super) fn copy_turn(&self, t: &ProjectedTurn, p: HarnPalette) -> (AnyElement, bool) {
         let id = format!("copy-turn-{}", t.events[0].seq);
         let is_copied = self.copied.as_ref() == Some(&id);
@@ -278,13 +250,13 @@ impl LiveReader {
         (button, is_copied)
     }
 
-    /// Builds the clipboard payload only after an explicit copy gesture.
-    pub(crate) fn turn_markdown(&self, key: &TurnKey) -> Option<String> {
+    /// Builds the assistant response clipboard payload only after an explicit copy gesture.
+    pub(crate) fn response_markdown(&self, key: &TurnKey) -> Option<String> {
         let row = *self.positions.borrow().get(key)?;
         let turn = self
             .rows
             .get(row.checked_sub(usize::from(self.preamble))?)?;
-        Some(super::find::turn_markdown(turn))
+        super::find::response_markdown(turn)
     }
 
     pub(super) fn copy_button(
@@ -612,102 +584,13 @@ impl LiveReader {
             });
 
         if self.rail_open || self.rail_hover {
-            let mut menu = v_flex()
-                .w(px(290.))
-                .bg(p.canvas)
-                .border_1()
-                .border_color(p.border_strong)
-                .rounded(px(10.))
-                .p_1()
-                .shadow_lg();
-            if self.earlier {
-                menu = menu.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .text_size(px(11.))
-                        .text_color(p.fg_muted)
-                        .child("Earlier history available"),
-                );
-            }
-            let rows = self.rows.clone();
-            let dispatch = self.dispatch.clone();
-            let height = px(rows.len().min(10) as f32 * 28.);
-            let summaries = gpui_kit::uniform_list("turn-menu", rows.len(), move |range, _, _| {
-                range
-                    .map(|i| {
-                        let turn = &rows[i];
-                        let label = summary(turn);
-                        let is_current = i == current_turn_idx;
-                        let is_active = active_turn_idx == Some(i);
-                        let clock = turn
-                            .events
-                            .first()
-                            .and_then(|e| format_clock_hm(e.created_at_ms));
-                        let dispatch = dispatch.clone();
-                        let key = turn.key.clone();
-                        let mono = mono_font.clone();
-                        let aria = if show_numbers {
-                            format!("#{} {label}", i + 1)
-                        } else {
-                            label.clone()
-                        };
-                        h_flex()
-                            .id(SharedString::from(format!("turn-summary-{i}")))
-                            .test_support()
-                            .aria_label(aria)
-                            .h(px(28.))
-                            .w_full()
-                            .px(px(10.))
-                            .gap_2()
-                            .justify_between()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(p.fg)
-                            .when(is_current, |row| row.bg(p.active))
-                            .hover(move |s| s.bg(p.hover))
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                dispatch(ReadingAction::Jump(key.clone()), w, cx);
-                            })
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap(px(6.))
-                                    .child(render_status_glyph(
-                                        turn_badge_state(turn, is_active),
-                                        p,
-                                    ))
-                                    .when(show_numbers, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_family(mono.clone())
-                                                .text_size(px(11.))
-                                                .text_color(p.fg_muted)
-                                                .child(format!("#{}", i + 1)),
-                                        )
-                                    })
-                                    .child(div().min_w_0().flex_1().truncate().child(label)),
-                            )
-                            .when_some(clock, |row, time| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono)
-                                        .text_size(px(10.5))
-                                        .text_color(p.fg_muted)
-                                        .child(time),
-                                )
-                            })
-                    })
-                    .collect()
-            })
-            .w_full()
-            .h(height);
-            nav = nav.child(menu.child(summaries));
+            nav = nav.child(self.render_tick_menu(
+                current_turn_idx,
+                active_turn_idx,
+                show_numbers,
+                p,
+                mono_font,
+            ));
         }
         nav = nav.child(ticks);
 
@@ -722,6 +605,109 @@ impl LiveReader {
                 .child(nav)
                 .into_any_element(),
         )
+    }
+
+    fn render_tick_menu(
+        &self,
+        current_turn_idx: usize,
+        active_turn_idx: Option<usize>,
+        show_numbers: bool,
+        p: HarnPalette,
+        mono_font: SharedString,
+    ) -> AnyElement {
+        let mut menu = v_flex()
+            .w(px(290.))
+            .bg(p.canvas)
+            .border_1()
+            .border_color(p.border_strong)
+            .rounded(px(10.))
+            .p_1()
+            .shadow_lg();
+        if self.earlier {
+            menu = menu.child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_size(px(11.))
+                    .text_color(p.fg_muted)
+                    .child("Earlier history available"),
+            );
+        }
+        let rows = self.rows.clone();
+        let dispatch = self.dispatch.clone();
+        let height = px(rows.len().min(10) as f32 * 28.);
+        let summaries = gpui_kit::uniform_list("turn-menu", rows.len(), move |range, _, _| {
+            range
+                .map(|i| {
+                    let turn = &rows[i];
+                    let label = summary(turn);
+                    let is_current = i == current_turn_idx;
+                    let is_active = active_turn_idx == Some(i);
+                    let clock = turn
+                        .events
+                        .first()
+                        .and_then(|e| format_clock_hm(e.created_at_ms));
+                    let dispatch = dispatch.clone();
+                    let key = turn.key.clone();
+                    let mono = mono_font.clone();
+                    let aria = if show_numbers {
+                        format!("#{} {label}", i + 1)
+                    } else {
+                        label.clone()
+                    };
+                    h_flex()
+                        .id(SharedString::from(format!("turn-summary-{i}")))
+                        .test_support()
+                        .aria_label(aria)
+                        .h(px(28.))
+                        .w_full()
+                        .px(px(10.))
+                        .gap_2()
+                        .justify_between()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(p.fg)
+                        .when(is_current, |row| row.bg(p.active))
+                        .hover(move |s| s.bg(p.hover))
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            dispatch(ReadingAction::Jump(key.clone()), w, cx);
+                        })
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(6.))
+                                .child(render_status_glyph(turn_badge_state(turn, is_active), p))
+                                .when(show_numbers, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono.clone())
+                                            .text_size(px(11.))
+                                            .text_color(p.fg_muted)
+                                            .child(format!("#{}", i + 1)),
+                                    )
+                                })
+                                .child(div().min_w_0().flex_1().truncate().child(label)),
+                        )
+                        .when_some(clock, |row, time| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono)
+                                    .text_size(px(10.5))
+                                    .text_color(p.fg_muted)
+                                    .child(time),
+                            )
+                        })
+                })
+                .collect()
+        })
+        .w_full()
+        .h(height);
+        menu.child(summaries).into_any_element()
     }
 
     /// Keeps a hovered summary separate from an explicitly pinned one.

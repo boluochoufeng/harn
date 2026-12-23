@@ -8,7 +8,7 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window, px};
 
-use super::input_guard::{ComposerInputGuard, CompositionState, SubmitDecision, SubmitTrigger};
+use super::submit_guard::{ComposerInputGuard, CompositionState, SubmitDecision, SubmitTrigger};
 use crate::fixtures::{
     ReplayEvent, ReplayStepKind, SampleStepKind, SampleStepStatus, SampleThread, SampleTurn,
     SampleTurnStatus, SampleWorkStep,

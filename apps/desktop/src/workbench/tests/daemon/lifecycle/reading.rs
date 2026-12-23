@@ -191,7 +191,7 @@ fn completion_receipt_is_rechecked_and_superseded_once(cx: &mut TestAppContext) 
         ],
         false,
     );
-    d.wait("copy-turn-1");
+    d.wait("live-turn-t");
     d.cx.simulate_visibility_change(gpui_kit::WindowVisibility::Hidden);
     d.cx.update(|w, cx| {
         w.simulate_next_frame(cx);
@@ -743,4 +743,62 @@ fn escape_from_focused_find_input_cancels_ime_first_then_closes_find_and_restore
     d.key("escape");
     assert!(!d.has("thread-find"));
     d.cx.update(|_, cx| assert_eq!(list.read(cx).logical_scroll_top(), anchor));
+}
+
+#[gpui_kit::test]
+fn empty_tool_output_skips_drawer_allocation_and_footer_copy_uses_assistant_reply(
+    cx: &mut TestAppContext,
+) {
+    let mut d = Desktop::open_with_history(cx, true);
+    history(
+        &mut d,
+        vec![
+            milestone(1, "user_message", json!({"text": "run quiet check"})),
+            milestone(
+                2,
+                "tool_call",
+                json!({"tool_call_id": "quiet", "kind": "command_execution", "input": {"kind": "command", "command": "true"}}),
+            ),
+            milestone(
+                3,
+                "tool_result",
+                json!({"tool_call_id": "quiet", "kind": "command_execution", "status": "completed", "output": ""}),
+            ),
+            milestone(
+                4,
+                "assistant_message",
+                json!({"item_id": "c1", "text": "checking", "phase": "commentary"}),
+            ),
+            milestone(
+                5,
+                "assistant_message",
+                json!({"item_id": "f1", "text": "All checks passed."}),
+            ),
+            milestone(6, "turn_completed", json!({"turn_id": "t"})),
+        ],
+        false,
+    );
+    d.wait("view-work");
+    d.click("view-work");
+    d.wait("tool-quiet");
+    d.click("tool-quiet");
+    d.wait("command-quiet");
+    assert!(!d.has("output-quiet"));
+    let has_drawer = d.cx.update(|_, cx| {
+        d.view
+            .update(cx, |v, _| v.reader_mut().unwrap().drawer_view().is_some())
+    });
+    assert!(
+        !has_drawer,
+        "expanding a tool with empty output must not materialize an empty TextView drawer"
+    );
+
+    d.wait("copy-turn-1");
+    d.click("copy-turn-1");
+    d.cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("All checks passed.")
+        );
+    });
 }

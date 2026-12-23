@@ -1,8 +1,8 @@
 //! Center conversation stage header and scrollable reading shell.
 
 use super::composer::render_composer_dock;
-use super::input_guard::SubmitTrigger;
 use super::state::ConversationState;
+use super::submit_guard::SubmitTrigger;
 use super::turn::render_turn;
 use crate::fixtures::{SampleThread, SampleTurn};
 use crate::ui::HarnPalette;

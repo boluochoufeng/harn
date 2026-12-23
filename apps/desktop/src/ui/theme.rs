@@ -139,6 +139,8 @@ pub(crate) enum ThreadBadgeState {
 /// Color tokens aligned with `apps/web/src/styles/tokens.css`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HarnPalette {
+    /// Appearance mode that produced this palette.
+    pub(crate) appearance: HarnAppearance,
     /// Spatial sidebar background surface.
     pub(crate) sidebar: Hsla,
     /// Main reading stage canvas background.
@@ -255,6 +257,7 @@ impl HarnPalette {
     #[must_use]
     pub(crate) fn dark() -> Self {
         Self {
+            appearance: HarnAppearance::Dark,
             sidebar: rgb(0x111215).into(),
             canvas: rgb(0x16171b).into(),
             drawer: rgb(0x131418).into(),
@@ -308,6 +311,7 @@ impl HarnPalette {
     #[must_use]
     pub(crate) fn light() -> Self {
         Self {
+            appearance: HarnAppearance::Light,
             sidebar: rgb(0xf5f6f8).into(),
             canvas: rgb(0xffffff).into(),
             drawer: rgb(0xfafbfc).into(),
@@ -454,12 +458,12 @@ pub(crate) fn apply_harn_theme(appearance: HarnAppearance, cx: &mut App) {
     // Install after `Theme::update` because GPUI Kit resets `TextViewDefaults` during theme
     // changes; keeping a single shared highlighter `Arc` avoids per-frame reflow/re-highlighting.
     gpui_kit::base::TextViewDefaults::new()
-        .with_style(super::markdown::harn_text_view_style(palette, appearance))
+        .with_style(super::markdown::harn_text_view_style(&palette))
         .with_inherit_text_color(true)
         .with_code_block_highlighter(move |block| {
             let lang = block.lang();
             let code = block.code();
-            super::markdown::highlight_code_4hue(lang.as_deref(), code.as_ref(), palette)
+            super::markdown::highlight_code_4hue(lang.as_deref(), code.as_ref(), &palette)
         })
         .install(cx);
 }

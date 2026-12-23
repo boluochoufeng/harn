@@ -10,9 +10,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
-use super::input_guard::SubmitTrigger;
 use super::stage::ConversationAction;
 use super::state::ConversationState;
+use super::submit_guard::SubmitTrigger;
 use crate::fixtures::SampleThread;
 use crate::ui::HarnPalette;
 
@@ -67,14 +67,14 @@ pub(super) fn render_composer_dock<V: 'static>(
                         .child(
                             h_flex()
                                 .gap(px(4.))
-                                .child(composer_pill(model_label, palette))
-                                .child(composer_pill_with_icon(LucideIcon::Brain, "High", palette))
-                                .child(composer_pill("Approve for me", palette)),
+                                .child(composer_pill(model_label, &palette))
+                                .child(composer_pill_with_icon(LucideIcon::Brain, "High", &palette))
+                                .child(composer_pill("Approve for me", &palette)),
                         )
                         .child(
                             h_flex()
                                 .gap(px(8.))
-                                .child(render_context_ring(palette))
+                                .child(render_context_ring(&palette))
                                 .child(
                                     h_flex()
                                         .id("composer-send-circle")
@@ -108,14 +108,15 @@ pub(super) fn render_composer_dock<V: 'static>(
 }
 
 /// Understated composer dropdown pill matching Web's model and permission selectors.
-fn composer_pill(label: &str, palette: HarnPalette) -> impl IntoElement {
+fn composer_pill(label: &str, palette: &HarnPalette) -> impl IntoElement {
+    let hover = palette.hover;
     h_flex()
         .h(px(28.))
         .px(px(10.))
         .gap(px(4.))
         .rounded_full()
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover))
+        .hover(move |style| style.bg(hover))
         .child(
             div()
                 .text_size(px(12.5))
@@ -134,15 +135,16 @@ fn composer_pill(label: &str, palette: HarnPalette) -> impl IntoElement {
 fn composer_pill_with_icon(
     icon: impl IconNamed,
     label: &str,
-    palette: HarnPalette,
+    palette: &HarnPalette,
 ) -> impl IntoElement {
+    let hover = palette.hover;
     h_flex()
         .h(px(28.))
         .px(px(10.))
         .gap(px(5.))
         .rounded_full()
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover))
+        .hover(move |style| style.bg(hover))
         .child(Icon::new(icon).size(px(12.)).text_color(palette.fg_muted))
         .child(
             div()
@@ -159,14 +161,15 @@ fn composer_pill_with_icon(
 }
 
 /// Minimal circular context usage indicator matching `ContextRing.tsx`.
-fn render_context_ring(palette: HarnPalette) -> impl IntoElement {
+fn render_context_ring(palette: &HarnPalette) -> impl IntoElement {
+    let hover = palette.hover;
     h_flex()
         .size(px(22.))
         .flex_shrink_0()
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover))
+        .hover(move |style| style.bg(hover))
         .child(
             div()
                 .size(px(15.))
