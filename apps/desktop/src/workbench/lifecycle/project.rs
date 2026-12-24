@@ -1,6 +1,6 @@
 //! Browses daemon directories without resolving or trimming paths on the desktop host.
 
-use super::{Form, Modal, Submission, field, optional};
+use super::{Form, Modal, Submission, advanced_button, field, field_label, optional, text_input};
 use crate::daemon::Operation;
 use crate::ui::{HarnFonts, HarnPalette};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -163,37 +163,24 @@ impl ProjectForm {
     ) -> AnyElement {
         let fonts = HarnFonts::global(cx);
         let picker_visible = self.picker_visible();
-        let label = |text: &'static str| {
-            div()
-                .mb_1()
-                .text_size(px(12.))
-                .text_color(palette.fg_2)
-                .child(text)
-        };
-        let input = |id: &'static str, field: Input| {
-            div()
-                .id(id)
-                .test_support()
-                .w_full()
-                .child(field.small().disabled(busy))
-        };
         let help = "Must be an existing directory on the harnd host. Opens directly as the project \
                     folder; use + anytime to create isolated Git worktrees.";
         v_flex()
             .w_full()
             .items_start()
-            .child(label("Project folder path"))
+            .child(field_label("Project folder path", palette))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap_2()
                     .child(
-                        div().flex_1().min_w_0().child(input(
+                        div().flex_1().min_w_0().child(text_input(
                             "project-path",
                             Input::new(&self.path)
                                 .font_family(fonts.mono.clone())
                                 .aria_label("Project folder path"),
+                            busy,
                         )),
                     )
                     .child(
@@ -228,21 +215,7 @@ impl ProjectForm {
                     .child(help),
             )
             .child(
-                Button::new("project-advanced")
-                    .ghost()
-                    .compact()
-                    .small()
-                    .mt_3()
-                    .px_0()
-                    .icon(if self.advanced {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .aria_expanded(self.advanced)
-                    .accessibility_label("Advanced")
-                    .text_color(palette.fg_2)
-                    .child(div().text_size(px(12.5)).font_medium().child("Advanced"))
+                advanced_button("project-advanced", self.advanced, palette)
                     .disabled(busy)
                     .on_click(cx.listener(|m, _, _, cx| {
                         if let Form::Add(p) = &mut m.form {
@@ -262,18 +235,19 @@ impl ProjectForm {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(label("Display name (optional)"))
-                                .child(input(
+                                .child(field_label("Display name (optional)", palette))
+                                .child(text_input(
                                     "project-name",
                                     Input::new(&self.name).aria_label("Display name (optional)"),
+                                    busy,
                                 )),
                         )
                         .child(
                             v_flex()
                                 .w(px(BASE_REF_COL_WIDTH_PX))
                                 .flex_shrink_0()
-                                .child(label("Base ref (optional)"))
-                                .child(input(
+                                .child(field_label("Base ref (optional)", palette))
+                                .child(text_input(
                                     "project-base-ref",
                                     Input::new(&self.base_ref)
                                         .aria_label("Base ref (optional)")
@@ -283,6 +257,7 @@ impl ProjectForm {
                                         .when(self.base_ref.read(cx).value().is_empty(), |input| {
                                             input.text_size(px(10.))
                                         }),
+                                    busy,
                                 )),
                         ),
                 )

@@ -11,8 +11,10 @@ use crate::daemon::{Operation, SessionGen};
 use crate::ui::HarnPalette;
 use commands::{Palette, PaletteCommand};
 use create::Create;
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::{Radio, StyledExt as _};
 use gpui_kit::component::{
-    Disableable as _, WindowExt as _,
+    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogEntrance,
     h_flex,
@@ -21,9 +23,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, px,
+    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, div, px,
 };
 use harn_client::{ClientError, ClientHandle};
 use harn_protocol::{ProjectId, WorkspaceId};
@@ -69,13 +72,7 @@ impl WorkbenchView {
         }
     }
 
-    fn present(
-        &mut self,
-        form: Form,
-        title: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn present(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity();
         let alert = matches!(form, Form::Remove(_));
         let session = self.daemon.status().session;
@@ -106,12 +103,13 @@ impl WorkbenchView {
                 match &modal.form {
                     Form::Palette(p) => p.state.focus_handle(cx),
                     Form::Add(p) => p.path.focus_handle(cx),
-                    Form::Create(c) => c.name.focus_handle(cx),
-                    Form::Remove(_) => modal.cancel.clone(),
+                    Form::Create(c) if c.ready(cx) => modal.confirm.clone(),
+                    Form::Create(_) | Form::Remove(_) => modal.cancel.clone(),
                 }
                 .focus(window, cx);
             }
-            content.clone()
+            let (title, width) = content.read(cx).dialog_header(cx);
+            (content.clone(), title, width)
         };
         let identity = modal.entity_id();
         let weak = cx.weak_entity();
@@ -131,31 +129,39 @@ impl WorkbenchView {
         let id = if alert {
             let footer = FormFooter::new(&modal, cx);
             window.open_alert_dialog(cx, move |dialog, window, cx| {
-                dialog
-                    .title(title)
-                    .width(px(530.))
-                    .centered()
-                    .entrance(DialogEntrance::None)
-                    .on_ok(|_, _, _| false)
-                    .on_close(close.clone())
-                    .child(init(window, cx))
-                    .footer(footer.clone())
-            })
-        } else {
-            let footer = (!matches!(modal.read(cx).form, Form::Palette(_)))
-                .then(|| FormFooter::new(&modal, cx));
-            window.open_dialog(cx, move |dialog, window, cx| {
-                let content = init(window, cx);
-                let width = match &content.read(cx).form {
-                    Form::Add(p) => p.dialog_width(),
-                    _ => px(560.),
-                };
+                let (content, title, width) = init(window, cx);
                 dialog
                     .title(title)
                     .width(width)
                     .centered()
                     .entrance(DialogEntrance::None)
                     .on_ok(|_, _, _| false)
+                    .on_close(close.clone())
+                    .child(content)
+                    .footer(footer.clone())
+            })
+        } else {
+            let footer = (!matches!(modal.read(cx).form, Form::Palette(_)))
+                .then(|| FormFooter::new(&modal, cx));
+            window.open_dialog(cx, move |dialog, window, cx| {
+                let (content, title, width) = init(window, cx);
+                let confirm = content.clone();
+                dialog
+                    .title(title)
+                    .width(width)
+                    .centered()
+                    .entrance(DialogEntrance::None)
+                    // The dialog handles Enter before the focused button can activate.
+                    .on_ok(move |_, window, cx| {
+                        confirm.update(cx, |modal, cx| {
+                            if matches!(modal.form, Form::Create(_))
+                                && modal.confirm.is_focused(window)
+                            {
+                                modal.submit(window, cx);
+                            }
+                        });
+                        false
+                    })
                     .on_close(close.clone())
                     .child(content)
                     .when_some(footer.clone(), |dialog, footer| dialog.footer(footer))
@@ -171,16 +177,98 @@ impl WorkbenchView {
     }
 }
 
-fn field(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+fn field(
+    placeholder: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
 }
 
-fn input(id: &'static str, state: &Entity<InputState>, busy: bool) -> impl IntoElement {
+fn field_label(text: &'static str, palette: HarnPalette) -> impl IntoElement {
+    div()
+        .mb_1()
+        .text_size(px(12.))
+        .text_color(palette.fg_2)
+        .child(text)
+}
+
+fn text_input(id: &'static str, input: Input, busy: bool) -> impl IntoElement {
     div()
         .id(id)
         .test_support()
         .w_full()
-        .child(Input::new(state).disabled(busy))
+        .child(input.small().disabled(busy))
+}
+
+fn advanced_button(id: &'static str, expanded: bool, palette: HarnPalette) -> Button {
+    Button::new(id)
+        .ghost()
+        .compact()
+        .small()
+        .mt_3()
+        .px_0()
+        .icon(if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        })
+        .aria_expanded(expanded)
+        .accessibility_label("Advanced")
+        .text_color(palette.fg_2)
+        .child(div().text_size(px(12.5)).font_medium().child("Advanced"))
+}
+
+fn choice(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    busy: bool,
+    palette: HarnPalette,
+    select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Radio {
+    let radio = Radio::new(id)
+        .accessibility_label(label)
+        .checked(selected)
+        .disabled(busy)
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .text_size(px(12.5))
+        .text_color(palette.fg_2)
+        .when(selected, |el| {
+            el.bg(palette.canvas)
+                .border_color(palette.border_strong)
+                .text_color(palette.fg)
+        })
+        .when(!busy, |el| {
+            el.cursor_pointer()
+                .focus_visible(move |s| s.border_color(palette.fg_2))
+        })
+        .when(!busy && !selected, |el| {
+            el.hover(move |s| s.bg(palette.hover))
+        })
+        .when(busy, |el| el.opacity(0.5));
+    // Radio only emits changes for a new selection. Re-selecting a branch clears its error.
+    if selected && !busy {
+        radio.on_click(select)
+    } else {
+        radio.on_change(move |_, event, window, cx| select(event, window, cx))
+    }
+}
+
+fn warning_heading(text: &'static str, fg: Hsla) -> impl IntoElement {
+    h_flex()
+        .gap_1p5()
+        .text_size(px(12.5))
+        .font_semibold()
+        .text_color(fg)
+        .child(
+            Icon::new(LucideIcon::TriangleAlert)
+                .size(px(14.))
+                .text_color(fg)
+                .flex_shrink_0(),
+        )
+        .child(text)
 }
 
 fn optional(value: &Entity<InputState>, cx: &App) -> Option<String> {
@@ -189,6 +277,19 @@ fn optional(value: &Entity<InputState>, cx: &App) -> Option<String> {
 }
 
 impl Modal {
+    fn dialog_header(&self, cx: &App) -> (String, Pixels) {
+        let owner = self.owner.upgrade();
+        let catalog = owner
+            .as_ref()
+            .and_then(|view| view.read(cx).daemon.status().catalog.as_deref());
+        match &self.form {
+            Form::Palette(_) => ("Threads and actions".into(), px(560.)),
+            Form::Add(p) => ("Add project to Local".into(), p.dialog_width()),
+            Form::Create(c) => (c.dialog_title(catalog), c.dialog_width()),
+            Form::Remove(r) => (r.dialog_title(catalog), r.dialog_width()),
+        }
+    }
+
     fn watch_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let inputs = match &self.form {
             Form::Add(p) => vec![

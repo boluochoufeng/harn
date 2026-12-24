@@ -1,29 +1,37 @@
 //! Checks worktree bases and resolves branch conflicts against known daemon paths.
 
 use super::{
-    Form, Modal, PaletteCommand, ProjectId, Submission, WorkspaceId, field, input, optional,
+    Form, Modal, PaletteCommand, ProjectId, Submission, WorkspaceId, advanced_button, choice,
+    field, field_label, optional, text_input, warning_heading,
 };
 use crate::catalog::CatalogState;
 use crate::daemon::{DaemonStatusModel, Operation};
-use crate::ui::HarnPalette;
+use crate::ui::{HarnFonts, HarnPalette};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::{RadioGroup, StyledExt as _};
 use gpui_kit::component::{
-    Disableable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
     h_flex,
-    input::InputState,
+    input::{Input, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    AnyElement, App, Axis, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, div, px,
 };
 use harn_protocol::{
     RpcErrorKind, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
     WorkspaceCreatePreflightResult as Check,
 };
 use std::time::Duration;
+
+/// Matches the Web workspace dialog and keeps both branch options on one row.
+const DIALOG_WIDTH_PX: f32 = 480.0;
+/// Describes the daemon default until an existing branch is required.
+const NEW_BRANCH_HINT: &str = "Auto-generated (harn-…)";
 
 /// Coalesces base edits before asking the daemon to resolve a Git reference.
 const BASE_DELAY: Duration = Duration::from_millis(300);
@@ -59,25 +67,87 @@ fn normalized(path: &str) -> String {
     }
 }
 
+fn default_base<'a>(
+    catalog: Option<&'a CatalogState>,
+    project: &ProjectId,
+    parent: Option<&WorkspaceId>,
+) -> &'a str {
+    if let Some(w) = parent.and_then(|id| catalog?.workspace(id)) {
+        return &w.branch_or_change;
+    }
+    catalog
+        .and_then(|c| c.projects.iter().find(|p| p.id == *project))
+        .map_or("main", |p| &p.default_base_ref)
+}
+
 impl Create {
     /// Starts with a new branch and optional parent worktree.
     pub(super) fn new(
         project: ProjectId,
         parent: Option<WorkspaceId>,
+        catalog: Option<&CatalogState>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        let base = default_base(catalog, &project, parent.as_ref());
+        let hint = if parent.is_some() {
+            format!("Inherit ({base})")
+        } else {
+            format!("Default ({base})")
+        };
         Self {
             project,
             parent,
-            name: field("Workspace name (optional)", window, cx),
-            branch: field("Branch name", window, cx),
-            base: field("Base ref (optional)", window, cx),
+            name: field("Defaults to branch name", window, cx),
+            branch: field(NEW_BRANCH_HINT, window, cx),
+            base: field(hint, window, cx),
             existing: false,
             advanced: false,
             version: 0,
             check: None,
             conflict: None,
+        }
+    }
+
+    /// Returns the fixed width shared by both creation modes.
+    pub(super) fn dialog_width(&self) -> Pixels {
+        px(DIALOG_WIDTH_PX)
+    }
+
+    /// Names the live project or the branch supplying the parent worktree.
+    pub(super) fn dialog_title(&self, catalog: Option<&CatalogState>) -> String {
+        match &self.parent {
+            Some(id) => catalog.and_then(|c| c.workspace(id)).map_or_else(
+                || "Create Child Worktree".into(),
+                |w| format!("Create child worktree from {}", w.branch_or_change),
+            ),
+            None => catalog
+                .and_then(|c| c.projects.iter().find(|p| p.id == self.project))
+                .map_or_else(
+                    || "New Workspace".into(),
+                    |p| format!("New isolated workspace in {}", p.name),
+                ),
+        }
+    }
+
+    fn summary(&self, catalog: &CatalogState, cx: &App) -> String {
+        let base = match &self.check {
+            Some(Ok(Check::Ready { resolved_base_ref })) => resolved_base_ref.clone(),
+            _ => optional(&self.base, cx).unwrap_or_else(|| {
+                default_base(Some(catalog), &self.project, self.parent.as_ref()).to_owned()
+            }),
+        };
+        match (self.existing, optional(&self.branch, cx)) {
+            (true, Some(branch)) => format!(
+                "Creates an isolated worktree checking out existing branch {branch}. Diffs compare against {base}."
+            ),
+            (true, None) => {
+                "Creates an isolated worktree checking out an existing local branch.".into()
+            }
+            (false, Some(branch)) => {
+                format!("Creates an isolated worktree on new branch {branch} from {base}.")
+            }
+            (false, None) => format!("Creates an isolated worktree on a new branch from {base}."),
         }
     }
 
@@ -152,12 +222,12 @@ impl Create {
         )
     }
 
-    fn message(&self) -> String {
-        match &self.check {
+    fn preflight_message(&self) -> Option<String> {
+        Some(match &self.check {
             None => "Checking project and base…".into(),
             Some(Err(err)) => err.clone(),
             Some(Ok(check)) => match check {
-                Check::Ready { resolved_base_ref } => format!("Base · {resolved_base_ref}"),
+                Check::Ready { .. } => return None,
                 Check::NotGitRepository => {
                     "Initialize a Git repository to create worktrees.".into()
                 }
@@ -176,7 +246,232 @@ impl Create {
                 }
                 _ => "Unsupported preflight result.".into(),
             },
+        })
+    }
+
+    fn preflight_card(
+        &self,
+        disabled: bool,
+        palette: HarnPalette,
+        cx: &Context<Modal>,
+    ) -> Option<impl IntoElement> {
+        let message = self.preflight_message()?;
+        let (icon, fg, bg, border) = match &self.check {
+            None => (
+                LucideIcon::LoaderCircle,
+                palette.fg_muted,
+                palette.elevated,
+                palette.border,
+            ),
+            Some(Ok(_)) => (
+                LucideIcon::TriangleAlert,
+                palette.decision_fg,
+                palette.decision_bg,
+                palette.decision_bd,
+            ),
+            Some(Err(_)) => (
+                LucideIcon::CircleAlert,
+                palette.error_fg,
+                palette.error_bg,
+                palette.error_bd,
+            ),
+        };
+        let label = div()
+            .id("preflight")
+            .aria_label(message.clone())
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .child(message);
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .rounded(px(8.))
+                .px_3()
+                .py_2()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(12.))
+                .text_color(fg)
+                .child(Icon::new(icon).size(px(14.)).text_color(fg).flex_shrink_0())
+                .child(label)
+                .when(self.check.is_some(), |el| {
+                    el.child(
+                        Button::new("retry-preflight")
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .label("Retry check")
+                            .disabled(disabled)
+                            .on_click(cx.listener(|m, _, w, cx| m.preflight(w, cx))),
+                    )
+                }),
+        )
+    }
+
+    fn branch_mode(
+        &self,
+        busy: bool,
+        palette: HarnPalette,
+        cx: &Context<Modal>,
+    ) -> impl IntoElement {
+        let segment = |id, label: &'static str, existing| {
+            let selected = self.existing == existing;
+            let select = cx.listener(move |m, _, window, cx| {
+                if let Form::Create(c) = &mut m.form {
+                    c.existing = existing;
+                    c.conflict = None;
+                    m.error = None;
+                    let hint = if existing {
+                        "feat/existing-branch"
+                    } else {
+                        NEW_BRANCH_HINT
+                    };
+                    c.branch
+                        .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+                    cx.notify();
+                }
+            });
+            choice(id, label, selected, busy, palette, select)
+                .flex_1()
+                .rounded(px(5.))
+                .py_1()
+                .text_center()
+                .when(selected, |el| el.font_medium())
+                .child(label)
+        };
+        RadioGroup::new("branch-mode")
+            .axis(Axis::Horizontal)
+            .aria_label("Branch mode")
+            .h_flex()
+            .w_full()
+            .gap_1()
+            .rounded(px(7.))
+            .bg(palette.elevated)
+            .border_1()
+            .border_color(palette.border)
+            .p_1()
+            .child(segment("new-branch", "New branch", false))
+            .child(segment("existing-branch", "Existing local branch", true))
+    }
+
+    fn conflict_card(
+        &self,
+        path: &str,
+        catalog: &CatalogState,
+        busy: bool,
+        palette: HarnPalette,
+        cx: &Context<Modal>,
+    ) -> impl IntoElement {
+        let target = normalized(path);
+        let mut card = v_flex()
+            .w_full()
+            .gap_2()
+            .rounded(px(8.))
+            .p_3()
+            .bg(palette.decision_bg)
+            .border_1()
+            .border_color(palette.decision_bd)
+            .text_size(px(11.5))
+            .text_color(palette.decision_fg)
+            .child(warning_heading(
+                "Branch already in use",
+                palette.decision_fg,
+            ))
+            .child(
+                div()
+                    .font_family(HarnFonts::global(cx).mono)
+                    .child(format!("Conflict path: {path}")),
+            );
+        if let Some(w) = catalog
+            .workspaces
+            .iter()
+            .filter(|w| !target.is_empty() && normalized(&w.path) == target)
+            .min_by_key(|w| w.project_id != self.project)
+        {
+            let id = w.id.clone();
+            card = card.child(
+                h_flex().child(
+                    Button::new("jump-conflict")
+                        .primary()
+                        .xsmall()
+                        .label(format!("Jump to {}", w.name))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |m, _, w, cx| {
+                            m.finish(Some(PaletteCommand::Workspace(id.clone())), w, cx)
+                        })),
+                ),
+            );
+        } else {
+            card = card.child(div().text_color(palette.fg_muted).child(
+                "This branch is checked out outside Harn. Switch branches there or choose a different branch name."
+            ));
         }
+        card
+    }
+
+    fn advanced_fields(
+        &self,
+        busy: bool,
+        palette: HarnPalette,
+        cx: &Context<Modal>,
+    ) -> impl IntoElement {
+        let fonts = HarnFonts::global(cx);
+        let branch_label = if self.existing {
+            "Existing local branch"
+        } else {
+            "New branch name (optional)"
+        };
+        let base_label = if self.existing {
+            "Base ref for diffs (optional)"
+        } else {
+            "Base ref (optional)"
+        };
+        let field = |id, label, input: Input| {
+            v_flex()
+                .w_full()
+                .child(field_label(label, palette))
+                .child(text_input(id, input.aria_label(label), busy))
+        };
+        let help = if self.existing {
+            "Checks out this branch into a new worktree. Base ref below is only used for Diff comparisons."
+        } else {
+            "Leave blank to generate a branch name automatically."
+        };
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(field(
+                "workspace-name",
+                "Workspace name (optional)",
+                Input::new(&self.name),
+            ))
+            .when(self.parent.is_none(), |body| {
+                body.child(self.branch_mode(busy, palette, cx))
+            })
+            .child(
+                v_flex()
+                    .items_start()
+                    .child(field(
+                        "branch-name",
+                        branch_label,
+                        Input::new(&self.branch).font_family(fonts.mono.clone()),
+                    ))
+                    .child(
+                        div()
+                            .mt_1()
+                            .text_size(px(11.5))
+                            .text_color(palette.fg_muted)
+                            .child(help),
+                    ),
+            )
+            .child(field(
+                "base-ref",
+                base_label,
+                Input::new(&self.base).font_family(fonts.mono),
+            ))
     }
 
     /// Shows preflight feedback and conflict navigation alongside editable settings.
@@ -190,54 +485,25 @@ impl Create {
         let Some(c) = &status.catalog else {
             return div().into_any_element();
         };
-        let project = c
-            .projects
-            .iter()
-            .find(|p| p.id == self.project)
-            .map_or("", |p| p.name.as_str());
-        let context = self
-            .parent
-            .as_ref()
-            .and_then(|p| c.workspace(p))
-            .map_or_else(|| project.to_owned(), |w| format!("{project} / {}", w.name));
-        let message = self.message();
-        let mut body = v_flex()
+        let summary = self.summary(c, cx);
+        v_flex()
             .w_full()
-            .gap_2()
-            .child(context)
-            .child(input("workspace-name", &self.name, busy))
-            .when(self.parent.is_none(), |el| {
-                el.child(
-                    Checkbox::new("existing-branch")
-                        .label("Use an existing branch")
-                        .checked(self.existing)
-                        .disabled(busy)
-                        .on_click(cx.listener(|m, existing, _, cx| {
-                            if let Form::Create(c) = &mut m.form {
-                                c.existing = *existing;
-                                c.conflict = None;
-                                m.error = None;
-                                cx.notify();
-                            }
-                        })),
-                )
-            })
-            .child(if self.existing {
-                "Branch required · Base ref is only used for Diff."
-            } else {
-                "New branch · Leave blank to generate a name."
-            })
-            .child(input("branch-name", &self.branch, busy))
+            .gap_3()
+            .child(
+                div()
+                    .id("create-summary")
+                    .aria_label(summary.clone())
+                    .test_support()
+                    .text_size(px(12.5))
+                    .text_color(palette.fg_2)
+                    .child(summary),
+            )
+            .children(self.preflight_card(busy || !status.synced, palette, cx))
             .child(
                 h_flex().child(
-                    Button::new("advanced")
-                        .ghost()
-                        .compact()
-                        .label(if self.advanced {
-                            "Hide advanced options"
-                        } else {
-                            "Advanced options"
-                        })
+                    advanced_button("advanced", self.advanced, palette)
+                        .mt_0()
+                        .disabled(busy)
                         .on_click(cx.listener(|m, _, _, cx| {
                             if let Form::Create(c) = &mut m.form {
                                 c.advanced = !c.advanced;
@@ -246,65 +512,13 @@ impl Create {
                         })),
                 ),
             )
-            .when(self.advanced, |el| {
-                el.child(input("base-ref", &self.base, busy))
+            .when(self.advanced, |body| {
+                body.child(self.advanced_fields(busy, palette, cx))
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("preflight")
-                            .aria_label(message.clone())
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .child(message),
-                    )
-                    .when(self.check.is_some(), |el| {
-                        el.child(
-                            Button::new("retry-preflight")
-                                .compact()
-                                .label("Check again")
-                                .disabled(busy || !status.synced)
-                                .on_click(cx.listener(|m, _, w, cx| m.preflight(w, cx))),
-                        )
-                    }),
-            );
-        if let Some(path) = &self.conflict {
-            let target = normalized(path);
-            let mut conflict = v_flex()
-                .w_full()
-                .gap_2()
-                .rounded_md()
-                .p_2()
-                .bg(palette.decision_bg)
-                .text_color(palette.decision_fg)
-                .child(format!("Branch already in use at {path}"));
-            if let Some(w) = c
-                .workspaces
-                .iter()
-                .filter(|w| !target.is_empty() && normalized(&w.path) == target)
-                .min_by_key(|w| w.project_id != self.project)
-            {
-                let id = w.id.clone();
-                conflict = conflict.child(
-                    h_flex().child(
-                        Button::new("jump-conflict")
-                            .compact()
-                            .label("Jump to workspace")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |m, _, w, cx| {
-                                m.finish(Some(PaletteCommand::Workspace(id.clone())), w, cx)
-                            })),
-                    ),
-                );
-            }
-            body = body.child(conflict);
-        }
-        body.into_any_element()
+            .when_some(self.conflict.as_deref(), |body, path| {
+                body.child(self.conflict_card(path, c, busy, palette, cx))
+            })
+            .into_any_element()
     }
 }
 
@@ -328,7 +542,7 @@ impl Modal {
     }
 
     /// Resolves the current base and rejects superseded replies.
-    pub(super) fn preflight(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Form::Create(c) = &mut self.form else {
             return;
         };
@@ -351,9 +565,9 @@ impl Modal {
             }
             return;
         };
-        self.task = Some(cx.spawn(async move |this, cx| {
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.await else { return };
-            let _ = this.update(cx, |m, cx| {
+            let _ = this.update_in(cx, |m, window, cx| {
                 if m.current(cx)
                     && let Form::Create(c) = &mut m.form
                     && version == c.version
@@ -365,6 +579,16 @@ impl Modal {
                             | Check::ParentHeadUnresolvable { .. })
                     );
                     c.check = Some(result.map_err(|err| err.to_string()));
+                    if c.ready(cx)
+                        && ![&c.name, &c.branch, &c.base]
+                            .iter()
+                            .any(|input| input.focus_handle(cx).is_focused(window))
+                        && m.owner
+                            .upgrade()
+                            .is_some_and(|view| view.read(cx).daemon.status().synced)
+                    {
+                        m.confirm.focus(window, cx);
+                    }
                     cx.notify();
                 }
             });

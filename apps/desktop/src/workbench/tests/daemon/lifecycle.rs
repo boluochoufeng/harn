@@ -136,10 +136,39 @@ impl Desktop {
     fn has(&mut self, id: &'static str) -> bool {
         self.cx.update(|w, _| w.try_find(id).is_some())
     }
+    fn assert_choice(&mut self, selected: &'static str, other: &'static str) {
+        self.cx.update(|w, _| {
+            assert_eq!(w.find(selected).checked(), Some(true), "{selected}");
+            assert_eq!(w.find(other).checked(), Some(false), "{other}");
+        });
+    }
     fn wait(&mut self, id: &'static str) {
         wait_until(&mut self.cx, WAIT_TIMEOUT, id, |cx| {
             cx.update(|w, _| w.try_find(id).is_some())
         });
+    }
+    fn assert_base_hint(&mut self, hint: &str) {
+        self.click("base-ref");
+        self.cx.update(|w, cx| {
+            let input = w.focused_input(cx).unwrap();
+            let state = input.as_input().unwrap().read(cx);
+            assert_eq!(state.presentation().placeholder().as_str(), hint);
+        });
+    }
+    fn wait_for_create_ready(&mut self) {
+        // The summary can show the requested base before the daemon resolves it.
+        wait_until(
+            &mut self.cx,
+            WAIT_TIMEOUT,
+            "workspace preflight ready",
+            |cx| {
+                cx.update(|w, _| {
+                    w.try_find("preflight").is_none()
+                        && w.find("form-confirm").disabled() != Some(true)
+                })
+            },
+        );
+        assert!(!self.has("retry-preflight"));
     }
     fn wait_for_listing(&mut self) {
         wait_until(&mut self.cx, WAIT_TIMEOUT, "folder listing ready", |cx| {
@@ -318,6 +347,8 @@ fn window_ime_escape_stops_at_marked_text_then_query_then_dialog(cx: &mut TestAp
     d.closed();
     d.primary("shift-n");
     d.request("workspace.preflight_create");
+    d.click("advanced");
+    d.click("workspace-name");
     d.composition();
     assert!(d.has("workspace-name"));
     assert!(d.requests.try_recv().is_err());
@@ -329,7 +360,8 @@ fn window_ime_escape_stops_at_marked_text_then_query_then_dialog(cx: &mut TestAp
 fn delete_thread_focus_tracks_blockers_and_not_found_dismisses(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
     d.command("delete thread");
-    assert!(d.has("form-confirm"));
+    d.cx.update(|w, _| assert_eq!(w.find("surface").bounds().size.width, px(460.)));
+    assert_eq!(element_label(&mut d.cx, "form-confirm"), "Delete thread");
     d.cx.update(|w, _| assert_eq!(w.find("form-cancel").focused(), Some(true)));
     d.key("tab");
     d.cx.update(|w, _| assert_eq!(w.find("form-confirm").focused(), Some(true)));
@@ -371,6 +403,9 @@ fn project_removal_rechecks_differences_and_invalidates_force_on_push(cx: &mut T
     let mut d = Desktop::open(cx);
     d.command("remove project");
     d.contains("removal-scope", "main");
+    d.contains("removal-scope", "delete records for all 2 workspace");
+    assert_eq!(element_label(&mut d.cx, "form-confirm"), "Remove project");
+    d.cx.update(|w, _| assert_eq!(w.find("surface").bounds().size.width, px(480.)));
     d.key("enter");
     assert!(d.requests.try_recv().is_err());
     if !d.has("form-confirm") {
@@ -381,18 +416,31 @@ fn project_removal_rechecks_differences_and_invalidates_force_on_push(cx: &mut T
     assert_eq!(req.params.as_ref().unwrap()["remove_mode"], "safe");
     d.error(req, dirty());
     d.contains("dirty-warning", "4 uncommitted");
+    assert_eq!(
+        element_label(&mut d.cx, "form-confirm"),
+        "Force remove project"
+    );
     d.click("force-consent");
-    d.change(json!({"kind":"workspace_upserted","workspace":workspace("extra")}));
+    let mut extra = workspace("extra");
+    extra["id"] = json!("ws_extra");
+    d.change(json!({"kind":"workspace_upserted","workspace":extra}));
     d.contains("scope-changes", "Added · Worktree extra");
+    d.contains("removal-scope", "Worktree extra");
+    assert!(!element_label(&mut d.cx, "removal-scope").contains("ws_"));
+    assert!(!element_label(&mut d.cx, "scope-changes").contains("ws_"));
+    assert_eq!(
+        element_label(&mut d.cx, "form-confirm"),
+        "Confirm updated scope"
+    );
     assert!(!d.has("force-consent"));
     d.click("form-confirm");
     let req = d.request("project.remove");
     assert_eq!(req.params.as_ref().unwrap()["remove_mode"], "safe");
     assert_eq!(
         req.params.as_ref().unwrap()["expected_workspace_ids"],
-        json!(["child", "extra", "main"])
+        json!(["child", "main", "ws_extra"])
     );
-    d.change(json!({"kind":"workspaces_removed","removed_workspace_ids":["extra"],"detached_child_ids":[]}));
+    d.change(json!({"kind":"workspaces_removed","removed_workspace_ids":["ws_extra"],"detached_child_ids":[]}));
     d.error(
         req,
         RpcErrorKind::WorkspacesChanged {
@@ -403,6 +451,7 @@ fn project_removal_rechecks_differences_and_invalidates_force_on_push(cx: &mut T
         },
     );
     d.contains("scope-changes", "Removed · Worktree extra");
+    assert!(!element_label(&mut d.cx, "scope-changes").contains("ws_"));
     wait_until(&mut d.cx, WAIT_TIMEOUT, "scope ready", |cx| {
         cx.update(|w, _| w.find("form-confirm").disabled() != Some(true))
     });
@@ -440,10 +489,22 @@ fn project_removal_rechecks_differences_and_invalidates_force_on_push(cx: &mut T
 #[gpui_kit::test]
 fn workspace_policy_revokes_force_and_submits_only_reviewed_descendants(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
-    d.change(json!({"kind":"workspace_upserted","workspace":workspace("grand")}));
-    d.wait("ws-row-grand");
     d.click("ws-row-child");
     d.command("remove workspace");
+    d.contains("removal-scope", "child");
+    d.contains("removal-scope", "delete the selected workspace records");
+    assert_eq!(element_label(&mut d.cx, "form-confirm"), "Remove workspace");
+    d.cx.update(|w, _| assert_eq!(w.find("surface").bounds().size.width, px(480.)));
+    assert!(!d.has("keep-children") && !d.has("remove-children"));
+    d.change(json!({"kind":"workspace_upserted","workspace":workspace("grand")}));
+    d.wait("ws-row-grand");
+    d.contains("removal-scope", "Child worktrees");
+    d.assert_choice("keep-children", "remove-children");
+    d.click("remove-children");
+    d.assert_choice("remove-children", "keep-children");
+    assert!(!element_label(&mut d.cx, "removal-scope").contains("Child worktrees"));
+    d.click("keep-children");
+    d.assert_choice("keep-children", "remove-children");
     d.contains("removal-scope", "Child worktrees");
     d.click("form-confirm");
     let req = d.request("workspace.remove");
@@ -453,7 +514,10 @@ fn workspace_policy_revokes_force_and_submits_only_reviewed_descendants(cx: &mut
     );
     d.error(req, dirty());
     d.wait("force-consent");
+    assert_eq!(element_label(&mut d.cx, "form-confirm"), "Force remove");
     d.click("force-consent");
+    d.click("keep-children");
+    d.cx.update(|w, _| assert_eq!(w.find("force-consent").checked(), Some(true)));
     d.click("remove-children");
     assert!(!d.has("dirty-warning"));
     d.click("form-confirm");
@@ -562,21 +626,35 @@ fn create_checks_every_preflight_outcome_and_jumps_to_existing_branch(cx: &mut T
             json!({"kind":"invalid_base_ref","base_ref":"bad","reason":"invalid name"}),
             "invalid name",
         ),
-        (
-            json!({"kind":"ready","resolved_base_ref":"main"}),
-            "Base · main",
-        ),
     ] {
         d.click("retry-preflight");
         let req = d.request("workspace.preflight_create");
         d.ok(req, outcome);
         d.contains("preflight", message);
+        assert!(d.has("retry-preflight"));
     }
-    assert!(d.has("base-ref"));
+    d.click("retry-preflight");
+    let req = d.request("workspace.preflight_create");
+    d.ok(req, json!({"kind":"ready","resolved_base_ref":"main"}));
+    d.wait_for_create_ready();
+    d.contains("create-summary", "from main");
+    assert!(d.has("base-ref") && d.has("branch-name") && d.has("workspace-name"));
+    d.cx.update(|w, _| assert_eq!(w.find("surface").bounds().size.width, px(480.)));
+    d.assert_base_hint("Default (main)");
+    d.assert_choice("new-branch", "existing-branch");
     d.click("existing-branch");
+    d.assert_choice("existing-branch", "new-branch");
     d.cx.update(|w, _| assert_eq!(w.find("form-confirm").disabled(), Some(true)));
+    d.click("new-branch");
+    d.assert_choice("new-branch", "existing-branch");
+    d.cx.update(|w, _| assert_ne!(w.find("form-confirm").disabled(), Some(true)));
+    d.click("existing-branch");
     d.click("branch-name");
     d.input("topic");
+    d.contains(
+        "create-summary",
+        "existing branch topic. Diffs compare against main.",
+    );
     d.click("form-confirm");
     let req = d.request("workspace.create");
     assert_eq!(
@@ -596,6 +674,29 @@ fn create_checks_every_preflight_outcome_and_jumps_to_existing_branch(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn ready_preflight_updates_the_summary_without_interrupting_advanced_edits(
+    cx: &mut TestAppContext,
+) {
+    let mut d = Desktop::open(cx);
+    for field in ["workspace-name", "branch-name"] {
+        d.primary("shift-n");
+        let req = d.request("workspace.preflight_create");
+        d.click("advanced");
+        d.click(field);
+        d.input("topic");
+        d.ok(
+            req,
+            json!({"kind":"ready","resolved_base_ref":"origin/main"}),
+        );
+        d.wait_for_create_ready();
+        d.contains("create-summary", "from origin/main");
+        d.cx.update(|w, cx| assert_eq!(w.focused_input(cx).unwrap().value(cx), "topic"));
+        d.key("escape");
+        d.closed();
+    }
+}
+
+#[gpui_kit::test]
 fn child_base_edits_invalidate_pending_checks_and_defer_selection_until_commit(
     cx: &mut TestAppContext,
 ) {
@@ -604,9 +705,11 @@ fn child_base_edits_invalidate_pending_checks_and_defer_selection_until_commit(
     d.command("create child");
     let old = d.request("workspace.preflight_create");
     assert_eq!(old.params.as_ref().unwrap()["parent_workspace_id"], "child");
-    assert!(!d.has("existing-branch"));
+    assert!(!d.has("workspace-name") && !d.has("base-ref"));
+    d.contains("create-summary", "from child");
     d.click("advanced");
-    d.click("base-ref");
+    assert!(!d.has("existing-branch"));
+    d.assert_base_hint("Inherit (child)");
     d.input("dev");
     d.ok(old, json!({"kind":"ready","resolved_base_ref":"main"}));
     cx.executor().advance_clock(Duration::from_millis(250));
@@ -618,7 +721,12 @@ fn child_base_edits_invalidate_pending_checks_and_defer_selection_until_commit(
     let req = d.request("workspace.preflight_create");
     assert_eq!(req.params.as_ref().unwrap()["base_ref"], "devel");
     d.ok(req, json!({"kind":"ready","resolved_base_ref":"devel"}));
-    d.contains("preflight", "Base · devel");
+    d.wait_for_create_ready();
+    d.contains("create-summary", "from devel");
+    d.cx.update(|w, cx| {
+        assert_eq!(w.focused_input(cx).unwrap().value(cx), "devel");
+        assert_ne!(w.find("form-confirm").focused(), Some(true));
+    });
     d.click("form-confirm");
     let req = d.request("workspace.create");
     assert_eq!(
@@ -689,9 +797,19 @@ fn no_resurrection_or_stolen_selection_after_late_create(cx: &mut TestAppContext
     for close in [true, false] {
         d.primary("shift-n");
         let req = d.request("workspace.preflight_create");
+        d.contains("preflight", "Checking project and base");
+        d.cx.update(|w, _| assert_eq!(w.find("form-cancel").focused(), Some(true)));
         d.ok(req, json!({"kind":"ready","resolved_base_ref":"main"}));
-        d.contains("preflight", "Base · main");
-        d.click("form-confirm");
+        d.wait_for_create_ready();
+        d.contains("create-summary", "from main");
+        assert!(
+            !d.has("workspace-name")
+                && !d.has("branch-name")
+                && !d.has("existing-branch")
+                && !d.has("base-ref")
+        );
+        d.cx.update(|w, _| assert_eq!(w.find("form-confirm").focused(), Some(true)));
+        d.key("enter");
         let req = d.request("workspace.create");
         assert_eq!(req.params.as_ref().unwrap()["mode"]["kind"], "new_worktree");
         let w = workspace("late");
@@ -777,7 +895,7 @@ fn transient_scope_change_revokes_consent_even_when_membership_returns(cx: &mut 
     d.cx.update(|_, cx| d.view.update(cx, |view, cx| view.disconnect_daemon(cx)));
     d.closed();
     d.primary("shift-n");
-    assert!(!d.has("workspace-name"));
+    assert!(!d.has("create-summary"));
     d.command("delete thread");
     assert!(d.has("command-palette"));
 }
@@ -1227,7 +1345,7 @@ fn project_actions_use_first_project_without_an_active_workspace(cx: &mut TestAp
         })
     });
     d.primary("shift-n");
-    assert!(d.has("workspace-name"));
+    assert!(d.has("create-summary"));
     assert_eq!(
         d.request("workspace.preflight_create").params.unwrap()["project_id"],
         "repo"

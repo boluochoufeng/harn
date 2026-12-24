@@ -370,7 +370,6 @@ impl WorkbenchView {
                     state,
                     commands: vec![],
                 }),
-                "Threads and actions",
                 window,
                 cx,
             );
@@ -439,7 +438,6 @@ impl WorkbenchView {
         if !self.can_navigate(window, cx) || cmd.blocked(self.daemon.status()).is_some() {
             return;
         }
-        let title = cmd.label();
         match cmd {
             PaletteCommand::Thread(id) => {
                 self.jump_thread(&id, None, cx);
@@ -450,21 +448,23 @@ impl WorkbenchView {
                 self.daemon.select_workspace(&id, cx);
                 self.show_conversation_stage(window, cx);
             }
-            PaletteCommand::Add => self.present(
-                Form::Add(ProjectForm::new(window, cx)),
-                "Add project to Local",
-                window,
-                cx,
-            ),
+            PaletteCommand::Add => {
+                self.present(Form::Add(ProjectForm::new(window, cx)), window, cx)
+            }
             PaletteCommand::Create(project, parent) => self.present(
-                Form::Create(Create::new(project, parent, window, cx)),
-                title,
+                Form::Create(Create::new(
+                    project,
+                    parent,
+                    self.daemon.status().catalog.as_deref(),
+                    window,
+                    cx,
+                )),
                 window,
                 cx,
             ),
             PaletteCommand::Remove(target) => {
                 if let Some(r) = Removal::new(target, self.daemon.status()) {
-                    self.present(Form::Remove(r), title, window, cx);
+                    self.present(Form::Remove(r), window, cx);
                 }
             }
             PaletteCommand::Status => {
