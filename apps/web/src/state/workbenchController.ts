@@ -873,19 +873,15 @@ export class WorkbenchController {
     name?: string,
     baseRef?: string,
   ): Promise<void> => {
-    const trimmedPath = rootPath.trim();
+    const params = {
+      root_path: rootPath,
+      name: name?.trim() || null,
+      default_base_ref: baseRef?.trim() || null,
+    };
     const res =
       environmentId === "local" || !this.transport.extensions
-        ? await this.transport.call(METHOD_PROJECT_ADD, {
-            root_path: trimmedPath,
-            name: name?.trim() || null,
-            default_base_ref: baseRef?.trim() || null,
-          })
-        : await this.transport.extensions.addProjectToEnvironment(environmentId, {
-            root_path: trimmedPath,
-            name: name?.trim() || null,
-            default_base_ref: baseRef?.trim() || null,
-          });
+        ? await this.transport.call(METHOD_PROJECT_ADD, params)
+        : await this.transport.extensions.addProjectToEnvironment(environmentId, params);
 
     this.batch(() => {
       if (this.catalog.workspaces.some((w) => w.id === res.workspace.id)) {

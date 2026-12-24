@@ -42,6 +42,7 @@ export interface DirectoryPickerProps {
 export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPickerProps) {
   const { listDirectory } = useWorkbench();
   const [listing, setListing] = useState<FsListDirResult | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [filter, setFilter] = useState("");
   const [loading, setLoading] = useState(true);
@@ -59,41 +60,25 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
   const loadDirectory = useCallback(
     async (targetPath: string | null, includeHidden: boolean, fallbackToHome = false) => {
       const reqId = ++requestSeqRef.current;
+      const isCurrent = () => mountedRef.current && requestSeqRef.current === reqId;
+      const list = (path: string | null) => listDirectory({ path, show_hidden: includeHidden });
+
+      setSelectedPath(null);
       setLoading(true);
       setError(null);
       try {
-        const result = await listDirectory({
-          path: targetPath,
-          show_hidden: includeHidden,
+        const result = await list(targetPath).catch((err: unknown) => {
+          if (!fallbackToHome || targetPath === null || !isCurrent()) throw err;
+          return list(null);
         });
-        if (!mountedRef.current || requestSeqRef.current !== reqId) return;
+        if (!isCurrent()) return;
         setListing(result);
         setFilter("");
       } catch (err) {
-        if (!mountedRef.current || requestSeqRef.current !== reqId) return;
-        if (fallbackToHome && targetPath !== null) {
-          try {
-            const fallback = await listDirectory({
-              path: null,
-              show_hidden: includeHidden,
-            });
-            if (!mountedRef.current || requestSeqRef.current !== reqId) return;
-            setListing(fallback);
-            setFilter("");
-            return;
-          } catch (fallbackErr) {
-            if (!mountedRef.current || requestSeqRef.current !== reqId) return;
-            setError(
-              fallbackErr instanceof Error ? fallbackErr.message : "Failed to list directory",
-            );
-            return;
-          }
-        }
+        if (!isCurrent()) return;
         setError(err instanceof Error ? err.message : "Failed to list directory");
       } finally {
-        if (mountedRef.current && requestSeqRef.current === reqId) {
-          setLoading(false);
-        }
+        if (isCurrent()) setLoading(false);
       }
     },
     [listDirectory],
@@ -101,14 +86,14 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
 
   const initialPathRef = useRef(initialPath);
   useEffect(() => {
-    const startPath = initialPathRef.current?.trim() || null;
+    const startPath = initialPathRef.current?.trim() ? initialPathRef.current : null;
     void loadDirectory(startPath, false, Boolean(startPath));
   }, [loadDirectory]);
 
   const toggleHidden = () => {
     const next = !showHidden;
     setShowHidden(next);
-    void loadDirectory(listing?.current_path ?? null, next, false);
+    void loadDirectory(listing?.current_path ?? null, next);
   };
 
   const breadcrumbs = useMemo(
@@ -122,6 +107,9 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
     if (!q) return entries;
     return entries.filter((entry) => entry.name.toLowerCase().includes(q));
   }, [listing, filter]);
+  const selected = visibleEntries.find((entry) => entry.path === selectedPath);
+  const targetPath = selected?.path ?? listing?.current_path;
+  const targetIsGitRepo = selected?.is_git_repo ?? listing?.is_git_repo;
 
   return (
     <div
@@ -173,16 +161,24 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
                     style={{ color: "var(--harn-fg-muted)" }}
                   />
                 )}
-                <button
-                  type="button"
-                  onClick={() => !isLast && void loadDirectory(crumb.path, showHidden)}
-                  className={`harn-mono rounded-[4px] px-1 py-0.5 ${
-                    isLast ? "cursor-default font-medium" : "cursor-pointer hover:bg-[var(--harn-hover)]"
-                  }`}
-                  style={{ color: isLast ? "var(--harn-fg)" : "var(--harn-fg-2)" }}
-                >
-                  {crumb.label}
-                </button>
+                {isLast ? (
+                  <span
+                    aria-current="location"
+                    className="harn-mono rounded-[4px] px-1 py-0.5 font-medium"
+                    style={{ color: "var(--harn-fg)" }}
+                  >
+                    {crumb.label}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void loadDirectory(crumb.path, showHidden)}
+                    className="harn-mono cursor-pointer rounded-[4px] px-1 py-0.5 hover:bg-[var(--harn-hover)]"
+                    style={{ color: "var(--harn-fg-2)" }}
+                  >
+                    {crumb.label}
+                  </button>
+                )}
               </span>
             );
           })}
@@ -221,7 +217,13 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
         <input
           type="text"
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onChange={(event) => {
+            const next = event.target.value;
+            setFilter(next);
+            if (selectedPath && !selected?.name.toLowerCase().includes(next.trim().toLowerCase())) {
+              setSelectedPath(null);
+            }
+          }}
           aria-label="Filter folders"
           placeholder="Filter folders..."
           className="w-full bg-transparent text-[12px] outline-none"
@@ -230,7 +232,13 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
       </div>
 
       {/* Directory list */}
-      <div className="harn-scroll flex max-h-[200px] min-h-[120px] flex-col overflow-y-auto p-1">
+      <div
+        data-testid="directory-list"
+        onClick={(event) => {
+          if (event.target === event.currentTarget && !loading) setSelectedPath(null);
+        }}
+        className="harn-scroll flex max-h-[200px] min-h-[120px] flex-col overflow-y-auto p-1"
+      >
         {error ? (
           <div className="flex flex-col items-start gap-2 p-2.5 text-[12px]">
             <div style={{ color: "var(--harn-error-fg)" }}>{error}</div>
@@ -252,49 +260,53 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
             {filter.trim() ? "No matching folders" : "No subdirectories"}
           </div>
         ) : (
-          visibleEntries.map((entry) => (
-            <div
-              key={entry.path}
-              className="group flex items-center justify-between gap-2 rounded-[6px] px-2 py-1 hover:bg-[var(--harn-hover)]"
-            >
-              <button
-                type="button"
-                onClick={() => void loadDirectory(entry.path, showHidden)}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left text-[12.5px]"
-                style={{ color: "var(--harn-fg)" }}
+          visibleEntries.map((entry) => {
+            const isSelected = entry === selected;
+            const FolderIcon = entry.is_git_repo ? FolderGit2 : Folder;
+            return (
+              <div
+                key={entry.path}
+                className={`group flex h-7 shrink-0 items-center rounded-[6px] ${
+                  isSelected ? "bg-[var(--harn-active)]" : "hover:bg-[var(--harn-hover)]"
+                }`}
               >
-                {entry.is_git_repo ? (
-                  <FolderGit2
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedPath(entry.path)}
+                  onDoubleClick={() => void loadDirectory(entry.path, showHidden)}
+                  className={`flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 px-2 text-left text-[12.5px] ${
+                    isSelected ? "font-medium" : ""
+                  }`}
+                  style={{ color: "var(--harn-fg)" }}
+                >
+                  <FolderIcon
                     size={14}
                     className="shrink-0"
-                    style={{ color: "var(--harn-ready-fg)" }}
+                    style={{ color: entry.is_git_repo ? "var(--harn-ready-fg)" : "var(--harn-fg-muted)" }}
                     aria-hidden="true"
                   />
-                ) : (
-                  <Folder
-                    size={14}
-                    className="shrink-0"
-                    style={{ color: "var(--harn-fg-muted)" }}
-                    aria-hidden="true"
-                  />
-                )}
-                <span className="truncate">{entry.name}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onSelect(entry.path)}
-                aria-label={`Select ${entry.name}`}
-                className="shrink-0 cursor-pointer rounded-[5px] px-2 py-0.5 text-[11px] font-medium opacity-75 transition-opacity group-hover:opacity-100 hover:bg-[var(--harn-canvas)]"
-                style={{
-                  border: "1px solid var(--harn-border-strong)",
-                  color: "var(--harn-fg)",
-                }}
-              >
-                Select
-              </button>
-            </div>
-          ))
+                  <span className="truncate">{entry.name}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-label={`Open ${entry.name}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void loadDirectory(entry.path, showHidden);
+                  }}
+                  className={`flex h-full w-7 shrink-0 cursor-pointer items-center justify-center transition-opacity ${
+                    isSelected ? "opacity-75" : "opacity-0 group-hover:opacity-75 group-focus-within:opacity-75"
+                  }`}
+                  style={{ color: "var(--harn-fg-muted)" }}
+                >
+                  <ChevronRight size={13} aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })
         )}
       </div>
 
@@ -311,7 +323,6 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
         </div>
       )}
 
-      {/* Footer: current folder summary + Use this folder */}
       <div
         className="flex items-center justify-between gap-2 px-2.5 py-2"
         style={{
@@ -320,7 +331,7 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
         }}
       >
         <div className="flex min-w-0 items-center gap-1.5">
-          {listing?.is_git_repo && (
+          {targetIsGitRepo && (
             <FolderGit2
               size={13}
               className="shrink-0"
@@ -331,21 +342,34 @@ export function DirectoryPicker({ initialPath, onSelect, onClose }: DirectoryPic
           <span
             className="harn-mono truncate text-[11.5px]"
             style={{ color: "var(--harn-fg-2)" }}
-            title={listing?.current_path ?? ""}
+            title={targetPath ?? ""}
           >
-            {listing?.current_path ?? ""}
+            {targetPath ?? ""}
           </span>
+          {selected && (
+            <button
+              type="button"
+              aria-label="Clear selection"
+              title="Clear selection"
+              disabled={loading}
+              onClick={() => setSelectedPath(null)}
+              className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)] disabled:opacity-40"
+              style={{ color: "var(--harn-fg-muted)" }}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         <button
           type="button"
-          disabled={!listing}
-          onClick={() => listing && onSelect(listing.current_path)}
+          disabled={loading || !targetPath}
+          onClick={() => targetPath && onSelect(targetPath)}
           className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2.5 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
           style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
         >
           <Check size={11} />
-          <span>Use this folder</span>
+          <span>{selected ? "Use selected" : "Use current folder"}</span>
         </button>
       </div>
     </div>

@@ -568,7 +568,7 @@ class FakeGate1LiveTransport implements RpcTransport {
       case METHOD_FS_LIST_DIR: {
         const p = params as RpcMethodMap[typeof METHOD_FS_LIST_DIR]["params"];
         const norm = (raw: string) => {
-          const collapsed = raw.trim().replace(/\/+/g, "/");
+          const collapsed = raw.replace(/\/+/g, "/");
           return collapsed === "/" ? "/" : collapsed.replace(/\/+$/, "");
         };
         const parentOf = (dir: string): string | null => {
@@ -3011,7 +3011,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.getByRole("button", { name: "Add project" })).toBeInTheDocument();
     });
 
-    // 1. Open AddProjectModal, enter a non-existent path, click Browse -> falls back cleanly to $HOME
+    // A missing initial directory falls back to the host home directory.
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
     fireEvent.change(screen.getByLabelText("Project folder path"), {
       target: { value: "/does/not/exist" },
@@ -3024,26 +3024,54 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(screen.queryByRole("button", { name: ".hidden-dir" })).not.toBeInTheDocument();
 
-    // Toggle hidden folders -> .hidden-dir appears
     fireEvent.click(screen.getByRole("button", { name: "Toggle hidden folders" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: ".hidden-dir" })).toBeInTheDocument();
     });
 
-    // Navigate Code -> Rust, filter for picked-repo, click Select -> populates input and closes browser
-    fireEvent.click(screen.getByRole("button", { name: "Code" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Rust" })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Rust" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Select picked-repo" })).toBeInTheDocument();
-    });
-    fireEvent.change(screen.getByLabelText("Filter folders"), {
-      target: { value: "picked" },
-    });
-    expect(screen.queryByRole("button", { name: "Select harn" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Select picked-repo" }));
+    const browser = within(screen.getByRole("region", { name: "Directory browser" }));
+    const listCalls = () => transport.calls.filter((method) => method === METHOD_FS_LIST_DIR).length;
+    const homeCalls = listCalls();
+    const current = browser.getByText("demo");
+    expect(current).toHaveAttribute("aria-current", "location");
+    expect(browser.queryByRole("button", { name: "demo" })).not.toBeInTheDocument();
+    expect(browser.queryByRole("button", { name: "Clear selection" })).not.toBeInTheDocument();
+    fireEvent.click(browser.getByRole("button", { name: "Code" }));
+    fireEvent.click(current);
+    expect(browser.getByRole("button", { name: "Code", pressed: true })).toBeInTheDocument();
+    expect(browser.getByText("/home/demo/Code")).toBeInTheDocument();
+
+    fireEvent.click(browser.getByRole("button", { name: "Clear selection" }));
+    expect(browser.getByText("/home/demo")).toBeInTheDocument();
+    expect(browser.getByRole("button", { name: "Use current folder" })).toBeEnabled();
+    expect(browser.queryByRole("button", { name: "Clear selection" })).not.toBeInTheDocument();
+
+    fireEvent.click(browser.getByRole("button", { name: "Code" }));
+    expect(browser.getByRole("button", { name: "Use selected" })).toBeEnabled();
+    fireEvent.click(browser.getByTestId("directory-list"));
+    expect(browser.getByText("/home/demo")).toBeInTheDocument();
+    expect(browser.getByRole("button", { name: "Use current folder" })).toBeEnabled();
+    expect(listCalls()).toBe(homeCalls);
+
+    fireEvent.doubleClick(browser.getByRole("button", { name: "Code" }));
+    fireEvent.click(await browser.findByRole("button", { name: "Open Rust" }));
+    fireEvent.click(await browser.findByRole("button", { name: "harn" }));
+    const filter = browser.getByLabelText("Filter folders");
+    fireEvent.change(filter, { target: { value: " HAR " } });
+    expect(browser.getByRole("button", { name: "Use selected" })).toBeEnabled();
+    fireEvent.change(filter, { target: { value: "picked" } });
+    expect(browser.queryByRole("button", { name: "harn" })).not.toBeInTheDocument();
+    expect(browser.getByText("/home/demo/Code/Rust")).toBeInTheDocument();
+    expect(browser.getByRole("button", { name: "Use current folder" })).toBeEnabled();
+    fireEvent.change(filter, { target: { value: "" } });
+    expect(browser.getByRole("button", { name: "harn", pressed: false })).toBeInTheDocument();
+    expect(browser.getByRole("button", { name: "Use current folder" })).toBeEnabled();
+    expect(browser.queryByRole("button", { name: "Clear selection" })).not.toBeInTheDocument();
+    fireEvent.change(filter, { target: { value: "picked" } });
+    fireEvent.click(browser.getByRole("button", { name: "picked-repo" }));
+    expect(browser.getByText("/home/demo/Code/Rust/picked-repo")).toBeInTheDocument();
+    expect(listCalls()).toBe(homeCalls + 2);
+    fireEvent.click(browser.getByRole("button", { name: "Use selected" }));
 
     expect(screen.queryByRole("region", { name: "Directory browser" })).not.toBeInTheDocument();
     expect((screen.getByLabelText("Project folder path") as HTMLInputElement).value).toBe(
@@ -3063,20 +3091,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await waitFor(() => {
       expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
     });
-    // Click root "/" breadcrumb -> tmp -> picked-local-ws -> Use this folder
-    fireEvent.click(screen.getByRole("button", { name: "/" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "tmp" })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "tmp" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "picked-local-ws" })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "picked-local-ws" }));
-    await waitFor(() => {
-      expect(screen.getByText("/tmp/picked-local-ws")).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    fireEvent.click(await screen.findByRole("button", { name: "/" }));
+    fireEvent.doubleClick(await screen.findByRole("button", { name: "tmp" }));
+    fireEvent.doubleClick(await screen.findByRole("button", { name: "picked-local-ws" }));
+    expect(await screen.findByText("/tmp/picked-local-ws")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use current folder" }));
     expect((screen.getByLabelText("Project folder path") as HTMLInputElement).value).toBe(
       "/tmp/picked-local-ws",
     );
@@ -3084,6 +3103,29 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await waitFor(() => {
       expectWorkspaceBrief("local");
     });
+  });
+
+  it("preserves trailing spaces when selecting, reopening, and adding a host folder", async () => {
+    const path = "/home/demo/Repo ";
+    const transport = new FakeGate1LiveTransport({
+      virtualDirs: [
+        { path: "/home/demo", isGitRepo: false },
+        { path, isGitRepo: true },
+      ],
+    });
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add project" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Browse" }));
+    fireEvent.click(await dialog.findByRole("button", { name: "Repo" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Use selected" }));
+    expect(dialog.getByLabelText("Project folder path")).toHaveValue(path);
+
+    fireEvent.click(dialog.getByRole("button", { name: "Browse" }));
+    expect(await dialog.findByText(path, { trim: false })).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "Use current folder" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Add project" }));
+    await waitFor(() => expect(transport.projectAddParams[0]?.root_path).toBe(path));
   });
 
   it("refreshes only accounts advertising independent quota on mount and after Refresh", async () => {
