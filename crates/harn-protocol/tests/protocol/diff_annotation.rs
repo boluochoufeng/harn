@@ -263,7 +263,7 @@ fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
         "file_path": "src/lib.rs",
         "start_line": 10,
         "end_line": 12,
-        "body_md": "Handle empty input"
+        "expected_anchor":{"target_lines":["a","b","c"],"before_context":[],"after_context":[]}, "body_md": "Handle empty input"
     }))
     .unwrap();
     assert_eq!(create_params.side, DiffSide::New);
@@ -271,6 +271,7 @@ fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
     assert_eq!(create_params.hunk_fingerprint, None);
 
     let annotation = DiffAnnotation {
+        revision: 1,
         id: ann_id.clone(),
         workspace_id: ws_id.clone(),
         file_path: "src/lib.rs".to_owned(),
@@ -322,27 +323,43 @@ fn workspace_diff_and_annotation_rpc_dtos_round_trip() {
         file_path: Some("src/lib.rs".to_owned()),
         reconcile: AnnotationReconcileMode::Skip,
     });
-    assert_json_round_trip(&AnnotationListResult {
+    let list = AnnotationListResult {
+        pending_batches: vec![],
         annotations: vec![annotation.clone()],
-    });
+    };
+    assert_json_round_trip(&list);
+    assert_eq!(
+        serde_json::to_value(&list).unwrap()["pending_batches"],
+        json!([])
+    );
+    assert!(serde_json::from_value::<AnnotationListResult>(json!({"annotations": []})).is_err());
     assert_json_round_trip(&AnnotationUpdateParams {
         annotation_id: ann_id.clone(),
         body_md: Some("Updated note".to_owned()),
         status: Some(AnnotationStatus::Resolved),
-        start_line: Some(41),
-        end_line: Some(43),
-        hunk_fingerprint: Some("v1:fedcba9876543210fedcba9876543210".to_owned()),
+        expected_revision: 1,
+        reanchor: Some(harn_protocol::AnnotationReanchor {
+            expected_anchor: create_params.expected_anchor,
+            start_line: 41,
+            end_line: 43,
+            hunk_fingerprint: Some("v1:fedcba9876543210fedcba9876543210".to_owned()),
+        }),
     });
     assert_json_round_trip(&AnnotationUpdateResult {
         annotation: annotation.clone(),
     });
     assert_json_round_trip(&AnnotationDeleteParams {
+        expected_revision: 1,
         annotation_id: ann_id.clone(),
     });
     assert_json_round_trip(&AnnotationDeleteResult { ok: true });
     assert_json_round_trip(&AnnotationSendBatchParams {
         workspace_id: ws_id,
-        annotation_ids: vec![ann_id],
+        client_request_id: "request".parse().unwrap(),
+        items: vec![harn_protocol::AnnotationBatchItem {
+            id: ann_id,
+            expected_revision: 1,
+        }],
         target_thread_id: thread_id,
         extra_note: Some("Please run tests after fixing.".to_owned()),
     });

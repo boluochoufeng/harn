@@ -7,19 +7,24 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationAnchorChange, AnnotationCreateParams, AnnotationCreateResult, AnnotationDeleteParams,
-    AnnotationDeleteResult, AnnotationId, AnnotationListParams, AnnotationListResult,
+    AnnotationAnchorChange, AnnotationBatchItem, AnnotationBatchReceipt, AnnotationCreateParams,
+    AnnotationCreateResult, AnnotationDeleteParams, AnnotationDeleteResult, AnnotationId,
+    AnnotationListParams, AnnotationListResult, AnnotationReconcileBatchParams,
     AnnotationReconcileMode, AnnotationSendBatchParams, AnnotationSendBatchResult,
-    AnnotationStatus, AnnotationTransitionActor, AnnotationTransitionError, AnnotationUpdateParams,
-    AnnotationUpdateResult, DiffAnnotation, DiffSide, RpcErrorKind, RpcErrorObject,
-    ThreadSendMessageParams, ThreadStatus,
+    AnnotationSettleBatchParams, AnnotationSettleBatchResult, AnnotationStatus,
+    AnnotationTransitionActor, AnnotationTransitionError, AnnotationUpdateParams,
+    AnnotationUpdateResult, DiffAnnotation, QueuedMessage, RpcErrorKind, RpcErrorObject,
+    ThreadStatus,
 };
-use harn_store::{AnnotationPatch, AnnotationRecord, NewAnnotation, WorkspaceRecord};
+use harn_store::{
+    AnnotationBatchClaim, AnnotationPatch, AnnotationRecord, AnnotationSnapshot, LaunchReceipt,
+    NewAnnotation, WorkspaceRecord,
+};
 
 use crate::ids::{next_annotation_id, now_unix_ms};
 use crate::runtime::{DaemonRuntime, map_create_error, map_store_error};
 use anchor::{
-    AnchorTarget, LineRange, OldPathMatchMode, ReconcileCache, ReconcileOutcome, RepoRelativePath,
+    AnchorTarget, LineRange, ReconcileCache, ReconcileOutcome, RepoRelativePath,
     capture_annotation_anchor,
 };
 use batch_prompt::assemble_batch_submission;
@@ -53,7 +58,12 @@ impl DaemonRuntime {
                 .await
                 .map_err(|err| map_store_error(&err))?;
             return Ok(AnnotationListResult {
-                annotations: records.into_iter().map(annotation_to_dto).collect(),
+                pending_batches: records.pending_batches,
+                annotations: records
+                    .annotations
+                    .into_iter()
+                    .map(annotation_to_dto)
+                    .collect(),
             });
         }
 
@@ -93,8 +103,16 @@ impl DaemonRuntime {
                 )
                 .await
                 .map_err(|err| map_store_error(&err))?;
+            let occupied: HashSet<_> = open_records
+                .pending_batches
+                .into_iter()
+                .flat_map(|b| b.annotation_ids)
+                .collect();
+            open_records
+                .annotations
+                .retain(|r| !occupied.contains(&r.id));
             let _unverified = self
-                .reconcile_open_annotations(&workspace, &mut open_records)
+                .reconcile_open_annotations(&workspace, &mut open_records.annotations)
                 .await?;
         }
 
@@ -105,7 +123,12 @@ impl DaemonRuntime {
             .map_err(|err| map_store_error(&err))?;
 
         Ok(AnnotationListResult {
-            annotations: records.into_iter().map(annotation_to_dto).collect(),
+            pending_batches: records.pending_batches,
+            annotations: records
+                .annotations
+                .into_iter()
+                .map(annotation_to_dto)
+                .collect(),
         })
     }
 
@@ -146,7 +169,7 @@ impl DaemonRuntime {
                 scope: params.scope,
                 range,
                 explicit_fingerprint: params.hunk_fingerprint.as_deref(),
-                old_match_mode: OldPathMatchMode::CreateLookup,
+                expected: &params.expected_anchor,
             },
         )
         .await?;
@@ -204,9 +227,18 @@ impl DaemonRuntime {
         // Reload under the workspace annotation lock so concurrent sends/deletes cannot interleave.
         let existing = self.load_annotation(&params.annotation_id).await?;
 
-        let range_changed = params.start_line.is_some() || params.end_line.is_some();
-        let content_or_anchor_changed =
-            params.body_md.is_some() || range_changed || params.hunk_fingerprint.is_some();
+        let range_changed = params.reanchor.is_some();
+        let content_or_anchor_changed = params.body_md.is_some() || range_changed;
+        if !content_or_anchor_changed && params.status.is_none() {
+            return Err(RpcErrorObject::invalid_params("empty annotation update"));
+        }
+        if range_changed {
+            let snapshot = self.annotation_snapshot(&existing.workspace_id).await?;
+            check_occupied(&snapshot, &existing.id)?;
+        }
+        if existing.revision != params.expected_revision {
+            return Err(conflict(vec![existing.id]));
+        }
         let invalid_transition = |err: AnnotationTransitionError| {
             RpcErrorObject::from_kind(RpcErrorKind::InvalidStateTransition, err.to_string())
         };
@@ -229,45 +261,39 @@ impl DaemonRuntime {
                 .map_err(invalid_transition)?;
         }
 
-        let (start_line, end_line, hunk_fingerprint, anchor_json) = if range_changed {
-            let range = LineRange::new(
-                params.start_line.unwrap_or(existing.start_line),
-                params.end_line.unwrap_or(existing.end_line),
-            )?;
-            let workspace = self.load_workspace(&existing.workspace_id).await?;
-            let captured = capture_annotation_anchor(
-                self.vcs.as_ref(),
-                &workspace,
-                AnchorTarget {
-                    file_path: &existing.file_path,
-                    side: existing.side,
-                    scope: existing.scope,
-                    range,
-                    explicit_fingerprint: params.hunk_fingerprint.as_deref(),
-                    old_match_mode: OldPathMatchMode::BaselineOnly,
-                },
-            )
-            .await?;
-            (
-                Some(range.start()),
-                Some(range.end()),
-                Some(captured.hunk_fingerprint),
-                Some(captured.anchor_json),
-            )
-        } else {
-            let next_fp = if existing.side == DiffSide::Old {
-                None
+        let (start_line, end_line, hunk_fingerprint, anchor_json) =
+            if let Some(reanchor) = params.reanchor {
+                let range = LineRange::new(reanchor.start_line, reanchor.end_line)?;
+                let workspace = self.load_workspace(&existing.workspace_id).await?;
+                let captured = capture_annotation_anchor(
+                    self.vcs.as_ref(),
+                    &workspace,
+                    AnchorTarget {
+                        file_path: &existing.file_path,
+                        side: existing.side,
+                        scope: existing.scope,
+                        range,
+                        explicit_fingerprint: reanchor.hunk_fingerprint.as_deref(),
+                        expected: &reanchor.expected_anchor,
+                    },
+                )
+                .await?;
+                (
+                    Some(range.start()),
+                    Some(range.end()),
+                    Some(captured.hunk_fingerprint),
+                    Some(captured.anchor_json),
+                )
             } else {
-                params.hunk_fingerprint.filter(|fp| !fp.trim().is_empty())
+                (None, None, None, None)
             };
-            (None, None, next_fp, None)
-        };
 
         let updated = self
             .store
             .update_annotation(
                 &existing.id,
                 AnnotationPatch {
+                    expected_revision: params.expected_revision,
                     actor: AnnotationTransitionActor::UserUpdate,
                     start_line,
                     end_line,
@@ -310,7 +336,7 @@ impl DaemonRuntime {
             .lock_annotations_if_active(&existing.workspace_id)
             .await?;
         self.store
-            .delete_annotation(&params.annotation_id)
+            .delete_annotation(&params.annotation_id, params.expected_revision)
             .await
             .map_err(|err| map_store_error(&err))?;
         Ok(AnnotationDeleteResult { ok: true })
@@ -335,7 +361,7 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: AnnotationSendBatchParams,
     ) -> Result<AnnotationSendBatchResult, RpcErrorObject> {
-        validate_batch_id_list(&params.annotation_ids)?;
+        validate_batch_items(&params.items)?;
 
         let _ann_guard = self
             .workspaces
@@ -353,38 +379,39 @@ impl DaemonRuntime {
 
         let (prompt, context) = assemble_batch_submission(&records, params.extra_note.as_deref())?;
 
-        // Dispatch through the canonical thread turn path FIRST so annotations are never marked
-        // `sent` if the target thread rejects or fails to launch the turn. Calls
-        // `send_message_inner` directly so we do not nest `run_owned` admission.
+        let query = AnnotationReconcileBatchParams {
+            client_request_id: params.client_request_id.clone(),
+            workspace_id: workspace.id.clone(),
+            target_thread_id: params.target_thread_id.clone(),
+        };
+        let claim = AnnotationBatchClaim {
+            request_fingerprint: request_fingerprint(&params)?,
+            client_request_id: params.client_request_id.clone(),
+            workspace_id: workspace.id,
+            items: params.items,
+        };
         let send_res = self
-            .send_message_inner(ThreadSendMessageParams {
-                client_request_id: None,
-                thread_id: params.target_thread_id.clone(),
-                text: prompt,
-                context: Some(context),
-                reasoning_effort: None,
-            })
-            .await?;
-
-        let updated = self
-            .store
-            .mark_annotations_sent(
-                &workspace.id,
-                &params.annotation_ids,
-                &params.target_thread_id,
-                &send_res.turn_id,
-                now_unix_ms(),
+            .send_message_inner(
+                params.target_thread_id,
+                QueuedMessage {
+                    text: prompt,
+                    context: Some(context),
+                    reasoning_effort: None,
+                },
+                Some(LaunchReceipt::AnnotationBatch(claim)),
             )
+            .await?;
+        let updated = match self
+            .store
+            .complete_annotation_batch_sent(params.client_request_id)
             .await
-            .map_err(|err| {
-                let mut rpc_err = map_store_error(&err);
-                rpc_err.message = format!(
-                    "turn {} was dispatched to thread {}, but failed to persist sent annotation status: {}",
-                    send_res.turn_id, params.target_thread_id, rpc_err.message
-                );
-                rpc_err
-            })?;
-
+        {
+            Ok(records) => records,
+            Err(error) => {
+                self.resolve_failed_batch(query).await;
+                return Err(map_store_error(&error));
+            }
+        };
         let sent_count = u32::try_from(updated.len()).unwrap_or(u32::MAX);
         Ok(AnnotationSendBatchResult {
             turn_id: send_res.turn_id,
@@ -430,22 +457,102 @@ impl DaemonRuntime {
             ));
         }
 
-        let mut records = Vec::with_capacity(params.annotation_ids.len());
-        for ann_id in &params.annotation_ids {
-            let record = self.load_annotation(ann_id).await?;
-            if record.workspace_id != workspace.id {
-                return Err(RpcErrorObject::from_kind(
-                    RpcErrorKind::NotFound,
-                    format!(
-                        "annotation `{}` does not belong to workspace `{}`",
-                        record.id, workspace.id
-                    ),
-                ));
+        let snapshot = self.annotation_snapshot(&workspace.id).await?;
+        let mut records = Vec::with_capacity(params.items.len());
+        let mut stale = Vec::new();
+        for item in &params.items {
+            check_occupied(&snapshot, &item.id)?;
+            let record = snapshot
+                .annotations
+                .iter()
+                .find(|r| r.id == item.id)
+                .ok_or_else(|| {
+                    RpcErrorObject::from_kind(
+                        RpcErrorKind::NotFound,
+                        format!("annotation not found: {}", item.id),
+                    )
+                })?;
+            if record.revision != item.expected_revision {
+                stale.push(item.id.clone());
             }
-            records.push(record);
+            records.push(record.clone());
         }
-
+        if !stale.is_empty() {
+            return Err(conflict(stale));
+        }
         Ok((workspace, records))
+    }
+
+    async fn annotation_snapshot(
+        &self,
+        workspace: &harn_protocol::WorkspaceId,
+    ) -> Result<AnnotationSnapshot, RpcErrorObject> {
+        self.store
+            .list_annotations(workspace, None, None)
+            .await
+            .map_err(|err| map_store_error(&err))
+    }
+
+    /// Seals unseen requests without waiting behind an in-flight provider launch.
+    pub(crate) async fn annotation_reconcile_batch(
+        self: &Arc<Self>,
+        params: AnnotationReconcileBatchParams,
+    ) -> Result<AnnotationBatchReceipt, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            runtime
+                .store
+                .reconcile_annotation_batch(params)
+                .await
+                .map_err(|err| map_store_error(&err))
+        })
+        .await
+    }
+
+    /// Serializes a manual settlement with workspace annotation mutations.
+    pub(crate) async fn annotation_settle_batch(
+        self: &Arc<Self>,
+        params: AnnotationSettleBatchParams,
+    ) -> Result<AnnotationSettleBatchResult, RpcErrorObject> {
+        self.run_owned(move |runtime| async move {
+            let _ann_guard = runtime
+                .workspaces
+                .guards
+                .lock_annotations_if_active(&params.workspace_id)
+                .await?;
+            let settled = runtime
+                .store
+                .settle_annotation_batch(params)
+                .await
+                .map_err(|err| map_store_error(&err))?;
+            Ok(AnnotationSettleBatchResult {
+                receipt: settled.receipt,
+                annotations: settled
+                    .annotations
+                    .into_iter()
+                    .map(annotation_to_dto)
+                    .collect(),
+            })
+        })
+        .await
+    }
+
+    /// Resolves a failed claimed launch at the durable message boundary.
+    pub(crate) async fn resolve_failed_batch(&self, query: AnnotationReconcileBatchParams) {
+        let id = query.client_request_id.clone();
+        let result = match self.store.reconcile_annotation_batch(query).await {
+            Ok(AnnotationBatchReceipt::Launching { .. }) => {
+                self.store.abort_annotation_batch_launch(id).await
+            }
+            Ok(AnnotationBatchReceipt::Persisted { .. }) => {
+                self.store.mark_annotation_batch_uncertain(id).await
+            }
+            // A lost commit acknowledgement can leave a completed receipt.
+            Ok(_) => return,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            self.shutdown_on_store_error(error);
+        }
     }
 
     async fn load_annotation(
@@ -465,7 +572,7 @@ impl DaemonRuntime {
     }
 
     /// Reconciles every [`AnnotationStatus::Open`] record in `records` against live workspace files
-    /// (for [`DiffSide::New`]) or the recorded scope diff (for [`DiffSide::Old`]), persisting any
+    /// (for [`harn_protocol::DiffSide::New`]) or the recorded scope diff (for [`harn_protocol::DiffSide::Old`]), persisting any
     /// shifted coordinates or [`AnnotationStatus::Detached`] transitions in Turso.
     ///
     /// Returns the identifiers of any `Open` annotations that could not be verified because their
@@ -497,6 +604,7 @@ impl DaemonRuntime {
                         .update_annotation(
                             &record.id,
                             AnnotationPatch {
+                                expected_revision: record.revision,
                                 actor: AnnotationTransitionActor::Reconcile,
                                 start_line: Some(range.start()),
                                 end_line: Some(range.end()),
@@ -512,7 +620,7 @@ impl DaemonRuntime {
                     *record = updated;
                 }
                 ReconcileOutcome::Detached => {
-                    let updated = self.persist_detached_annotation(&record.id, now).await?;
+                    let updated = self.persist_detached_annotation(record, now).await?;
                     *record = updated;
                 }
             }
@@ -523,13 +631,14 @@ impl DaemonRuntime {
 
     async fn persist_detached_annotation(
         &self,
-        annotation_id: &AnnotationId,
+        record: &AnnotationRecord,
         now: i64,
     ) -> Result<AnnotationRecord, RpcErrorObject> {
         self.store
             .update_annotation(
-                annotation_id,
+                &record.id,
                 AnnotationPatch {
+                    expected_revision: record.revision,
                     actor: AnnotationTransitionActor::Reconcile,
                     start_line: None,
                     end_line: None,
@@ -549,6 +658,7 @@ fn annotation_to_dto(record: AnnotationRecord) -> DiffAnnotation {
     let anchor =
         anchor::parse_anchor(&record.anchor_json).map(anchor::AnnotationAnchor::into_snapshot);
     DiffAnnotation {
+        revision: record.revision,
         id: record.id,
         workspace_id: record.workspace_id,
         file_path: record.file_path,
@@ -582,20 +692,50 @@ fn validate_annotation_body(body_md: &str) -> Result<(), RpcErrorObject> {
     Ok(())
 }
 
-fn validate_batch_id_list(ids: &[AnnotationId]) -> Result<(), RpcErrorObject> {
-    if ids.is_empty() {
-        return Err(RpcErrorObject::invalid_params(
-            "annotation_ids must not be empty",
+fn request_fingerprint(params: &AnnotationSendBatchParams) -> Result<String, RpcErrorObject> {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(
+        &serde_json::to_vec(params)
+            .map_err(|err| RpcErrorObject::internal_error(err.to_string()))?,
+    );
+    Ok(format!("{:016x}", hash.finish()))
+}
+
+fn conflict(annotation_ids: Vec<AnnotationId>) -> RpcErrorObject {
+    RpcErrorObject::from_kind(
+        RpcErrorKind::AnnotationConflict { annotation_ids },
+        "annotation revisions changed",
+    )
+}
+
+fn check_occupied(snapshot: &AnnotationSnapshot, id: &AnnotationId) -> Result<(), RpcErrorObject> {
+    if snapshot
+        .pending_batches
+        .iter()
+        .any(|b| b.annotation_ids.contains(id))
+    {
+        return Err(RpcErrorObject::from_kind(
+            RpcErrorKind::InvalidStateTransition,
+            "annotation has a pending delivery",
         ));
+    }
+    Ok(())
+}
+
+fn validate_batch_items(ids: &[AnnotationBatchItem]) -> Result<(), RpcErrorObject> {
+    if ids.is_empty() {
+        return Err(RpcErrorObject::invalid_params("items must not be empty"));
     }
     if ids.len() > MAX_BATCH_ANNOTATIONS {
         return Err(RpcErrorObject::invalid_params(format!(
-            "annotation_ids length ({}) exceeds maximum batch size of {MAX_BATCH_ANNOTATIONS}",
+            "items length ({}) exceeds maximum batch size of {MAX_BATCH_ANNOTATIONS}",
             ids.len()
         )));
     }
     let mut seen_ids = HashSet::with_capacity(ids.len());
-    for id in ids {
+    for item in ids {
+        let id = &item.id;
         if !seen_ids.insert(id) {
             return Err(RpcErrorObject::invalid_params(format!(
                 "duplicate annotation id in batch: {id}"

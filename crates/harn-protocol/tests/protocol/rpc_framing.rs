@@ -97,6 +97,20 @@ fn rpc_error_kind_exhaustive_section_4_4_codes_and_wire_shapes() {
         &json!({"kind": "annotation_detached", "annotation_ids": ["ann_1"]}),
     );
     assert_rpc_error_case(
+        &RpcErrorKind::AnnotationConflict {
+            annotation_ids: vec![AnnotationId::try_new("ann_1").unwrap()],
+        },
+        harn_protocol::RPC_CODE_ANNOTATION_CONFLICT,
+        -32014,
+        &json!({"kind": "annotation_conflict", "annotation_ids": ["ann_1"]}),
+    );
+    assert_rpc_error_case(
+        &RpcErrorKind::AnchorMismatch,
+        harn_protocol::RPC_CODE_ANCHOR_MISMATCH,
+        -32015,
+        &json!({"kind":"anchor_mismatch"}),
+    );
+    assert_rpc_error_case(
         &RpcErrorKind::DriverUnavailable {
             install_hint: Some("npm i -g @openai/codex".to_owned()),
         },

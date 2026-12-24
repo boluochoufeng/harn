@@ -283,7 +283,8 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    fn shutdown_on_store_error(&self, error: StoreError) {
+    /// Requests shutdown when the durable state cannot be determined.
+    pub(crate) fn shutdown_on_store_error(&self, error: StoreError) {
         let mut fatal = self
             .fatal_store_error
             .lock()
@@ -505,8 +506,8 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_seals_a_request_waiting_for_the_thread_lock() {
         use harn_protocol::{
-            ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadRequestTarget,
-            ThreadSendMessageParams,
+            QueuedMessage, ThreadReconcileRequestParams, ThreadReconcileRequestResult,
+            ThreadRequestTarget,
         };
         let (env, runtime, thread) = runtime_with_thread("locked-request").await;
         let guard = runtime.threads.lock_thread(&thread.id).await;
@@ -516,15 +517,18 @@ mod tests {
                 thread_id: thread.id.clone(),
             },
         };
-        let params = ThreadSendMessageParams {
-            client_request_id: Some(query.client_request_id.clone()),
-            thread_id: thread.id.clone(),
-            text: "blocked".into(),
-            context: None,
-            reasoning_effort: None,
-        };
         {
-            let send = runtime.send_message_inner(params);
+            let send = runtime.send_message_inner(
+                thread.id.clone(),
+                QueuedMessage {
+                    text: "blocked".into(),
+                    context: None,
+                    reasoning_effort: None,
+                },
+                Some(harn_store::LaunchReceipt::Direct(
+                    query.client_request_id.clone(),
+                )),
+            );
             tokio::pin!(send);
             tokio::select! {
                 biased;

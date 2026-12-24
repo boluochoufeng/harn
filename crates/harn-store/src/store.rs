@@ -6,8 +6,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin, EnvironmentId,
-    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
+    AnnotationBatchReceipt, AnnotationId, AnnotationReconcileBatchParams,
+    AnnotationSettleBatchParams, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin,
+    EnvironmentId, EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
     ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId, WorkerAccess,
     WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess,
     WorkspaceId,
@@ -15,10 +16,11 @@ use harn_protocol::{
 
 use crate::error::StoreError;
 use crate::models::{
-    AnnotationPatch, AnnotationRecord, DeletedThread, EnvironmentRecord, NewAnnotation, NewEvent,
-    NewProject, NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace,
-    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent,
-    ThreadRecord, ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
+    AnnotationPatch, AnnotationRecord, AnnotationSnapshot, DeletedThread, EnvironmentRecord,
+    LaunchReceipt, NewAnnotation, NewEvent, NewProject, NewProviderInstance, NewRootWorkspace,
+    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord, ReconciledBoot,
+    SettledBatch, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
+    WorkerDispatch, WorkspaceRecord,
 };
 
 /// Heap-allocated `Send` future returned by object-safe [`Store`] methods.
@@ -298,7 +300,7 @@ pub trait Store: Send + Sync {
     /// `expected` or the transition is disallowed by the thread state machine.
     fn transition_thread_status(
         &self,
-        request: Option<ClientRequestId>,
+        request: Option<LaunchReceipt>,
         thread_id: &ThreadId,
         expected: &ThreadStatus,
         next: ThreadStatus,
@@ -542,7 +544,19 @@ pub trait Store: Send + Sync {
     ///
     /// Returns [`StoreError::Json`] if `event.payload_json` is not valid JSON, or
     /// [`StoreError::ConstraintViolation`] if `event.thread_id` does not exist.
-    fn append_event(&self, event: NewEvent) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
+    fn append_event(&self, event: NewEvent) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
+        self.append_event_with_receipt(event, None)
+    }
+
+    /// Appends an event and persists its explicit launch receipt atomically.
+    ///
+    /// # Errors
+    /// Returns an error if the event and reservation disagree or persistence fails.
+    fn append_event_with_receipt(
+        &self,
+        event: NewEvent,
+        receipt: Option<LaunchReceipt>,
+    ) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
 
     /// Reads canonical events strictly after `after` in ascending `seq` order, up to `limit` rows.
     ///
@@ -651,7 +665,7 @@ pub trait Store: Send + Sync {
         workspace_id: &WorkspaceId,
         status: Option<AnnotationStatus>,
         file_path: Option<&str>,
-    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>>;
+    ) -> BoxFuture<'_, Result<AnnotationSnapshot, StoreError>>;
 
     /// Atomically updates an existing diff review annotation with the non-`None` fields in `patch`.
     ///
@@ -675,27 +689,53 @@ pub trait Store: Send + Sync {
     fn delete_annotation(
         &self,
         annotation_id: &AnnotationId,
+        expected_revision: u64,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
-    /// Atomically verifies that every identifier in `annotation_ids` belongs to `workspace_id` and
-    /// is currently [`AnnotationStatus::Open`], marks them [`AnnotationStatus::Sent`] with
-    /// `sent_thread_id` and `sent_turn_id`, and returns the updated records in caller-supplied order.
-    ///
-    /// An empty slice is a no-op returning an empty `Vec`.
+    /// Seals a reserved launch before its user message commits.
     ///
     /// # Errors
-    ///
-    /// Returns [`StoreError::NotFound`] if any identifier does not exist in `workspace_id`, or
-    /// [`StoreError::ConstraintViolation`] if any annotation is not [`AnnotationStatus::Open`] or
-    /// `sent_thread_id` violates the foreign key constraint.
-    fn mark_annotations_sent(
+    /// Returns a storage error for a conflicting binding, invalid state or database failure.
+    fn abort_annotation_batch_launch(
         &self,
-        workspace_id: &WorkspaceId,
-        annotation_ids: &[AnnotationId],
-        sent_thread_id: &ThreadId,
-        sent_turn_id: &TurnId,
-        updated_at_ms: i64,
+        params: ClientRequestId,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Protects persisted notes after an ambiguous launch.
+    ///
+    /// # Errors
+    /// Returns a storage error for a conflicting binding, invalid state or database failure.
+    fn mark_annotation_batch_uncertain(
+        &self,
+        params: ClientRequestId,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Commits provider acceptance and note delivery together.
+    ///
+    /// # Errors
+    /// Returns a storage error for a conflicting binding, invalid state or database failure.
+    fn complete_annotation_batch_sent(
+        &self,
+        params: ClientRequestId,
     ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>>;
+
+    /// Reads the bound receipt or seals an unseen attempt.
+    ///
+    /// # Errors
+    /// Returns a storage error for a conflicting binding, invalid state or database failure.
+    fn reconcile_annotation_batch(
+        &self,
+        params: AnnotationReconcileBatchParams,
+    ) -> BoxFuture<'_, Result<AnnotationBatchReceipt, StoreError>>;
+
+    /// Applies one manual decision to an uncertain delivery.
+    ///
+    /// # Errors
+    /// Returns a storage error for a conflicting binding, invalid state or database failure.
+    fn settle_annotation_batch(
+        &self,
+        params: AnnotationSettleBatchParams,
+    ) -> BoxFuture<'_, Result<SettledBatch, StoreError>>;
 }
 
 const _: () = {

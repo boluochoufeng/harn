@@ -6,6 +6,12 @@ use harn_protocol::ProtocolError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    /// Rejects a write based on stale annotation revisions.
+    #[error("annotation revisions changed: {annotation_ids:?}")]
+    AnnotationConflict {
+        /// Identifies the stale notes in request order.
+        annotation_ids: Vec<harn_protocol::AnnotationId>,
+    },
     /// Referenced entity identifier does not exist in persistent storage.
     #[error("{entity} not found: {id}")]
     NotFound {

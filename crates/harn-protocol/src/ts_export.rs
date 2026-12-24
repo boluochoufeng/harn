@@ -16,12 +16,16 @@ use crate::agent::{
     UsageScope,
 };
 use crate::annotation::{
-    AnnotationAnchorSnapshot, AnnotationCreateParams, AnnotationCreateResult,
-    AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams, AnnotationListResult,
+    AnnotationAnchorSnapshot, AnnotationBatchItem, AnnotationBatchReceipt, AnnotationCreateParams,
+    AnnotationCreateResult, AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams,
+    AnnotationListResult, AnnotationReanchor, AnnotationReconcileBatchParams,
     AnnotationReconcileMode, AnnotationSendBatchParams, AnnotationSendBatchResult,
-    AnnotationStatus, AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation,
-    METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
-    METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
+    AnnotationSettleBatchParams, AnnotationSettleBatchResult, AnnotationStatus,
+    AnnotationUpdateParams, AnnotationUpdateResult, BatchSettlement, DiffAnnotation,
+    ExpectedAnchor, METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
+    METHOD_ANNOTATION_RECONCILE_BATCH, METHOD_ANNOTATION_SEND_BATCH,
+    METHOD_ANNOTATION_SETTLE_BATCH, METHOD_ANNOTATION_UPDATE, PendingAnnotationBatch,
+    PendingBatchState,
 };
 use crate::diff::{
     DiffDetail, DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff,
@@ -31,11 +35,12 @@ use crate::domain::{
     ApprovalDecision, DriverKind, EventKind, FocusCounts, RemoveMode, ThreadStatus, VcsKind,
 };
 use crate::error::{
-    RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM,
-    RPC_CODE_DIRTY_WORKSPACE, RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR,
-    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION,
-    RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED,
-    RPC_CODE_SSH_BOOTSTRAP_FAILED, RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
+    RPC_CODE_ANCHOR_MISMATCH, RPC_CODE_ANNOTATION_CONFLICT, RPC_CODE_ANNOTATION_DETACHED,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
+    RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
+    RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
+    RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
 };
 use crate::event::{
     AgentActivityEvent, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent,
@@ -188,6 +193,14 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
         METHOD_WORKSPACE_PREFLIGHT_CREATE,
     ),
     ("METHOD_WORKSPACE_DIFF", METHOD_WORKSPACE_DIFF),
+    (
+        "METHOD_ANNOTATION_RECONCILE_BATCH",
+        METHOD_ANNOTATION_RECONCILE_BATCH,
+    ),
+    (
+        "METHOD_ANNOTATION_SETTLE_BATCH",
+        METHOD_ANNOTATION_SETTLE_BATCH,
+    ),
     ("METHOD_ANNOTATION_LIST", METHOD_ANNOTATION_LIST),
     ("METHOD_ANNOTATION_CREATE", METHOD_ANNOTATION_CREATE),
     ("METHOD_ANNOTATION_UPDATE", METHOD_ANNOTATION_UPDATE),
@@ -272,6 +285,8 @@ const RPC_CODE_CONSTANTS: &[(&str, i32)] = &[
     ("RPC_CODE_WORKSPACES_CHANGED", RPC_CODE_WORKSPACES_CHANGED),
     ("RPC_CODE_DIRTY_WORKSPACE", RPC_CODE_DIRTY_WORKSPACE),
     ("RPC_CODE_BRANCH_IN_USE", RPC_CODE_BRANCH_IN_USE),
+    ("RPC_CODE_ANNOTATION_CONFLICT", RPC_CODE_ANNOTATION_CONFLICT),
+    ("RPC_CODE_ANCHOR_MISMATCH", RPC_CODE_ANCHOR_MISMATCH),
     ("RPC_CODE_ANNOTATION_DETACHED", RPC_CODE_ANNOTATION_DETACHED),
     ("RPC_CODE_DRIVER_UNAVAILABLE", RPC_CODE_DRIVER_UNAVAILABLE),
     ("RPC_CODE_RATE_LIMITED", RPC_CODE_RATE_LIMITED),
@@ -445,6 +460,16 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
 
     // annotation.* RPC DTOs
     collector.collect::<AnnotationAnchorSnapshot>();
+    collector.collect::<PendingBatchState>();
+    collector.collect::<BatchSettlement>();
+    collector.collect::<PendingAnnotationBatch>();
+    collector.collect::<ExpectedAnchor>();
+    collector.collect::<AnnotationReanchor>();
+    collector.collect::<AnnotationBatchItem>();
+    collector.collect::<AnnotationReconcileBatchParams>();
+    collector.collect::<AnnotationSettleBatchParams>();
+    collector.collect::<AnnotationSettleBatchResult>();
+    collector.collect::<AnnotationBatchReceipt>();
     collector.collect::<AnnotationStatus>();
     collector.collect::<AnnotationReconcileMode>();
     collector.collect::<DiffAnnotation>();

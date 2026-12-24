@@ -1,14 +1,64 @@
 //! Diff annotation CRUD, transactional status enforcement, batch-send, and turn backlink tests.
 
 use harn_protocol::{
-    AgentActivity, AgentActivityEvent, AnnotationId, AnnotationStatus, AnnotationTransitionActor,
-    ContextCompactionPhase, DiffScope, DiffSide, EventPayload, EventSeq, PlanUpdatedEvent, TurnId,
+    AgentActivity, AgentActivityEvent, AnnotationBatchItem, AnnotationId, AnnotationStatus,
+    AnnotationTransitionActor, ContextCompactionPhase, DiffScope, DiffSide, EventPayload, EventSeq,
+    PlanUpdatedEvent, ThreadStatus, TurnId, UserMessageEvent,
 };
 use harn_store::{
-    AnnotationPatch, EventKind, NewAnnotation, NewEvent, Store, StoreError, TursoStore,
+    AnnotationBatchClaim, AnnotationPatch, AnnotationRecord, EventKind, LaunchReceipt,
+    NewAnnotation, NewEvent, Store, StoreError, TursoStore,
 };
 
 use crate::common::*;
+
+async fn send_batch(
+    store: &dyn Store,
+    seed: &SeedFixture,
+    turn: &TurnId,
+    notes: &[&AnnotationRecord],
+    created_at_ms: i64,
+) -> Result<Vec<AnnotationRecord>, StoreError> {
+    let receipt = LaunchReceipt::AnnotationBatch(AnnotationBatchClaim {
+        client_request_id: "review-batch".parse()?,
+        workspace_id: seed.workspace.clone(),
+        request_fingerprint: "review".into(),
+        items: notes
+            .iter()
+            .map(|note| AnnotationBatchItem {
+                id: note.id.clone(),
+                expected_revision: note.revision,
+            })
+            .collect(),
+    });
+    store
+        .transition_thread_status(
+            Some(receipt.clone()),
+            &seed.thread,
+            &ThreadStatus::Idle,
+            ThreadStatus::Running {
+                turn_id: turn.clone(),
+            },
+        )
+        .await?;
+    let request_id = receipt.id().clone();
+    store
+        .append_event_with_receipt(
+            NewEvent {
+                thread_id: seed.thread.clone(),
+                turn_id: Some(turn.clone()),
+                payload: EventPayload::UserMessage(UserMessageEvent {
+                    client_request_id: Some(request_id.clone()),
+                    text: "Review notes".into(),
+                    context: None,
+                }),
+                created_at_ms,
+            },
+            Some(receipt),
+        )
+        .await?;
+    store.complete_annotation_batch_sent(request_id).await
+}
 
 #[tokio::test]
 async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
@@ -37,7 +87,9 @@ async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
         .await
         .unwrap();
 
+    let revision = std::cell::Cell::new(1);
     let patch = |actor, status| AnnotationPatch {
+        expected_revision: revision.get(),
         actor,
         start_line: None,
         end_line: None,
@@ -72,6 +124,8 @@ async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
     let detach = patch(Reconcile, Some(Detached));
     let detached = store.update_annotation(&id, detach.clone()).await.unwrap();
     assert_eq!(detached.status, Detached);
+    assert_eq!(detached.revision, 2);
+    revision.set(2);
     reject(patch(UserUpdate, Some(Open))).await;
     let reanchored = store
         .update_annotation(
@@ -86,16 +140,11 @@ async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
     assert_eq!((reanchored.status, reanchored.start_line), (Open, 2));
 
     let turn = TurnId::try_new("turn_lifecycle").unwrap();
-    store
-        .mark_annotations_sent(
-            &seed.workspace,
-            std::slice::from_ref(&id),
-            &seed.thread,
-            &turn,
-            200,
-        )
+    let sent = send_batch(&store, &seed, &turn, &[&reanchored], 200)
         .await
         .unwrap();
+    assert_eq!((sent[0].status, sent[0].revision), (Sent, 4));
+    revision.set(4);
     reject(AnnotationPatch {
         body_md: Some("Edited".to_owned()),
         ..patch(UserUpdate, None)
@@ -116,7 +165,11 @@ async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
         ..patch(UserUpdate, None)
     })
     .await;
-    reject(detach.clone()).await;
+    reject(AnnotationPatch {
+        expected_revision: 4,
+        ..detach.clone()
+    })
+    .await;
     let resolved = store
         .update_annotation(&id, patch(UserUpdate, Some(Resolved)))
         .await
@@ -124,8 +177,17 @@ async fn update_annotation_enforces_lifecycle_inside_the_transaction() {
     assert_eq!(resolved.status, Resolved);
     assert_eq!(resolved.sent_thread_id, Some(seed.thread));
     assert_eq!(resolved.sent_turn_id, Some(turn));
-    reject(detach).await;
-    reject(shift).await;
+    revision.set(5);
+    reject(AnnotationPatch {
+        expected_revision: 5,
+        ..detach
+    })
+    .await;
+    reject(AnnotationPatch {
+        expected_revision: 5,
+        ..shift
+    })
+    .await;
     let reopened = store
         .update_annotation(&id, patch(UserUpdate, Some(Open)))
         .await
@@ -248,7 +310,7 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
         .list_annotations(&seed.workspace, None, None)
         .await
         .unwrap();
-    let ordered_ids: Vec<&AnnotationId> = all.iter().map(|a| &a.id).collect();
+    let ordered_ids: Vec<&AnnotationId> = all.annotations.iter().map(|a| &a.id).collect();
     assert_eq!(ordered_ids, vec![&ann_b, &ann_c, &ann_a]);
 
     // Partial update (re-anchoring + body edit) & status/path filters.
@@ -256,6 +318,7 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
         .update_annotation(
             &ann_c,
             AnnotationPatch {
+                expected_revision: 1,
                 actor: AnnotationTransitionActor::Reconcile,
                 start_line: Some(15),
                 end_line: Some(16),
@@ -281,39 +344,30 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
         )
         .await
         .unwrap();
-    assert_eq!(open_in_a.len(), 1);
-    assert_eq!(open_in_a[0].id, ann_b);
+    assert_eq!(open_in_a.annotations.len(), 1);
+    assert_eq!(open_in_a.annotations[0].id, ann_b);
 
-    // Atomic batch mark rolls back completely if ANY target annotation is not `open`.
     let sent_turn = TurnId::try_new("trn_ann_batch_1").unwrap();
-    let rollback_err = store
-        .mark_annotations_sent(
-            &seed.workspace,
-            &[ann_a.clone(), ann_c.clone()],
-            &seed.thread,
-            &sent_turn,
-            3_000,
-        )
+    let rollback_err = send_batch(&store, &seed, &sent_turn, &[&created_a, &updated_c], 3_000)
         .await
         .unwrap_err();
     assert!(matches!(
         rollback_err,
-        StoreError::ConstraintViolation { .. }
+        StoreError::InvalidStateTransition { entity: "annotation", id, .. } if id == ann_c.as_str()
     ));
+    assert_eq!(store.latest_event_seq().await.unwrap(), EventSeq::ZERO);
+    let snapshot = store
+        .list_annotations(&seed.workspace, None, None)
+        .await
+        .unwrap();
+    assert!(snapshot.pending_batches.is_empty());
     assert_eq!(
-        store.get_annotation(&ann_a).await.unwrap().unwrap().status,
-        AnnotationStatus::Open
+        store.get_annotation(&ann_a).await.unwrap().unwrap(),
+        created_a
     );
 
-    // Atomic batch mark succeeds for open annotations and preserves caller order.
-    let sent = store
-        .mark_annotations_sent(
-            &seed.workspace,
-            &[ann_a.clone(), ann_b.clone()],
-            &seed.thread,
-            &sent_turn,
-            3_100,
-        )
+    // Reusing the launch key and idle thread verifies that the rejected claim rolled back.
+    let sent = send_batch(&store, &seed, &sent_turn, &[&created_a, &created_b], 3_100)
         .await
         .unwrap();
     assert_eq!(sent.len(), 2);
@@ -325,6 +379,16 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
     assert_eq!(sent[1].sent_thread_id.as_ref(), Some(&seed.thread));
     assert_eq!(sent[1].sent_turn_id.as_ref(), Some(&sent_turn));
 
+    store
+        .transition_thread_status(
+            None,
+            &seed.thread,
+            &ThreadStatus::Running { turn_id: sent_turn },
+            ThreadStatus::Ready,
+        )
+        .await
+        .unwrap();
+
     // Deleting the target thread clears both `sent_thread_id` and `sent_turn_id`.
     store.delete_idle_thread(&seed.thread).await.unwrap();
     let after_thread_del = store.get_annotation(&ann_a).await.unwrap().unwrap();
@@ -333,10 +397,10 @@ async fn diff_annotations_crud_filtering_atomic_batch_send_and_cascades() {
     assert_eq!(after_thread_del.sent_turn_id, None);
 
     // Explicit delete and workspace cascade delete.
-    store.delete_annotation(&ann_c).await.unwrap();
+    store.delete_annotation(&ann_c, 2).await.unwrap();
     assert!(store.get_annotation(&ann_c).await.unwrap().is_none());
     assert!(matches!(
-        store.delete_annotation(&ann_c).await,
+        store.delete_annotation(&ann_c, 2).await,
         Err(StoreError::NotFound {
             entity: "annotation",
             ..
@@ -360,7 +424,7 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
     let seed = seed_minimal_chain(&store).await;
     let ann_id = AnnotationId::try_new("ann_reopen_1").unwrap();
     let turn_id = TurnId::try_new("trn_recv_42").unwrap();
-    store
+    let note = store
         .create_annotation(NewAnnotation {
             id: ann_id.clone(),
             workspace_id: seed.workspace.clone(),
@@ -377,14 +441,7 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         .await
         .unwrap();
 
-    let marked = store
-        .mark_annotations_sent(
-            &seed.workspace,
-            std::slice::from_ref(&ann_id),
-            &seed.thread,
-            &turn_id,
-            200,
-        )
+    let marked = send_batch(&store, &seed, &turn_id, &[&note], 200)
         .await
         .unwrap();
     assert_eq!(marked[0].sent_thread_id.as_ref(), Some(&seed.thread));
@@ -416,8 +473,8 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         })
         .await
         .unwrap();
-    assert_eq!(plan_seq, EventSeq::new(1));
-    assert_eq!(activity_seq, EventSeq::new(2));
+    assert_eq!(plan_seq, EventSeq::new(2));
+    assert_eq!(activity_seq, EventSeq::new(3));
     store.close().await.unwrap();
 
     // Reopen database and verify migration idempotency, persisted `sent_turn_id`, and event kinds.
@@ -432,15 +489,18 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         .list_thread_events(&seed.thread, None, 10)
         .await
         .unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].kind(), EventKind::PlanUpdated);
-    assert_eq!(events[1].kind(), EventKind::AgentActivity);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].kind(), EventKind::UserMessage);
+    assert_eq!(events[0].turn_id.as_ref(), Some(&turn_id));
+    assert_eq!(events[1].kind(), EventKind::PlanUpdated);
+    assert_eq!(events[2].kind(), EventKind::AgentActivity);
 
     // Reopening a resolved annotation clears stale delivery lineage.
     reopened
         .update_annotation(
             &ann_id,
             AnnotationPatch {
+                expected_revision: 2,
                 actor: AnnotationTransitionActor::UserUpdate,
                 start_line: None,
                 end_line: None,
@@ -461,6 +521,7 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
         .update_annotation(
             &ann_id,
             AnnotationPatch {
+                expected_revision: 3,
                 actor: AnnotationTransitionActor::UserUpdate,
                 start_line: None,
                 end_line: None,
@@ -477,4 +538,143 @@ async fn sent_turn_backlink_and_event_kinds_persist_across_reopen() {
     assert_eq!(reopened_note.sent_turn_id, None);
 
     reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_namespaces_are_exclusive_and_boot_seals_interrupted_claims() {
+    use harn_protocol::{
+        AnnotationBatchReceipt, AnnotationReconcileBatchParams, ThreadReconcileRequestParams,
+        ThreadRequestTarget,
+    };
+    let temp = TempDbDir::new("exclusive");
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    let seed = seed_minimal_chain(&store).await;
+    let note = store
+        .create_annotation(NewAnnotation {
+            id: "note".parse().unwrap(),
+            workspace_id: seed.workspace.clone(),
+            file_path: "src.rs".into(),
+            side: DiffSide::New,
+            scope: DiffScope::WorkingTree,
+            start_line: 1,
+            end_line: 1,
+            hunk_fingerprint: "fp".into(),
+            anchor_json: "{}".into(),
+            body_md: "body".into(),
+            created_at_ms: 1,
+        })
+        .await
+        .unwrap();
+    let direct = |key: &str| ThreadReconcileRequestParams {
+        client_request_id: key.parse().unwrap(),
+        target: ThreadRequestTarget::SendMessage {
+            thread_id: seed.thread.clone(),
+        },
+    };
+    let batch = |key: &str| AnnotationReconcileBatchParams {
+        client_request_id: key.parse().unwrap(),
+        workspace_id: seed.workspace.clone(),
+        target_thread_id: seed.thread.clone(),
+    };
+    let claim = |key: &str| {
+        LaunchReceipt::AnnotationBatch(AnnotationBatchClaim {
+            client_request_id: key.parse().unwrap(),
+            workspace_id: seed.workspace.clone(),
+            request_fingerprint: "review".into(),
+            items: vec![AnnotationBatchItem {
+                id: note.id.clone(),
+                expected_revision: 1,
+            }],
+        })
+    };
+    let running = ThreadStatus::Running {
+        turn_id: "turn".parse().unwrap(),
+    };
+    store.reconcile_request(direct("direct")).await.unwrap();
+    store
+        .reconcile_annotation_batch(batch("batch"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.reconcile_annotation_batch(batch("direct")).await,
+        Err(StoreError::InvalidStateTransition { .. })
+    ));
+    assert!(matches!(
+        store.reconcile_request(direct("batch")).await,
+        Err(StoreError::InvalidStateTransition { .. })
+    ));
+    for receipt in [
+        LaunchReceipt::Direct("batch".parse().unwrap()),
+        claim("direct"),
+    ] {
+        assert!(matches!(
+            store
+                .transition_thread_status(
+                    Some(receipt),
+                    &seed.thread,
+                    &ThreadStatus::Idle,
+                    running.clone()
+                )
+                .await,
+            Err(StoreError::InvalidStateTransition { .. })
+        ));
+    }
+    store
+        .transition_thread_status(
+            Some(claim("active")),
+            &seed.thread,
+            &ThreadStatus::Idle,
+            running,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.reconcile_request(direct("active")).await,
+        Err(StoreError::InvalidStateTransition { .. })
+    ));
+    let mut wrong = batch("active");
+    wrong.target_thread_id = "other".parse().unwrap();
+    assert!(matches!(
+        store.reconcile_annotation_batch(wrong).await,
+        Err(StoreError::InvalidStateTransition { .. })
+    ));
+    assert!(matches!(
+        store.delete_annotation(&note.id, 1).await,
+        Err(StoreError::InvalidStateTransition { .. })
+    ));
+    let filtered = store
+        .list_annotations(&seed.workspace, Some(AnnotationStatus::Resolved), None)
+        .await
+        .unwrap();
+    assert!(filtered.annotations.is_empty());
+    assert_eq!(
+        filtered.pending_batches[0].annotation_ids,
+        std::slice::from_ref(&note.id)
+    );
+    store.close().await.unwrap();
+
+    let store = TursoStore::open(temp.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .reconcile_interrupted_threads_on_boot("restart", "interrupted")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .reconcile_annotation_batch(batch("active"))
+            .await
+            .unwrap(),
+        AnnotationBatchReceipt::NotCommitted
+    );
+    assert!(matches!(
+        store.reconcile_request(direct("active")).await,
+        Err(StoreError::InvalidStateTransition { .. })
+    ));
+    assert!(matches!(
+        store.delete_annotation(&note.id, 2).await,
+        Err(StoreError::AnnotationConflict { .. })
+    ));
+    store.delete_annotation(&note.id, 1).await.unwrap();
+    store.close().await.unwrap();
 }

@@ -1,5 +1,6 @@
 //! Workspace diff scopes, annotation CRUD, reanchoring, and summary/skip-reconcile tests.
 
+use super::harness::{baseline_fingerprint, expected, items};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -203,7 +204,8 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 3,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some("nested".into()),
+                expected_anchor: expected(&["    let old_removed = 2;"]),
                 body_md: "old side on nested dir".to_owned(),
             }),
         )
@@ -221,6 +223,7 @@ async fn workspace_diff_working_tree_against_base_and_non_git_errors() {
                 start_line: 1,
                 end_line: 1,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["pub fn sub_fn() -> u32 { 7 }"]),
                 body_md: "new side on nested dir works".to_owned(),
             }),
         )
@@ -275,6 +278,7 @@ async fn removal_blocks_annotation_updates_deletes_and_live_reconciliation() {
                 start_line: 1,
                 end_line: 1,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["fn alpha() {"]),
                 body_md: "Check this".to_owned(),
             }),
         )
@@ -304,16 +308,18 @@ async fn removal_blocks_annotation_updates_deletes_and_live_reconciliation() {
                 annotation_id: annotation_id.clone(),
                 body_md: Some("Edited".to_owned()),
                 status: None,
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 1,
+                reanchor: None,
             }),
         )
         .await;
     let delete = client
         .call_err(
             METHOD_ANNOTATION_DELETE,
-            Some(AnnotationDeleteParams { annotation_id }),
+            Some(AnnotationDeleteParams {
+                expected_revision: 1,
+                annotation_id,
+            }),
         )
         .await;
     let list = client
@@ -430,6 +436,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                 start_line: 3,
                 end_line: 3,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["    let fresh = 42;"]),
                 body_md: "Consider naming `fresh` more descriptively.".to_owned(),
             }),
         )
@@ -438,6 +445,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
     assert_eq!(new_ann.annotation.status, AnnotationStatus::Open);
     assert!(new_ann.annotation.hunk_fingerprint.starts_with("v1:"));
 
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "src.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -448,7 +456,11 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 4,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&[
+                    "    let old_removed = 2;",
+                    "    let old_removed_2 = 3;",
+                ]),
                 body_md: "Why were both old_removed vars deleted?".to_owned(),
             }),
         )
@@ -491,14 +503,27 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                     scope: DiffScope::WorkingTree,
                     start_line,
                     end_line,
-                    hunk_fingerprint: None,
+                    hunk_fingerprint: Some(src_diff.hunks[0].hunk_fingerprint.clone()),
+                    expected_anchor: expected(&vec![
+                        "x";
+                        end_line.saturating_sub(start_line) as usize
+                            + 1
+                    ]),
                     body_md: body_md.to_owned(),
                 }),
             )
             .await;
         assert_eq!(
-            err.code, RPC_CODE_INVALID_PARAMS,
-            "expected invalid_params for ({file_path}, {side:?}, {start_line}..={end_line}, {body_md:?}), got {err:?}"
+            err.code,
+            if side == DiffSide::Old
+                || matches!(file_path, "named_pipe.fifo" | "blob.bin")
+                || end_line == 99
+            {
+                harn_protocol::RPC_CODE_ANCHOR_MISMATCH
+            } else {
+                RPC_CODE_INVALID_PARAMS
+            },
+            "unexpected code for ({file_path}, {side:?}, {start_line}..={end_line}, {body_md:?}), got {err:?}"
         );
     }
 
@@ -510,9 +535,8 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                 annotation_id: new_ann.annotation.id.clone(),
                 body_md: Some("Updated review note.".to_owned()),
                 status: Some(AnnotationStatus::Resolved),
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 1,
+                reanchor: None,
             }),
         )
         .await;
@@ -542,9 +566,13 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                     annotation_id: old_ann.annotation.id.clone(),
                     body_md: None,
                     status: Some(forbidden_status),
-                    start_line: Some(999),
-                    end_line: Some(999),
-                    hunk_fingerprint: None,
+                    expected_revision: 1,
+                    reanchor: Some(harn_protocol::AnnotationReanchor {
+                        start_line: 999,
+                        end_line: 999,
+                        hunk_fingerprint: None,
+                        expected_anchor: expected(&["missing"]),
+                    }),
                 }),
             )
             .await;
@@ -558,9 +586,8 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
                 annotation_id: new_ann.annotation.id.clone(),
                 body_md: None,
                 status: Some(AnnotationStatus::Open),
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: None,
             }),
         )
         .await;
@@ -571,6 +598,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
         .call(
             METHOD_ANNOTATION_DELETE,
             Some(AnnotationDeleteParams {
+                expected_revision: 1,
                 annotation_id: old_ann.annotation.id.clone(),
             }),
         )
@@ -580,6 +608,7 @@ async fn annotation_crud_validation_old_and_new_sides_and_status_transitions() {
         .call_err(
             METHOD_ANNOTATION_DELETE,
             Some(AnnotationDeleteParams {
+                expected_revision: 1,
                 annotation_id: old_ann.annotation.id,
             }),
         )
@@ -643,10 +672,15 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 start_line: 3,
                 end_line: 4,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&[
+                    "    let target_one = compute_one();",
+                    "    let target_two = compute_two();",
+                ]),
                 body_md: "Combine compute_one and compute_two.".to_owned(),
             }),
         )
         .await;
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "src.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -657,7 +691,11 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 4,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&[
+                    "    let old_removed = 2;",
+                    "    let old_removed_2 = 3;",
+                ]),
                 body_md: "Check callers of old_removed.".to_owned(),
             }),
         )
@@ -766,9 +804,8 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 annotation_id: new_ann.annotation.id.clone(),
                 body_md: None,
                 status: Some(AnnotationStatus::Open),
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: None,
             }),
         )
         .await;
@@ -784,9 +821,13 @@ async fn exception6_reanchoring_detachment_and_transient_vcs_safety() {
                 annotation_id: new_ann.annotation.id.clone(),
                 body_md: None,
                 status: Some(AnnotationStatus::Open),
-                start_line: Some(5),
-                end_line: Some(5),
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: Some(harn_protocol::AnnotationReanchor {
+                    start_line: 5,
+                    end_line: 5,
+                    hunk_fingerprint: None,
+                    expected_anchor: expected(&["    let totally_different = 999;"]),
+                }),
             }),
         )
         .await;
@@ -884,10 +925,9 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
     assert_eq!(base_diff.files[0].old_path.as_deref(), Some("src.rs"));
     assert_eq!(base_diff.files[0].new_path.as_deref(), Some("renamed.rs"));
 
-    // Anchor on the deleted line using `AgainstBase` via BOTH `renamed.rs` (display_path) and
-    // `src.rs` (old_path).
-    let by_new_path: AnnotationCreateResult = client
-        .call(
+    // A display path cannot authorize a write on a renamed baseline.
+    let by_new_path = client
+        .call_err(
             METHOD_ANNOTATION_CREATE,
             Some(AnnotationCreateParams {
                 workspace_id: ws_id.clone(),
@@ -896,7 +936,8 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
                 scope: DiffScope::AgainstBase,
                 start_line: 3,
                 end_line: 3,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(base_diff.files[0].hunks[0].hunk_fingerprint.clone()),
+                expected_anchor: expected(&["    let old_removed = 2;"]),
                 body_md: "Confirm deletion after rename.".to_owned(),
             }),
         )
@@ -911,20 +952,19 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
                 scope: DiffScope::AgainstBase,
                 start_line: 3,
                 end_line: 3,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(base_diff.files[0].hunks[0].hunk_fingerprint.clone()),
+                expected_anchor: expected(&["    let old_removed = 2;"]),
                 body_md: "Old path anchor still resolves.".to_owned(),
             }),
         )
         .await;
 
-    // Both creations normalize `file_path` to the immutable baseline `old_path` (`src.rs`).
-    assert_eq!(by_new_path.annotation.file_path, "src.rs");
+    assert_eq!(by_new_path.code, harn_protocol::RPC_CODE_ANCHOR_MISMATCH);
     assert_eq!(by_old_path.annotation.file_path, "src.rs");
-    assert_eq!(by_new_path.annotation.scope, DiffScope::AgainstBase);
     assert_eq!(by_old_path.annotation.scope, DiffScope::AgainstBase);
 
     // Even with a clean working tree, `annotation.list` reconciles against recorded `AgainstBase`
-    // scope and exposes `scope` in the DTO while keeping both annotations `Open`.
+    // scope and exposes `scope` in the DTO while keeping the annotation `Open`.
     let listed: AnnotationListResult = client
         .call(
             METHOD_ANNOTATION_LIST,
@@ -937,7 +977,6 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
         )
         .await;
     let ids: Vec<_> = listed.annotations.iter().map(|a| &a.id).collect();
-    assert!(ids.contains(&&by_new_path.annotation.id));
     assert!(ids.contains(&&by_old_path.annotation.id));
     assert!(
         listed
@@ -967,20 +1006,65 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
         .iter()
         .map(|a| &a.id)
         .collect();
-    assert!(open_ids.contains(&&by_new_path.annotation.id));
     assert!(open_ids.contains(&&by_old_path.annotation.id));
 
-    // Range recapture (`annotation.update`) succeeds after second rename + recreation.
+    for fingerprint in [None, Some(" ".to_owned()), Some("other-hunk".to_owned())] {
+        let params = AnnotationCreateParams {
+            workspace_id: ws_id.clone(),
+            file_path: "src.rs".into(),
+            side: DiffSide::Old,
+            scope: DiffScope::AgainstBase,
+            start_line: 3,
+            end_line: 3,
+            hunk_fingerprint: fingerprint.clone(),
+            expected_anchor: expected(&["    let old_removed = 2;"]),
+            body_md: "stale".into(),
+        };
+        let patch = AnnotationUpdateParams {
+            annotation_id: by_old_path.annotation.id.clone(),
+            expected_revision: 1,
+            body_md: None,
+            status: None,
+            reanchor: Some(harn_protocol::AnnotationReanchor {
+                start_line: 3,
+                end_line: 3,
+                hunk_fingerprint: fingerprint,
+                expected_anchor: params.expected_anchor.clone(),
+            }),
+        };
+        assert_eq!(
+            client
+                .call_err(METHOD_ANNOTATION_CREATE, Some(params))
+                .await
+                .code,
+            harn_protocol::RPC_CODE_ANCHOR_MISMATCH
+        );
+        assert_eq!(
+            client
+                .call_err(METHOD_ANNOTATION_UPDATE, Some(patch))
+                .await
+                .code,
+            harn_protocol::RPC_CODE_ANCHOR_MISMATCH
+        );
+    }
+
+    // Range recapture succeeds with the current baseline hunk after the second rename.
     let updated_range: AnnotationUpdateResult = client
         .call(
             METHOD_ANNOTATION_UPDATE,
             Some(AnnotationUpdateParams {
-                annotation_id: by_new_path.annotation.id.clone(),
+                annotation_id: by_old_path.annotation.id.clone(),
                 body_md: None,
                 status: None,
-                start_line: Some(3),
-                end_line: Some(3),
-                hunk_fingerprint: None,
+                expected_revision: 1,
+                reanchor: Some(harn_protocol::AnnotationReanchor {
+                    start_line: 3,
+                    end_line: 3,
+                    hunk_fingerprint: Some(
+                        after_second_rename.annotations[0].hunk_fingerprint.clone(),
+                    ),
+                    expected_anchor: expected(&["    let old_removed = 2;"]),
+                }),
             }),
         )
         .await;
@@ -1006,7 +1090,8 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id,
                 target_thread_id: thread.thread.id,
-                annotation_ids: vec![by_new_path.annotation.id],
+                client_request_id: "batch-1".parse().unwrap(),
+                items: items(vec![by_old_path.annotation.id], 2),
                 extra_note: None,
             }),
         )
@@ -1101,10 +1186,12 @@ async fn workspace_diff_summary_and_annotation_list_skip_reconcile_avoid_unneces
                 start_line: 2,
                 end_line: 2,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["fn beta_v2() {}"]),
                 body_md: "Check beta_v2".to_owned(),
             }),
         )
         .await;
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "src.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -1115,7 +1202,8 @@ async fn workspace_diff_summary_and_annotation_list_skip_reconcile_avoid_unneces
                 scope: DiffScope::WorkingTree,
                 start_line: 2,
                 end_line: 2,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&["fn beta() {}"]),
                 body_md: "Why remove beta?".to_owned(),
             }),
         )

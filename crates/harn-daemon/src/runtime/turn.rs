@@ -440,7 +440,14 @@ impl DaemonRuntime {
         let publication = self.projections.append().await;
         for payload in self.streams.partial_milestones(thread_id, turn_id) {
             if self
-                .append_under_publication(&publication, thread_id, workspace_id, turn_id, payload)
+                .append_under_publication(
+                    &publication,
+                    thread_id,
+                    workspace_id,
+                    turn_id,
+                    payload,
+                    None,
+                )
                 .await
                 .is_err()
             {
@@ -456,10 +463,18 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         turn_id: &TurnId,
         payload: EventPayload,
+        receipt: Option<harn_store::LaunchReceipt>,
     ) -> Result<EventSeq, StoreError> {
         let publication = self.projections.append().await;
-        self.append_under_publication(&publication, thread_id, workspace_id, turn_id, payload)
-            .await
+        self.append_under_publication(
+            &publication,
+            thread_id,
+            workspace_id,
+            turn_id,
+            payload,
+            receipt,
+        )
+        .await
     }
 
     async fn append_under_publication(
@@ -469,6 +484,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         turn_id: &TurnId,
         payload: EventPayload,
+        receipt: Option<harn_store::LaunchReceipt>,
     ) -> Result<EventSeq, StoreError> {
         let created_at_ms = now_unix_ms();
         let new_event = NewEvent {
@@ -479,7 +495,7 @@ impl DaemonRuntime {
         };
         let seq = self
             .store
-            .append_event(new_event)
+            .append_event_with_receipt(new_event, receipt)
             .await
             .inspect_err(|error| {
                 tracing::error!(

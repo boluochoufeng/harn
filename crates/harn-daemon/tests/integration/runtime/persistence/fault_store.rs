@@ -4,17 +4,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, DispatchOrigin, EnvironmentId, EventKind,
-    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus,
-    TurnId, WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerCancelReason,
-    WorkerRunWorkspace, WorkerWriteAccess, WorkspaceId,
+    AnnotationBatchReceipt, AnnotationId, AnnotationReconcileBatchParams,
+    AnnotationSettleBatchParams, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin,
+    EnvironmentId, EventKind, EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId,
+    ThreadQueue, ThreadStatus, TurnId, WorkerAccess, WorkerBatchId, WorkerBatchSummary,
+    WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess, WorkspaceId,
 };
 use harn_store::{
-    AnnotationPatch, AnnotationRecord, BoxFuture, DeletedThread, EnvironmentRecord, NewAnnotation,
-    NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkerBatch, NewWorkspace,
-    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, Store, StoreError, StoredEvent,
-    StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit, TursoStore, WorkerDispatch,
-    WorkspaceRecord,
+    AnnotationPatch, AnnotationRecord, AnnotationSnapshot, BoxFuture, DeletedThread,
+    EnvironmentRecord, LaunchReceipt, NewAnnotation, NewEvent, NewProject, NewProviderInstance,
+    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord, ReconciledBoot,
+    SettledBatch, Store, StoreError, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
+    ThreadTransitionCommit, TursoStore, WorkerDispatch, WorkspaceRecord,
 };
 
 /// Selects the read or write boundary exercised by one daemon instance.
@@ -23,6 +24,9 @@ pub(super) enum Fault {
     Append(EventKind),
     UsageDelta(u64),
     Completion,
+    BatchOutage,
+    BatchCompletion,
+    BatchAcknowledgement,
     Outage,
     RequireDecisionCompletion,
     /// Leaves writes unaffected while a test pauses reads.
@@ -41,6 +45,10 @@ pub(super) struct FaultInjectingStore {
 /// Coordinates one-shot read barriers shared with the test caller.
 #[derive(Debug, Default)]
 pub(super) struct ReadGates {
+    /// Pauses after acceptance but before storing delivery.
+    pub(super) before_sent: std::sync::Mutex<Option<ReadGate>>,
+    /// Pauses after committing delivery but before returning to the caller.
+    pub(super) after_sent: std::sync::Mutex<Option<ReadGate>>,
     /// Pauses after loading a batch for publication.
     pub(super) batch_gate: std::sync::Mutex<Option<ReadGate>>,
     /// Pauses the next lookup of the specified thread.
@@ -80,11 +88,15 @@ macro_rules! delegate {
 }
 
 impl Store for FaultInjectingStore {
-    fn append_event(&self, event: NewEvent) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
+    fn append_event_with_receipt(
+        &self,
+        event: NewEvent,
+        receipt: Option<LaunchReceipt>,
+    ) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
         if self.fault == Fault::Append(event.payload.kind()) {
             return Box::pin(async { Err(StoreError::Database("injected append failure".into())) });
         }
-        self.inner.append_event(event)
+        self.inner.append_event_with_receipt(event, receipt)
     }
 
     fn record_thread_usage_with_event(
@@ -171,6 +183,57 @@ impl Store for FaultInjectingStore {
         })
     }
 
+    fn complete_annotation_batch_sent(
+        &self,
+        id: ClientRequestId,
+    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>> {
+        Box::pin(async move {
+            if self.fault == Fault::BatchOutage || self.fault == Fault::BatchCompletion {
+                return Err(StoreError::Database(
+                    "injected batch completion outage".into(),
+                ));
+            }
+            let (before, after) = match &self.fault {
+                Fault::ReadGate(gates) => (
+                    gates
+                        .before_sent
+                        .lock()
+                        .expect("gate mutex must remain unpoisoned")
+                        .take(),
+                    gates
+                        .after_sent
+                        .lock()
+                        .expect("gate mutex must remain unpoisoned")
+                        .take(),
+                ),
+                _ => (None, None),
+            };
+            if let Some(gate) = before {
+                gate.pause().await;
+            }
+            let result = self.inner.complete_annotation_batch_sent(id).await?;
+            if let Some(gate) = after {
+                gate.pause().await;
+            }
+            if self.fault == Fault::BatchAcknowledgement {
+                return Err(StoreError::Database("lost commit acknowledgement".into()));
+            }
+            Ok(result)
+        })
+    }
+
+    fn mark_annotation_batch_uncertain(
+        &self,
+        id: ClientRequestId,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        if self.fault == Fault::BatchOutage {
+            return Box::pin(async {
+                Err(StoreError::Database("injected uncertain outage".into()))
+            });
+        }
+        self.inner.mark_annotation_batch_uncertain(id)
+    }
+
     delegate! {
         list_threads(workspace_id: Option<&WorkspaceId>) -> Vec<ThreadRecord>;
         migrate() -> ();
@@ -211,7 +274,7 @@ impl Store for FaultInjectingStore {
         delete_idle_thread(thread_id: &ThreadId) -> DeletedThread;
         thread_queues(thread_id: Option<&ThreadId>) -> HashMap<ThreadId, ThreadQueue>;
         save_thread_queue(request: Option<(harn_protocol::ClientRequestId,harn_protocol::TurnId)>,thread_id: &ThreadId, queue: ThreadQueue) -> ();
-        transition_thread_status(request: Option<harn_protocol::ClientRequestId>,thread_id: &ThreadId, expected: &ThreadStatus, next: ThreadStatus) -> ();
+        transition_thread_status(request: Option<LaunchReceipt>,thread_id: &ThreadId, expected: &ThreadStatus, next: ThreadStatus) -> ();
         update_thread_provider_session(thread_id: &ThreadId, provider_session_id: &str) -> ();
         add_thread_token_usage(thread_id: &ThreadId, delta_input: u64, delta_output: u64) -> ();
         reconcile_interrupted_threads_on_boot(error_code: &str, error_message: &str) -> ReconciledBoot;
@@ -224,9 +287,11 @@ impl Store for FaultInjectingStore {
         focus_counts() -> FocusCounts;
         create_annotation(annotation: NewAnnotation) -> AnnotationRecord;
         get_annotation(annotation_id: &AnnotationId) -> Option<AnnotationRecord>;
-        list_annotations(workspace_id: &WorkspaceId, status: Option<AnnotationStatus>, file_path: Option<&str>) -> Vec<AnnotationRecord>;
+        list_annotations(workspace_id: &WorkspaceId, status: Option<AnnotationStatus>, file_path: Option<&str>) -> AnnotationSnapshot;
         update_annotation(annotation_id: &AnnotationId, patch: AnnotationPatch) -> AnnotationRecord;
-        delete_annotation(annotation_id: &AnnotationId) -> ();
-        mark_annotations_sent(workspace_id: &WorkspaceId, annotation_ids: &[AnnotationId], sent_thread_id: &ThreadId, sent_turn_id: &TurnId, updated_at_ms: i64) -> Vec<AnnotationRecord>;
+        delete_annotation(annotation_id: &AnnotationId, expected_revision: u64) -> ();
+        abort_annotation_batch_launch(params: ClientRequestId) -> ();
+        reconcile_annotation_batch(params: AnnotationReconcileBatchParams) -> AnnotationBatchReceipt;
+        settle_annotation_batch(params: AnnotationSettleBatchParams) -> SettledBatch;
     }
 }

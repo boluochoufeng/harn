@@ -1,5 +1,6 @@
 //! Annotation batch-send assembly, concurrency serialization, persistence, and detachment tests.
 
+use super::harness::{baseline_fingerprint, expected, items};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -153,10 +154,12 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 start_line: 2,
                 end_line: 4,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["```rust", "fn demo() {}", "```"]),
                 body_md: "Add error handling to the fenced snippet.".to_owned(),
             }),
         )
         .await;
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "src.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -167,7 +170,11 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 4,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&[
+                    "    let old_removed = 2;",
+                    "    let old_removed_2 = 3;",
+                ]),
                 body_md: "Double-check removal of legacy constants.".to_owned(),
             }),
         )
@@ -183,6 +190,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 start_line: 3,
                 end_line: 3,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["    let will_break = 7;"]),
                 body_md: "Rename will_break.".to_owned(),
             }),
         )
@@ -195,7 +203,8 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: target_thread.thread.id.clone(),
-                annotation_ids: Vec::new(),
+                client_request_id: "batch-1".parse().unwrap(),
+                items: items(Vec::new(), 1),
                 extra_note: None,
             }),
         )
@@ -208,10 +217,14 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: target_thread.thread.id.clone(),
-                annotation_ids: vec![
-                    fence_ann.annotation.id.clone(),
-                    fence_ann.annotation.id.clone(),
-                ],
+                client_request_id: "batch-2".parse().unwrap(),
+                items: items(
+                    vec![
+                        fence_ann.annotation.id.clone(),
+                        fence_ann.annotation.id.clone(),
+                    ],
+                    1,
+                ),
                 extra_note: None,
             }),
         )
@@ -224,7 +237,8 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: foreign_thread.thread.id,
-                annotation_ids: vec![fence_ann.annotation.id.clone()],
+                client_request_id: "batch-3".parse().unwrap(),
+                items: items(vec![fence_ann.annotation.id.clone()], 1),
                 extra_note: None,
             }),
         )
@@ -251,7 +265,8 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: busy_thread.thread.id,
-                annotation_ids: vec![fence_ann.annotation.id.clone()],
+                client_request_id: "batch-4".parse().unwrap(),
+                items: items(vec![fence_ann.annotation.id.clone()], 1),
                 extra_note: None,
             }),
         )
@@ -272,11 +287,15 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: target_thread.thread.id.clone(),
-                annotation_ids: vec![
-                    fence_ann.annotation.id.clone(),
-                    old_ann.annotation.id.clone(),
-                    breaking_ann.annotation.id.clone(),
-                ],
+                client_request_id: "batch-5".parse().unwrap(),
+                items: items(
+                    vec![
+                        fence_ann.annotation.id.clone(),
+                        old_ann.annotation.id.clone(),
+                        breaking_ann.annotation.id.clone(),
+                    ],
+                    1,
+                ),
                 extra_note: None,
             }),
         )
@@ -310,10 +329,14 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: target_thread.thread.id.clone(),
-                annotation_ids: vec![
-                    old_ann.annotation.id.clone(),
-                    fence_ann.annotation.id.clone(),
-                ],
+                client_request_id: "batch-6".parse().unwrap(),
+                items: items(
+                    vec![
+                        old_ann.annotation.id.clone(),
+                        fence_ann.annotation.id.clone(),
+                    ],
+                    1,
+                ),
                 extra_note: Some("Keep edits minimal and add tests.".to_owned()),
             }),
         )
@@ -346,7 +369,8 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id,
                 target_thread_id: target_thread.thread.id,
-                annotation_ids: vec![fence_ann.annotation.id.clone()],
+                client_request_id: "batch-7".parse().unwrap(),
+                items: items(vec![fence_ann.annotation.id.clone()], 2),
                 extra_note: None,
             }),
         )
@@ -360,9 +384,8 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 annotation_id: fence_ann.annotation.id.clone(),
                 body_md: Some("Trying to rewrite history".to_owned()),
                 status: None,
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: None,
             }),
         )
         .await;
@@ -375,9 +398,13 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 annotation_id: fence_ann.annotation.id.clone(),
                 body_md: None,
                 status: Some(AnnotationStatus::Resolved),
-                start_line: Some(999),
-                end_line: Some(999),
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: Some(harn_protocol::AnnotationReanchor {
+                    start_line: 999,
+                    end_line: 999,
+                    hunk_fingerprint: None,
+                    expected_anchor: expected(&["missing"]),
+                }),
             }),
         )
         .await;
@@ -390,9 +417,8 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
                 annotation_id: fence_ann.annotation.id,
                 body_md: None,
                 status: Some(AnnotationStatus::Resolved),
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: None,
             }),
         )
         .await;
@@ -485,6 +511,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
                 start_line: 2,
                 end_line: 2,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["    let a = 1;"]),
                 body_md: "Original body sent once.".to_owned(),
             }),
         )
@@ -502,7 +529,8 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
                 Some(AnnotationSendBatchParams {
                     workspace_id: ws_1,
                     target_thread_id: tid_a,
-                    annotation_ids: vec![ann_1],
+                    client_request_id: "batch-8".parse().unwrap(),
+                    items: items(vec![ann_1], 1),
                     extra_note: None,
                 }),
             )
@@ -526,7 +554,8 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
                 Some(AnnotationSendBatchParams {
                     workspace_id: ws_2,
                     target_thread_id: tid_b,
-                    annotation_ids: vec![ann_2],
+                    client_request_id: "batch-9".parse().unwrap(),
+                    items: items(vec![ann_2], 1),
                     extra_note: None,
                 }),
             )
@@ -542,9 +571,8 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
                     annotation_id: ann_3,
                     body_md: Some("Mutated mid-flight!".to_owned()),
                     status: None,
-                    start_line: None,
-                    end_line: None,
-                    hunk_fingerprint: None,
+                    expected_revision: 1,
+                    reanchor: None,
                 }),
             )
             .await
@@ -559,8 +587,8 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
     let update_err = update_task.await.unwrap();
 
     assert_eq!(sent_res.sent_count, 1);
-    assert_eq!(send2_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
-    assert_eq!(update_err.code, RPC_CODE_INVALID_STATE_TRANSITION);
+    assert_eq!(send2_err.code, harn_protocol::RPC_CODE_ANNOTATION_CONFLICT);
+    assert_eq!(update_err.code, harn_protocol::RPC_CODE_ANNOTATION_CONFLICT);
 
     let prompts = driver_state.prompts();
     assert_eq!(
@@ -664,6 +692,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
                 start_line: 1,
                 end_line: 1,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["line one"]),
                 body_md: "Review before growth.".to_owned(),
             }),
         )
@@ -694,7 +723,8 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: thread.thread.id.clone(),
-                annotation_ids: vec![grow_ann.annotation.id],
+                client_request_id: "batch-10".parse().unwrap(),
+                items: items(vec![grow_ann.annotation.id], 1),
                 extra_note: None,
             }),
         )
@@ -708,6 +738,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
         "fn alpha() {\n    let a = 1;\n    println!(\"{a}\");\n}\n",
     )
     .unwrap();
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "src.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -718,7 +749,11 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 4,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&[
+                    "    let old_removed = 2;",
+                    "    let old_removed_2 = 3;",
+                ]),
                 body_md: "Old lines under truncated diff.".to_owned(),
             }),
         )
@@ -744,7 +779,8 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: thread.thread.id.clone(),
-                annotation_ids: vec![old_ann.annotation.id],
+                client_request_id: "batch-11".parse().unwrap(),
+                items: items(vec![old_ann.annotation.id], 1),
                 extra_note: None,
             }),
         )
@@ -763,7 +799,8 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id,
                 target_thread_id: thread.thread.id,
-                annotation_ids: too_many_ids,
+                client_request_id: "batch-12".parse().unwrap(),
+                items: items(too_many_ids, 1),
                 extra_note: None,
             }),
         )
@@ -840,6 +877,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
         )
         .await;
 
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "src.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -850,7 +888,11 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 4,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&[
+                    "    let old_removed = 2;",
+                    "    let old_removed_2 = 3;",
+                ]),
                 body_md: "Restore deleted validation check.".to_owned(),
             }),
         )
@@ -866,6 +908,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 start_line: 3,
                 end_line: 3,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["    let replacement = 42;"]),
                 body_md: "Rename replacement to validated_count.".to_owned(),
             }),
         )
@@ -941,7 +984,8 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: thread_b.thread.id.clone(),
-                annotation_ids: vec![old_ann.annotation.id.clone()],
+                client_request_id: "batch-13".parse().unwrap(),
+                items: items(vec![old_ann.annotation.id.clone()], 1),
                 extra_note: Some("Please apply carefully.".to_owned()),
             }),
         )
@@ -966,7 +1010,8 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: thread_b.thread.id.clone(),
-                annotation_ids: vec![new_ann.annotation.id.clone()],
+                client_request_id: "batch-14".parse().unwrap(),
+                items: items(vec![new_ann.annotation.id.clone()], 1),
                 extra_note: None,
             }),
         )
@@ -1082,9 +1127,8 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 annotation_id: old_ann.annotation.id.clone(),
                 body_md: None,
                 status: Some(AnnotationStatus::Resolved),
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 2,
+                reanchor: None,
             }),
         )
         .await;
@@ -1101,9 +1145,8 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
                 annotation_id: old_ann.annotation.id,
                 body_md: None,
                 status: Some(AnnotationStatus::Open),
-                start_line: None,
-                end_line: None,
-                hunk_fingerprint: None,
+                expected_revision: 3,
+                reanchor: None,
             }),
         )
         .await;
@@ -1192,6 +1235,7 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
                 start_line: 3,
                 end_line: 3,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["    apply_important_patch();"]),
                 body_md: "Check this specific patch call.".to_owned(),
             }),
         )
@@ -1210,7 +1254,8 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: thread.thread.id,
-                annotation_ids: vec![ann.annotation.id.clone()],
+                client_request_id: "batch-15".parse().unwrap(),
+                items: items(vec![ann.annotation.id.clone()], 1),
                 extra_note: None,
             }),
         )
@@ -1315,6 +1360,7 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
                 start_line: 3,
                 end_line: 3,
                 hunk_fingerprint: None,
+                expected_anchor: expected(&["    perform_auth_check();"]),
                 body_md: "Review auth check in alpha.".to_owned(),
             }),
         )
@@ -1332,7 +1378,8 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id.clone(),
                 target_thread_id: thread.thread.id.clone(),
-                annotation_ids: vec![new_ann.annotation.id],
+                client_request_id: "batch-16".parse().unwrap(),
+                items: items(vec![new_ann.annotation.id], 1),
                 extra_note: None,
             }),
         )
@@ -1355,6 +1402,7 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
         "fn check() {\n    prep();\n    finish();\n}\n// pad 1\n// pad 2\n// pad 3\n// pad 4\n// pad 5\n",
     )
     .unwrap();
+    let observed_fp = baseline_fingerprint(&mut client, &ws_id, "old_tie.rs").await;
     let old_ann: AnnotationCreateResult = client
         .call(
             METHOD_ANNOTATION_CREATE,
@@ -1365,7 +1413,8 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
                 scope: DiffScope::WorkingTree,
                 start_line: 3,
                 end_line: 3,
-                hunk_fingerprint: None,
+                hunk_fingerprint: Some(observed_fp),
+                expected_anchor: expected(&["    legacy_check();"]),
                 body_md: "Why was legacy_check removed?".to_owned(),
             }),
         )
@@ -1396,7 +1445,8 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
             Some(AnnotationSendBatchParams {
                 workspace_id: ws_id,
                 target_thread_id: thread.thread.id,
-                annotation_ids: vec![old_ann.annotation.id],
+                client_request_id: "batch-17".parse().unwrap(),
+                items: items(vec![old_ann.annotation.id], 1),
                 extra_note: None,
             }),
         )

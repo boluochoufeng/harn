@@ -10,12 +10,12 @@ pub use harn_protocol::{
     AnnotationStatus, DiffSide, EventKind, EventPayload, ParseKindError, VcsKind,
 };
 pub use models::{
-    AnnotationPatch, AnnotationRecord, DeletedThread, EnvironmentKind, EnvironmentRecord,
-    NewAnnotation, NewEvent, NewProject, NewProviderInstance, NewRootWorkspace, NewThread,
-    NewWorkerBatch, NewWorkerRun, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
-    ReconciledBoot, ReconciledThread, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
-    ThreadTransitionCommit, WakeClaimMode, WorkerCommitEffect, WorkerDispatch, WorkerThreadTarget,
-    WorkspaceRecord,
+    AnnotationBatchClaim, AnnotationPatch, AnnotationRecord, AnnotationSnapshot, DeletedThread,
+    EnvironmentKind, EnvironmentRecord, LaunchReceipt, NewAnnotation, NewEvent, NewProject,
+    NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkerRun, NewWorkspace,
+    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, ReconciledThread, SettledBatch,
+    StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit, WakeClaimMode,
+    WorkerCommitEffect, WorkerDispatch, WorkerThreadTarget, WorkspaceRecord,
 };
 pub use store::{BoxFuture, Store};
 pub use turso_store::TursoStore;

@@ -437,7 +437,7 @@ pub(super) fn decode_workspace_event_row(row: &Row) -> Result<StoredWorkspaceEve
     })
 }
 
-pub(super) const ANNOTATION_SELECT_COLUMNS: &str = "id, workspace_id, file_path, side, scope, start_line, end_line, hunk_fingerprint, anchor_json, body_md, status, sent_thread_id, sent_turn_id, created_at_ms, updated_at_ms";
+pub(super) const ANNOTATION_SELECT_COLUMNS: &str = "id, workspace_id, file_path, side, scope, start_line, end_line, hunk_fingerprint, anchor_json, body_md, status, sent_thread_id, sent_turn_id, created_at_ms, updated_at_ms, revision";
 
 pub(super) fn decode_annotation_row(row: &Row) -> Result<AnnotationRecord, StoreError> {
     let side_raw = req_text(row, 3, "diff_annotations.side")?;
@@ -471,6 +471,7 @@ pub(super) fn decode_annotation_row(row: &Row) -> Result<AnnotationRecord, Store
                 detail: err.to_string(),
             })?;
     Ok(AnnotationRecord {
+        revision: req_u64(row, 15, "diff_annotations.revision")?,
         id: parse_id(
             req_text(row, 0, "diff_annotations.id")?,
             "diff_annotations.id",

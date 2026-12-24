@@ -257,7 +257,7 @@ async fn boot_seals_only_unfinished_launches_and_preserves_creation() {
     server
         .store()
         .transition_thread_status(
-            Some(id("interrupted")),
+            Some(harn_store::LaunchReceipt::Direct(id("interrupted"))),
             &thread.id,
             &ThreadStatus::Idle,
             ThreadStatus::Running {

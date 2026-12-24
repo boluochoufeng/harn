@@ -10,6 +10,7 @@ import {
   type AnnotationReconcileMode,
   type AnnotationSendBatchResult,
   type DiffAnnotation,
+  type PendingAnnotationBatch,
   type DiffDetail,
   type DiffScope,
   type Thread,
@@ -19,7 +20,6 @@ import {
 } from "@/generated/protocol";
 import { HarnRpcError, type RpcTransport } from "@/rpc";
 import type {
-  ConnectionState,
   CreateDiffAnnotationInput,
   DiffReviewOrigin,
   DiffReviewState,
@@ -45,6 +45,7 @@ export interface DiffAnnotationsSnapshot {
   diffRefreshing: boolean;
   diffError: string | null;
   activeAnnotations: DiffAnnotation[];
+  pendingBatches: PendingAnnotationBatch[];
   annotationsError: string | null;
   diffReview: DiffReviewState | null;
   diffReviewOrigin: DiffReviewOrigin | null;
@@ -53,7 +54,7 @@ export interface DiffAnnotationsSnapshot {
 export interface DiffStoreHost {
   getTransport: () => RpcTransport;
   isBooted: () => boolean;
-  getConnectionState: () => ConnectionState;
+  isConnected: () => boolean;
   getActiveWorkspaceId: () => WorkspaceId | null;
   getActiveThreadId: () => ThreadId | null;
   isComposingNewThread: () => boolean;
@@ -77,6 +78,7 @@ export class DiffAnnotationsStore {
     diffRefreshing: false,
     diffError: null,
     activeAnnotations: [],
+    pendingBatches: [],
     annotationsError: null,
     diffReview: null,
     diffReviewOrigin: null,
@@ -216,7 +218,7 @@ export class DiffAnnotationsStore {
         req.lineTarget &&
         req.lineTarget.scope === currentScope &&
         this.host.isBooted() &&
-        this.host.getConnectionState() === "connected"
+        this.host.isConnected()
       ) {
         this.navDiffOpenOnly = !this.isDiffPaneVisible;
         void this.fetchDiffOnlySilent(wsId, currentScope, this.host.getTransport());
@@ -228,12 +230,11 @@ export class DiffAnnotationsStore {
 
   syncDiffContext(): void {
     const booted = this.host.isBooted();
-    const connectionState = this.host.getConnectionState();
     const activeWorkspaceId = this.host.getActiveWorkspaceId();
     const diffScope = this.state.diffScope;
     const visible = this.isDiffPaneVisible;
 
-    if (!booted || connectionState !== "connected" || !activeWorkspaceId) {
+    if (!booted || !this.host.isConnected() || !activeWorkspaceId) {
       this.diffFetchSeq += 1;
       this.navScopeSwitchOnly = null;
       this.navDiffOpenOnly = false;
@@ -255,6 +256,7 @@ export class DiffAnnotationsStore {
       if (!activeWorkspaceId) {
         patch.activeDiffResult = null;
         patch.diffError = null;
+        patch.pendingBatches = [];
         patch.activeAnnotations = [];
         patch.annotationsError = null;
       }
@@ -323,7 +325,7 @@ export class DiffAnnotationsStore {
 
   async refreshDiff(): Promise<void> {
     const targetWsId = this.host.getActiveWorkspaceId();
-    if (!targetWsId || !this.host.isBooted() || this.host.getConnectionState() !== "connected") {
+    if (!targetWsId || !this.host.isBooted() || !this.host.isConnected()) {
       return;
     }
     await this.fetchDiffAndAnnotations(targetWsId, this.state.diffScope, this.host.getTransport());
@@ -341,6 +343,7 @@ export class DiffAnnotationsStore {
       reconcile?: AnnotationReconcileMode;
     },
   ): Promise<void> {
+    if (!this.host.isConnected() || fetchTransport !== this.host.getTransport()) return;
     const targetDetail: DiffDetail = opts?.detail ?? (this.isDiffPaneVisible ? "full" : "summary");
     const targetReconcile: AnnotationReconcileMode =
       opts?.reconcile ?? (this.isDiffPaneVisible ? "live" : "skip");
@@ -358,6 +361,7 @@ export class DiffAnnotationsStore {
     if (opts?.clearAnnotations) {
       this.annLoadedWs = null;
       this.latestAnnMutCommitSeq = 0;
+      startPatch.pendingBatches = [];
       startPatch.activeAnnotations = [];
       startPatch.annotationsError = null;
     }
@@ -412,6 +416,7 @@ export class DiffAnnotationsStore {
       } else if (annRes.status === "fulfilled") {
         this.annLoadedWs = targetWsId;
         endPatch.activeAnnotations = annRes.value.annotations;
+        endPatch.pendingBatches = annRes.value.pending_batches;
         endPatch.annotationsError = null;
       } else {
         if (targetReconcile === "live" && this.annLiveReconciledWs === targetWsId) {
@@ -436,14 +441,29 @@ export class DiffAnnotationsStore {
     }
   }
 
+  private connectedTransport(): RpcTransport {
+    if (!this.host.isConnected()) throw new Error("Reconnect to harnd before changing review notes.");
+    return this.host.getTransport();
+  }
+
+  private reviewedNote(id: AnnotationId): DiffAnnotation {
+    if (this.state.pendingBatches.some((batch) => batch.annotation_ids.includes(id))) {
+      throw new Error("Review note has a pending delivery.");
+    }
+    const note = this.state.activeAnnotations.find((ann) => ann.id === id);
+    if (!note) throw new Error("Refresh the diff to review this note.");
+    return note;
+  }
+
   async createDiffAnnotation(input: CreateDiffAnnotationInput): Promise<DiffAnnotation> {
+    const callTransport = this.connectedTransport();
     const targetWsId = input.workspaceId ?? this.host.getActiveWorkspaceId();
     if (!targetWsId) {
       throw new Error("Select a workspace before creating a review note");
     }
-    const callTransport = this.host.getTransport();
     const res = await callTransport.call(METHOD_ANNOTATION_CREATE, {
       workspace_id: targetWsId,
+      expected_anchor: input.expectedAnchor,
       file_path: input.filePath,
       side: input.side,
       scope: input.scope,
@@ -466,14 +486,14 @@ export class DiffAnnotationsStore {
   }
 
   async updateDiffAnnotation(input: UpdateDiffAnnotationInput): Promise<DiffAnnotation> {
-    const callTransport = this.host.getTransport();
+    const callTransport = this.connectedTransport();
+    this.reviewedNote(input.annotationId);
     const res = await callTransport.call(METHOD_ANNOTATION_UPDATE, {
       annotation_id: input.annotationId,
       body_md: input.bodyMd ?? null,
       status: input.status ?? null,
-      start_line: input.startLine ?? null,
-      end_line: input.endLine ?? null,
-      hunk_fingerprint: input.hunkFingerprint ?? null,
+      expected_revision: input.expectedRevision,
+      reanchor: input.reanchor,
     });
     this.applyCommittedAnnotationMutation(res.annotation.workspace_id, callTransport, (prev) =>
       sortAnnotations(
@@ -491,9 +511,12 @@ export class DiffAnnotationsStore {
   }
 
   async deleteDiffAnnotation(annotationId: AnnotationId): Promise<void> {
+    const callTransport = this.connectedTransport();
     const targetWsId = this.host.getActiveWorkspaceId();
-    const callTransport = this.host.getTransport();
-    await callTransport.call(METHOD_ANNOTATION_DELETE, { annotation_id: annotationId });
+    await callTransport.call(METHOD_ANNOTATION_DELETE, {
+      annotation_id: annotationId,
+      expected_revision: this.reviewedNote(annotationId).revision,
+    });
     if (targetWsId) {
       this.applyCommittedAnnotationMutation(targetWsId, callTransport, (prev) =>
         prev.filter((item) => item.id !== annotationId),
@@ -503,6 +526,7 @@ export class DiffAnnotationsStore {
   }
 
   async sendAnnotationsBatch(input: SendAnnotationsBatchInput): Promise<AnnotationSendBatchResult> {
+    const callTransport = this.connectedTransport();
     const targetWsId = input.workspaceId ?? this.host.getActiveWorkspaceId();
     if (!targetWsId) {
       throw new Error("Select a workspace before sending review notes");
@@ -511,12 +535,12 @@ export class DiffAnnotationsStore {
       throw new Error("Sending review notes is already in progress for this workspace.");
     }
     this.inFlightBatchSendByWs.add(targetWsId);
-    const callTransport = this.host.getTransport();
     const startThreadId = this.host.getActiveThreadId();
     try {
       const res = await callTransport.call(METHOD_ANNOTATION_SEND_BATCH, {
         workspace_id: targetWsId,
-        annotation_ids: input.annotationIds,
+        client_request_id: crypto.randomUUID(),
+        items: input.annotationIds.map((id) => ({ id, expected_revision: this.reviewedNote(id).revision })),
         target_thread_id: input.targetThreadId,
         extra_note: input.extraNote?.trim() ? input.extraNote.trim() : null,
       });
@@ -627,6 +651,7 @@ export class DiffAnnotationsStore {
     fetchTransport: RpcTransport,
     reconcile: AnnotationReconcileMode = "live",
   ): Promise<void> {
+    if (!this.host.isConnected() || fetchTransport !== this.host.getTransport()) return;
     const annSeq = ++this.annReqSeq;
     this.latestAnnFetchSeq = annSeq;
     if (reconcile === "live") {
@@ -648,6 +673,7 @@ export class DiffAnnotationsStore {
       this.annLoadedWs = targetWsId;
       this.patchState({
         activeAnnotations: listRes.annotations,
+        pendingBatches: listRes.pending_batches,
         annotationsError: null,
       });
     } catch {

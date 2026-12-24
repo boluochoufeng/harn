@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS diff_annotations (
     hunk_fingerprint    TEXT NOT NULL,       -- 用于代码微调后的行号重锚定
     anchor_json         TEXT NOT NULL,       -- 选区行与上下文重锚定载荷（严格合法 UTF-8 JSON）
     body_md             TEXT NOT NULL,
+    revision            INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
     status              TEXT NOT NULL CHECK (status IN ('open', 'sent', 'detached', 'resolved')),
     sent_thread_id      TEXT REFERENCES threads(id) ON DELETE SET NULL,
     sent_turn_id        TEXT,                -- 批量发送到的目标 turn，用于跨重载精确回跳
@@ -263,3 +264,26 @@ CREATE TABLE IF NOT EXISTS client_requests (
 
 CREATE UNIQUE INDEX IF NOT EXISTS client_requests_launching
     ON client_requests (target_id, turn_id) WHERE state = 'launching';
+
+CREATE TABLE IF NOT EXISTS annotation_batch_receipts (
+    client_request_id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL,
+    target_thread_id TEXT NOT NULL,
+    request_fingerprint TEXT,
+    items_json TEXT,
+    state TEXT NOT NULL CHECK (state IN ('not_committed', 'launching', 'persisted', 'sent', 'uncertain', 'released')),
+    turn_id TEXT,
+    event_seq INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (
+        (state = 'not_committed' AND event_seq IS NULL)
+        OR (request_fingerprint IS NOT NULL AND items_json IS NOT NULL AND turn_id IS NOT NULL AND (
+            (state = 'launching' AND event_seq IS NULL)
+            OR (state IN ('persisted', 'sent', 'uncertain', 'released') AND event_seq IS NOT NULL AND event_seq > 0)
+        ))
+    )
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_ann_batch_receipts_active ON annotation_batch_receipts(workspace_id)
+    WHERE state IN ('launching', 'persisted', 'uncertain');

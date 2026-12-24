@@ -1,6 +1,7 @@
 //! Single-writer actor serializing all Turso write statements on one dedicated connection.
 
 mod annotation;
+mod batch_receipt;
 mod catalog;
 mod request;
 mod thread;
@@ -19,6 +20,7 @@ use crate::error::StoreError;
 use crate::models::EnvironmentKind;
 
 pub(super) use annotation::AnnotationWrite;
+pub(super) use batch_receipt::{BatchWrite, pending_batches};
 pub(super) use catalog::CatalogWrite;
 pub(super) use thread::ThreadWrite;
 pub(super) use worker::{DeliveryUpdate, WorkerWrite};
@@ -51,6 +53,7 @@ pub(super) enum WriteCommand {
     Thread(ThreadWrite),
     Worker(WorkerWrite),
     Annotation(AnnotationWrite),
+    Batch(BatchWrite),
     Shutdown {
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
@@ -67,13 +70,21 @@ pub(super) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver
                 let _ = reply.send(exec_migrate(&mut conn).await);
             }
             WriteCommand::Catalog(write) => dispatch_catalog(&mut conn, write).await,
-            WriteCommand::Thread(ThreadWrite::AppendEvent { event, reply }) => {
-                events.push(event);
+            WriteCommand::Thread(ThreadWrite::AppendEvent {
+                event,
+                receipt,
+                reply,
+            }) => {
+                events.push((event, receipt));
                 replies.push(reply);
                 while events.len() < MAX_APPEND_EVENT_BATCH {
                     match rx.try_recv() {
-                        Ok(WriteCommand::Thread(ThreadWrite::AppendEvent { event, reply })) => {
-                            events.push(event);
+                        Ok(WriteCommand::Thread(ThreadWrite::AppendEvent {
+                            event,
+                            receipt,
+                            reply,
+                        })) => {
+                            events.push((event, receipt));
                             replies.push(reply);
                         }
                         Ok(other) => {
@@ -93,13 +104,22 @@ pub(super) async fn run_writer_loop(mut conn: Connection, mut rx: mpsc::Receiver
                     }
                 } else {
                     // Replay failed batches in order so each caller gets its own result.
-                    for (event, reply) in events.drain(..).zip(replies.drain(..)) {
-                        dispatch_thread(&mut conn, ThreadWrite::AppendEvent { event, reply }).await;
+                    for ((event, receipt), reply) in events.drain(..).zip(replies.drain(..)) {
+                        dispatch_thread(
+                            &mut conn,
+                            ThreadWrite::AppendEvent {
+                                event,
+                                receipt,
+                                reply,
+                            },
+                        )
+                        .await;
                     }
                 }
             }
             WriteCommand::Worker(write) => worker::dispatch_worker(&mut conn, write).await,
             WriteCommand::Thread(write) => dispatch_thread(&mut conn, write).await,
+            WriteCommand::Batch(write) => batch_receipt::dispatch(&mut conn, write).await,
             WriteCommand::Annotation(write) => dispatch_annotation(&mut conn, write).await,
             WriteCommand::Shutdown { reply } => {
                 debug!("flushing turso writer connection before shutdown");
@@ -235,6 +255,7 @@ mod tests {
     ) -> oneshot::Receiver<Result<EventSeq, StoreError>> {
         let (reply, rx) = oneshot::channel();
         tx.try_send(WriteCommand::Thread(ThreadWrite::AppendEvent {
+            receipt: None,
             event,
             reply,
         }))
@@ -312,7 +333,9 @@ mod tests {
         dispatch_thread(
             &mut conn,
             ThreadWrite::TransitionThreadStatus {
-                request: Some(query.client_request_id.clone()),
+                request: Some(crate::LaunchReceipt::Direct(
+                    query.client_request_id.clone(),
+                )),
                 thread_id: user.thread_id.clone(),
                 expected: ThreadStatus::Idle,
                 next: ThreadStatus::Running {
@@ -328,9 +351,20 @@ mod tests {
             ..event(2)
         };
         assert!(
-            exec_append_events(&mut conn, &[user.clone(), missing])
-                .await
-                .is_err()
+            exec_append_events(
+                &mut conn,
+                &[
+                    (
+                        user.clone(),
+                        Some(Box::new(crate::LaunchReceipt::Direct(
+                            query.client_request_id.clone()
+                        )))
+                    ),
+                    (missing, None)
+                ]
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             immediate(&mut conn, async |tx| request::reconcile(tx, query.clone())
@@ -341,7 +375,17 @@ mod tests {
                 turn_id: turn_id.clone()
             }
         );
-        let event_seq = exec_append_events(&mut conn, &[user]).await.unwrap();
+        let event_seq = exec_append_events(
+            &mut conn,
+            &[(
+                user,
+                Some(Box::new(crate::LaunchReceipt::Direct(
+                    query.client_request_id.clone(),
+                ))),
+            )],
+        )
+        .await
+        .unwrap();
         assert_eq!(event_seq, EventSeq(1));
         assert_eq!(
             immediate(&mut conn, async |tx| request::reconcile(tx, query).await)

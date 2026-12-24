@@ -352,13 +352,13 @@ class Phase1TestTransport implements RpcTransport {
       }
       case METHOD_ANNOTATION_LIST: {
         const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_LIST]["params"];
-        return { annotations: this.annotationsByWs[p.workspace_id] ?? [] } as RpcMethodMap[M]["result"];
+        return { annotations: this.annotationsByWs[p.workspace_id] ?? [], pending_batches: [] } as RpcMethodMap[M]["result"];
       }
       case METHOD_ANNOTATION_SEND_BATCH: {
         const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_SEND_BATCH]["params"];
         const list = this.annotationsByWs[p.workspace_id] ?? [];
         const updated = list
-          .filter((a) => p.annotation_ids.includes(a.id))
+          .filter((a) => p.items.some((item) => item.id === a.id))
           .map((a) => ({ ...a, status: "sent" as const, sent_thread_id: p.target_thread_id }));
         return {
           turn_id: `trn_batch_${++this.seq}`,
@@ -1274,6 +1274,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
             end_line: 2,
             hunk_fingerprint: "v1:test",
             body_md: "Check return type",
+            revision: 1,
             status: "open",
             sent_thread_id: null,
             created_at_ms: now - 1000,
@@ -2087,6 +2088,7 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
             end_line: 12,
             hunk_fingerprint: "fp1",
             body_md: "Check null dereference",
+            revision: 1,
             status: "open",
             created_at_ms: now - 1000,
             updated_at_ms: now - 1000,

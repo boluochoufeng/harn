@@ -12,6 +12,7 @@ import {
   type WorkspaceId,
 } from "@/generated/protocol";
 import { getDiffFileKey, resolveDiffTarget, type DiffTargetResolution } from "@/lib/diffTarget";
+import { extractAnchorSnapshotFromDiff } from "@/lib/promptAttachments";
 import { HarnRpcError } from "@/rpc";
 import { useWorkbench } from "@/state/workbenchStore";
 import { AnnotationCard, type AnnotationCardProps } from "./diff/AnnotationCard";
@@ -50,7 +51,7 @@ export function DiffPane({
   const [sendingNoteIds, setSendingNoteIds] = useState<Record<AnnotationId, boolean>>({});
   const [busyNoteIds, setBusyNoteIds] = useState<Record<AnnotationId, boolean>>({});
   const [editDraftByWs, setEditDraftByWs] = useState<
-    Record<WorkspaceId, Record<AnnotationId, string>>
+    Record<WorkspaceId, Record<AnnotationId, { text: string; revision: number }>>
   >({});
   const [actionError, setActionError] = useState<ActionErrorState | null>(null);
   const [detachedOpenByWs, setDetachedOpenByWs] = useState<Record<WorkspaceId, boolean>>({});
@@ -335,11 +336,13 @@ export function DiffPane({
           }
           return { ...prev, [activeWsId]: nextWs };
         }
-        if (currentWs[id] === nextDraft) return prev;
-        return { ...prev, [activeWsId]: { ...currentWs, [id]: nextDraft } };
+        if (currentWs[id]?.text === nextDraft) return prev;
+        const revision = currentWs[id]?.revision ?? wb.activeAnnotations.find((a) => a.id === id)?.revision;
+        if (revision == null) return prev;
+        return { ...prev, [activeWsId]: { ...currentWs, [id]: { text: nextDraft, revision } } };
       });
     },
-    [activeWsId],
+    [activeWsId, wb.activeAnnotations],
   );
 
   // Clear pending edit drafts only for annotations explicitly observed as no longer `open`.
@@ -353,7 +356,7 @@ export function DiffPane({
       const currentWs = prev[activeWsId];
       if (!currentWs) return prev;
       let changed = false;
-      const nextWs: Record<AnnotationId, string> = {};
+      const nextWs: typeof currentWs = {};
       for (const [id, text] of Object.entries(currentWs)) {
         if (nonOpenIds.has(id)) {
           changed = true;
@@ -512,7 +515,20 @@ export function DiffPane({
     const anchor = activeDraft.anchor;
     setSavingDraft(true);
     try {
+      const observed = extractAnchorSnapshotFromDiff(fullDiffResult?.files ?? [], {
+        file_path: anchor.filePath,
+        side: anchor.side,
+        start_line: anchor.startLine,
+        end_line: anchor.endLine,
+        hunk_fingerprint: anchor.hunkFingerprint,
+      });
+      if (!observed?.target_lines) throw new Error("Select a contiguous range of visible lines.");
       await wb.createDiffAnnotation({
+        expectedAnchor: {
+          target_lines: anchor.capturedLines.map((line) => line.content),
+          before_context: observed.before_context ?? [],
+          after_context: observed.after_context ?? [],
+        },
         workspaceId: targetWsId,
         filePath: anchor.filePath,
         side: anchor.side,
@@ -538,7 +554,11 @@ export function DiffPane({
   const handleUpdateBody = async (note: DiffAnnotation, nextBody: string) => {
     setNoteBusy(note.id, true);
     try {
-      await wb.updateDiffAnnotation({ annotationId: note.id, bodyMd: nextBody });
+      await wb.updateDiffAnnotation({
+        annotationId: note.id,
+        expectedRevision: activeEditDrafts[note.id]?.revision ?? note.revision,
+        bodyMd: nextBody,
+      });
     } finally {
       setNoteBusy(note.id, false);
     }
@@ -559,7 +579,7 @@ export function DiffPane({
     const targetWsId = activeWsId;
     setNoteBusy(note.id, true);
     try {
-      await wb.updateDiffAnnotation({ annotationId: note.id, status: nextStatus });
+      await wb.updateDiffAnnotation({ annotationId: note.id, expectedRevision: note.revision, status: nextStatus });
       if (nextStatus === "resolved") {
         dismissResolvedDetachedError(targetWsId, note.id);
       }
@@ -741,7 +761,7 @@ export function DiffPane({
         note.sent_turn_id,
     ),
     busy: Boolean(busyNoteIds[note.id] || sendingNoteIds[note.id]),
-    editingDraft: activeEditDrafts[note.id],
+    editingDraft: activeEditDrafts[note.id]?.text,
     onEditDraftChange: handleEditDraftChange,
     onJumpToSentTurn: handleJumpToSentTurn,
     onLocateInDiff: handleLocateAnnotationInDiff,

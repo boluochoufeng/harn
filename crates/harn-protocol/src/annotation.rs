@@ -8,7 +8,7 @@ use ts_rs::TS;
 
 use crate::diff::{DiffScope, DiffSide};
 use crate::error::ParseKindError;
-use crate::ids::{AnnotationId, EventSeq, ThreadId, TurnId, WorkspaceId};
+use crate::ids::{AnnotationId, ClientRequestId, EventSeq, ThreadId, TurnId, WorkspaceId};
 
 /// JSON-RPC method name for listing (and reconciling) diff annotations for a workspace.
 pub const METHOD_ANNOTATION_LIST: &str = "annotation.list";
@@ -169,6 +169,8 @@ pub struct AnnotationAnchorSnapshot {
 /// Persisted line-range review annotation anchored to a workspace diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DiffAnnotation {
+    /// Counts semantic changes starting at one, excluding automatic coordinate shifts.
+    pub revision: u64,
     /// Unique annotation identifier.
     pub id: AnnotationId,
     /// Owning workspace identifier.
@@ -237,6 +239,8 @@ pub struct AnnotationListParams {
 /// Result returned by `annotation.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AnnotationListResult {
+    /// Lists outstanding deliveries for the workspace in the same snapshot.
+    pub pending_batches: Vec<PendingAnnotationBatch>,
     /// Matching annotations ordered deterministically by file path, line, and creation time.
     pub annotations: Vec<DiffAnnotation>,
 }
@@ -244,6 +248,8 @@ pub struct AnnotationListResult {
 /// Parameters for `annotation.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AnnotationCreateParams {
+    /// Captures the selection observed by the author.
+    pub expected_anchor: ExpectedAnchor,
     /// Owning workspace identifier.
     pub workspace_id: WorkspaceId,
     /// Repository-relative file path within the workspace.
@@ -284,15 +290,11 @@ pub struct AnnotationUpdateParams {
     /// Optional updated status (`open` or `resolved`; `sent` and `detached` are managed by the daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AnnotationStatus>,
-    /// Optional updated 1-based inclusive starting line number (triggers anchor re-capture).
+    /// Identifies the revision observed before editing.
+    pub expected_revision: u64,
+    /// Supplies a complete replacement range and observed code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_line: Option<u32>,
-    /// Optional updated 1-based inclusive ending line number (triggers anchor re-capture).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_line: Option<u32>,
-    /// Optional updated hunk fingerprint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hunk_fingerprint: Option<String>,
+    pub reanchor: Option<AnnotationReanchor>,
 }
 
 /// Result returned by `annotation.update`.
@@ -305,6 +307,8 @@ pub struct AnnotationUpdateResult {
 /// Parameters for `annotation.delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AnnotationDeleteParams {
+    /// Identifies the revision confirmed for deletion.
+    pub expected_revision: u64,
     /// Identifier of the annotation to delete.
     pub annotation_id: AnnotationId,
 }
@@ -321,8 +325,10 @@ pub struct AnnotationDeleteResult {
 pub struct AnnotationSendBatchParams {
     /// Owning workspace identifier (must match all annotations and `target_thread_id`).
     pub workspace_id: WorkspaceId,
-    /// Non-empty, duplicate-free list of open annotation identifiers to assemble and send.
-    pub annotation_ids: Vec<AnnotationId>,
+    /// Identifies this delivery attempt across disconnects.
+    pub client_request_id: ClientRequestId,
+    /// Lists distinct open annotations in prompt order.
+    pub items: Vec<AnnotationBatchItem>,
     /// Target conversation thread within `workspace_id` that will receive the assembled prompt.
     pub target_thread_id: ThreadId,
     /// Optional extra instruction prepended to the assembled review prompt.
@@ -341,4 +347,167 @@ pub struct AnnotationSendBatchResult {
     pub sent_count: u32,
     /// Updated annotation records in caller-requested order.
     pub annotations: Vec<DiffAnnotation>,
+}
+
+/// Names the RPC that looks up or seals a delivery attempt.
+pub const METHOD_ANNOTATION_RECONCILE_BATCH: &str = "annotation.reconcile_batch";
+
+/// Names the RPC for resolving uncertain delivery.
+pub const METHOD_ANNOTATION_SETTLE_BATCH: &str = "annotation.settle_batch";
+
+/// Describes the delivery phase protecting a set of annotations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PendingBatchState {
+    /// Reserves the turn before its message is durable.
+    Launching,
+    /// Records the message while awaiting provider acceptance.
+    Persisted,
+    /// Requires a user decision about delivery.
+    Uncertain,
+}
+
+/// Specifies how the user resolved an uncertain delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BatchSettlement {
+    /// Acknowledges delivery.
+    MarkSent,
+    /// Unlocks unchanged open notes.
+    ReleaseToOpen,
+}
+
+/// Identifies an outstanding delivery and its protected notes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PendingAnnotationBatch {
+    /// Identifies the original delivery attempt.
+    pub client_request_id: ClientRequestId,
+    /// Identifies the original destination thread.
+    pub target_thread_id: ThreadId,
+    /// Identifies the reserved turn.
+    pub turn_id: TurnId,
+    /// Locates the user message once persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<EventSeq>,
+    /// Indicates whether settlement is available.
+    pub state: PendingBatchState,
+    /// Lists the original notes in request order.
+    pub annotation_ids: Vec<AnnotationId>,
+    /// Records the claim time in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Describes the code observed by the author.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExpectedAnchor {
+    /// Contains one entry per selected line.
+    pub target_lines: Vec<String>,
+    /// Records visible lines immediately before the selection.
+    pub before_context: Vec<String>,
+    /// Records visible lines immediately after the selection.
+    pub after_context: Vec<String>,
+}
+
+/// Moves a note within its original file, side and scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AnnotationReanchor {
+    /// Specifies the first selected line, counting from one.
+    pub start_line: u32,
+    /// Specifies the last selected line, inclusive.
+    pub end_line: u32,
+    /// Identifies the observed hunk, required for baseline selections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunk_fingerprint: Option<String>,
+    /// Supplies evidence for the new selection.
+    pub expected_anchor: ExpectedAnchor,
+}
+
+/// Binds a delivery to the reviewed version of one note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AnnotationBatchItem {
+    /// Identifies the selected note.
+    pub id: AnnotationId,
+    /// Specifies the revision confirmed for delivery.
+    pub expected_revision: u64,
+}
+
+/// Requests a receipt and permanently seals an unseen attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AnnotationReconcileBatchParams {
+    /// Identifies the original delivery attempt.
+    pub client_request_id: ClientRequestId,
+    /// Identifies the workspace owning the notes.
+    pub workspace_id: WorkspaceId,
+    /// Identifies the original destination thread.
+    pub target_thread_id: ThreadId,
+}
+
+/// Resolves an uncertain delivery exactly once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AnnotationSettleBatchParams {
+    /// Identifies the original delivery attempt.
+    pub client_request_id: ClientRequestId,
+    /// Identifies the workspace owning the notes.
+    pub workspace_id: WorkspaceId,
+    /// Specifies the user's decision.
+    pub resolution: BatchSettlement,
+}
+
+/// Returns the outcome of the settlement transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AnnotationSettleBatchResult {
+    /// Records the winning decision.
+    pub receipt: AnnotationBatchReceipt,
+    /// Returns updated notes in request order.
+    pub annotations: Vec<DiffAnnotation>,
+}
+
+/// Describes the durable outcome of a delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AnnotationBatchReceipt {
+    /// Guarantees that no message committed or can commit for this attempt.
+    NotCommitted,
+    /// Reserves the turn before message persistence.
+    Launching {
+        /// Identifies the reserved turn.
+        turn_id: TurnId,
+    },
+    /// Awaits provider acceptance after message persistence.
+    Persisted {
+        /// Identifies the reserved turn.
+        turn_id: TurnId,
+        /// Locates the persisted user message.
+        event_seq: EventSeq,
+    },
+    /// Confirms delivery or manual acknowledgement.
+    Sent {
+        /// Identifies the reserved turn.
+        turn_id: TurnId,
+        /// Locates the persisted user message.
+        event_seq: EventSeq,
+        /// Lists the original notes in request order.
+        annotation_ids: Vec<AnnotationId>,
+    },
+    /// Requires manual settlement after possible delivery.
+    Uncertain {
+        /// Identifies the reserved turn.
+        turn_id: TurnId,
+        /// Locates the persisted user message.
+        event_seq: EventSeq,
+        /// Lists the original notes in request order.
+        annotation_ids: Vec<AnnotationId>,
+    },
+    /// Records a manual decision to unlock the notes.
+    Released {
+        /// Identifies the reserved turn.
+        turn_id: TurnId,
+        /// Locates the persisted user message.
+        event_seq: EventSeq,
+        /// Lists the original notes in request order.
+        annotation_ids: Vec<AnnotationId>,
+    },
 }

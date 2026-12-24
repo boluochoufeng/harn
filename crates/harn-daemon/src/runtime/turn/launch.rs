@@ -13,7 +13,9 @@ use harn_protocol::{
     ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId, TurnStartedEvent,
     UsageReport, UsageScope,
 };
-use harn_store::{ProviderInstanceRecord, StoreError, ThreadRecord, WorkspaceRecord};
+use harn_store::{
+    LaunchReceipt, ProviderInstanceRecord, StoreError, ThreadRecord, WorkspaceRecord,
+};
 
 use super::scheduler::{TurnInput, UserTurnSource, WakeSubmission};
 use super::{QueueMutation, TurnEnd, TurnStream, TurnTransition, terminal_error};
@@ -110,28 +112,56 @@ impl DaemonRuntime {
         self: &Arc<Self>,
         params: ThreadSendMessageParams,
     ) -> Result<ThreadSendMessageResult, RpcErrorObject> {
-        self.run_owned(move |runtime| async move { runtime.send_message_inner(params).await })
-            .await
+        self.run_owned(move |runtime| async move {
+            runtime
+                .send_message_inner(
+                    params.thread_id,
+                    QueuedMessage {
+                        text: params.text,
+                        context: params.context,
+                        reasoning_effort: params.reasoning_effort,
+                    },
+                    params.client_request_id.map(LaunchReceipt::Direct),
+                )
+                .await
+        })
+        .await
     }
 
     /// Returns the canonical user sequence after the provider accepts the prompt.
     pub(crate) async fn send_message_inner(
         self: &Arc<Self>,
-        params: ThreadSendMessageParams,
+        thread_id: ThreadId,
+        message: QueuedMessage,
+        receipt: Option<LaunchReceipt>,
     ) -> Result<ThreadSendMessageResult, RpcErrorObject> {
-        let guard = self.threads.lock_thread(&params.thread_id).await;
-        let thread = self.load_thread(&params.thread_id).await?;
+        let guard = self.threads.lock_thread(&thread_id).await;
+        let thread = self.load_thread(&thread_id).await?;
         let message =
-            queue::validated_message(params.text, params.context, params.reasoning_effort)?;
+            queue::validated_message(message.text, message.context, message.reasoning_effort)?;
         let claim = self
-            .claim_thread_for_launch_locked(
-                thread,
-                message,
-                UserTurnSource::Direct(params.client_request_id),
-            )
+            .claim_thread_for_launch_locked(thread, message, UserTurnSource::Direct(receipt))
             .await?;
         drop(guard);
-        self.launch_turn(claim).await
+        // Only a successful claim owns cleanup. A rejected duplicate must never change the winner.
+        let batch = match &claim.input {
+            TurnInput::User {
+                receipt: Some(LaunchReceipt::AnnotationBatch(batch)),
+                ..
+            } => Some(harn_protocol::AnnotationReconcileBatchParams {
+                workspace_id: batch.workspace_id.clone(),
+                client_request_id: batch.client_request_id.clone(),
+                target_thread_id: thread_id,
+            }),
+            _ => None,
+        };
+        let result = self.launch_turn(claim).await;
+        if result.is_err()
+            && let Some(batch) = batch
+        {
+            self.resolve_failed_batch(batch).await;
+        }
+        result
     }
 
     /// Submits a reserved input and transfers its guard to the stream consumer.
@@ -358,7 +388,7 @@ impl DaemonRuntime {
                 let payload = user_message_payload(&message, None);
                 let input = TurnInput::User {
                     message,
-                    client_request_id: None,
+                    receipt: None,
                 };
                 // Dequeue and record the prompt together so a restart cannot replay a claimed item.
                 let (seq, guard) = self
@@ -392,7 +422,7 @@ impl DaemonRuntime {
                     .map_err(|err| map_store_error(&err))?;
                 let input = TurnInput::User {
                     message,
-                    client_request_id: request,
+                    receipt: request,
                 };
                 let guard = self.threads.claim(&current.id, &turn_id, &input).await;
                 publication
@@ -580,7 +610,7 @@ impl DaemonRuntime {
             None => {
                 let TurnInput::User {
                     message,
-                    client_request_id: request,
+                    receipt: request,
                 } = input
                 else {
                     unreachable!("worker inputs are committed during reservation")
@@ -589,7 +619,11 @@ impl DaemonRuntime {
                     &thread.id,
                     &thread.workspace_id,
                     turn_id,
-                    user_message_payload(message, request.clone()),
+                    user_message_payload(
+                        message,
+                        request.as_ref().map(|receipt| receipt.id().clone()),
+                    ),
+                    request.clone(),
                 )
                 .await?
             }
@@ -601,6 +635,7 @@ impl DaemonRuntime {
             EventPayload::TurnStarted(TurnStartedEvent {
                 turn_id: turn_id.clone(),
             }),
+            None,
         )
         .await?;
         Ok(user_seq)
@@ -772,8 +807,14 @@ impl DaemonRuntime {
                 provider_session_id: launched.provider_session_id,
             }),
             Err(DriverError::SessionClosed)
-                if !matches!(input, TurnInput::WorkerWake { .. })
-                    && launched.reused_existing
+                if !matches!(
+                    input,
+                    TurnInput::WorkerWake { .. }
+                        | TurnInput::User {
+                            receipt: Some(LaunchReceipt::AnnotationBatch(_)),
+                            ..
+                        }
+                ) && launched.reused_existing
                     && !*self.shutdown_tx.borrow() =>
             {
                 // Idle cached session exited between turns; start a fresh session resuming the

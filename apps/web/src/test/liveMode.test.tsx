@@ -964,7 +964,7 @@ class FakeGate1LiveTransport implements RpcTransport {
               a.id.localeCompare(b.id),
           )
           .map((a) => ({ ...a }));
-        return { annotations: list } as RpcMethodMap[M]["result"];
+        return { annotations: list, pending_batches: [] } as RpcMethodMap[M]["result"];
       }
       case METHOD_ANNOTATION_CREATE: {
         if (this.deferredAnnCreateGate) {
@@ -1003,6 +1003,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           end_line: p.end_line,
           hunk_fingerprint: p.hunk_fingerprint ?? "v1:live-default",
           body_md: p.body_md,
+          revision: 1,
           status: "open",
           sent_thread_id: null,
           sent_turn_id: null,
@@ -1029,17 +1030,18 @@ class FakeGate1LiveTransport implements RpcTransport {
             data: { kind: "not_found" },
           });
         }
-        if (existing.status === "sent" && (p.body_md != null || p.start_line != null || p.end_line != null)) {
+        if (existing.status === "sent" && (p.body_md != null || p.reanchor?.start_line != null || p.reanchor?.end_line != null)) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_STATE_TRANSITION,
             message: `annotation \`${existing.id}\` has already been sent and cannot be edited`,
             data: { kind: "invalid_state_transition" },
           });
         }
+        existing.revision += 1;
         if (p.body_md != null) existing.body_md = p.body_md;
         if (p.status != null) existing.status = p.status;
-        if (p.start_line != null) existing.start_line = p.start_line;
-        if (p.end_line != null) existing.end_line = p.end_line;
+        if (p.reanchor?.start_line != null) existing.start_line = p.reanchor?.start_line;
+        if (p.reanchor?.end_line != null) existing.end_line = p.reanchor?.end_line;
         existing.updated_at_ms = now;
         return { annotation: { ...existing } } as RpcMethodMap[M]["result"];
       }
@@ -1079,7 +1081,7 @@ class FakeGate1LiveTransport implements RpcTransport {
             data: { kind: "invalid_state_transition" },
           });
         }
-        const batch = p.annotation_ids.map((id) => {
+        const batch = p.items.map(({ id }) => {
           const rec = this.annotations.find((a) => a.id === id && a.workspace_id === p.workspace_id);
           if (!rec) {
             throw new HarnRpcError({
@@ -4407,6 +4409,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       file_path: "src/lib.rs",
       side: "new",
       scope: "working_tree",
+      expected_anchor: {
+        target_lines: ["    let trimmed = x.trim();", "    !trimmed.is_empty()", "        && trimmed.len() <= 128"],
+        before_context: ["fn validate(x: &str) -> bool {"],
+        after_context: ["}"],
+      },
       start_line: 11,
       end_line: 13,
       hunk_fingerprint: "v1:lib-hunk-1",
@@ -4432,6 +4439,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       file_path: "src/old_auth.rs",
       side: "old",
       scope: "working_tree",
+      expected_anchor: {
+        target_lines: ["    legacy_step_a(t);", "    legacy_step_b(t);"],
+        before_context: ["fn check_token(t: &str) {"],
+        after_context: ["}"],
+      },
       start_line: 21,
       end_line: 22,
       hunk_fingerprint: "v1:rename-hunk-1",
@@ -4523,7 +4535,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(transport.annotationSendBatchParams[1]).toEqual({
       workspace_id: workspace.id,
-      annotation_ids: ["ann_live_1"],
+      client_request_id: expect.any(String), items: [{ id: "ann_live_1", expected_revision: 4 }],
       target_thread_id: thrIdle.id,
       extra_note: "Fix both before merge.",
     });
@@ -4771,6 +4783,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 41,
       hunk_fingerprint: "v1:beta-1",
       body_md: "Pre-existing note on WS1",
+      revision: 1,
       status: "open",
       sent_thread_id: null,
       created_at_ms: now,
@@ -5144,6 +5157,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 1,
       hunk_fingerprint: "v1:base-only",
       body_md: "Base-scope annotation check",
+      revision: 1,
       status: "open",
       sent_thread_id: null,
       sent_turn_id: null,
@@ -5167,6 +5181,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 3,
       hunk_fingerprint: "v1:worker-1",
       body_md: "Persisted sent note for Thread C turn 1",
+      revision: 1,
       status: "sent",
       sent_thread_id: thrC.id,
       sent_turn_id: "trn_c1",
@@ -5594,6 +5609,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 2,
       hunk_fingerprint: "v1:app-base",
       body_md: "Check base line",
+      revision: 1,
       status: "open",
       sent_thread_id: null,
       sent_turn_id: null,
@@ -5751,6 +5767,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 2,
       hunk_fingerprint: "v1:auth-1",
       body_md: "Jump target D turn 1",
+      revision: 1,
       status: "sent",
       sent_thread_id: thrD.id,
       sent_turn_id: "trn_d1",
@@ -6077,6 +6094,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 2,
       hunk_fingerprint: "v1:edge-wt",
       body_md: "Check deleted edge",
+      revision: 1,
       status: "sent",
       sent_thread_id: thrB.id,
       sent_turn_id: "trn_edge_b1",
@@ -6419,6 +6437,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 2,
       hunk_fingerprint: "v1:fast-1",
       body_md: "Verify fast_path",
+      revision: 1,
       status: "sent",
       sent_thread_id: thr.id,
       sent_turn_id: "trn_lazy_1",
@@ -6780,6 +6799,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       end_line: 41,
       hunk_fingerprint: "v1:round2-hunk",
       body_md: "Saved original text",
+      revision: 1,
       status: "open",
       sent_thread_id: null,
       sent_turn_id: null,
@@ -7888,7 +7908,7 @@ describe("thread deletion", () => {
     const { first, second, seed } = deleteFixture();
     const ann: DiffAnnotation = {
       id: "annotation", workspace_id: first.workspace_id, file_path: "src/lib.rs",
-      side: "new", scope: "working_tree", start_line: 1, end_line: 1, hunk_fingerprint: "h",
+      revision: 1, side: "new", scope: "working_tree", start_line: 1, end_line: 1, hunk_fingerprint: "h",
       body_md: "note", created_at_ms: 1, updated_at_ms: 1,
       ...(scenario === "send" ? { status: "open" } : { status: "sent", sent_thread_id: second.id, sent_turn_id: "turn" }),
     };

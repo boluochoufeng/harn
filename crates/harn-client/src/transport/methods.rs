@@ -233,6 +233,20 @@ impl ClientHandle {
         AnnotationSendBatchParams
     );
     rpc!(
+        annotation_reconcile_batch,
+        METHOD_ANNOTATION_RECONCILE_BATCH,
+        Extended,
+        AnnotationBatchReceipt,
+        AnnotationReconcileBatchParams
+    );
+    rpc!(
+        annotation_settle_batch,
+        METHOD_ANNOTATION_SETTLE_BATCH,
+        Extended,
+        AnnotationSettleBatchResult,
+        AnnotationSettleBatchParams
+    );
+    rpc!(
         provider_probe_health,
         METHOD_PROVIDER_PROBE_HEALTH,
         Extended,

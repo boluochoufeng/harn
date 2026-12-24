@@ -1,5 +1,6 @@
 //! Exercises turn commit failures, subscriber visibility, and recovery on the real store.
 
+mod annotation_delivery;
 mod fault_store;
 mod receipts;
 mod thread_delete;
@@ -279,7 +280,12 @@ async fn failed_turn(fault: Fault, prompt: &str) {
             "injected completion failure".into(),
             "injected terminal failure".into(),
         ],
-        Fault::ReadGate(_) | Fault::UsageDelta(_) | Fault::RequireDecisionCompletion => {
+        Fault::BatchOutage
+        | Fault::BatchCompletion
+        | Fault::BatchAcknowledgement
+        | Fault::ReadGate(_)
+        | Fault::UsageDelta(_)
+        | Fault::RequireDecisionCompletion => {
             unreachable!()
         }
     };

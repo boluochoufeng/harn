@@ -310,7 +310,7 @@ impl DaemonRuntime {
                     &reasoning.item_id,
                 );
             }
-            self.append_and_broadcast_event(thread_id, workspace_id, turn_id, payload)
+            self.append_and_broadcast_event(thread_id, workspace_id, turn_id, payload, None)
                 .await?;
             if let Some(result) = result {
                 result.observe(&event);
@@ -398,8 +398,14 @@ impl DaemonRuntime {
                     )
                     .await?;
                 } else {
-                    self.append_and_broadcast_event(thread_id, workspace_id, turn_id, payload)
-                        .await?;
+                    self.append_and_broadcast_event(
+                        thread_id,
+                        workspace_id,
+                        turn_id,
+                        payload,
+                        None,
+                    )
+                    .await?;
                 }
             }
             DriverEvent::UsageReported { usage, .. } => {

@@ -913,6 +913,7 @@ export function createInitialMockState(): InitialMockState {
       hunk_fingerprint: "v1:mock-rpc-auth-1",
       body_md:
         "Add a unit test for oversized PKCE verifier lengths and assert `RPC_CODE_INVALID_PARAMS`.",
+      revision: 1,
       status: "open",
       sent_thread_id: null,
       sent_turn_id: null,
@@ -938,6 +939,7 @@ export function createInitialMockState(): InitialMockState {
       hunk_fingerprint: "v1:mock-rpc-auth-legacy",
       body_md:
         "Old legacy bearer fallback helper can be removed once `AuthError::MissingBearer` lands.",
+      revision: 1,
       status: "detached",
       sent_thread_id: null,
       sent_turn_id: null,

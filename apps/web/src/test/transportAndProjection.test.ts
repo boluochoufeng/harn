@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   METHOD_ANNOTATION_CREATE,
+  RPC_CODE_ANCHOR_MISMATCH,
   METHOD_ANNOTATION_DELETE,
   METHOD_ANNOTATION_LIST,
   METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_RECONCILE_BATCH,
+  METHOD_ANNOTATION_SETTLE_BATCH,
   METHOD_ANNOTATION_UPDATE,
   METHOD_FS_LIST_DIR,
   METHOD_PROJECT_ADD,
@@ -106,6 +109,71 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     expect(pushed.at(-1)).toEqual({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
 
     transport.close();
+  });
+
+  it("blocks all review note writes after disconnect and resumes listing on reconnect", async () => {
+    const transport = new MockTransport();
+    const controller = new WorkbenchController(transport);
+    const call = vi.spyOn(transport, "call");
+    controller.connect(transport);
+    try {
+      await vi.waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      controller.disconnect();
+      call.mockClear();
+      const workspaceId = "ws_feat_auth";
+      for (const attempt of [
+        controller.createDiffAnnotation({
+          workspaceId, filePath: "file", side: "new", scope: "working_tree",
+          startLine: 1, endLine: 1, bodyMd: "review",
+          expectedAnchor: { target_lines: ["a"], before_context: [], after_context: [] },
+        }),
+        controller.updateDiffAnnotation({ annotationId: "ann_1", expectedRevision: 1, bodyMd: "change" }),
+        controller.deleteDiffAnnotation("ann_1"),
+        controller.sendAnnotationsBatch({ workspaceId, targetThreadId: "thr_main", annotationIds: ["ann_1"] }),
+      ]) {
+        await expect(attempt).rejects.toThrow("Reconnect to harnd");
+      }
+      expect(call.mock.calls.filter(([method]) => method.startsWith("annotation."))).toEqual([]);
+
+      controller.connect(transport);
+      await vi.waitFor(() => expect(controller.getSnapshot().connectionState).toBe("connected"));
+      controller.setDiffPaneVisible(true);
+      await controller.refreshDiff();
+      expect(call.mock.calls.some(([method]) => method === METHOD_ANNOTATION_LIST)).toBe(true);
+    } finally {
+      controller.disconnect();
+      transport.close();
+    }
+  });
+
+  it("discovers and settles a protected mock delivery exactly once", async () => {
+    const transport = new MockTransport();
+    const workspace_id = "ws_feat_auth";
+    try {
+      const { thread } = await transport.call(METHOD_THREAD_CREATE, { workspace_id, provider_instance_id: "prov_agy" });
+      const query = { workspace_id, target_thread_id: thread.id, client_request_id: "uncertain" };
+      transport.queueUncertainBatch();
+      await expect(transport.call(METHOD_ANNOTATION_SEND_BATCH, {
+        ...query, items: [{ id: "ann_1", expected_revision: 1 }],
+      })).rejects.toThrow("Delivery uncertain");
+      const snapshot = await transport.call(METHOD_ANNOTATION_LIST, { workspace_id, reconcile: "skip" });
+      expect(snapshot.pending_batches).toMatchObject([{
+        client_request_id: query.client_request_id, target_thread_id: thread.id,
+        state: "uncertain", annotation_ids: ["ann_1"],
+      }]);
+      await expect(transport.call(METHOD_ANNOTATION_DELETE, {
+        annotation_id: "ann_1", expected_revision: 1,
+      })).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+      const params = { workspace_id, client_request_id: query.client_request_id };
+      const result = await transport.call(METHOD_ANNOTATION_SETTLE_BATCH, { ...params, resolution: "mark_sent" });
+      expect(result.annotations).toMatchObject([{ id: "ann_1", revision: 2, status: "sent" }]);
+      expect(await transport.call(METHOD_ANNOTATION_RECONCILE_BATCH, query)).toEqual(result.receipt);
+      await expect(transport.call(METHOD_ANNOTATION_SETTLE_BATCH, {
+        ...params, resolution: "release_to_open",
+      })).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
+    } finally {
+      transport.close();
+    }
   });
 
   it("isolates mock workers and keeps historical placement when the checkout is removed", async () => {
@@ -719,10 +787,11 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     });
     expect(baseDiff.files.some((f) => f.status === "renamed")).toBe(true);
 
-    // 2. Old-side annotation on renamed file normalizes file_path to baseline old_path; context lines are rejected for old side
+    // 2. Old-side annotation uses the renamed file’s baseline path; context lines are rejected for old side
     const oldNote = await transport.call(METHOD_ANNOTATION_CREATE, {
+      expected_anchor: { target_lines: ["    if verifier.is_empty() { return Err(AuthError::InvalidVerifier); }"], before_context: [], after_context: [] },
       workspace_id: "ws_feat_auth",
-      file_path: "crates/harn-daemon/src/auth_pkce.rs",
+      file_path: "crates/harn-daemon/src/legacy_auth.rs",
       side: "old",
       scope: "against_base",
       start_line: 13,
@@ -736,6 +805,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
 
     await expect(
       transport.call(METHOD_ANNOTATION_CREATE, {
+        expected_anchor: { target_lines: ["context"], before_context: [], after_context: [] },
         workspace_id: "ws_feat_auth",
         file_path: "crates/harn-daemon/src/rpc.rs",
         side: "old",
@@ -744,10 +814,11 @@ describe("MockTransport Gate 1 state machine invariants", () => {
         end_line: 214,
         body_md: "Should fail on context line",
       }),
-    ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
+    ).rejects.toMatchObject({ code: RPC_CODE_ANCHOR_MISMATCH });
 
     // 3. New-side creation, body editing, resolve/reopen, and illegal status transition checks
     const newNote = await transport.call(METHOD_ANNOTATION_CREATE, {
+      expected_anchor: { target_lines: ["harn thread ls --json", "harn thread approve <thread_id> --allow-once"], before_context: [], after_context: [] },
       workspace_id: "ws_chore_docs",
       file_path: "README.md",
       side: "new",
@@ -758,18 +829,21 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       body_md: "Mention `--env` flag",
     });
     const edited = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      expected_revision: 1,
       annotation_id: newNote.annotation.id,
       body_md: "Mention `--env` flag and exit codes",
     });
     expect(edited.annotation.body_md).toBe("Mention `--env` flag and exit codes");
 
     const resolved = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      expected_revision: 2,
       annotation_id: newNote.annotation.id,
       status: "resolved",
     });
     expect(resolved.annotation.status).toBe("resolved");
 
     const reopened = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      expected_revision: 3,
       annotation_id: newNote.annotation.id,
       status: "open",
     });
@@ -777,6 +851,7 @@ describe("MockTransport Gate 1 state machine invariants", () => {
 
     await expect(
       transport.call(METHOD_ANNOTATION_UPDATE, {
+        expected_revision: 4,
         annotation_id: newNote.annotation.id,
         status: "sent",
       }),
@@ -785,12 +860,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     // Detached -> open without range re-capture is rejected; detached -> resolved succeeds
     await expect(
       transport.call(METHOD_ANNOTATION_UPDATE, {
+        expected_revision: 1,
         annotation_id: "ann_detached_1",
         status: "open",
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
 
     const detachedResolved = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      expected_revision: 1,
       annotation_id: "ann_detached_1",
       status: "resolved",
     });
@@ -800,12 +877,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     await expect(
       transport.call(METHOD_ANNOTATION_SEND_BATCH, {
         workspace_id: "ws_feat_auth",
-        annotation_ids: ["ann_1"],
+        client_request_id: crypto.randomUUID(),
+        items: ["ann_1"].map((id) => ({ id, expected_revision: 1 })),
         target_thread_id: "thr_auth_agy", // running
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
 
     const secondDocsNote = await transport.call(METHOD_ANNOTATION_CREATE, {
+      expected_anchor: { target_lines: ["harn thread approve <thread_id> --allow-once"], before_context: [], after_context: [] },
       workspace_id: "ws_chore_docs",
       file_path: "README.md",
       side: "new",
@@ -818,7 +897,8 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     await expect(
       transport.call(METHOD_ANNOTATION_SEND_BATCH, {
         workspace_id: "ws_chore_docs",
-        annotation_ids: [newNote.annotation.id, newNote.annotation.id],
+        client_request_id: crypto.randomUUID(),
+        items: [newNote.annotation.id, newNote.annotation.id].map((id) => ({ id, expected_revision: reopened.annotation.revision })),
         target_thread_id: "thr_chore_docs",
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
@@ -826,7 +906,8 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     await expect(
       transport.call(METHOD_ANNOTATION_SEND_BATCH, {
         workspace_id: "ws_chore_docs",
-        annotation_ids: Array.from({ length: 201 }, (_, idx) => `ann_bulk_${idx}`),
+        client_request_id: crypto.randomUUID(),
+        items: Array.from({ length: 201 }, (_, idx) => `ann_bulk_${idx}`).map((id) => ({ id, expected_revision: 1 })),
         target_thread_id: "thr_chore_docs",
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_PARAMS });
@@ -836,7 +917,8 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     try {
       await transport.call(METHOD_ANNOTATION_SEND_BATCH, {
         workspace_id: "ws_chore_docs",
-        annotation_ids: [newNote.annotation.id, secondDocsNote.annotation.id],
+        client_request_id: crypto.randomUUID(),
+        items: [newNote.annotation.id, secondDocsNote.annotation.id].map((id) => ({ id, expected_revision: id === newNote.annotation.id ? 4 : 1 })),
         target_thread_id: "thr_chore_docs",
       });
     } catch (err) {
@@ -860,7 +942,8 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     // 5. Sending remaining open note succeeds, marks sent, dispatches prompt with extra_note, and locks content editing
     const sendRes = await transport.call(METHOD_ANNOTATION_SEND_BATCH, {
       workspace_id: "ws_chore_docs",
-      annotation_ids: [newNote.annotation.id],
+      client_request_id: crypto.randomUUID(),
+      items: [{ id: newNote.annotation.id, expected_revision: reopened.annotation.revision }],
       target_thread_id: "thr_chore_docs",
       extra_note: "Prioritize CLI accuracy.",
     });
@@ -870,12 +953,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
 
     await expect(
       transport.call(METHOD_ANNOTATION_UPDATE, {
+        expected_revision: 5,
         annotation_id: newNote.annotation.id,
         body_md: "Cannot edit sent note",
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_INVALID_STATE_TRANSITION });
 
     const sentResolved = await transport.call(METHOD_ANNOTATION_UPDATE, {
+      expected_revision: 5,
       annotation_id: newNote.annotation.id,
       status: "resolved",
     });
@@ -883,11 +968,13 @@ describe("MockTransport Gate 1 state machine invariants", () => {
 
     // 6. Delete works and second delete returns NOT_FOUND
     const delRes = await transport.call(METHOD_ANNOTATION_DELETE, {
+      expected_revision: 2,
       annotation_id: secondDocsNote.annotation.id,
     });
     expect(delRes.ok).toBe(true);
     await expect(
       transport.call(METHOD_ANNOTATION_DELETE, {
+        expected_revision: 2,
         annotation_id: secondDocsNote.annotation.id,
       }),
     ).rejects.toMatchObject({ code: RPC_CODE_NOT_FOUND });
@@ -2179,7 +2266,7 @@ describe("MockTransport thread deletion", () => {
       });
       const thread_id = thread.id;
       const sent = await transport.call(METHOD_ANNOTATION_SEND_BATCH, {
-        workspace_id, target_thread_id: thread_id, annotation_ids: ["ann_1"],
+        workspace_id, target_thread_id: thread_id, client_request_id: crypto.randomUUID(), items: [{ id: "ann_1", expected_revision: 1 }],
       });
       await transport.call(METHOD_THREAD_QUEUE, {
         thread_id, revision: 0,

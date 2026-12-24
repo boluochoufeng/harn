@@ -379,6 +379,62 @@ async fn schema_strict_and_check_constraints_reject_invalid_writes() {
         "expected CHECK error on threads.status, got: {bad_status_err:?}"
     );
 
+    conn.execute(
+        "INSERT INTO diff_annotations \
+         (id, workspace_id, file_path, side, scope, start_line, end_line, hunk_fingerprint, \
+          anchor_json, body_md, status, created_at_ms, updated_at_ms) \
+         VALUES ('note', ?1, 'src.rs', 'new', 'working_tree', 1, 1, 'fp', '{}', 'body', 'open', 1, 1)",
+        [seed.workspace.as_str()],
+    )
+    .await
+    .unwrap();
+    let mut rows = conn
+        .query("SELECT revision FROM diff_annotations", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get_value(0).unwrap(),
+        turso::Value::Integer(1)
+    );
+    drop(rows);
+    for revision in ["0", "NULL"] {
+        let sql = format!("UPDATE diff_annotations SET revision = {revision}");
+        assert!(
+            matches!(
+                conn.execute(&sql, ()).await,
+                Err(turso::Error::Constraint(_))
+            ),
+            "{sql}"
+        );
+    }
+
+    for (state, seq) in [
+        ("launching", "1"),
+        ("not_committed", "1"),
+        ("persisted", "NULL"),
+        ("sent", "0"),
+        ("uncertain", "-1"),
+        ("released", "NULL"),
+    ] {
+        let sql = format!(
+            "INSERT INTO annotation_batch_receipts VALUES ('id','ws','thread','fp','[]','{state}','turn',{seq},1,1)"
+        );
+        assert!(
+            matches!(
+                conn.execute(&sql, ()).await,
+                Err(turso::Error::Constraint(_))
+            ),
+            "{sql}"
+        );
+    }
+    let mut rows = conn.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'annotation_batch_receipts' \
+         AND name = 'idx_ann_batch_receipts_active'",
+        (),
+    ).await.unwrap();
+    assert!(rows.next().await.unwrap().is_some());
+    drop(rows);
+
     // `events.kind` is validated by Rust's `EventKind` parser at read boundaries rather than a
     // hard-coded SQL CHECK enum, so corrupted rows surface as `StoreError::CorruptedData`.
     conn.execute(

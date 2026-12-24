@@ -390,3 +390,50 @@ pub(super) async fn start_daemon(
     let client = RpcClient::connect(server.socket_path()).await;
     (server, client)
 }
+
+/// Captures the exact fixture selection without requiring surrounding context.
+pub(super) fn expected(lines: &[&str]) -> harn_protocol::ExpectedAnchor {
+    harn_protocol::ExpectedAnchor {
+        target_lines: lines.iter().map(|line| line.to_string()).collect(),
+        before_context: vec![],
+        after_context: vec![],
+    }
+}
+
+/// Reads the actual baseline hunk observed before a write.
+pub(super) async fn baseline_fingerprint(
+    client: &mut RpcClient,
+    workspace: &harn_protocol::WorkspaceId,
+    path: &str,
+) -> String {
+    let diff: harn_protocol::WorkspaceDiffResult = client
+        .call(
+            harn_protocol::METHOD_WORKSPACE_DIFF,
+            Some(harn_protocol::WorkspaceDiffParams {
+                workspace_id: workspace.clone(),
+                scope: harn_protocol::DiffScope::WorkingTree,
+                detail: DiffDetail::Full,
+            }),
+        )
+        .await;
+    diff.files
+        .iter()
+        .find(|f| f.old_path.as_deref() == Some(path))
+        .expect("fixture deletes lines from this baseline file")
+        .hunks[0]
+        .hunk_fingerprint
+        .clone()
+}
+
+/// Builds reviewed items in wire order.
+pub(super) fn items(
+    ids: Vec<harn_protocol::AnnotationId>,
+    expected_revision: u64,
+) -> Vec<harn_protocol::AnnotationBatchItem> {
+    ids.into_iter()
+        .map(|id| harn_protocol::AnnotationBatchItem {
+            id,
+            expected_revision,
+        })
+        .collect()
+}

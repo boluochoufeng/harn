@@ -16,6 +16,8 @@ export const METHOD_WORKSPACE_CREATE = "workspace.create";
 export const METHOD_WORKSPACE_REMOVE = "workspace.remove";
 export const METHOD_WORKSPACE_PREFLIGHT_CREATE = "workspace.preflight_create";
 export const METHOD_WORKSPACE_DIFF = "workspace.diff";
+export const METHOD_ANNOTATION_RECONCILE_BATCH = "annotation.reconcile_batch";
+export const METHOD_ANNOTATION_SETTLE_BATCH = "annotation.settle_batch";
 export const METHOD_ANNOTATION_LIST = "annotation.list";
 export const METHOD_ANNOTATION_CREATE = "annotation.create";
 export const METHOD_ANNOTATION_UPDATE = "annotation.update";
@@ -68,6 +70,8 @@ export const RPC_CODE_INVALID_STATE_TRANSITION = -32002;
 export const RPC_CODE_WORKSPACES_CHANGED = -32013;
 export const RPC_CODE_DIRTY_WORKSPACE = -32010;
 export const RPC_CODE_BRANCH_IN_USE = -32011;
+export const RPC_CODE_ANNOTATION_CONFLICT = -32014;
+export const RPC_CODE_ANCHOR_MISMATCH = -32015;
 export const RPC_CODE_ANNOTATION_DETACHED = -32012;
 export const RPC_CODE_DRIVER_UNAVAILABLE = -32020;
 export const RPC_CODE_RATE_LIMITED = -32021;
@@ -134,9 +138,79 @@ before_context?: Array<string>,
 after_context?: Array<string>, };
 
 /**
+ * Binds a delivery to the reviewed version of one note.
+ */
+export type AnnotationBatchItem = {
+/**
+ * Identifies the selected note.
+ */
+id: AnnotationId,
+/**
+ * Specifies the revision confirmed for delivery.
+ */
+expected_revision: number, };
+
+/**
+ * Describes the durable outcome of a delivery attempt.
+ */
+export type AnnotationBatchReceipt = { "state": "not_committed" } | { "state": "launching",
+/**
+ * Identifies the reserved turn.
+ */
+turn_id: TurnId, } | { "state": "persisted",
+/**
+ * Identifies the reserved turn.
+ */
+turn_id: TurnId,
+/**
+ * Locates the persisted user message.
+ */
+event_seq: EventSeq, } | { "state": "sent",
+/**
+ * Identifies the reserved turn.
+ */
+turn_id: TurnId,
+/**
+ * Locates the persisted user message.
+ */
+event_seq: EventSeq,
+/**
+ * Lists the original notes in request order.
+ */
+annotation_ids: Array<AnnotationId>, } | { "state": "uncertain",
+/**
+ * Identifies the reserved turn.
+ */
+turn_id: TurnId,
+/**
+ * Locates the persisted user message.
+ */
+event_seq: EventSeq,
+/**
+ * Lists the original notes in request order.
+ */
+annotation_ids: Array<AnnotationId>, } | { "state": "released",
+/**
+ * Identifies the reserved turn.
+ */
+turn_id: TurnId,
+/**
+ * Locates the persisted user message.
+ */
+event_seq: EventSeq,
+/**
+ * Lists the original notes in request order.
+ */
+annotation_ids: Array<AnnotationId>, };
+
+/**
  * Parameters for `annotation.create`.
  */
 export type AnnotationCreateParams = {
+/**
+ * Captures the selection observed by the author.
+ */
+expected_anchor: ExpectedAnchor,
 /**
  * Owning workspace identifier.
  */
@@ -185,6 +259,10 @@ annotation: DiffAnnotation, };
  */
 export type AnnotationDeleteParams = {
 /**
+ * Identifies the revision confirmed for deletion.
+ */
+expected_revision: number,
+/**
  * Identifier of the annotation to delete.
  */
 annotation_id: AnnotationId, };
@@ -229,9 +307,51 @@ reconcile: AnnotationReconcileMode, };
  */
 export type AnnotationListResult = {
 /**
+ * Lists outstanding deliveries for the workspace in the same snapshot.
+ */
+pending_batches: Array<PendingAnnotationBatch>,
+/**
  * Matching annotations ordered deterministically by file path, line, and creation time.
  */
 annotations: Array<DiffAnnotation>, };
+
+/**
+ * Moves a note within its original file, side and scope.
+ */
+export type AnnotationReanchor = {
+/**
+ * Specifies the first selected line, counting from one.
+ */
+start_line: number,
+/**
+ * Specifies the last selected line, inclusive.
+ */
+end_line: number,
+/**
+ * Identifies the observed hunk, required for baseline selections.
+ */
+hunk_fingerprint?: string | null,
+/**
+ * Supplies evidence for the new selection.
+ */
+expected_anchor: ExpectedAnchor, };
+
+/**
+ * Requests a receipt and permanently seals an unseen attempt.
+ */
+export type AnnotationReconcileBatchParams = {
+/**
+ * Identifies the original delivery attempt.
+ */
+client_request_id: ClientRequestId,
+/**
+ * Identifies the workspace owning the notes.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Identifies the original destination thread.
+ */
+target_thread_id: ThreadId, };
 
 /**
  * Reconciliation policy applied by `annotation.list`.
@@ -247,9 +367,13 @@ export type AnnotationSendBatchParams = {
  */
 workspace_id: WorkspaceId,
 /**
- * Non-empty, duplicate-free list of open annotation identifiers to assemble and send.
+ * Identifies this delivery attempt across disconnects.
  */
-annotation_ids: Array<AnnotationId>,
+client_request_id: ClientRequestId,
+/**
+ * Lists distinct open annotations in prompt order.
+ */
+items: Array<AnnotationBatchItem>,
 /**
  * Target conversation thread within `workspace_id` that will receive the assembled prompt.
  */
@@ -281,6 +405,36 @@ sent_count: number,
 annotations: Array<DiffAnnotation>, };
 
 /**
+ * Resolves an uncertain delivery exactly once.
+ */
+export type AnnotationSettleBatchParams = {
+/**
+ * Identifies the original delivery attempt.
+ */
+client_request_id: ClientRequestId,
+/**
+ * Identifies the workspace owning the notes.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Specifies the user's decision.
+ */
+resolution: BatchSettlement, };
+
+/**
+ * Returns the outcome of the settlement transaction.
+ */
+export type AnnotationSettleBatchResult = {
+/**
+ * Records the winning decision.
+ */
+receipt: AnnotationBatchReceipt,
+/**
+ * Returns updated notes in request order.
+ */
+annotations: Array<DiffAnnotation>, };
+
+/**
  * Lifecycle status of a diff review annotation (`diff_annotations.status`).
  */
 export type AnnotationStatus = "open" | "sent" | "detached" | "resolved";
@@ -302,17 +456,13 @@ body_md?: string | null,
  */
 status?: AnnotationStatus | null,
 /**
- * Optional updated 1-based inclusive starting line number (triggers anchor re-capture).
+ * Identifies the revision observed before editing.
  */
-start_line?: number | null,
+expected_revision: number,
 /**
- * Optional updated 1-based inclusive ending line number (triggers anchor re-capture).
+ * Supplies a complete replacement range and observed code.
  */
-end_line?: number | null,
-/**
- * Optional updated hunk fingerprint.
- */
-hunk_fingerprint?: string | null, };
+reanchor?: AnnotationReanchor | null, };
 
 /**
  * Result returned by `annotation.update`.
@@ -518,6 +668,11 @@ login_hint?: string | null, } | { "state": "unknown" };
 export type AutoWakeHold = "hold" | "clear";
 
 /**
+ * Specifies how the user resolved an uncertain delivery.
+ */
+export type BatchSettlement = "mark_sent" | "release_to_open";
+
+/**
  * Selects either the current turn at lock acquisition or a specific observed turn.
  */
 export type CancelTarget = { "kind": "active_turn" } | { "kind": "turn",
@@ -705,6 +860,10 @@ export type ContextCompactionPhase = "active" | "completed" | "interrupted";
  * Persisted line-range review annotation anchored to a workspace diff.
  */
 export type DiffAnnotation = {
+/**
+ * Counts semantic changes starting at one, excluding automatic coordinate shifts.
+ */
+revision: number,
 /**
  * Unique annotation identifier.
  */
@@ -996,6 +1155,23 @@ export type EventPayload = { "kind": "user_message", "payload": UserMessageEvent
  * Monotonically increasing canonical event sequence cursor.
  */
 export type EventSeq = number;
+
+/**
+ * Describes the code observed by the author.
+ */
+export type ExpectedAnchor = {
+/**
+ * Contains one entry per selected line.
+ */
+target_lines: Array<string>,
+/**
+ * Records visible lines immediately before the selection.
+ */
+before_context: Array<string>,
+/**
+ * Records visible lines immediately after the selection.
+ */
+after_context: Array<string>, };
 
 /**
  * Single file mutation entry attached to file-change events and approval cards.
@@ -1312,6 +1488,44 @@ remaining_basis_points?: number | null,
  * Unix epoch milliseconds when this pool resets, if reported.
  */
 resets_at_ms?: number | null, };
+
+/**
+ * Identifies an outstanding delivery and its protected notes.
+ */
+export type PendingAnnotationBatch = {
+/**
+ * Identifies the original delivery attempt.
+ */
+client_request_id: ClientRequestId,
+/**
+ * Identifies the original destination thread.
+ */
+target_thread_id: ThreadId,
+/**
+ * Identifies the reserved turn.
+ */
+turn_id: TurnId,
+/**
+ * Locates the user message once persisted.
+ */
+event_seq?: EventSeq | null,
+/**
+ * Indicates whether settlement is available.
+ */
+state: PendingBatchState,
+/**
+ * Lists the original notes in request order.
+ */
+annotation_ids: Array<AnnotationId>,
+/**
+ * Records the claim time in Unix milliseconds.
+ */
+created_at_ms: number, };
+
+/**
+ * Describes the delivery phase protecting a set of annotations.
+ */
+export type PendingBatchState = "launching" | "persisted" | "uncertain";
 
 /**
  * Native permission mode metadata advertised honestly by an agent driver or session.
@@ -2277,7 +2491,11 @@ conflict_path: string, } | { "kind": "annotation_detached",
 /**
  * Identifiers of the detached annotations blocking the operation.
  */
-annotation_ids: Array<AnnotationId>, } | { "kind": "driver_unavailable",
+annotation_ids: Array<AnnotationId>, } | { "kind": "annotation_conflict",
+/**
+ * Lists the affected notes in request order.
+ */
+annotation_ids: Array<AnnotationId>, } | { "kind": "anchor_mismatch" } | { "kind": "driver_unavailable",
 /**
  * Optional user-facing installation or login hint.
  */

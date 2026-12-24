@@ -17,7 +17,7 @@ use crate::runtime::{DaemonRuntime, Publication, map_store_error, workers};
 /// Specifies whether claiming the input must also commit a new queue revision.
 pub(in crate::runtime) enum UserTurnSource {
     /// Defers the user event until the session is available.
-    Direct(Option<harn_protocol::ClientRequestId>),
+    Direct(Option<harn_store::LaunchReceipt>),
     /// Commits the remaining queue together with the user event.
     Dequeued(ThreadQueue),
 }
@@ -29,7 +29,7 @@ pub(in crate::runtime) enum TurnInput {
         /// Supplies text and per-turn options.
         message: QueuedMessage,
         /// Correlates the deferred user event with its reservation.
-        client_request_id: Option<harn_protocol::ClientRequestId>,
+        receipt: Option<harn_store::LaunchReceipt>,
     },
     /// Links the child turn to its durable run and parent.
     WorkerBrief {

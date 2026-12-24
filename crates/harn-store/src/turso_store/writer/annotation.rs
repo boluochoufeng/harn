@@ -2,7 +2,7 @@
 
 use harn_protocol::{
     AnnotationAnchorChange, AnnotationId, AnnotationStatus, AnnotationTransitionActor,
-    AnnotationTransitionError, ThreadId, TurnId, WorkspaceId,
+    AnnotationTransitionError, ThreadId, TurnId,
 };
 use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
@@ -18,64 +18,43 @@ use crate::models::{
 
 /// Serializes diff annotation mutations.
 pub(in crate::turso_store) enum AnnotationWrite {
-    CreateAnnotation {
+    Create {
         annotation: NewAnnotation,
         reply: oneshot::Sender<Result<AnnotationRecord, StoreError>>,
     },
-    UpdateAnnotation {
+    Update {
         annotation_id: AnnotationId,
         patch: AnnotationPatch,
         reply: oneshot::Sender<Result<AnnotationRecord, StoreError>>,
     },
-    DeleteAnnotation {
+    Delete {
+        expected_revision: u64,
         annotation_id: AnnotationId,
         reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    MarkAnnotationsSent {
-        workspace_id: WorkspaceId,
-        annotation_ids: Vec<AnnotationId>,
-        sent_thread_id: ThreadId,
-        sent_turn_id: TurnId,
-        updated_at_ms: i64,
-        reply: oneshot::Sender<Result<Vec<AnnotationRecord>, StoreError>>,
     },
 }
 
 pub(super) async fn dispatch_annotation(conn: &mut Connection, command: AnnotationWrite) {
     match command {
-        AnnotationWrite::CreateAnnotation { annotation, reply } => {
+        AnnotationWrite::Create { annotation, reply } => {
             let _ = reply.send(exec_create_annotation(conn, annotation).await);
         }
-        AnnotationWrite::UpdateAnnotation {
+        AnnotationWrite::Update {
             annotation_id,
             patch,
             reply,
         } => {
             let _ = reply.send(exec_update_annotation(conn, &annotation_id, patch).await);
         }
-        AnnotationWrite::DeleteAnnotation {
+        AnnotationWrite::Delete {
+            expected_revision,
             annotation_id,
             reply,
         } => {
-            let _ = reply.send(exec_delete_annotation(conn, &annotation_id).await);
-        }
-        AnnotationWrite::MarkAnnotationsSent {
-            workspace_id,
-            annotation_ids,
-            sent_thread_id,
-            sent_turn_id,
-            updated_at_ms,
-            reply,
-        } => {
             let _ = reply.send(
-                exec_mark_annotations_sent(
-                    conn,
-                    &workspace_id,
-                    &annotation_ids,
-                    &sent_thread_id,
-                    &sent_turn_id,
-                    updated_at_ms,
-                )
+                super::immediate(conn, async |tx| {
+                    exec_delete_annotation(tx, &annotation_id, expected_revision).await
+                })
                 .await,
             );
         }
@@ -97,6 +76,7 @@ async fn exec_create_annotation(
     }
 
     let created = AnnotationRecord {
+        revision: 1,
         id: annotation.id,
         workspace_id: annotation.workspace_id,
         file_path: annotation.file_path,
@@ -178,6 +158,20 @@ async fn update_annotation_in_tx(
             id: annotation_id.as_str().to_owned(),
         })?;
 
+    super::batch_receipt::ensure_available(
+        tx,
+        &record.workspace_id,
+        std::iter::once(annotation_id),
+    )
+    .await?;
+    check_revision(&record, patch.expected_revision)?;
+    if patch.actor == AnnotationTransitionActor::UserUpdate
+        || patch.status.is_some()
+        || patch.body_md.is_some()
+        || patch.anchor_json.is_some()
+    {
+        record.revision += 1;
+    }
     let invalid_transition = |reason| StoreError::InvalidStateTransition {
         entity: "annotation",
         id: annotation_id.as_str().to_owned(),
@@ -245,12 +239,15 @@ async fn update_annotation_in_tx(
         }
     }
     record.updated_at_ms = patch.updated_at_ms;
+    let revision = i64::try_from(record.revision).map_err(|_| StoreError::ConstraintViolation {
+        message: "annotation revision overflow".into(),
+    })?;
 
     tx.execute(
         "UPDATE diff_annotations \
          SET start_line = ?1, end_line = ?2, hunk_fingerprint = ?3, anchor_json = ?4, \
-             body_md = ?5, status = ?6, sent_thread_id = ?7, sent_turn_id = ?8, updated_at_ms = ?9 \
-         WHERE id = ?10",
+             body_md = ?5, status = ?6, sent_thread_id = ?7, sent_turn_id = ?8, updated_at_ms = ?9, \
+             revision = ?10 WHERE id = ?11",
         vec![
             Value::Integer(i64::from(record.start_line)),
             Value::Integer(i64::from(record.end_line)),
@@ -261,6 +258,7 @@ async fn update_annotation_in_tx(
             opt_str_value(record.sent_thread_id.as_ref().map(ThreadId::as_str)),
             opt_str_value(record.sent_turn_id.as_ref().map(TurnId::as_str)),
             Value::Integer(record.updated_at_ms),
+            Value::Integer(revision),
             Value::Text(record.id.as_str().to_owned()),
         ],
     )
@@ -270,10 +268,34 @@ async fn update_annotation_in_tx(
     Ok(record)
 }
 
+/// Rejects an edit based on a superseded version.
+pub(super) fn check_revision(record: &AnnotationRecord, expected: u64) -> Result<(), StoreError> {
+    if record.revision != expected {
+        return Err(StoreError::AnnotationConflict {
+            annotation_ids: vec![record.id.clone()],
+        });
+    }
+    Ok(())
+}
+
 async fn exec_delete_annotation(
-    conn: &Connection,
+    conn: &Transaction<'_>,
     annotation_id: &AnnotationId,
+    expected_revision: u64,
 ) -> Result<(), StoreError> {
+    let record = load_annotation_in_tx(conn, annotation_id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "annotation",
+            id: annotation_id.to_string(),
+        })?;
+    super::batch_receipt::ensure_available(
+        conn,
+        &record.workspace_id,
+        std::iter::once(annotation_id),
+    )
+    .await?;
+    check_revision(&record, expected_revision)?;
     let affected = conn
         .execute(
             "DELETE FROM diff_annotations WHERE id = ?1",
@@ -290,100 +312,36 @@ async fn exec_delete_annotation(
     Ok(())
 }
 
-async fn exec_mark_annotations_sent(
-    conn: &mut Connection,
-    workspace_id: &WorkspaceId,
-    annotation_ids: &[AnnotationId],
-    sent_thread_id: &ThreadId,
-    sent_turn_id: &TurnId,
-    updated_at_ms: i64,
-) -> Result<Vec<AnnotationRecord>, StoreError> {
-    if annotation_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let tx = Transaction::new(conn, TransactionBehavior::Immediate)
-        .await
-        .map_err(map_turso_error)?;
-
-    match mark_annotations_sent_in_tx(
-        &tx,
-        workspace_id,
-        annotation_ids,
-        sent_thread_id,
-        sent_turn_id,
-        updated_at_ms,
+/// Records delivery even if the original destination has since been deleted.
+pub(super) async fn mark_sent(
+    tx: &Transaction<'_>,
+    record: &mut AnnotationRecord,
+    destination: Option<(&ThreadId, &TurnId)>,
+    now: i64,
+) -> Result<(), StoreError> {
+    let (thread, turn) = destination.unzip();
+    tx.execute(
+        "UPDATE diff_annotations SET status = 'sent', sent_thread_id = ?1, sent_turn_id = ?2, \
+         updated_at_ms = ?3, revision = revision + 1 WHERE id = ?4",
+        (
+            thread.map(ThreadId::as_str),
+            turn.map(TurnId::as_str),
+            now,
+            record.id.as_str(),
+        ),
     )
     .await
-    {
-        Ok(updated) => {
-            tx.commit().await.map_err(map_turso_error)?;
-            Ok(updated)
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
-        }
-    }
+    .map_err(map_turso_error)?;
+    record.status = AnnotationStatus::Sent;
+    record.revision += 1;
+    record.sent_thread_id = thread.cloned();
+    record.sent_turn_id = turn.cloned();
+    record.updated_at_ms = now;
+    Ok(())
 }
 
-async fn mark_annotations_sent_in_tx(
-    tx: &Transaction<'_>,
-    workspace_id: &WorkspaceId,
-    annotation_ids: &[AnnotationId],
-    sent_thread_id: &ThreadId,
-    sent_turn_id: &TurnId,
-    updated_at_ms: i64,
-) -> Result<Vec<AnnotationRecord>, StoreError> {
-    let mut updated = Vec::with_capacity(annotation_ids.len());
-
-    for annotation_id in annotation_ids {
-        let mut record = load_annotation_in_tx(tx, annotation_id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound {
-                entity: "annotation",
-                id: annotation_id.as_str().to_owned(),
-            })?;
-        if record.workspace_id != *workspace_id {
-            return Err(StoreError::NotFound {
-                entity: "annotation",
-                id: annotation_id.as_str().to_owned(),
-            });
-        }
-        if record.status != AnnotationStatus::Open {
-            return Err(StoreError::ConstraintViolation {
-                message: format!(
-                    "annotation `{}` is in status `{}`, expected `open`",
-                    record.id, record.status
-                ),
-            });
-        }
-
-        tx.execute(
-            "UPDATE diff_annotations \
-             SET status = 'sent', sent_thread_id = ?1, sent_turn_id = ?2, updated_at_ms = ?3 \
-             WHERE id = ?4",
-            vec![
-                Value::Text(sent_thread_id.as_str().to_owned()),
-                Value::Text(sent_turn_id.as_str().to_owned()),
-                Value::Integer(updated_at_ms),
-                Value::Text(record.id.as_str().to_owned()),
-            ],
-        )
-        .await
-        .map_err(map_turso_error)?;
-
-        record.status = AnnotationStatus::Sent;
-        record.sent_thread_id = Some(sent_thread_id.clone());
-        record.sent_turn_id = Some(sent_turn_id.clone());
-        record.updated_at_ms = updated_at_ms;
-        updated.push(record);
-    }
-
-    Ok(updated)
-}
-
-async fn load_annotation_in_tx(
+/// Loads the current version under the writer transaction.
+pub(super) async fn load_annotation_in_tx(
     tx: &Transaction<'_>,
     annotation_id: &AnnotationId,
 ) -> Result<Option<AnnotationRecord>, StoreError> {

@@ -6,6 +6,10 @@ import type {
   AnnotationListParams,
   AnnotationListResult,
   AnnotationSendBatchParams,
+  AnnotationBatchReceipt,
+  AnnotationReconcileBatchParams,
+  AnnotationSettleBatchParams,
+  AnnotationSettleBatchResult,
   AnnotationSendBatchResult,
   AnnotationUpdateParams,
   AnnotationUpdateResult,
@@ -20,6 +24,8 @@ import type {
   METHOD_ANNOTATION_DELETE,
   METHOD_ANNOTATION_LIST,
   METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_RECONCILE_BATCH,
+  METHOD_ANNOTATION_SETTLE_BATCH,
   METHOD_ANNOTATION_UPDATE,
   METHOD_FS_LIST_DIR,
   METHOD_PROJECT_ADD,
@@ -176,6 +182,8 @@ export interface RpcMethodMap {
   [METHOD_ANNOTATION_CREATE]: { params: AnnotationCreateParams; result: AnnotationCreateResult };
   [METHOD_ANNOTATION_UPDATE]: { params: AnnotationUpdateParams; result: AnnotationUpdateResult };
   [METHOD_ANNOTATION_DELETE]: { params: AnnotationDeleteParams; result: AnnotationDeleteResult };
+  [METHOD_ANNOTATION_RECONCILE_BATCH]: { params: AnnotationReconcileBatchParams; result: AnnotationBatchReceipt };
+  [METHOD_ANNOTATION_SETTLE_BATCH]: { params: AnnotationSettleBatchParams; result: AnnotationSettleBatchResult };
   [METHOD_ANNOTATION_SEND_BATCH]: {
     params: AnnotationSendBatchParams;
     result: AnnotationSendBatchResult;

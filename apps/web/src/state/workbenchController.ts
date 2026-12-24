@@ -315,7 +315,7 @@ export class WorkbenchController {
     this.diffStore = new DiffAnnotationsStore({
       ...threadHost,
       isBooted: () => this.booted,
-      getConnectionState: () => this.connectionState,
+      isConnected: () => this.connectionState === "connected" && this.hello !== null,
       getThreadScrollTop: (id) => this.threadStream.getScrollTop(id),
       selectThreadAfterBatch: (wsId, thrId) => {
         this.selectThreadInternal(wsId, thrId, {
@@ -1296,6 +1296,9 @@ export class WorkbenchController {
     const unsubClose = sessionTransport.onClose?.((reason) => {
       if (this.sessionGen !== myGen) return;
       this.batch(() => {
+        this.helloPromiseByTransport.delete(sessionTransport);
+        this.hello = null;
+        this.sessionGen += 1;
         this.connectionState = "error";
         this.pendingResync = null;
         this.connectionError = reason;
@@ -1309,6 +1312,8 @@ export class WorkbenchController {
     });
 
     this.teardownSession = () => {
+      if (this.hello) this.helloPromiseByTransport.delete(sessionTransport);
+      this.hello = null;
       this.pendingResync = null;
       this.workerLoads.clear();
       this.refreshedThreads.clear();
@@ -1397,6 +1402,7 @@ export class WorkbenchController {
           const message =
             err instanceof Error ? err.message : "Failed to initialize Harn transport";
           this.batch(() => {
+            this.hello = null;
             this.connectionState = "error";
             this.connectionError = message;
             if (!sessionTransport.extensions) {

@@ -1,5 +1,7 @@
 import type {
   AnnotationId,
+  AnnotationReanchor,
+  ExpectedAnchor,
   AnnotationSendBatchResult,
   AnnotationStatus,
   ApprovalDecision,
@@ -63,6 +65,7 @@ export type ConnectionState = "connecting" | "connected" | "error";
 export type SettingsTab = "providers" | "workers" | "general" | "daemon";
 
 export interface CreateDiffAnnotationInput {
+  expectedAnchor: ExpectedAnchor;
   workspaceId?: WorkspaceId;
   filePath: string;
   side: DiffSide;
@@ -77,9 +80,8 @@ export interface UpdateDiffAnnotationInput {
   annotationId: AnnotationId;
   bodyMd?: string | null;
   status?: AnnotationStatus | null;
-  startLine?: number | null;
-  endLine?: number | null;
-  hunkFingerprint?: string | null;
+  expectedRevision: number;
+  reanchor?: AnnotationReanchor;
 }
 
 export interface SendAnnotationsBatchInput {

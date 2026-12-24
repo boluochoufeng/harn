@@ -30,13 +30,17 @@ pub use agent::{
     ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport, UsageScope,
 };
 pub use annotation::{
-    AnnotationAnchorChange, AnnotationAnchorSnapshot, AnnotationCreateParams,
-    AnnotationCreateResult, AnnotationDeleteParams, AnnotationDeleteResult, AnnotationListParams,
-    AnnotationListResult, AnnotationReconcileMode, AnnotationSendBatchParams,
-    AnnotationSendBatchResult, AnnotationStatus, AnnotationTransitionActor,
-    AnnotationTransitionError, AnnotationUpdateParams, AnnotationUpdateResult, DiffAnnotation,
+    AnnotationAnchorChange, AnnotationAnchorSnapshot, AnnotationBatchItem, AnnotationBatchReceipt,
+    AnnotationCreateParams, AnnotationCreateResult, AnnotationDeleteParams, AnnotationDeleteResult,
+    AnnotationListParams, AnnotationListResult, AnnotationReanchor, AnnotationReconcileBatchParams,
+    AnnotationReconcileMode, AnnotationSendBatchParams, AnnotationSendBatchResult,
+    AnnotationSettleBatchParams, AnnotationSettleBatchResult, AnnotationStatus,
+    AnnotationTransitionActor, AnnotationTransitionError, AnnotationUpdateParams,
+    AnnotationUpdateResult, BatchSettlement, DiffAnnotation, ExpectedAnchor,
     METHOD_ANNOTATION_CREATE, METHOD_ANNOTATION_DELETE, METHOD_ANNOTATION_LIST,
-    METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE,
+    METHOD_ANNOTATION_RECONCILE_BATCH, METHOD_ANNOTATION_SEND_BATCH,
+    METHOD_ANNOTATION_SETTLE_BATCH, METHOD_ANNOTATION_UPDATE, PendingAnnotationBatch,
+    PendingBatchState,
 };
 pub use diff::{
     DiffDetail, DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSide, FileDiff,
@@ -47,11 +51,12 @@ pub use domain::{
     ThreadTransitionError, VcsKind,
 };
 pub use error::{
-    InvalidIdReason, ParseKindError, ProtocolError, RPC_CODE_ANNOTATION_DETACHED,
-    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE,
-    RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
-    RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
-    RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
+    InvalidIdReason, ParseKindError, ProtocolError, RPC_CODE_ANCHOR_MISMATCH,
+    RPC_CODE_ANNOTATION_CONFLICT, RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_BRANCH_IN_USE,
+    RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE, RPC_CODE_DRIVER_UNAVAILABLE,
+    RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_REQUEST,
+    RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_NOT_FOUND,
+    RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
     RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
 };
 pub use event::{

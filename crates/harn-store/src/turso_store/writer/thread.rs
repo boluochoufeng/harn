@@ -18,7 +18,8 @@ use crate::models::{
     ThreadTransitionCommit, encode_thread_status,
 };
 
-use super::{immediate, now_unix_ms, request};
+use super::{batch_receipt, immediate, now_unix_ms, request};
+use crate::LaunchReceipt;
 
 /// Serializes thread, usage and event mutations.
 pub(in crate::turso_store) enum ThreadWrite {
@@ -36,7 +37,7 @@ pub(in crate::turso_store) enum ThreadWrite {
         reply: oneshot::Sender<Result<DeletedThread, StoreError>>,
     },
     TransitionThreadStatus {
-        request: Option<ClientRequestId>,
+        request: Option<LaunchReceipt>,
         thread_id: ThreadId,
         expected: ThreadStatus,
         next: ThreadStatus,
@@ -76,6 +77,7 @@ pub(in crate::turso_store) enum ThreadWrite {
         reply: oneshot::Sender<Result<ReconciledBoot, StoreError>>,
     },
     AppendEvent {
+        receipt: Option<Box<LaunchReceipt>>,
         event: NewEvent,
         reply: oneshot::Sender<Result<EventSeq, StoreError>>,
     },
@@ -128,23 +130,30 @@ pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite)
         } => {
             let _ = reply.send(
                 immediate(conn, async |tx| {
-                    if let Some(id) = request {
+                    if let Some(receipt) = request {
                         let ThreadStatus::Running { turn_id } = &next else {
                             return Err(StoreError::ConstraintViolation {
                                 message: "request requires a running turn".into(),
                             });
                         };
-                        request::claim(
-                            tx,
-                            &id,
-                            Target::SendMessage {
-                                thread_id: thread_id.clone(),
-                            },
-                            Receipt::Launching {
-                                turn_id: turn_id.clone(),
-                            },
-                        )
-                        .await?;
+                        match receipt {
+                            LaunchReceipt::AnnotationBatch(batch) => {
+                                batch_receipt::claim(tx, &batch, &thread_id, turn_id).await?
+                            }
+                            LaunchReceipt::Direct(id) => {
+                                request::claim(
+                                    tx,
+                                    &id,
+                                    Target::SendMessage {
+                                        thread_id: thread_id.clone(),
+                                    },
+                                    Receipt::Launching {
+                                        turn_id: turn_id.clone(),
+                                    },
+                                )
+                                .await?
+                            }
+                        }
                     }
                     exec_transition_thread_status(tx, &thread_id, &expected, &next).await
                 })
@@ -226,8 +235,12 @@ pub(super) async fn dispatch_thread(conn: &mut Connection, command: ThreadWrite)
             let _ = reply
                 .send(exec_reconcile_interrupted_threads(conn, &error_code, &error_message).await);
         }
-        ThreadWrite::AppendEvent { event, reply } => {
-            let _ = reply.send(exec_append_events(conn, &[event]).await);
+        ThreadWrite::AppendEvent {
+            event,
+            receipt,
+            reply,
+        } => {
+            let _ = reply.send(exec_append_events(conn, &[(event, receipt)]).await);
         }
     }
 }
@@ -758,6 +771,7 @@ async fn reconcile_interrupted_threads_in_tx(
     error_message: &str,
 ) -> Result<ReconciledBoot, StoreError> {
     request::recover(tx).await?;
+    batch_receipt::recover(tx).await?;
     // A restart must not silently run pending prompts, even between completion and dispatch.
     tx.execute(
         "UPDATE thread_queues SET paused = 1, revision = revision + 1 WHERE paused = 0 AND items_json <> '[]'",
@@ -856,13 +870,13 @@ async fn reconcile_interrupted_threads_in_tx(
 /// Commits a nonempty run of events and returns its first sequence number.
 pub(super) async fn exec_append_events(
     conn: &mut Connection,
-    events: &[NewEvent],
+    events: &[(NewEvent, Option<Box<LaunchReceipt>>)],
 ) -> Result<EventSeq, StoreError> {
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)
         .await
         .map_err(map_turso_error)?;
 
-    match append_events_in_tx(&tx, events).await {
+    match append_reserved(&tx, events.iter().map(|(e, r)| (e, r.as_deref()))).await {
         Ok(seq) => {
             tx.commit().await.map_err(map_turso_error)?;
             Ok(seq)
@@ -877,6 +891,13 @@ pub(super) async fn exec_append_events(
 pub(super) async fn append_events_in_tx(
     tx: &Transaction<'_>,
     events: &[NewEvent],
+) -> Result<EventSeq, StoreError> {
+    append_reserved(tx, events.iter().map(|e| (e, None))).await
+}
+
+async fn append_reserved<'a>(
+    tx: &Transaction<'_>,
+    events: impl Iterator<Item = (&'a NewEvent, Option<&'a LaunchReceipt>)>,
 ) -> Result<EventSeq, StoreError> {
     let mut seq_rows = tx
         .prepare_cached("SELECT last_seq FROM event_seq_state WHERE id = 1")
@@ -905,14 +926,34 @@ pub(super) async fn append_events_in_tx(
         )
         .await
         .map_err(map_turso_error)?;
-    for event in events {
+    for (event, receipt) in events {
         last_seq = last_seq
             .checked_add(1)
             .ok_or_else(|| StoreError::Database("event sequence counter overflow".to_owned()))?;
-        if let EventPayload::UserMessage(message) = &event.payload
-            && let Some(id) = &message.client_request_id
-        {
-            request::persist(tx, id, &event.thread_id, event.turn_id.as_ref(), last_seq).await?;
+        let id = match &event.payload {
+            EventPayload::UserMessage(message) => message.client_request_id.as_ref(),
+            _ => None,
+        };
+        if id != receipt.map(LaunchReceipt::id) {
+            return Err(StoreError::ConstraintViolation {
+                message: "event and launch receipt disagree".into(),
+            });
+        }
+        match receipt {
+            Some(LaunchReceipt::Direct(id)) => {
+                request::persist(tx, id, &event.thread_id, event.turn_id.as_ref(), last_seq).await?
+            }
+            Some(LaunchReceipt::AnnotationBatch(batch)) => {
+                batch_receipt::persist(
+                    tx,
+                    batch,
+                    &event.thread_id,
+                    event.turn_id.as_ref(),
+                    last_seq,
+                )
+                .await?
+            }
+            None => {}
         }
         let (kind, payload_json) = event.payload.to_kind_and_json()?;
         insert

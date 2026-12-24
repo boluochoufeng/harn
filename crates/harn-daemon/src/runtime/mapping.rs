@@ -21,6 +21,12 @@ pub fn map_store_error(err: &StoreError) -> RpcErrorObject {
         StoreError::NotFound { .. } => {
             RpcErrorObject::from_kind(RpcErrorKind::NotFound, err.to_string())
         }
+        StoreError::AnnotationConflict { annotation_ids } => RpcErrorObject::from_kind(
+            RpcErrorKind::AnnotationConflict {
+                annotation_ids: annotation_ids.clone(),
+            },
+            err.to_string(),
+        ),
         StoreError::InvalidStateTransition { .. } => {
             RpcErrorObject::from_kind(RpcErrorKind::InvalidStateTransition, err.to_string())
         }

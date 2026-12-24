@@ -4,10 +4,12 @@ use std::fmt;
 use std::str::FromStr;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AnnotationTransitionActor, ApprovalId, DiffScope, DiffSide,
-    DispatchOrigin, DriverKind, EnvironmentId, EventKind, EventPayload, EventSeq, ParseKindError,
-    ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus, TurnId, VcsKind,
-    WorkerBatchId, WorkerBatchSummary, WorkerRunId, WorkerRunOutcome, WorkerWakeMode, WorkspaceId,
+    AnnotationBatchItem, AnnotationBatchReceipt, AnnotationId, AnnotationStatus,
+    AnnotationTransitionActor, ApprovalId, ClientRequestId, DiffScope, DiffSide, DispatchOrigin,
+    DriverKind, EnvironmentId, EventKind, EventPayload, EventSeq, ParseKindError,
+    PendingAnnotationBatch, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue, ThreadStatus,
+    TurnId, VcsKind, WorkerBatchId, WorkerBatchSummary, WorkerRunId, WorkerRunOutcome,
+    WorkerWakeMode, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -553,6 +555,8 @@ pub struct NewAnnotation {
 /// Persisted diff review annotation row (`diff_annotations`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationRecord {
+    /// Counts semantic edits independently of automatic coordinate shifts.
+    pub revision: u64,
     /// Unique annotation identifier.
     pub id: AnnotationId,
     /// Owning workspace identifier.
@@ -588,6 +592,8 @@ pub struct AnnotationRecord {
 /// Partial field update applied atomically by [`crate::Store::update_annotation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationPatch {
+    /// Specifies the revision observed by the writer.
+    pub expected_revision: u64,
     /// Selects user update or open-only reconciliation rules for the persisted annotation.
     pub actor: AnnotationTransitionActor,
     /// Updated 1-based inclusive starting line number.
@@ -853,4 +859,56 @@ mod tests {
             Err(StoreError::CorruptedData { .. })
         ));
     }
+}
+
+/// Binds the launch to a single durable request namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LaunchReceipt {
+    /// Tracks a direct thread submission.
+    Direct(ClientRequestId),
+    /// Reserves the reviewed notes until delivery is resolved.
+    AnnotationBatch(AnnotationBatchClaim),
+}
+
+impl LaunchReceipt {
+    /// Returns the correlation key recorded on the user message.
+    #[must_use]
+    pub fn id(&self) -> &ClientRequestId {
+        match self {
+            Self::Direct(id) => id,
+            Self::AnnotationBatch(batch) => &batch.client_request_id,
+        }
+    }
+}
+
+/// Describes the notes reserved atomically with a running turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationBatchClaim {
+    /// Identifies the single-use submission.
+    pub client_request_id: ClientRequestId,
+    /// Scopes all selected notes to the destination workspace.
+    pub workspace_id: WorkspaceId,
+    /// Records the identity of the submitted payload.
+    pub request_fingerprint: String,
+    /// Specifies the versions of notes included in the prompt.
+    pub items: Vec<AnnotationBatchItem>,
+}
+
+/// Pairs filtered notes with all outstanding deliveries from one read transaction.
+#[derive(Debug)]
+pub struct AnnotationSnapshot {
+    /// Lists records matching the filters.
+    pub annotations: Vec<AnnotationRecord>,
+    /// Lists outstanding deliveries throughout the workspace.
+    pub pending_batches: Vec<PendingAnnotationBatch>,
+}
+
+/// Returns the receipt and affected rows from a committed settlement.
+#[derive(Debug)]
+pub struct SettledBatch {
+    /// Describes the final decision.
+    pub receipt: AnnotationBatchReceipt,
+    /// Lists affected records in request order.
+    pub annotations: Vec<AnnotationRecord>,
 }

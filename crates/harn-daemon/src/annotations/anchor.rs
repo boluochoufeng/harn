@@ -1,6 +1,6 @@
 //! Captures diff anchors and reconciles them against workspace files and baseline diffs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -191,10 +191,10 @@ pub(super) struct AnchorTarget<'a> {
     pub(super) scope: DiffScope,
     /// Bounds the inclusive lines to capture.
     pub(super) range: LineRange,
-    /// Supplies the caller's preferred hunk identity.
+    /// Identifies the observed hunk, mandatory for baseline selections.
     pub(super) explicit_fingerprint: Option<&'a str>,
-    /// Controls whether a renamed file may match by display path.
-    pub(super) old_match_mode: OldPathMatchMode,
+    /// Supplies the code shown to the author.
+    pub(super) expected: &'a harn_protocol::ExpectedAnchor,
 }
 
 /// Result of capturing an anchor for a requested `(file_path, side, scope, start_line..=end_line)`.
@@ -208,13 +208,11 @@ pub(super) struct CapturedAnchor {
     pub(super) anchor_json: String,
 }
 
-/// Strategy for matching [`FileDiff`] entries when capturing an [`DiffSide::Old`] anchor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OldPathMatchMode {
-    /// Initial creation may pass either `display_path()` or `old_path` from `workspace.diff`.
-    CreateLookup,
-    /// Recapture on update matches strictly against the recorded baseline `old_path`.
-    BaselineOnly,
+fn mismatch() -> RpcErrorObject {
+    RpcErrorObject::from_kind(
+        harn_protocol::RpcErrorKind::AnchorMismatch,
+        "selected code no longer matches the observed anchor",
+    )
 }
 
 /// Captures the target lines and surrounding context for a new or edited annotation.
@@ -227,6 +225,15 @@ pub(super) async fn capture_annotation_anchor(
     workspace: &WorkspaceRecord,
     target: AnchorTarget<'_>,
 ) -> Result<CapturedAnchor, RpcErrorObject> {
+    let expected = target.expected;
+    if expected.target_lines.len() != (target.range.end() - target.range.start() + 1) as usize
+        || expected.before_context.len() > ANCHOR_CONTEXT_LINES
+        || expected.after_context.len() > ANCHOR_CONTEXT_LINES
+    {
+        return Err(RpcErrorObject::invalid_params(
+            "invalid expected anchor length",
+        ));
+    }
     let (canonical_file_path, anchor, computed_fp) = match target.side {
         DiffSide::New => {
             let (anchor, fp) = capture_new_side_anchor(workspace, &target).await?;
@@ -236,6 +243,12 @@ pub(super) async fn capture_annotation_anchor(
         _ => return Err(RpcErrorObject::invalid_params("unsupported diff side")),
     };
 
+    if anchor.target_lines != expected.target_lines
+        || !anchor.before_context.ends_with(&expected.before_context)
+        || !anchor.after_context.starts_with(&expected.after_context)
+    {
+        return Err(mismatch());
+    }
     let anchor_json = serde_json::to_string(&anchor).map_err(|err| {
         RpcErrorObject::internal_error(format!("failed to serialize annotation anchor: {err}"))
     })?;
@@ -258,55 +271,20 @@ async fn capture_old_side_anchor(
     target: &AnchorTarget<'_>,
 ) -> Result<(String, AnnotationAnchor, String), RpcErrorObject> {
     let file_path = target.file_path;
-    let scope = target.scope;
-    let diff = WorkspaceFs::diff(vcs, workspace, scope, DiffDetail::Full).await?;
-    let matching: Vec<&FileDiff> =
-        matching_file_diffs(&diff.files, file_path, target.old_match_mode);
-    if matching.is_empty() {
-        return Err(RpcErrorObject::invalid_params(format!(
-            "file `{file_path}` has no diff entries in scope `{scope}` for old-side annotation"
-        )));
-    }
-    let preferred_fp = target
+    let fingerprint = target
         .explicit_fingerprint
-        .map(str::trim)
-        .filter(|fp| !fp.is_empty());
-    let mut saw_binary_or_truncated = false;
-    let mut fallback: Option<(String, AnnotationAnchor, String)> = None;
-    for file_diff in matching {
-        if file_diff.is_binary || file_diff.is_truncated {
-            saw_binary_or_truncated = true;
-            continue;
-        }
-        if let Some((anchor, hunk_fp)) =
-            extract_old_side_anchor(file_diff, target.range, preferred_fp)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(mismatch)?;
+    let diff = WorkspaceFs::diff(vcs, workspace, target.scope, DiffDetail::Full).await?;
+    for file in baseline_files(&diff.files, file_path) {
+        if !file.is_binary
+            && !file.is_truncated
+            && let Some((anchor, fp)) = extract_old_side_anchor(file, target.range, fingerprint)
         {
-            let baseline_path = file_diff
-                .old_path
-                .clone()
-                .unwrap_or_else(|| file_path.to_owned());
-            if preferred_fp.is_none_or(|wanted| hunk_fp == wanted) {
-                return Ok((baseline_path, anchor, hunk_fp));
-            }
-            if fallback.is_none() {
-                fallback = Some((baseline_path, anchor, hunk_fp));
-            }
+            return Ok((file_path.to_owned(), anchor, fp));
         }
     }
-    if let Some(found) = fallback {
-        return Ok(found);
-    }
-    if saw_binary_or_truncated {
-        Err(RpcErrorObject::invalid_params(format!(
-            "cannot anchor old-side annotation on binary or truncated diff `{file_path}`"
-        )))
-    } else {
-        Err(RpcErrorObject::invalid_params(format!(
-            "deleted old-side line range {}..={} not found in `{file_path}` ({scope} diff)",
-            target.range.start(),
-            target.range.end()
-        )))
-    }
+    Err(mismatch())
 }
 
 async fn capture_new_side_anchor(
@@ -326,11 +304,7 @@ async fn capture_new_side_anchor(
         })?;
     let lines = match WorkspaceFs::read_text_lines_contained(&canonical_root, file_path).await? {
         WorkspaceFileContent::Text(lines) => lines,
-        WorkspaceFileContent::MissingOrBinary => {
-            return Err(RpcErrorObject::invalid_params(format!(
-                "file `{file_path}` does not exist or is not a readable text file in workspace"
-            )));
-        }
+        WorkspaceFileContent::MissingOrBinary => return Err(mismatch()),
         WorkspaceFileContent::TooLarge => {
             return Err(RpcErrorObject::invalid_params(format!(
                 "file `{file_path}` exceeds maximum readable size ({MAX_WORKSPACE_TEXT_FILE_BYTES} bytes)"
@@ -339,9 +313,7 @@ async fn capture_new_side_anchor(
     };
     let total_lines = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     if end_line > total_lines {
-        return Err(RpcErrorObject::invalid_params(format!(
-            "line range {start_line}..={end_line} exceeds `{file_path}` length ({total_lines} lines)"
-        )));
+        return Err(mismatch());
     }
     let start_idx = usize::try_from(start_line - 1).unwrap_or(0);
     let end_idx = usize::try_from(end_line).unwrap_or(lines.len());
@@ -384,53 +356,27 @@ pub(super) fn parse_anchor(raw: &str) -> Option<AnnotationAnchor> {
         .filter(|anchor| anchor.v == ANCHOR_SCHEMA_VERSION && !anchor.target_lines.is_empty())
 }
 
-/// Returns matching diff entries for `file_path` according to `match_mode`.
-///
-/// Under [`OldPathMatchMode::BaselineOnly`], only entries whose baseline `old_path` equals
-/// `file_path` are returned so a newly recreated file at an older display path cannot shadow the
-/// original baseline entry.
-fn matching_file_diffs<'a>(
-    files: &'a [FileDiff],
-    file_path: &str,
-    match_mode: OldPathMatchMode,
-) -> Vec<&'a FileDiff> {
-    match match_mode {
-        OldPathMatchMode::BaselineOnly => files
-            .iter()
-            .filter(|f| f.old_path.as_deref() == Some(file_path))
-            .collect(),
-        OldPathMatchMode::CreateLookup => {
-            let mut seen_indices = HashSet::new();
-            let mut matches = Vec::new();
-            for (idx, f) in files.iter().enumerate() {
-                if f.display_path() == file_path && seen_indices.insert(idx) {
-                    matches.push(f);
-                }
-            }
-            for (idx, f) in files.iter().enumerate() {
-                if f.old_path.as_deref() == Some(file_path) && seen_indices.insert(idx) {
-                    matches.push(f);
-                }
-            }
-            matches
-        }
-    }
+// A recreated display path must never shadow the renamed baseline file.
+fn baseline_files<'a>(files: &'a [FileDiff], file_path: &str) -> Vec<&'a FileDiff> {
+    files
+        .iter()
+        .filter(|file| file.old_path.as_deref() == Some(file_path))
+        .collect()
 }
 
-/// Extracts an [`AnnotationAnchor`] and authoritative `hunk_fingerprint` for a contiguous
-/// deleted-line range `start_line..=end_line` on the old side of `file_diff`, preferring any hunk
-/// matching `preferred_fp` when provided.
 fn extract_old_side_anchor(
     file_diff: &FileDiff,
     range: LineRange,
-    preferred_fp: Option<&str>,
+    fingerprint: &str,
 ) -> Option<(AnnotationAnchor, String)> {
     let start_line = range.start();
     let end_line = range.end();
     let expected_len = usize::try_from(end_line - start_line + 1).ok()?;
-    let mut fallback = None;
 
     for hunk in &file_diff.hunks {
+        if hunk.hunk_fingerprint != fingerprint {
+            continue;
+        }
         // Collect all lines that belong to the old side (Context + Deleted) in hunk order.
         let old_lines: Vec<&DiffLine> = hunk
             .lines
@@ -479,15 +425,9 @@ fn extract_old_side_anchor(
             },
             hunk.hunk_fingerprint.clone(),
         );
-        if preferred_fp.is_none_or(|wanted| hunk.hunk_fingerprint == wanted) {
-            return Some(candidate);
-        }
-        if fallback.is_none() {
-            fallback = Some(candidate);
-        }
+        return Some(candidate);
     }
-
-    fallback
+    None
 }
 
 /// Outcome of reconciling a single `open` annotation against live workspace state.
@@ -828,11 +768,7 @@ fn reconcile_old_side(
     anchor: &AnnotationAnchor,
     diff: &WorkspaceDiff,
 ) -> ReconcileOutcome {
-    let matching = matching_file_diffs(
-        &diff.files,
-        &record.file_path,
-        OldPathMatchMode::BaselineOnly,
-    );
+    let matching = baseline_files(&diff.files, &record.file_path);
     if matching.is_empty() {
         return if diff.is_truncated {
             // File may have been omitted by the aggregate diff file/byte cap; cannot verify.
@@ -904,6 +840,7 @@ mod tests {
 
     fn sample_new_record(start_line: u32, end_line: u32) -> AnnotationRecord {
         AnnotationRecord {
+            revision: 1,
             id: AnnotationId::try_new("ann_1").unwrap(),
             workspace_id: harn_protocol::WorkspaceId::try_new("ws_1").unwrap(),
             file_path: "src/lib.rs".to_owned(),

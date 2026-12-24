@@ -75,7 +75,7 @@ async fn all_post_handshake_methods() {
         "path":"/repo","branch_or_change":"main","base_ref":"main","sort_order":0,"created_at_ms":1,"updated_at_ms":2});
     let project = json!({"id":"p","environment_id":"e","name":"test","root_path":"/repo",
         "root_workspace_id":"w","default_base_ref":"main","created_at_ms":1,"updated_at_ms":2});
-    let annotation = json!({"id":"n","workspace_id":"w","file_path":"file","side":"new","scope":"working_tree",
+    let annotation = json!({"id":"n","revision":1,"workspace_id":"w","file_path":"file","side":"new","scope":"working_tree",
         "start_line":1,"end_line":2,"hunk_fingerprint":"h","body_md":"check","status":"open","created_at_ms":1,"updated_at_ms":2});
     let run = json!({"run_id":"r","child_turn_id":"c","workspace":{"mode":"inherit"},"write_access":"read_only",
         "provider":{"driver_kind":"codex","label":"test"},"brief":"task","status":{"state":"running"},"created_at_ms":1});
@@ -247,7 +247,7 @@ async fn all_post_handshake_methods() {
         annotation_list,
         "annotation.list",
         AnnotationListResult,
-        json!({"annotations":[annotation]}),
+        json!({"annotations":[annotation],"pending_batches":[]}),
         json!({"workspace_id":"w"})
     );
     rpc!(
@@ -256,7 +256,7 @@ async fn all_post_handshake_methods() {
         "annotation.create",
         AnnotationCreateResult,
         json!({"annotation":annotation}),
-        json!({"workspace_id":"w","file_path":"file","side":"new","scope":"working_tree","start_line":1,"end_line":2,"body_md":"check"})
+        json!({"workspace_id":"w","file_path":"file","side":"new","scope":"working_tree","start_line":1,"end_line":2,"body_md":"check","expected_anchor":{"target_lines":["a","b"],"before_context":[],"after_context":[]}})
     );
     rpc!(
         60,
@@ -264,7 +264,7 @@ async fn all_post_handshake_methods() {
         "annotation.update",
         AnnotationUpdateResult,
         json!({"annotation":annotation}),
-        json!({"annotation_id":"n","body_md":"edited"})
+        json!({"annotation_id":"n","expected_revision":1,"body_md":"edited"})
     );
     rpc!(
         60,
@@ -272,7 +272,7 @@ async fn all_post_handshake_methods() {
         "annotation.delete",
         AnnotationDeleteResult,
         json!({"ok":true}),
-        json!({"annotation_id":"n"})
+        json!({"annotation_id":"n","expected_revision":1})
     );
     rpc!(
         60,
@@ -280,7 +280,23 @@ async fn all_post_handshake_methods() {
         "annotation.send_batch",
         AnnotationSendBatchResult,
         json!({"turn_id":"u","event_seq":4,"sent_count":1,"annotations":[annotation]}),
-        json!({"workspace_id":"w","annotation_ids":["n"],"target_thread_id":"t"})
+        json!({"workspace_id":"w","items":[{"id":"n","expected_revision":1}],"client_request_id":"request","target_thread_id":"t"})
+    );
+    rpc!(
+        60,
+        annotation_reconcile_batch,
+        "annotation.reconcile_batch",
+        AnnotationBatchReceipt,
+        json!({"state":"not_committed"}),
+        json!({"workspace_id":"w","target_thread_id":"t","client_request_id":"request"})
+    );
+    rpc!(
+        60,
+        annotation_settle_batch,
+        "annotation.settle_batch",
+        AnnotationSettleBatchResult,
+        json!({"receipt":{"state":"sent","turn_id":"u","event_seq":4,"annotation_ids":["n"]},"annotations":[annotation]}),
+        json!({"workspace_id":"w","client_request_id":"request","resolution":"mark_sent"})
     );
     rpc!(
         60,

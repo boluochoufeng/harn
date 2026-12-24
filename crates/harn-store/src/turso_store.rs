@@ -13,8 +13,9 @@ use std::path::Path;
 use std::thread;
 
 use harn_protocol::{
-    AnnotationId, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin, EnvironmentId,
-    EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
+    AnnotationBatchReceipt, AnnotationId, AnnotationReconcileBatchParams,
+    AnnotationSettleBatchParams, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin,
+    EnvironmentId, EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
     ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId, WorkerAccess,
     WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess,
     WorkspaceId,
@@ -24,10 +25,11 @@ use turso::Builder;
 
 use crate::error::StoreError;
 use crate::models::{
-    AnnotationPatch, AnnotationRecord, DeletedThread, EnvironmentRecord, NewAnnotation, NewEvent,
-    NewProject, NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkspace,
-    ProjectRecord, ProviderInstanceRecord, ReconciledBoot, StoredEvent, StoredWorkspaceEvent,
-    ThreadRecord, ThreadTransitionCommit, WorkerDispatch, WorkspaceRecord,
+    AnnotationPatch, AnnotationRecord, AnnotationSnapshot, DeletedThread, EnvironmentRecord,
+    LaunchReceipt, NewAnnotation, NewEvent, NewProject, NewProviderInstance, NewRootWorkspace,
+    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord, ReconciledBoot,
+    SettledBatch, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
+    WorkerDispatch, WorkspaceRecord,
 };
 use crate::store::{BoxFuture, Store};
 use codec::map_turso_error;
@@ -35,8 +37,8 @@ use pool::{
     ReadPool, configure_connection, harden_database_file_permissions, prepare_database_path,
 };
 use writer::{
-    AnnotationWrite, CatalogWrite, DeliveryUpdate, ThreadWrite, WorkerWrite, WriteCommand,
-    run_writer_loop,
+    AnnotationWrite, BatchWrite, CatalogWrite, DeliveryUpdate, ThreadWrite, WorkerWrite,
+    WriteCommand, run_writer_loop,
 };
 
 /// Per-connection Turso busy timeout in milliseconds (§2.1).
@@ -451,7 +453,7 @@ impl Store for TursoStore {
 
     fn transition_thread_status(
         &self,
-        request: Option<ClientRequestId>,
+        request: Option<LaunchReceipt>,
         thread_id: &ThreadId,
         expected: &ThreadStatus,
         next: ThreadStatus,
@@ -815,10 +817,20 @@ impl Store for TursoStore {
         })
     }
 
-    fn append_event(&self, event: NewEvent) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
+    fn append_event_with_receipt(
+        &self,
+        event: NewEvent,
+        receipt: Option<LaunchReceipt>,
+    ) -> BoxFuture<'_, Result<EventSeq, StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| WriteCommand::Thread(ThreadWrite::AppendEvent { event, reply }))
-                .await
+            self.send_write(|reply| {
+                WriteCommand::Thread(ThreadWrite::AppendEvent {
+                    event,
+                    receipt: receipt.map(Box::new),
+                    reply,
+                })
+            })
+            .await
         })
     }
 
@@ -878,7 +890,7 @@ impl Store for TursoStore {
     ) -> BoxFuture<'_, Result<AnnotationRecord, StoreError>> {
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Annotation(AnnotationWrite::CreateAnnotation { annotation, reply })
+                WriteCommand::Annotation(AnnotationWrite::Create { annotation, reply })
             })
             .await
         })
@@ -896,7 +908,7 @@ impl Store for TursoStore {
         workspace_id: &WorkspaceId,
         status: Option<AnnotationStatus>,
         file_path: Option<&str>,
-    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>> {
+    ) -> BoxFuture<'_, Result<AnnotationSnapshot, StoreError>> {
         self.list_annotations_read(workspace_id, status, file_path)
     }
 
@@ -908,7 +920,7 @@ impl Store for TursoStore {
         let annotation_id = annotation_id.clone();
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Annotation(AnnotationWrite::UpdateAnnotation {
+                WriteCommand::Annotation(AnnotationWrite::Update {
                     annotation_id,
                     patch,
                     reply,
@@ -921,12 +933,14 @@ impl Store for TursoStore {
     fn delete_annotation(
         &self,
         annotation_id: &AnnotationId,
+        expected_revision: u64,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let annotation_id = annotation_id.clone();
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Annotation(AnnotationWrite::DeleteAnnotation {
+                WriteCommand::Annotation(AnnotationWrite::Delete {
                     annotation_id,
+                    expected_revision,
                     reply,
                 })
             })
@@ -934,30 +948,49 @@ impl Store for TursoStore {
         })
     }
 
-    fn mark_annotations_sent(
+    fn abort_annotation_batch_launch(
         &self,
-        workspace_id: &WorkspaceId,
-        annotation_ids: &[AnnotationId],
-        sent_thread_id: &ThreadId,
-        sent_turn_id: &TurnId,
-        updated_at_ms: i64,
-    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>> {
-        let workspace_id = workspace_id.clone();
-        let annotation_ids = annotation_ids.to_vec();
-        let sent_thread_id = sent_thread_id.clone();
-        let sent_turn_id = sent_turn_id.clone();
+        params: ClientRequestId,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
         Box::pin(async move {
-            self.send_write(|reply| {
-                WriteCommand::Annotation(AnnotationWrite::MarkAnnotationsSent {
-                    workspace_id,
-                    annotation_ids,
-                    sent_thread_id,
-                    sent_turn_id,
-                    updated_at_ms,
-                    reply,
-                })
-            })
-            .await
+            self.send_write(|reply| WriteCommand::Batch(BatchWrite::Abort { params, reply }))
+                .await
+        })
+    }
+    fn mark_annotation_batch_uncertain(
+        &self,
+        params: ClientRequestId,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| WriteCommand::Batch(BatchWrite::Uncertain { params, reply }))
+                .await
+        })
+    }
+    fn complete_annotation_batch_sent(
+        &self,
+        params: ClientRequestId,
+    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| WriteCommand::Batch(BatchWrite::Complete { params, reply }))
+                .await
+        })
+    }
+    fn reconcile_annotation_batch(
+        &self,
+        params: AnnotationReconcileBatchParams,
+    ) -> BoxFuture<'_, Result<AnnotationBatchReceipt, StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| WriteCommand::Batch(BatchWrite::Reconcile { params, reply }))
+                .await
+        })
+    }
+    fn settle_annotation_batch(
+        &self,
+        params: AnnotationSettleBatchParams,
+    ) -> BoxFuture<'_, Result<SettledBatch, StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| WriteCommand::Batch(BatchWrite::Settle { params, reply }))
+                .await
         })
     }
 }

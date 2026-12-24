@@ -9,7 +9,7 @@ use harn_protocol::{
 use turso::Connection;
 use turso::transaction::Transaction;
 
-fn conflict(id: &ClientRequestId) -> StoreError {
+pub(super) fn conflict(id: &ClientRequestId) -> StoreError {
     StoreError::InvalidStateTransition {
         entity: "client_request",
         id: id.to_string(),
@@ -46,6 +46,7 @@ pub(super) async fn claim(
     target: Target,
     receipt: Receipt,
 ) -> Result<(), StoreError> {
+    super::batch_receipt::ensure_unclaimed(tx, id).await?;
     let (kind, owner, turn) = binding(&target)?;
     let (state, created, turn, revision) = match &receipt {
         Receipt::Created { thread_id } => ("created", Some(thread_id.as_str()), None, None),
@@ -100,6 +101,7 @@ pub(super) async fn reconcile(
     let row = rows.next().await.map_err(map_turso_error)?;
     drop(rows);
     let Some(row) = row else {
+        super::batch_receipt::ensure_unclaimed(tx, &id).await?;
         tx.execute(
             "INSERT INTO client_requests (client_request_id,kind,target_id,state,turn_id) \
              VALUES (?1,?2,?3,'not_committed',?4)",

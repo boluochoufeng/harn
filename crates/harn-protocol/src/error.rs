@@ -38,6 +38,12 @@ pub const RPC_CODE_ANNOTATION_DETACHED: i32 = -32012;
 /// Removal snapshot differs from the current set of workspaces.
 pub const RPC_CODE_WORKSPACES_CHANGED: i32 = -32013;
 
+/// Reports stale annotation revisions.
+pub const RPC_CODE_ANNOTATION_CONFLICT: i32 = -32014;
+
+/// Reports a mismatch between captured code and client evidence.
+pub const RPC_CODE_ANCHOR_MISMATCH: i32 = -32015;
+
 /// Harn §4.4 error code: required agent CLI is missing or not authenticated.
 pub const RPC_CODE_DRIVER_UNAVAILABLE: i32 = -32020;
 
@@ -174,6 +180,13 @@ pub enum RpcErrorKind {
         /// Identifiers of the detached annotations blocking the operation.
         annotation_ids: Vec<AnnotationId>,
     },
+    /// Identifies stale revisions that blocked a write.
+    AnnotationConflict {
+        /// Lists the affected notes in request order.
+        annotation_ids: Vec<AnnotationId>,
+    },
+    /// Indicates that a selection no longer matches the captured code.
+    AnchorMismatch,
     /// Required driver CLI is not installed or not authenticated (`-32020`).
     DriverUnavailable {
         /// Optional user-facing installation or login hint.
@@ -211,6 +224,8 @@ impl RpcErrorKind {
             Self::WorkspacesChanged { .. } => RPC_CODE_WORKSPACES_CHANGED,
             Self::DirtyWorkspace { .. } => RPC_CODE_DIRTY_WORKSPACE,
             Self::BranchInUse { .. } => RPC_CODE_BRANCH_IN_USE,
+            Self::AnnotationConflict { .. } => RPC_CODE_ANNOTATION_CONFLICT,
+            Self::AnchorMismatch => RPC_CODE_ANCHOR_MISMATCH,
             Self::AnnotationDetached { .. } => RPC_CODE_ANNOTATION_DETACHED,
             Self::DriverUnavailable { .. } => RPC_CODE_DRIVER_UNAVAILABLE,
             Self::RateLimited { .. } => RPC_CODE_RATE_LIMITED,

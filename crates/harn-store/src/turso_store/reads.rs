@@ -693,7 +693,7 @@ impl TursoStore {
         workspace_id: &WorkspaceId,
         status: Option<AnnotationStatus>,
         file_path: Option<&str>,
-    ) -> BoxFuture<'_, Result<Vec<AnnotationRecord>, StoreError>> {
+    ) -> BoxFuture<'_, Result<crate::AnnotationSnapshot, StoreError>> {
         let wid = workspace_id.as_str().to_owned();
         let status_str = status.map(|s| s.as_str().to_owned());
         let path_filter = file_path.map(str::to_owned);
@@ -702,6 +702,12 @@ impl TursoStore {
             let mut sql = format!(
                 "SELECT {ANNOTATION_SELECT_COLUMNS} FROM diff_annotations WHERE workspace_id = ?1"
             );
+            guard
+                .connection()
+                .execute("BEGIN DEFERRED", ())
+                .await
+                .map_err(map_turso_error)?;
+            let pending_batches = super::writer::pending_batches(guard.connection(), &wid).await?;
             let mut params = vec![Value::Text(wid)];
             if let Some(status_val) = status_str {
                 params.push(Value::Text(status_val));
@@ -725,8 +731,16 @@ impl TursoStore {
                 annotations.push(decode_annotation_row(&row)?);
             }
             drop(rows);
+            guard
+                .connection()
+                .execute("COMMIT", ())
+                .await
+                .map_err(map_turso_error)?;
             guard.recycle();
-            Ok(annotations)
+            Ok(crate::AnnotationSnapshot {
+                annotations,
+                pending_batches,
+            })
         })
     }
 }

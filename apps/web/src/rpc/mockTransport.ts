@@ -3,6 +3,8 @@ import {
   METHOD_ANNOTATION_DELETE,
   METHOD_ANNOTATION_LIST,
   METHOD_ANNOTATION_SEND_BATCH,
+  METHOD_ANNOTATION_RECONCILE_BATCH,
+  METHOD_ANNOTATION_SETTLE_BATCH,
   METHOD_ANNOTATION_UPDATE,
   METHOD_FS_LIST_DIR,
   METHOD_PROJECT_ADD,
@@ -52,6 +54,12 @@ import {
   NOTIF_THREAD_STREAM_DELTA,
   PROTOCOL_VERSION,
   RPC_CODE_ANNOTATION_DETACHED,
+  RPC_CODE_INTERNAL_ERROR,
+  RPC_CODE_ANNOTATION_CONFLICT,
+  RPC_CODE_ANCHOR_MISMATCH,
+  type AnnotationBatchReceipt,
+  type ExpectedAnchor,
+  type PendingAnnotationBatch,
   RPC_CODE_BRANCH_IN_USE,
   RPC_CODE_DIRTY_WORKSPACE,
   RPC_CODE_WORKSPACES_CHANGED,
@@ -245,41 +253,43 @@ function validateMockAnnotationStatusUpdate(
   });
 }
 
-function findOldSideDeletedAnchor(
-  files: readonly FileDiff[],
-  filePath: string,
-  startLine: number,
-  endLine: number,
-  preferredFingerprint?: string | null,
-): { canonicalFilePath: string; hunkFingerprint: string } | null {
-  const expectedLen = endLine - startLine + 1;
-  const preferred = preferredFingerprint?.trim() || null;
-  let fallback: { canonicalFilePath: string; hunkFingerprint: string } | null = null;
-
-  for (const file of files) {
-    const displayPath = file.new_path ?? file.old_path;
-    if (displayPath !== filePath && file.old_path !== filePath) continue;
-    if (file.is_binary || file.is_truncated) continue;
-    for (const hunk of file.hunks) {
-      const oldLines = hunk.lines.filter((line) => line.old_line != null);
-      const pos = oldLines.findIndex((line) => line.old_line === startLine);
-      if (pos < 0 || pos + expectedLen > oldLines.length) continue;
-      const window = oldLines.slice(pos, pos + expectedLen);
-      const allDeletedConsecutive = window.every(
-        (line, idx) => line.kind === "deleted" && line.old_line === startLine + idx,
-      );
-      if (!allDeletedConsecutive) continue;
-      const candidate = {
-        canonicalFilePath: file.old_path ?? filePath,
-        hunkFingerprint: hunk.hunk_fingerprint,
-      };
-      if (!preferred || hunk.hunk_fingerprint === preferred) {
-        return candidate;
-      }
-      if (!fallback) fallback = candidate;
-    }
+function captureAnchor(
+  files: FileDiff[],
+  target: Pick<DiffAnnotation, "file_path" | "side" | "start_line" | "end_line" | "hunk_fingerprint">,
+  expected: ExpectedAnchor,
+) {
+  const anchor = extractAnchorSnapshotFromDiff(files, target);
+  const before = anchor?.before_context ?? [];
+  if (
+    !anchor?.target_lines ||
+    (target.side === "old" && !target.hunk_fingerprint.trim()) ||
+    expected.target_lines.length !== anchor.target_lines.length ||
+    expected.target_lines.some((line, i) => line !== anchor.target_lines?.[i]) ||
+    expected.before_context.some((line, i, lines) => line !== before[before.length - lines.length + i]) ||
+    expected.after_context.some((line, i) => line !== anchor.after_context?.[i])
+  ) {
+    throw new HarnRpcError({
+      code: RPC_CODE_ANCHOR_MISMATCH,
+      message: "Selection no longer matches the observed code",
+      data: { kind: "anchor_mismatch" },
+    });
   }
-  return fallback;
+  return anchor;
+}
+
+function batchConflict(): never {
+  throw new HarnRpcError({
+    code: RPC_CODE_INVALID_STATE_TRANSITION,
+    message: "Conflicting annotation delivery",
+    data: { kind: "invalid_state_transition" },
+  });
+}
+
+interface MockBatch {
+  workspaceId: WorkspaceId;
+  threadId: ThreadId;
+  receipt: AnnotationBatchReceipt;
+  pending?: PendingAnnotationBatch;
 }
 
 export interface MockTransportOptions {
@@ -317,6 +327,26 @@ export class MockTransport implements RpcTransport {
   private workerBatches: WorkerBatchSummary[];
   private readonly receipts = new Map<string, { owner: string; result: ThreadReconcileRequestResult }>();
 
+  private readonly batches = new Map<string, MockBatch>();
+  private uncertainNextBatch = false;
+
+  queueUncertainBatch(): void {
+    this.uncertainNextBatch = true;
+  }
+
+  private checkAnnotation(note: DiffAnnotation, revision: number) {
+    for (const batch of this.batches.values()) {
+      if (batch.pending?.annotation_ids.includes(note.id)) batchConflict();
+    }
+    if (note.revision !== revision) {
+      throw new HarnRpcError({
+        code: RPC_CODE_ANNOTATION_CONFLICT,
+        message: "Review note has changed",
+        data: { kind: "annotation_conflict", annotation_ids: [note.id] },
+      });
+    }
+  }
+
   private requestOwner(target: ThreadRequestTarget): string {
     if (target.kind === "create") return JSON.stringify([target.kind, target.workspace_id]);
     return JSON.stringify([target.kind, target.thread_id, target.kind === "enqueue" ? target.turn_id : null]);
@@ -324,7 +354,7 @@ export class MockTransport implements RpcTransport {
 
   private claim(id: string | undefined, target: ThreadRequestTarget, result: ThreadReconcileRequestResult) {
     if (id === undefined) return;
-    if (this.receipts.has(id)) {
+    if (this.receipts.has(id) || this.batches.has(id)) {
       throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Request already claimed" });
     }
     this.receipts.set(id, { owner: this.requestOwner(target), result });
@@ -674,7 +704,10 @@ export class MockTransport implements RpcTransport {
               a.id.localeCompare(b.id),
           )
           .map((ann) => ({ ...ann }));
-        return { annotations: list } as RpcMethodMap[M]["result"];
+        const pending_batches = [...this.batches.values()].flatMap((batch) =>
+          batch.workspaceId === ws.id && batch.pending ? [structuredClone(batch.pending)] : [],
+        );
+        return { annotations: list, pending_batches } as RpcMethodMap[M]["result"];
       }
 
       case METHOD_ANNOTATION_CREATE: {
@@ -690,45 +723,26 @@ export class MockTransport implements RpcTransport {
         }
 
         const diff = buildMockWorkspaceDiff(ws, p.scope);
-        let canonicalFilePath = rawPath;
-        let hunkFingerprint =
-          p.hunk_fingerprint?.trim() || `v1:mock-${p.side}-${p.start_line}-${p.end_line}`;
-        if (p.side === "old") {
-          const anchor = findOldSideDeletedAnchor(
-            diff.files,
-            rawPath,
-            p.start_line,
-            p.end_line,
-            p.hunk_fingerprint,
-          );
-          if (!anchor) {
-            throw new HarnRpcError({
-              code: RPC_CODE_INVALID_PARAMS,
-              message: `deleted old-side line range ${p.start_line}..=${p.end_line} not found in \`${rawPath}\` (${p.scope} diff)`,
-            });
-          }
-          canonicalFilePath = anchor.canonicalFilePath;
-          hunkFingerprint = anchor.hunkFingerprint;
-        }
-
-        const anchorSnapshot = extractAnchorSnapshotFromDiff(diff.files, {
-          file_path: canonicalFilePath,
+        const hunkFingerprint = p.hunk_fingerprint ?? "";
+        const anchorSnapshot = captureAnchor(diff.files, {
+          file_path: rawPath,
           side: p.side,
           start_line: p.start_line,
           end_line: p.end_line,
           hunk_fingerprint: hunkFingerprint,
-        });
+        }, p.expected_anchor);
 
         const now = Date.now();
         const annotation: DiffAnnotation = {
           id: this.genId("ann"),
           workspace_id: ws.id,
-          file_path: canonicalFilePath,
+          revision: 1,
+          file_path: rawPath,
           side: p.side,
           scope: p.scope,
           start_line: p.start_line,
           end_line: p.end_line,
-          hunk_fingerprint: hunkFingerprint,
+          hunk_fingerprint: hunkFingerprint || `v1:mock-${p.side}-${p.start_line}-${p.end_line}`,
           body_md: p.body_md,
           status: "open",
           sent_thread_id: null,
@@ -757,9 +771,9 @@ export class MockTransport implements RpcTransport {
             data: { kind: "not_found" },
           });
         }
-        const rangeChanged = p.start_line != null || p.end_line != null;
-        const contentOrAnchorChanged =
-          p.body_md != null || rangeChanged || p.hunk_fingerprint != null;
+        this.checkAnnotation(existing, p.expected_revision);
+        const rangeChanged = p.reanchor != null;
+        const contentOrAnchorChanged = p.body_md != null || rangeChanged;
         if (existing.status === "sent" && contentOrAnchorChanged) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_STATE_TRANSITION,
@@ -770,35 +784,18 @@ export class MockTransport implements RpcTransport {
         if (p.status != null) {
           validateMockAnnotationStatusUpdate(existing.status, p.status, rangeChanged);
         }
-        if (rangeChanged) {
-          const nextStart = p.start_line ?? existing.start_line;
-          const nextEnd = p.end_line ?? existing.end_line;
-          validateMockLineRange(nextStart, nextEnd);
-          if (existing.side === "old") {
-            const ws = this.requireWorkspace(existing.workspace_id);
-            const diff = buildMockWorkspaceDiff(ws, existing.scope);
-            const anchor = findOldSideDeletedAnchor(
-              diff.files,
-              existing.file_path,
-              nextStart,
-              nextEnd,
-              p.hunk_fingerprint,
-            );
-            if (!anchor || anchor.canonicalFilePath !== existing.file_path) {
-              throw new HarnRpcError({
-                code: RPC_CODE_INVALID_PARAMS,
-                message: `deleted old-side line range ${nextStart}..=${nextEnd} not found in \`${existing.file_path}\` (${existing.scope} diff)`,
-              });
-            }
-            existing.hunk_fingerprint = anchor.hunkFingerprint;
-          } else if (p.hunk_fingerprint?.trim()) {
-            existing.hunk_fingerprint = p.hunk_fingerprint.trim();
-          }
-          existing.start_line = nextStart;
-          existing.end_line = nextEnd;
-        } else if (existing.side === "new" && p.hunk_fingerprint?.trim()) {
-          existing.hunk_fingerprint = p.hunk_fingerprint.trim();
+        if (p.reanchor) {
+          const { start_line, end_line, hunk_fingerprint, expected_anchor } = p.reanchor;
+          validateMockLineRange(start_line, end_line);
+          const diff = buildMockWorkspaceDiff(this.requireWorkspace(existing.workspace_id), existing.scope);
+          existing.anchor = captureAnchor(diff.files, {
+            ...existing, start_line, end_line, hunk_fingerprint: hunk_fingerprint ?? "",
+          }, expected_anchor);
+          existing.hunk_fingerprint = hunk_fingerprint || `v1:mock-${existing.side}-${start_line}-${end_line}`;
+          existing.start_line = start_line;
+          existing.end_line = end_line;
         }
+        existing.revision += 1;
         if (p.body_md != null) {
           existing.body_md = p.body_md;
         }
@@ -823,27 +820,64 @@ export class MockTransport implements RpcTransport {
             data: { kind: "not_found" },
           });
         }
+        this.checkAnnotation(this.annotations[idx]!, p.expected_revision);
         this.annotations.splice(idx, 1);
         this.detachOnNextSendIds.delete(p.annotation_id);
         return { ok: true } as RpcMethodMap[M]["result"];
       }
 
+      case METHOD_ANNOTATION_RECONCILE_BATCH: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_RECONCILE_BATCH]["params"];
+        const batch = this.batches.get(p.client_request_id);
+        if (batch) {
+          if (batch.workspaceId !== p.workspace_id || batch.threadId !== p.target_thread_id) batchConflict();
+          return structuredClone(batch.receipt) as RpcMethodMap[M]["result"];
+        }
+        if (this.receipts.has(p.client_request_id)) batchConflict();
+        const receipt = { state: "not_committed" } as const;
+        this.batches.set(p.client_request_id, { workspaceId: p.workspace_id, threadId: p.target_thread_id, receipt });
+        return receipt as RpcMethodMap[M]["result"];
+      }
+
+      case METHOD_ANNOTATION_SETTLE_BATCH: {
+        const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_SETTLE_BATCH]["params"];
+        const batch = this.batches.get(p.client_request_id);
+        if (!batch || batch.workspaceId !== p.workspace_id || batch.receipt.state !== "uncertain") batchConflict();
+        const annotations = batch.receipt.annotation_ids.map((id) =>
+          this.annotations.find((note) => note.id === id && note.status === "open") ?? batchConflict(),
+        );
+        const sent = p.resolution === "mark_sent";
+        if (sent) {
+          const linked = this.threads.some((t) => t.id === batch.threadId);
+          for (const note of annotations) {
+            note.status = "sent";
+            note.revision += 1;
+            note.sent_thread_id = linked ? batch.threadId : null;
+            note.sent_turn_id = linked ? batch.receipt.turn_id : null;
+            note.updated_at_ms = Date.now();
+          }
+        }
+        batch.pending = undefined;
+        batch.receipt = { ...batch.receipt, state: sent ? "sent" : "released" };
+        return structuredClone({ receipt: batch.receipt, annotations }) as RpcMethodMap[M]["result"];
+      }
+
       case METHOD_ANNOTATION_SEND_BATCH: {
         const p = params as RpcMethodMap[typeof METHOD_ANNOTATION_SEND_BATCH]["params"];
-        if (p.annotation_ids.length === 0) {
+        if (p.items.length === 0) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
             message: "annotation_ids must not be empty",
           });
         }
-        if (p.annotation_ids.length > MAX_MOCK_BATCH_ANNOTATIONS) {
+        if (p.items.length > MAX_MOCK_BATCH_ANNOTATIONS) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
-            message: `annotation_ids length (${p.annotation_ids.length}) exceeds maximum batch size of ${MAX_MOCK_BATCH_ANNOTATIONS}`,
+            message: `annotation_ids length (${p.items.length}) exceeds maximum batch size of ${MAX_MOCK_BATCH_ANNOTATIONS}`,
           });
         }
         const seen = new Set<AnnotationId>();
-        for (const id of p.annotation_ids) {
+        for (const { id } of p.items) {
           if (seen.has(id)) {
             throw new HarnRpcError({
               code: RPC_CODE_INVALID_PARAMS,
@@ -873,7 +907,7 @@ export class MockTransport implements RpcTransport {
         }
 
         const records: DiffAnnotation[] = [];
-        for (const id of p.annotation_ids) {
+        for (const { id, expected_revision } of p.items) {
           const ann = this.annotations.find((item) => item.id === id);
           if (!ann || ann.workspace_id !== ws.id) {
             throw new HarnRpcError({
@@ -882,6 +916,7 @@ export class MockTransport implements RpcTransport {
               data: { kind: "not_found" },
             });
           }
+          this.checkAnnotation(ann, expected_revision);
           records.push(ann);
         }
 
@@ -889,6 +924,7 @@ export class MockTransport implements RpcTransport {
         for (const rec of records) {
           if (rec.status === "open" && this.detachOnNextSendIds.delete(rec.id)) {
             rec.status = "detached";
+            rec.revision += 1;
             rec.updated_at_ms = now;
           }
         }
@@ -953,15 +989,32 @@ export class MockTransport implements RpcTransport {
           })),
         };
 
-        const sendRes = await this.call(METHOD_THREAD_SEND_MESSAGE, {
-          thread_id: targetThread.id,
-          text: promptText,
-          context: batchContext,
-        });
-
+        const id = p.client_request_id;
+        if (this.batches.has(id) || this.receipts.has(id)) batchConflict();
+        const turn_id = this.genId("turn");
+        const annotation_ids = records.map((note) => note.id);
+        const pending: PendingAnnotationBatch = {
+          client_request_id: id, target_thread_id: targetThread.id, turn_id,
+          annotation_ids, created_at_ms: now, state: "launching",
+        };
+        const batch: MockBatch = {
+          workspaceId: ws.id, threadId: targetThread.id, pending,
+          receipt: { state: "launching", turn_id },
+        };
+        this.batches.set(id, batch);
+        const sendRes = this.startTurn(targetThread, promptText, batchContext, id, batch);
+        if (this.uncertainNextBatch) {
+          this.uncertainNextBatch = false;
+          pending.state = "uncertain";
+          batch.receipt = { state: "uncertain", ...sendRes, annotation_ids };
+          throw new HarnRpcError({ code: RPC_CODE_INTERNAL_ERROR, message: "Delivery uncertain" });
+        }
+        batch.pending = undefined;
+        batch.receipt = { state: "sent", ...sendRes, annotation_ids };
         const sentAt = Date.now();
         for (const rec of records) {
           rec.status = "sent";
+          rec.revision += 1;
           rec.sent_thread_id = targetThread.id;
           rec.sent_turn_id = sendRes.turn_id;
           rec.updated_at_ms = sentAt;
@@ -2358,13 +2411,18 @@ export class MockTransport implements RpcTransport {
     });
   }
 
-  private startTurn(thread: Thread, text: string, context?: PromptContext, requestId?: string) {
-    const turnId = this.genId("turn");
-    this.claim(requestId, { kind: "send_message", thread_id: thread.id }, { state: "launching", turn_id: turnId });
+  private startTurn(thread: Thread, text: string, context?: PromptContext, requestId?: string, batch?: MockBatch) {
+    const turnId = batch?.pending?.turn_id ?? this.genId("turn");
+    if (!batch) this.claim(requestId, { kind: "send_message", thread_id: thread.id }, { state: "launching", turn_id: turnId });
     const seq = this.appendEvent(thread, turnId, {
       kind: "user_message",
       payload: { text, context, client_request_id: requestId },
     });
+    if (batch?.pending) {
+      batch.receipt = { state: "persisted", turn_id: turnId, event_seq: seq };
+      batch.pending.state = "persisted";
+      batch.pending.event_seq = seq;
+    }
     const receipt = requestId && this.receipts.get(requestId);
     if (receipt) receipt.result = { state: "persisted", turn_id: turnId, event_seq: seq };
     this.appendEvent(thread, turnId, {

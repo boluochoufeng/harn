@@ -93,13 +93,13 @@ impl DaemonClient {
         });
         Ok(Self {
             config: config.clone(),
-            hello,
             handle: ClientHandle {
                 shared,
                 outbound,
                 standard: config.rpc_timeout(),
                 extended: config.extended_rpc_timeout(),
             },
+            hello,
             notifications: Some(notifications),
             workers,
         })
