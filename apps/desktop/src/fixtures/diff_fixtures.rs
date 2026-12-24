@@ -409,6 +409,7 @@ fn build_stress_added_file(file_idx: usize, line_count: usize) -> DiffFileData {
             header_context: "pub mod added_module".to_owned(),
             old_start: 0,
             new_start: 1,
+            hunk_fingerprint: String::new(),
             lines,
         }],
     )
@@ -441,6 +442,7 @@ fn build_stress_deleted_file(file_idx: usize, line_count: usize) -> DiffFileData
             header_context: "pub mod removed_legacy".to_owned(),
             old_start: 1,
             new_start: 0,
+            hunk_fingerprint: String::new(),
             lines,
         }],
     )
@@ -514,6 +516,7 @@ fn build_stress_renamed_file(file_idx: usize, line_count: usize) -> DiffFileData
             header_context: "pub fn map_anchor()".to_owned(),
             old_start: 10,
             new_start: 18,
+            hunk_fingerprint: String::new(),
             lines,
         }],
     )
@@ -590,6 +593,7 @@ fn build_stress_modified_file(file_idx: usize, total_lines: usize) -> DiffFileDa
             header_context: format_hunk_context(ext, hunk_idx),
             old_start,
             new_start,
+            hunk_fingerprint: String::new(),
             lines,
         });
         next_old = next_old.saturating_add(STRESS_HUNK_GAP_OLD);

@@ -243,7 +243,8 @@ impl WorkbenchView {
         let Some((m, dock, q)) = self.dock() else {
             return false;
         };
-        if self.stage_view != StageView::Conversation
+        if self.review_owns_keys()
+            || self.stage_view != StageView::Conversation
             || self.modal.is_some()
             || w.has_active_dialog(cx)
             || self.editing_queue()

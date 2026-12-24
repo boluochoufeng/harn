@@ -21,6 +21,53 @@ pub(super) const MAX_DIFF_WIDTH_PX: f32 = 760.0;
 /// Minimum width preserved for the central conversation stage in logical pixels.
 pub(super) const MIN_STAGE_WIDTH_PX: f32 = 440.0;
 
+/// Horizontal allowance per visible resizable split divider handle in logical pixels.
+const SPLIT_DIVIDER_CHROME_PX: f32 = 2.0;
+
+/// Horizontal margin preserved beside an overlay Diff drawer on narrow windows so the scrim remains
+/// clickable to dismiss the drawer.
+const OVERLAY_SCRIM_MARGIN_PX: f32 = 40.0;
+
+/// Adaptive presentation state of the right Diff inspector panel for the current viewport width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum DiffPresentation {
+    /// Diff panel is closed.
+    Hidden,
+    /// Diff panel is docked in the horizontal split group with `effective_width_px` while keeping
+    /// the central Stage at least [`MIN_STAGE_WIDTH_PX`].
+    Docked {
+        /// Clamped panel width rendered in the current frame without mutating user preference.
+        effective_width_px: f32,
+        /// Upper bound allowed by the current viewport budget (`<= MAX_DIFF_WIDTH_PX`).
+        max_budget_px: f32,
+    },
+    /// Viewport cannot fit Stage + Diff side-by-side; Diff renders as a right-aligned overlay drawer
+    /// without subtracting from the Stage reader width or overwriting docked width preference.
+    Overlay {
+        /// Drawer width clamped safely inside the current viewport.
+        width_px: f32,
+    },
+}
+
+impl DiffPresentation {
+    /// Returns `true` when the Diff inspector is displayed as a floating overlay drawer.
+    #[must_use]
+    pub(super) const fn is_overlay(self) -> bool {
+        matches!(self, Self::Overlay { .. })
+    }
+
+    /// Returns the docked width subtracted from the central Stage, or `0.0` when hidden/overlay.
+    #[must_use]
+    pub(super) const fn docked_width_px(self) -> f32 {
+        match self {
+            Self::Docked {
+                effective_width_px, ..
+            } => effective_width_px,
+            Self::Hidden | Self::Overlay { .. } => 0.0,
+        }
+    }
+}
+
 /// Focusable regions of the desktop workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PaneId {
@@ -119,8 +166,56 @@ impl WorkbenchLayout {
         self.focused_pane
     }
 
+    /// Computes the adaptive Diff presentation (`Hidden`, `Docked`, or `Overlay`) for
+    /// `viewport_width_px`, strictly protecting [`MIN_STAGE_WIDTH_PX`] without overwriting the
+    /// user's preferred `diff_width_px`.
+    #[must_use]
+    pub(super) fn diff_presentation(&self, viewport_width_px: f32) -> DiffPresentation {
+        if !self.diff.is_visible() {
+            return DiffPresentation::Hidden;
+        }
+        let sidebar_px = if self.sidebar.is_visible() {
+            self.sidebar_width_px
+        } else {
+            0.0
+        };
+        let dividers = if self.sidebar.is_visible() { 2.0 } else { 1.0 };
+        let split_chrome = dividers * SPLIT_DIVIDER_CHROME_PX;
+        let available = (viewport_width_px - sidebar_px - split_chrome).max(0.0);
+        let dock_budget = available - MIN_STAGE_WIDTH_PX;
+        if dock_budget < MIN_DIFF_WIDTH_PX {
+            let max_overlay = (viewport_width_px - OVERLAY_SCRIM_MARGIN_PX)
+                .clamp(MIN_DIFF_WIDTH_PX, MAX_DIFF_WIDTH_PX);
+            let width_px = self.diff_width_px().clamp(MIN_DIFF_WIDTH_PX, max_overlay);
+            DiffPresentation::Overlay { width_px }
+        } else {
+            let max_budget_px = MAX_DIFF_WIDTH_PX.min(dock_budget);
+            let effective_width_px = self.diff_width_px().clamp(MIN_DIFF_WIDTH_PX, max_budget_px);
+            DiffPresentation::Docked {
+                effective_width_px,
+                max_budget_px,
+            }
+        }
+    }
+
     /// Returns a stable key identifying the active split configuration so resizable state resets
-    /// cleanly whenever panel count changes.
+    /// cleanly whenever docked panel count changes (overlay drawers stay outside the split group).
+    #[must_use]
+    pub(super) const fn split_layout_key_for(
+        &self,
+        presentation: DiffPresentation,
+    ) -> &'static str {
+        let docked_diff = matches!(presentation, DiffPresentation::Docked { .. });
+        match (self.sidebar, docked_diff) {
+            (PanelVisibility::Visible, true) => "split-left-center-right",
+            (PanelVisibility::Visible, false) => "split-left-center",
+            (PanelVisibility::Collapsed, true) => "split-center-right",
+            (PanelVisibility::Collapsed, false) => "split-center-only",
+        }
+    }
+
+    /// Returns the split key assuming docked Diff whenever `self.diff` is visible.
+    #[cfg(test)]
     #[must_use]
     pub(super) const fn split_layout_key(&self) -> &'static str {
         match (self.sidebar, self.diff) {
@@ -134,6 +229,25 @@ impl WorkbenchLayout {
     /// Records the pane that received keyboard focus.
     pub(super) fn set_focused_pane(&mut self, pane: PaneId) {
         self.focused_pane = pane;
+    }
+
+    /// Opens the right Diff panel if collapsed, returning `true` when visibility changed.
+    pub(super) fn open_diff(&mut self) -> bool {
+        if self.diff.is_visible() {
+            return false;
+        }
+        self.diff = PanelVisibility::Visible;
+        true
+    }
+
+    /// Collapses the right Diff panel if visible, returning focus to [`PaneId::Composer`] when Diff
+    /// held focus.
+    #[must_use]
+    pub(super) fn close_diff(&mut self) -> Option<PaneId> {
+        if !self.diff.is_visible() {
+            return None;
+        }
+        self.toggle_diff()
     }
 
     /// Toggles sidebar visibility.
@@ -164,29 +278,65 @@ impl WorkbenchLayout {
         None
     }
 
-    /// Records new panel widths from a resize event, clamped to safe bounds.
-    pub(super) fn record_split_sizes(&mut self, sizes_px: &[f32]) {
-        match (self.sidebar, self.diff) {
-            (PanelVisibility::Visible, PanelVisibility::Visible) => {
+    /// Records new panel widths from a resize event for `presentation`, clamped to safe bounds.
+    ///
+    /// Preserves the user's preferred `diff_width_px` whenever Diff is rendered as an overlay OR
+    /// temporarily clamped below preference by a narrow viewport budget.
+    pub(super) fn record_split_sizes_for(
+        &mut self,
+        presentation: DiffPresentation,
+        sizes_px: &[f32],
+    ) {
+        let docked_diff = match presentation {
+            DiffPresentation::Docked {
+                effective_width_px,
+                max_budget_px,
+            } => Some((effective_width_px, max_budget_px)),
+            DiffPresentation::Hidden | DiffPresentation::Overlay { .. } => None,
+        };
+        match (self.sidebar, docked_diff) {
+            (PanelVisibility::Visible, Some((effective_px, max_budget_px))) => {
                 if let Some(&left) = sizes_px.first() {
                     self.sidebar_width_px = left.clamp(MIN_SIDEBAR_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX);
                 }
                 if let Some(&right) = sizes_px.get(2) {
-                    self.diff_width_px = right.clamp(MIN_DIFF_WIDTH_PX, MAX_DIFF_WIDTH_PX);
+                    let clamped_by_viewport =
+                        self.diff_width_px > max_budget_px && (right - effective_px).abs() <= 1.0;
+                    if !clamped_by_viewport {
+                        self.diff_width_px = right.clamp(MIN_DIFF_WIDTH_PX, MAX_DIFF_WIDTH_PX);
+                    }
                 }
             }
-            (PanelVisibility::Visible, PanelVisibility::Collapsed) => {
+            (PanelVisibility::Visible, None) => {
                 if let Some(&left) = sizes_px.first() {
                     self.sidebar_width_px = left.clamp(MIN_SIDEBAR_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX);
                 }
             }
-            (PanelVisibility::Collapsed, PanelVisibility::Visible) => {
+            (PanelVisibility::Collapsed, Some((effective_px, max_budget_px))) => {
                 if let Some(&right) = sizes_px.get(1) {
-                    self.diff_width_px = right.clamp(MIN_DIFF_WIDTH_PX, MAX_DIFF_WIDTH_PX);
+                    let clamped_by_viewport =
+                        self.diff_width_px > max_budget_px && (right - effective_px).abs() <= 1.0;
+                    if !clamped_by_viewport {
+                        self.diff_width_px = right.clamp(MIN_DIFF_WIDTH_PX, MAX_DIFF_WIDTH_PX);
+                    }
                 }
             }
-            (PanelVisibility::Collapsed, PanelVisibility::Collapsed) => {}
+            (PanelVisibility::Collapsed, None) => {}
         }
+    }
+
+    /// Records new panel widths assuming docked Diff whenever `self.diff` is visible.
+    #[cfg(test)]
+    pub(super) fn record_split_sizes(&mut self, sizes_px: &[f32]) {
+        let presentation = if self.diff.is_visible() {
+            DiffPresentation::Docked {
+                effective_width_px: self.diff_width_px,
+                max_budget_px: MAX_DIFF_WIDTH_PX,
+            }
+        } else {
+            DiffPresentation::Hidden
+        };
+        self.record_split_sizes_for(presentation, sizes_px);
     }
 
     /// Returns whether pressing Escape in the current pane should return focus to the composer.
@@ -199,8 +349,9 @@ impl WorkbenchLayout {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_DIFF_WIDTH_PX, DEFAULT_SIDEBAR_WIDTH_PX, MAX_DIFF_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX,
-        MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX, PaneId, PanelVisibility, WorkbenchLayout,
+        DEFAULT_DIFF_WIDTH_PX, DEFAULT_SIDEBAR_WIDTH_PX, DiffPresentation, MAX_DIFF_WIDTH_PX,
+        MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX, MIN_STAGE_WIDTH_PX, PaneId,
+        PanelVisibility, WorkbenchLayout,
     };
 
     #[test]
@@ -275,6 +426,53 @@ mod tests {
             for b in &keys[(i + 1)..] {
                 assert_ne!(a, b);
             }
+        }
+    }
+
+    #[test]
+    fn narrow_820px_layout_switches_to_overlay_or_clamped_docked_without_losing_preference() {
+        for preferred in [MIN_DIFF_WIDTH_PX, DEFAULT_DIFF_WIDTH_PX, MAX_DIFF_WIDTH_PX] {
+            let mut layout = WorkbenchLayout::new();
+            layout.record_split_sizes(&[DEFAULT_SIDEBAR_WIDTH_PX, 700.0, preferred]);
+            assert_eq!(layout.diff_width_px(), preferred);
+
+            // At 820px with sidebar visible (260px), dock budget is 820 - 260 - 4 - 440 = 116px < 280px -> Overlay.
+            let narrow_with_sidebar = layout.diff_presentation(820.0);
+            assert!(narrow_with_sidebar.is_overlay());
+            assert_eq!(narrow_with_sidebar.docked_width_px(), 0.0);
+            assert_eq!(
+                layout.split_layout_key_for(narrow_with_sidebar),
+                "split-left-center"
+            );
+            // Overlay resizes must not overwrite preferred diff width.
+            layout.record_split_sizes_for(narrow_with_sidebar, &[250.0, 570.0]);
+            assert_eq!(layout.diff_width_px(), preferred);
+
+            // Collapsing sidebar at 820px yields budget 820 - 2 - 440 = 378px >= 280px -> Docked,
+            // with Stage guaranteed >= MIN_STAGE_WIDTH_PX (440px).
+            let _ = layout.toggle_sidebar();
+            let narrow_no_sidebar = layout.diff_presentation(820.0);
+            let DiffPresentation::Docked {
+                effective_width_px,
+                max_budget_px,
+            } = narrow_no_sidebar
+            else {
+                panic!("expected Docked when sidebar is collapsed at 820px");
+            };
+            assert!(effective_width_px >= MIN_DIFF_WIDTH_PX);
+            assert!(effective_width_px <= max_budget_px);
+            assert!(820.0 - 2.0 - effective_width_px >= MIN_STAGE_WIDTH_PX - 0.01);
+
+            // A viewport-clamped resize notification must preserve preferred width when widened.
+            layout.record_split_sizes_for(
+                narrow_no_sidebar,
+                &[820.0 - effective_width_px, effective_width_px],
+            );
+            assert_eq!(layout.diff_width_px(), preferred);
+
+            // Widening back to 1380px restores the user's original preferred width cleanly.
+            let wide = layout.diff_presentation(1380.0);
+            assert_eq!(wide.docked_width_px(), preferred);
         }
     }
 }

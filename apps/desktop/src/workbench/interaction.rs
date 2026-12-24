@@ -113,11 +113,13 @@ impl WorkbenchView {
 
     /// Releases secret entities on every owner change, including temporary disconnects.
     pub(super) fn sync_decisions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let review_owns_keys = self.review_owns_keys();
         let WorkbenchContent::Live {
             decisions,
             reader,
             neutral_stage_focus,
             editor,
+            ..
         } = &mut self.content
         else {
             return;
@@ -168,7 +170,8 @@ impl WorkbenchView {
             EventPayload::ApprovalRequested(_) => Surface::Approval(Approval::default()),
             EventPayload::QuestionAsked(q) => {
                 editor.hide_controls();
-                if !w.has_active_dialog(cx)
+                if !review_owns_keys
+                    && !w.has_active_dialog(cx)
                     && self.modal.is_none()
                     && reader.find_input().is_none()
                     && !editor.editing_active_queue()

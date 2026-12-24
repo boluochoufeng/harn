@@ -1,5 +1,6 @@
 //! Renders a shared tab strip and panel controls from lightweight thread metadata.
 
+use super::review::DiffHeaderStats;
 use super::{WorkbenchContent, WorkbenchView};
 use crate::catalog::Attention;
 use crate::ui::{
@@ -15,8 +16,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WindowControlArea, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    WindowControlArea, div, px,
 };
 use harn_protocol::ThreadId;
 
@@ -53,10 +55,18 @@ impl WorkbenchView {
     ) -> AnyElement {
         let mut tabs = Vec::new();
         let mut breadcrumb = None;
-        let mut stats = None;
+        let is_fixture;
+        let diff_stats;
         match &self.content {
             WorkbenchContent::Fixture(f) => {
-                stats = Some(f.review.total_stats());
+                is_fixture = true;
+                let (additions, deletions) = f.review.total_stats();
+                diff_stats = Some(DiffHeaderStats {
+                    additions,
+                    deletions,
+                    is_truncated: f.review.document().is_truncated(),
+                    open_notes: 0,
+                });
                 if let Some(w) = f.catalog.workspace(&f.active_workspace_id) {
                     breadcrumb = Some(format!("{} / {}", f.catalog.project_name, w.branch));
                 }
@@ -72,8 +82,13 @@ impl WorkbenchView {
                 }
             }
             WorkbenchContent::Live { .. } => {
+                is_fixture = false;
                 let status = self.daemon.status();
                 let nav = &status.navigation;
+                diff_stats = nav
+                    .active_workspace
+                    .as_ref()
+                    .and_then(|ws| self.live_working_tree_header_stats(ws));
                 if let Some(c) = &status.catalog
                     && let Some(id) = &nav.active_workspace
                 {
@@ -149,6 +164,7 @@ impl WorkbenchView {
                     .hover(|s| s.bg(palette.hover))
                     .on_click(cx.listener(move |this, _, window, cx| match &tab.id {
                         TabId::Live(id) => {
+                            this.reset_navigation();
                             this.daemon.select_thread(id, cx);
                             this.show_conversation_stage(window, cx);
                         }
@@ -241,10 +257,10 @@ impl WorkbenchView {
                     )
                 })
             })
-            .when(self.daemon.status().navigation.can_return(), |el| {
+            .when_some(self.return_label(), |el, label| {
                 el.child(
                     icon_action_button("jump-back", LucideIcon::ArrowLeft, palette)
-                        .aria_label("Jump back")
+                        .aria_label(label)
                         .test_support()
                         .on_click(cx.listener(|this, _, window, cx| this.jump_back(window, cx))),
                 )
@@ -271,21 +287,13 @@ impl WorkbenchView {
                         .dropdown_menu(Self::thread_menu(id, cx)),
                 )
             })
-            .when(stats.is_some(), |el| {
+            .when(is_fixture, |el| {
                 el.child(icon_action_button("stage-new-tab", IconName::Plus, palette))
                     .child(icon_action_button(
                         "stage-thread-actions",
                         IconName::Ellipsis,
                         palette,
                     ))
-                    .child(
-                        h_flex()
-                            .id("stage-open-editor")
-                            .gap_1()
-                            .text_size(px(12.))
-                            .child(Icon::new(IconName::ExternalLink).size(px(13.)))
-                            .child("Open"),
-                    )
             })
             .child(
                 h_flex()
@@ -301,29 +309,65 @@ impl WorkbenchView {
                     .when(visible, |el| el.bg(palette.active))
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.hover))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_diff(window, cx)))
                     .child(Icon::new(LucideIcon::FileDiff).size(px(13.)))
                     .child(div().text_size(px(12.)).font_medium().child("Diff"))
-                    .when_some(stats, |el, (add, del)| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .font_family(self.fonts.mono.clone())
-                                .text_size(px(11.5))
-                                .child(
-                                    div()
-                                        .text_color(palette.diff_add_fg)
-                                        .child(format!("+{add}")),
+                    .when_some(diff_stats, |el, stats| {
+                        el.when(
+                            is_fixture || stats.additions > 0 || stats.deletions > 0,
+                            |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .font_family(self.fonts.mono.clone())
+                                        .text_size(px(11.5))
+                                        .child(
+                                            div()
+                                                .text_color(palette.diff_add_fg)
+                                                .child(format!("+{}", stats.additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(palette.diff_del_fg)
+                                                .child(format!("-{}", stats.deletions)),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_color(palette.diff_del_fg)
-                                        .child(format!("-{del}")),
-                                ),
+                            },
                         )
+                        .when(stats.is_truncated, |row| {
+                            row.child(
+                                div()
+                                    .id("stage-diff-truncated")
+                                    .test_support()
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(palette.decision_bg)
+                                    .text_size(px(10.))
+                                    .text_color(palette.decision_fg)
+                                    .child("Partial"),
+                            )
+                        })
+                        .when(stats.open_notes > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("stage-diff-notes")
+                                    .test_support()
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(palette.running_bg)
+                                    .font_family(self.fonts.mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(palette.running_fg)
+                                    .child(stats.open_notes.to_string()),
+                            )
+                        })
                     }),
             )
-            .when(stats.is_some(), |el| {
+            .when(is_fixture, |el| {
                 el.child(
                     icon_action_button("stage-add-side-pane", IconName::Plus, palette)
                         .test_support()

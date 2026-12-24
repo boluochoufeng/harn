@@ -54,8 +54,10 @@ pub(super) struct Modal {
 }
 
 impl WorkbenchView {
-    fn can_navigate(&self, window: &mut Window, cx: &mut App) -> bool {
+    /// Excludes modal and composition interactions from navigation.
+    pub(super) fn can_navigate(&self, window: &mut Window, cx: &mut App) -> bool {
         self.modal.is_none()
+            && !self.batch_visible()
             && matches!(self.content, WorkbenchContent::Live { .. })
             && !crate::ui::composing(window, cx)
     }

@@ -96,7 +96,7 @@ fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
                 _ = close.recv() => {},
                 () = async {
                     while let Some(req) = read_request(&mut reader).await {
-                        if let Some(response) = discovery_response(&req) {
+                        if req.method!="annotation.list" && req.params.as_ref().is_none_or(|params| params["detail"] != "full") && let Some(response) = discovery_response(&req) {
                             replies.send(RpcFrame::Response(response)).unwrap();
                             continue;
                         }
@@ -804,4 +804,146 @@ fn worker_controls_are_read_only_offline_and_until_a_replacement_snapshot_commit
     d.click("worker-cancel-a0");
     let req = d.request("worker.cancel");
     assert_eq!(req.params.unwrap()["run_id"], "a0");
+}
+
+#[gpui_kit::test]
+fn offline_inspector_without_a_snapshot_does_not_claim_a_clean_tree(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(cx, vec![live(42, "ready")]);
+    initial(&mut d, review::edits());
+    d.wait("edit-file-2");
+    offline(&mut d, &peer);
+    d.primary("shift-d");
+    d.wait("diff-empty");
+    d.cx.update(|w, _| {
+        assert_eq!(
+            w.find("diff-empty").label(),
+            Some("Diff is unavailable offline.")
+        );
+    });
+    d.contains(
+        "diff-disconnected-banner",
+        "Offline · reconnect to inspect workspace changes.",
+    );
+    d.check_empty_viewer();
+}
+
+#[gpui_kit::test]
+fn offline_workspace_navigation_restores_only_the_selected_cached_diff(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(cx, vec![live(42, "ready")]);
+    initial(&mut d, review::edits());
+    d.wait("edit-file-2");
+    d.primary("shift-d");
+    d.full("working_tree", 7);
+    d.empty_notes("live");
+    offline(&mut d, &peer);
+    d.click("ws-row-child");
+    d.contains("diff-empty", "Diff is unavailable offline.");
+    d.check_empty_viewer();
+    d.click("ws-row-main");
+    d.wait("diff-inspector-viewport");
+    d.contains(
+        "diff-disconnected-banner",
+        "Offline · showing cached diff read-only until reconnected.",
+    );
+    d.cx.update(|_, cx| assert_eq!(d.view.read(cx).diff_document().total_stats(), (7, 1)));
+    d.check_highlight(None);
+}
+
+#[gpui_kit::test]
+fn reconnect_restores_the_inspector_from_a_fresh_full_snapshot(cx: &mut TestAppContext) {
+    let (mut d, peer) = open(cx, vec![live(42, "ready"), live(42, "ready")]);
+    initial(&mut d, review::edits());
+    d.wait("edit-file-2");
+    d.click("edit-file-2");
+    d.click("edit-line-2-0-0-1");
+    d.full("working_tree", 2);
+    d.contains("diff-target-banner", "Target located");
+    offline(&mut d, &peer);
+    d.contains("diff-target-banner", "Offline");
+    d.check_highlight(None);
+    tick(cx, &mut d);
+    synced(&mut d);
+    d.wait("diff-loading");
+    d.check_empty_viewer();
+    d.full("working_tree", 8);
+    d.contains("diff-target-banner", "Target located");
+    d.check_highlight(Some(crate::review::DiffAnchorSide::New));
+    d.wire_barrier();
+}
+
+fn return_during_replacement(cx: &mut TestAppContext) -> (Desktop, Peer, RpcRequest) {
+    let (mut d, peer) = open(cx, vec![live(60, "idle"), live(40, "idle")]);
+    initial(&mut d, (1..=40).map(reading::prompt).collect());
+    let list = reading::list(&mut d);
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "initial rows", |cx| {
+        cx.update(|_, cx| list.read(cx).item_count() == 40)
+    });
+    d.cx.update(|_, cx| list.update(cx, |s, cx| s.scroll_to_item(5, cx)));
+    draw_frame(&mut d.cx);
+    d.primary("j");
+    d.active_thread("Review");
+    initial(&mut d, vec![]);
+    d.wait("live-empty-thread");
+    offline(&mut d, &peer);
+    tick(cx, &mut d);
+    let selected = d.request("thread.events");
+    let origin = d.request("thread.events");
+    assert_eq!(origin.params.as_ref().unwrap()["thread_id"], "Build");
+    d.ok(selected, json!({"events":[],"has_more":false}));
+    d.primary("[");
+    d.active_thread("Build");
+    d.ok(
+        origin,
+        json!({"events":(21..=40).map(reading::prompt).collect::<Vec<_>>(),"has_more":true}),
+    );
+    let earlier = d.request("thread.events");
+    assert_eq!(
+        earlier.params.as_ref().unwrap()["cursor"],
+        json!({"kind":"before","seq":21})
+    );
+    (d, peer, earlier)
+}
+
+#[gpui_kit::test]
+fn return_waits_for_the_original_turn_after_history_replacement(cx: &mut TestAppContext) {
+    let (mut d, _peer, earlier) = return_during_replacement(cx);
+    let list = reading::list(&mut d);
+    d.ok(
+        earlier,
+        json!({"events":(1..=20).map(reading::prompt).collect::<Vec<_>>(),"has_more":false}),
+    );
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "restored reading row", |cx| {
+        cx.update(|_, cx| list.read(cx).logical_scroll_top().item_ix == 5)
+    });
+}
+
+#[gpui_kit::test]
+fn manual_scroll_supersedes_a_return_waiting_for_earlier_history(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    let (mut d, _peer, earlier) = return_during_replacement(cx);
+    let list = reading::list(&mut d);
+    draw_frame(&mut d.cx);
+    d.cx.simulate_event(ScrollEvent {
+        position: point(px(560.), px(420.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(320.))),
+        ..Default::default()
+    });
+    draw_frame(&mut d.cx);
+    let before = d.cx.update(|_, cx| {
+        assert!(list.read(cx).is_scrolled_up());
+        list.read(cx).logical_scroll_top()
+    });
+    d.ok(
+        earlier,
+        json!({"events":(1..=20).map(reading::prompt).collect::<Vec<_>>(),"has_more":false}),
+    );
+    wait_until(&mut d.cx, WAIT_TIMEOUT, "prepended history", |cx| {
+        cx.update(|_, cx| list.read(cx).item_count() == 40)
+    });
+    d.cx.update(|_, cx| {
+        assert_eq!(
+            list.read(cx).logical_scroll_top().item_ix,
+            before.item_ix + 20
+        )
+    });
 }

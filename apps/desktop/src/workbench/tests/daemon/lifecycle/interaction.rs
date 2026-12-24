@@ -7,7 +7,7 @@ impl Desktop {
     fn needs(&self, id: &str) {
         self.push("thread.status_changed",json!({"thread_id":"Build","workspace_id":"main","status":{"state":"needs_decision","turn_id":"t","approval_id":id}}));
     }
-    fn ask(&mut self, questions: Value) {
+    pub(super) fn ask(&mut self, questions: Value) {
         self.push(
             "event.appended",
             milestone(
@@ -299,7 +299,7 @@ fn composing_secret_blocks_enter_mouse_and_escape_then_collapses(cx: &mut TestAp
     );
 }
 
-fn steps() -> Value {
+pub(super) fn steps() -> Value {
     json!([{"id":"one","question":"Choose","options":[{"label":"One"},{"label":"Two"}],"allow_other":true},{"id":"two","question":"Explain","required":true}])
 }
 

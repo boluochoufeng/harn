@@ -26,14 +26,14 @@ const EVENT_BATCH_SIZE: usize = 128;
 const HISTORY_PAGE_SIZE: u32 = 100;
 
 fn apply_batch(
-    status: &mut DaemonStatusModel,
+    mut apply: impl FnMut(DaemonEvent) -> bool,
     first: DaemonEvent,
     events: &mut mpsc::Receiver<DaemonEvent>,
 ) -> bool {
-    let mut changed = status.apply_event(first);
+    let mut changed = apply(first);
     for _ in 1..EVENT_BATCH_SIZE {
         let Ok(event) = events.try_recv() else { break };
-        changed |= status.apply_event(event);
+        changed |= apply(event);
     }
     changed
 }
@@ -61,6 +61,7 @@ impl<V: 'static> DaemonController<V> {
     pub(crate) fn new(
         bootstrap: DaemonBootstrap,
         project: fn(&mut V) -> &mut Self,
+        reconcile: fn(&mut V),
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> (Self, Vec<Subscription>) {
@@ -75,12 +76,25 @@ impl<V: 'static> DaemonController<V> {
                     while let Some(event) = event_rx.recv().await {
                         let ok = this
                             .update_in(cx, |view, window, cx| {
-                                let status = &mut project(view).status;
+                                let mut apply = |event: DaemonEvent| {
+                                    use super::state::Event;
+                                    let membership = matches!(
+                                        event.1,
+                                        Event::Snapshot { .. }
+                                            | Event::Update(crate::catalog::Update::Catalog(_))
+                                            | Event::Ordered(..)
+                                    );
+                                    let changed = project(view).status.apply_event(event);
+                                    if membership && changed {
+                                        reconcile(view);
+                                    }
+                                    changed
+                                };
                                 // A removal review must see even a transient change to its member set.
                                 let changed = if window.has_active_dialog(cx) {
-                                    status.apply_event(event)
+                                    apply(event)
                                 } else {
-                                    apply_batch(status, event, &mut event_rx)
+                                    apply_batch(apply, event, &mut event_rx)
                                 };
                                 if changed {
                                     project(view).sync_history(cx);
@@ -350,6 +364,11 @@ impl<V: 'static> DaemonController<V> {
             .is_some_and(|c| c.merge_worker_batch(parent, batch, expected))
     }
 
+    /// Drains workspace identifiers whose diffs were invalidated by committed thread events.
+    pub(crate) fn take_dirty_diff_workspaces(&mut self) -> Vec<harn_protocol::WorkspaceId> {
+        self.status.take_dirty_diff_workspaces()
+    }
+
     /// Applies a queue reply through the same revision gate as a notification.
     pub(crate) fn merge_queue(
         &mut self,
@@ -586,14 +605,14 @@ mod tests {
             )
         };
         let (_tx, mut rx) = mpsc::channel(EVENT_BATCH_SIZE);
-        assert!(apply_batch(&mut status, lost(), &mut rx));
+        assert!(apply_batch(|e| status.apply_event(e), lost(), &mut rx));
         assert!(matches!(
             status.connection(),
             DaemonConnectionState::Error(_)
         ));
         assert!(status.reconnect_delay().is_none());
         status.begin_disconnect();
-        assert!(!apply_batch(&mut status, lost(), &mut rx));
+        assert!(!apply_batch(|e| status.apply_event(e), lost(), &mut rx));
         assert!(status.reconnect_delay().is_none());
         assert!(matches!(
             status.connection(),
@@ -640,17 +659,21 @@ mod tests {
         for i in 0..EVENT_BATCH_SIZE {
             assert!(tx.try_send(DaemonEvent(session, record(i))).is_ok());
         }
-        assert!(apply_batch(&mut status, first, &mut rx));
+        assert!(apply_batch(|e| status.apply_event(e), first, &mut rx));
         assert_eq!(rx.len(), 1);
         assert!(status.synced);
         assert_eq!(seen.lock().unwrap().len(), EVENT_BATCH_SIZE - 1);
-        assert!(apply_batch(&mut status, rx.try_recv().unwrap(), &mut rx));
+        assert!(apply_batch(
+            |e| status.apply_event(e),
+            rx.try_recv().unwrap(),
+            &mut rx
+        ));
         assert_eq!(
             *seen.lock().unwrap(),
             (0..EVENT_BATCH_SIZE).collect::<Vec<_>>()
         );
         assert!(!apply_batch(
-            &mut status,
+            |e| status.apply_event(e),
             DaemonEvent(SessionGen::default(), Event::Resyncing),
             &mut rx
         ));

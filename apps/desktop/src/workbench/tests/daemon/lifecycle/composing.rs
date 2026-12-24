@@ -191,7 +191,7 @@ fn history_recall_handoff_and_attachment_editing(cx: &mut TestAppContext) {
     );
 }
 
-fn health(models: Value) -> Value {
+pub(super) fn health(models: Value) -> Value {
     json!({"instances":[{"instance_id":"account","driver_kind":"codex","label":"Codex","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":models,"allowed_permission_modes":[{"id":"dangerous","label":"Allow all"}]}}]})
 }
 

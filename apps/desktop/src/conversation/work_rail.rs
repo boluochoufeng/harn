@@ -11,6 +11,7 @@ use super::{
     },
 };
 use crate::{
+    review::{DiffJumpTarget, DiffLineTarget, normalize_workspace_relative_path},
     timeline::{BlockKey, LiveContent, LiveItem, ProjectedTurn, StreamItemKey, TurnKey},
     ui::{HarnFonts, HarnPalette},
 };
@@ -23,12 +24,16 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 use harn_protocol::{
-    CommandAction, EventPayload as E, FileChangeEntry, PlanStepStatus, PromptAttachment,
-    ToolCallInput, ToolCallKind, ToolCallStatus, ToolResultEvent, UserMessageEvent,
+    CommandAction, DiffScope, DiffSide, EventPayload as E, FileChangeEntry, PlanStepStatus,
+    PromptAttachment, ToolCallInput, ToolCallKind, ToolCallStatus, ToolResultEvent,
+    UserMessageEvent,
 };
 
 /// Maximum attachment pills shown on a sent prompt before folding behind `+N more`.
 const MAX_VISIBLE_ATTACHMENTS: usize = 2;
+
+/// Bounds the code excerpt to keep the prompt preview compact in the reading column.
+const MAX_EXCERPT_LINES: usize = 8;
 
 struct ToolDrawerSpec<'a> {
     turn: &'a TurnKey,
@@ -527,13 +532,24 @@ impl LiveReader {
         let hidden_count = attachments.len().saturating_sub(visible_count);
 
         let mut pills = h_flex().flex_wrap().gap(px(6.)).items_center();
+        let search_preview = self.find.as_ref().and_then(|find| {
+            find.temporary_open
+                .iter()
+                .find_map(|(turn, key)| match key {
+                    Key::Attachment(id) if turn == &t.key => Some(id.as_str()),
+                    _ => None,
+                })
+        });
         let mut expanded_item: Option<&PromptAttachment> = None;
 
         for (idx, item) in attachments.iter().enumerate() {
             let meta = attachment_meta(item);
             let key = Key::Attachment(meta.id.to_owned());
-            let is_expanded = !meta.id.is_empty() && self.open(&t.key, &key, false);
-            if is_expanded && expanded_item.is_none() {
+            let is_expanded = expanded_item.is_none()
+                && !meta.id.is_empty()
+                && search_preview
+                    .map_or_else(|| self.open(&t.key, &key, false), |id| id == meta.id);
+            if is_expanded {
                 expanded_item = Some(item);
             }
             if idx >= visible_count && !is_expanded {
@@ -544,6 +560,7 @@ impl LiveReader {
             pills = pills.child(
                 h_flex()
                     .id(SharedString::from(format!("prompt-attachment-{idx}")))
+                    .tab_index(0)
                     .test_support()
                     .aria_label(meta.label.to_owned())
                     .h(px(24.))
@@ -632,7 +649,92 @@ impl LiveReader {
             let close_action =
                 ReadingAction::Toggle(t.key.clone(), Key::Attachment(meta.id.to_owned()), false);
             let header_title = meta.file_path.unwrap_or(meta.label);
+            let open_diff_target: Option<DiffJumpTarget> =
+                self.workspace_id.clone().and_then(|ws_id| match item {
+                    PromptAttachment::DiffNote {
+                        file_path,
+                        payload,
+                        diff_note,
+                        ..
+                    } => {
+                        let root = self.workspace_root.as_deref()?;
+                        let norm = normalize_workspace_relative_path(root, file_path)?;
+                        Some(DiffJumpTarget::Line(
+                            DiffLineTarget::from_diff_note_attachment(
+                                ws_id,
+                                norm,
+                                payload.clone(),
+                                diff_note,
+                            ),
+                        ))
+                    }
+                    PromptAttachment::File { file_path, .. } => {
+                        let root = self.workspace_root.as_deref()?;
+                        let norm = normalize_workspace_relative_path(root, file_path)?;
+                        Some(DiffJumpTarget::File {
+                            workspace_id: ws_id,
+                            scope: DiffScope::WorkingTree,
+                            file_path: norm,
+                            alternate_file_path: None,
+                            source_label: Some("File attachment".to_owned()),
+                        })
+                    }
+                    _ => None,
+                });
+            let code_excerpt: Option<String> = match item {
+                PromptAttachment::DiffNote { diff_note, .. } => {
+                    diff_note.anchor.as_ref().and_then(|anchor| {
+                        if anchor.target_lines.is_empty() {
+                            return None;
+                        }
+                        let prefix = if diff_note.side == DiffSide::Old {
+                            "- "
+                        } else {
+                            ""
+                        };
+                        Some(
+                            anchor
+                                .target_lines
+                                .iter()
+                                .take(MAX_EXCERPT_LINES)
+                                .map(|line| format!("{prefix}{line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            let open_diff_btn = open_diff_target.map(|target| {
+                self.reading_button(
+                    "prompt-attachment-open-diff",
+                    ReadingAction::OpenDiffTarget(target),
+                )
+                .test_support()
+                .aria_label("Open Diff")
+                .h(px(20.))
+                .px(px(6.))
+                .gap(px(3.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(p.canvas)
+                .text_size(px(11.))
+                .font_medium()
+                .text_color(p.fg_2)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover).text_color(p.fg))
+                .child("Open Diff")
+                .child(
+                    Icon::new(LucideIcon::ArrowUpRight)
+                        .size(px(10.5))
+                        .text_color(p.fg_muted),
+                )
+            });
             let mut preview = v_flex()
+                .id("prompt-attachment-preview")
+                .test_support()
+                .aria_label(header_title.to_owned())
                 .w_full()
                 .gap(px(6.))
                 .p(px(10.))
@@ -672,26 +774,53 @@ impl LiveReader {
                         )
                         .child(
                             h_flex()
-                                .id("prompt-attachment-close")
-                                .test_support()
-                                .aria_label("Close attachment preview")
-                                .size(px(20.))
                                 .flex_shrink_0()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover))
-                                .on_click(move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    close_dispatch(close_action.clone(), w, cx);
-                                })
+                                .items_center()
+                                .gap(px(6.))
+                                .children(open_diff_btn)
                                 .child(
-                                    Icon::new(LucideIcon::X)
-                                        .size(px(11.))
-                                        .text_color(p.fg_muted),
+                                    h_flex()
+                                        .id("prompt-attachment-close")
+                                        .test_support()
+                                        .aria_label("Close attachment preview")
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.hover))
+                                        .on_click(move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            close_dispatch(close_action.clone(), w, cx);
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::X)
+                                                .size(px(11.))
+                                                .text_color(p.fg_muted),
+                                        ),
                                 ),
                         ),
                 );
+            if let Some(excerpt) = code_excerpt {
+                preview = preview.child(
+                    div()
+                        .id("prompt-attachment-excerpt")
+                        .test_support()
+                        .aria_label(excerpt.clone())
+                        .w_full()
+                        .px_2()
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .font_family(mono_font.clone())
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(p.fg_2)
+                        .child(excerpt),
+                );
+            }
             if !meta.payload.is_empty() {
                 preview = preview.child(
                     div()

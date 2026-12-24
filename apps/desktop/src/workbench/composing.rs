@@ -359,12 +359,17 @@ impl WorkbenchView {
 
     /// Opens a local draft without allocating a thread.
     pub(super) fn new_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() || w.has_active_dialog(cx) || crate::ui::composing(w, cx) {
+        if self.modal.is_some()
+            || self.batch_visible()
+            || w.has_active_dialog(cx)
+            || crate::ui::composing(w, cx)
+        {
             return;
         }
         let Some(id) = self.daemon.status().navigation.active_workspace.clone() else {
             return;
         };
+        self.reset_navigation();
         self.daemon.navigate(|_, n| n.new_thread(id), cx);
         self.stage_view = StageView::Conversation;
         self.switch_draft(w, cx);
@@ -684,6 +689,14 @@ impl WorkbenchView {
         false
     }
 
+    /// Disarms any pending double-Escape Stop confirmation (for example when opening a Diff
+    /// overlay drawer or inline review editor) so Escape closes that surface without cancelling.
+    pub(super) fn disarm_composer_stop(&mut self) {
+        if let WorkbenchContent::Live { editor, .. } = &mut self.content {
+            editor.escape = None;
+        }
+    }
+
     /// Binds a second Escape to the same visible turn within the confirmation interval.
     pub(super) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.daemon.status().synced || self.stage_view != StageView::Conversation {
@@ -718,5 +731,54 @@ impl WorkbenchView {
         }
         cx.notify();
         true
+    }
+}
+
+impl WorkbenchView {
+    /// Appends snapshots to a composer without consuming a prompt or changing its settings.
+    pub(super) fn attach_review_notes(
+        &mut self,
+        target: Option<ThreadId>,
+        notes: Vec<harn_protocol::DiffAnnotation>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use harn_protocol::{DiffNoteAttachmentOrigin, DiffNoteAttachmentRef};
+        let _ = self.layout.close_diff();
+        if let Some(id) = target {
+            self.cancel_navigation();
+            self.daemon.select_thread(&id, cx);
+            self.stage_view = StageView::Conversation;
+            self.switch_draft(w, cx);
+            self.focus_composer(w, cx);
+        } else {
+            self.new_thread(w, cx);
+        }
+        self.editor_mut().change(|draft| {
+            draft.attachments.extend(notes.into_iter().map(|a| {
+                let label = format!(
+                    "{} · {}",
+                    a.file_path,
+                    crate::review::format_diff_line_range(a.side.into(), a.start_line, a.end_line)
+                );
+                PromptAttachment::DiffNote {
+                    id: chip_id(),
+                    label,
+                    file_path: a.file_path,
+                    payload: a.body_md,
+                    diff_note: DiffNoteAttachmentRef {
+                        annotation_id: a.id,
+                        scope: a.scope,
+                        side: a.side,
+                        start_line: a.start_line,
+                        end_line: a.end_line,
+                        hunk_fingerprint: a.hunk_fingerprint,
+                        origin: DiffNoteAttachmentOrigin::Manual,
+                        anchor: a.anchor,
+                    },
+                }
+            }));
+        });
+        cx.notify();
     }
 }

@@ -1,15 +1,23 @@
 //! Exercises window-level dialogs against an independently driven subscription socket.
 
+mod annotations;
 mod composing;
 mod interaction;
+mod navigation;
 mod reading;
 mod reconnect;
+mod review;
 mod workers;
 use super::*;
 use gpui_kit::{EntityInputHandler as _, component::WindowExt as _};
 use harn_protocol::{RpcErrorKind, RpcNotification, WorkspaceId};
 use serde_json::Value;
 use tokio::sync::mpsc;
+
+struct ManualReplies {
+    history: bool,
+    discovery: bool,
+}
 
 struct Desktop {
     view: Entity<WorkbenchView>,
@@ -30,6 +38,17 @@ impl Desktop {
     }
 
     fn open_with_queries(cx: &mut TestAppContext, manual: bool, discovery: bool) -> Self {
+        Self::connected(
+            cx,
+            ManualReplies {
+                history: manual,
+                discovery,
+            },
+            Duration::from_secs(60),
+        )
+    }
+
+    fn connected(cx: &mut TestAppContext, manual: ManualReplies, timeout: Duration) -> Self {
         let socket = TempSocket::new("form");
         let (tx, requests) = std_mpsc::channel();
         let (frames, mut rx) = mpsc::unbounded_channel::<RpcFrame>();
@@ -51,11 +70,11 @@ impl Desktop {
                 tokio::select! {
                     () = async {
                         while let Some(req) = read_request(&mut reader).await {
-                            if !discovery && let Some(response) = discovery_response(&req) {
+                            if !manual.discovery && let Some(response) = discovery_response(&req) {
                                 replies.send(RpcFrame::Response(response)).unwrap();
                                 continue;
                             }
-                            if !manual && req.method == harn_protocol::METHOD_THREAD_EVENTS {
+                            if !manual.history && req.method == harn_protocol::METHOD_THREAD_EVENTS {
                                 replies.send(RpcFrame::Response(empty_history(req))).unwrap();
                                 continue;
                             }
@@ -72,7 +91,8 @@ impl Desktop {
                 }
             },
         );
-        let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+        let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop)
+            .with_extended_rpc_timeout(timeout);
         let (view, mut cx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
         wait_until(&mut cx, WAIT_TIMEOUT, "live tabs", |cx| {
             cx.update(|w, _| w.try_find("tab-Build").is_some())
@@ -233,7 +253,9 @@ impl Desktop {
 }
 
 #[gpui_kit::test]
-fn navigation_keeps_a_single_origin_and_palette_selection_across_reorder(cx: &mut TestAppContext) {
+fn navigation_resets_on_workspace_click_and_keeps_palette_selection_across_reorder(
+    cx: &mut TestAppContext,
+) {
     let mut d = Desktop::open(cx);
     d.primary("j");
     d.active_thread("Review");
@@ -259,8 +281,9 @@ fn navigation_keeps_a_single_origin_and_palette_selection_across_reorder(cx: &mu
     d.closed();
     d.active_thread("Review");
     d.click("ws-row-child");
+    assert!(!d.has("jump-back"));
     d.primary("[");
-    d.active_thread("Build");
+    d.active_workspace("child");
 }
 
 #[gpui_kit::test]
@@ -704,7 +727,7 @@ fn tabs_navigate_by_visible_order_and_deleted_origins_are_pruned(cx: &mut TestAp
     d.closed();
     assert!(d.has("stage-breadcrumb"));
     d.command("toggle diff");
-    d.wait("live-diff");
+    d.wait("harn-diff-panel");
     d.command("toggle theme");
     d.cx.update(|_, cx| assert_eq!(d.view.read(cx).appearance, HarnAppearance::Light));
     d.command("daemon status");

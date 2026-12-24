@@ -403,7 +403,9 @@ impl WorkbenchView {
             && let Some(c) = &status.catalog
             && let Some((t, _)) = c.tabs(id).get(index)
         {
-            self.daemon.select_thread(&t.id.clone(), cx);
+            let id = t.id.clone();
+            self.reset_navigation();
+            self.daemon.select_thread(&id, cx);
             self.show_conversation_stage(window, cx);
         }
     }
@@ -427,14 +429,6 @@ impl WorkbenchView {
         }
     }
 
-    /// Consumes the current jump origin and focuses the neutral stage.
-    pub(in crate::workbench) fn jump_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_navigate(window, cx) && self.daemon.status().navigation.can_return() {
-            self.daemon.navigate(|c, n| n.jump_back(c), cx);
-            self.show_conversation_stage(window, cx);
-        }
-    }
-
     /// Revalidates menu and palette targets before dispatch.
     pub(super) fn execute(
         &mut self,
@@ -448,17 +442,11 @@ impl WorkbenchView {
         let title = cmd.label();
         match cmd {
             PaletteCommand::Thread(id) => {
-                self.daemon.navigate(
-                    |c, n| {
-                        if let Some(t) = c.thread(&id) {
-                            n.jump(t)
-                        }
-                    },
-                    cx,
-                );
+                self.jump_thread(&id, None, cx);
                 self.show_conversation_stage(window, cx);
             }
             PaletteCommand::Workspace(id) => {
+                self.reset_navigation();
                 self.daemon.select_workspace(&id, cx);
                 self.show_conversation_stage(window, cx);
             }
@@ -477,6 +465,7 @@ impl WorkbenchView {
                 }
             }
             PaletteCommand::Status => {
+                self.cancel_navigation();
                 self.stage_view = crate::workbench::StageView::DaemonStatus;
                 self.focus_active_center(window, cx);
             }

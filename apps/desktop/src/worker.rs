@@ -1,21 +1,9 @@
 //! Derives worker progress, delivery choices and parent-wide cancellation scope.
 
 use harn_protocol::{
-    Thread, ThreadId, ThreadQueue, ThreadStatus, TurnId, WorkerBatchId, WorkerBatchSummary,
+    Thread, ThreadQueue, ThreadStatus, TurnId, WorkerBatchId, WorkerBatchSummary,
     WorkerDeliveryState as Delivery, WorkerRunId, WorkerRunStatus as Status, WorkerWakeMode,
-    WorkspaceId,
 };
-
-/// Pins navigation to the assignment rather than the latest use of a worker.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct TurnDestination {
-    /// Selects the actual workspace of the surviving child.
-    pub(crate) workspace_id: WorkspaceId,
-    /// Identifies the conversation to read.
-    pub(crate) thread_id: ThreadId,
-    /// Identifies the single acceptable assignment turn.
-    pub(crate) turn_id: TurnId,
-}
 
 /// Counts all siblings in a batch while at least one assignment still needs attention.
 #[derive(Default, Debug)]

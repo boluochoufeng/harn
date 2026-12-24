@@ -85,13 +85,13 @@ impl CatalogState {
 }
 
 #[derive(Default, Debug)]
-/// Retains selection and a single explicit jump origin across catalog replacements.
+/// Retains selection and a projected history priority across catalog replacements.
 pub(crate) struct NavigationState {
     /// Identifies the workspace shown in the stage.
     pub(crate) active_workspace: Option<WorkspaceId>,
     new_drafts: HashSet<WorkspaceId>,
     active_thread_by_workspace: HashMap<WorkspaceId, ThreadId>,
-    jump_origin: Option<(WorkspaceId, Option<ThreadId>)>,
+    return_priority_thread: Option<ThreadId>,
     /// Holds only projects explicitly collapsed by the user.
     pub(crate) collapsed_projects: HashSet<ProjectId>,
 }
@@ -105,7 +105,12 @@ impl NavigationState {
 
     /// Prioritizes the preserved return destination during history recovery.
     pub(crate) fn jump_thread(&self) -> Option<&ThreadId> {
-        self.jump_origin.as_ref()?.1.as_ref()
+        self.return_priority_thread.as_ref()
+    }
+
+    /// Projects the highest-priority return thread into history recovery.
+    pub(crate) fn set_return_priority(&mut self, thread: Option<ThreadId>) {
+        self.return_priority_thread = thread;
     }
 
     /// Pins a new draft across catalog insertions until an explicit tab selection.
@@ -143,38 +148,6 @@ impl NavigationState {
             .insert(t.workspace_id.clone(), t.id.clone());
     }
 
-    /// Records the current location only for a distinct explicit jump.
-    pub(crate) fn jump(&mut self, t: &Thread) {
-        if self.active_thread() != Some(&t.id) {
-            self.jump_origin = self
-                .active_workspace
-                .clone()
-                .map(|w| (w, self.active_thread().cloned()));
-            self.select_thread(t);
-        }
-    }
-
-    /// Shows the return control only away from a surviving origin.
-    pub(crate) fn can_return(&self) -> bool {
-        self.jump_origin.as_ref().is_some_and(|(w, t)| {
-            Some(w) != self.active_workspace.as_ref() || t.as_ref() != self.active_thread()
-        })
-    }
-
-    /// Consumes a valid distinct origin.
-    pub(crate) fn jump_back(&mut self, c: &CatalogState) {
-        if let Some((w, t)) = &self.jump_origin
-            && (Some(w) != self.active_workspace.as_ref() || t.as_ref() != self.active_thread())
-        {
-            if let Some(thread) = t.as_ref().and_then(|id| c.thread(id)) {
-                self.select_thread(thread);
-            } else {
-                self.new_thread(w.clone());
-            }
-            self.jump_origin = None;
-        }
-    }
-
     /// Prunes stale references and chooses a deterministic fallback only when necessary.
     pub(crate) fn reconcile(
         &mut self,
@@ -190,11 +163,11 @@ impl NavigationState {
             .retain(|id| !removed.projects.contains(id));
         self.active_thread_by_workspace
             .retain(|w, t| !removed.workspaces.contains(w) && !removed.threads.contains(t));
-        if self.jump_origin.as_ref().is_some_and(|(w, t)| {
-            removed.workspaces.contains(w)
-                || t.as_ref().is_some_and(|t| removed.threads.contains(t))
-        }) {
-            self.jump_origin = None;
+        if self
+            .jump_thread()
+            .is_some_and(|id| removed.threads.contains(id))
+        {
+            self.set_return_priority(None);
         }
         if let Some(id) = self.active_workspace.clone()
             && c.workspace(&id).is_some()

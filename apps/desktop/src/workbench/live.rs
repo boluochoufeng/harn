@@ -5,7 +5,7 @@ use super::{PaneId, StageView, WorkbenchView};
 use crate::conversation::{LiveReader, ReadingAction, Visibility};
 use crate::daemon::DaemonConnectionState;
 use crate::daemon::{HistoryMode, Operation};
-use crate::ui::{HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button};
+use crate::ui::HarnPalette;
 use gpui_kit::Focusable as _;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
@@ -100,6 +100,7 @@ impl WorkbenchView {
                     self.workspace_row(row, palette)
                         .test_support()
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reset_navigation();
                             this.daemon.select_workspace(&id, cx);
                             this.stage_view = StageView::Conversation;
                             this.layout.set_focused_pane(PaneId::Sidebar);
@@ -169,12 +170,32 @@ impl WorkbenchView {
         let status = self.daemon.status();
         let nav = &status.navigation;
         let stage_focus = focus.clone();
+        let view = cx.weak_entity();
+        // The message scroller consumes wheel events during capture, before bubbling.
+        let wheel = gpui_kit::canvas(
+            |bounds, w, _| w.insert_hitbox(bounds, Default::default()),
+            move |_, hitbox, w, _| {
+                w.on_mouse_event(move |_: &gpui_kit::ScrollEvent, phase, w, cx| {
+                    if phase == gpui_kit::DispatchPhase::Capture && hitbox.should_handle_scroll(w) {
+                        let _ = view.update(cx, |this, cx| {
+                            this.cancel_restore();
+                            if this.reader_mut().is_some_and(|r| r.has_selection()) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
         let mut stage = v_flex()
             .id("live-stage")
             .test_support()
             .size_full()
             .bg(palette.canvas)
             .track_focus(focus)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.cancel_restore()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -184,14 +205,7 @@ impl WorkbenchView {
                     }
                 }),
             )
-            .on_scroll(cx.listener(|this, _, _, cx| {
-                if this
-                    .reader_mut()
-                    .is_some_and(|reader| reader.has_selection())
-                {
-                    cx.notify();
-                }
-            }))
+            .child(wheel)
             .child(self.render_stage_header(palette, cx));
         if !status.synced {
             let (message, offline) = match status.connection() {
@@ -300,6 +314,32 @@ impl WorkbenchView {
                 let super::WorkbenchContent::Live { reader, .. } = &self.content else {
                     unreachable!("live stage owns a reader")
                 };
+                if self.navigation.unavailable.as_ref() == Some(&t.id) {
+                    let message = "Receiving message is no longer available.";
+                    body = body.child(
+                        h_flex()
+                            .id("navigation-turn-error")
+                            .test_support()
+                            .aria_label(message)
+                            .px_6()
+                            .py_2()
+                            .gap_2()
+                            .child(div().flex_1().text_color(palette.error_fg).child(message))
+                            .child(
+                                super::composing::button(
+                                    "navigation-dismiss-error",
+                                    "Dismiss",
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.navigation.unavailable = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+                }
                 let timeline = status.timeline.get(&t.id);
                 if let Some(error) = status.history_error(&t.id) {
                     let id = t.id.clone();
@@ -432,48 +472,6 @@ impl WorkbenchView {
             .children(reader.selection_overlay(palette, cx))
             .into_any_element()
     }
-
-    pub(super) fn render_live_diff(
-        &self,
-        palette: HarnPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        v_flex()
-            .id("live-diff")
-            .test_support()
-            .size_full()
-            .bg(palette.drawer)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.layout.set_focused_pane(PaneId::Diff);
-                    cx.notify();
-                }),
-            )
-            .child(
-                h_flex()
-                    .h(px(PANE_HEADER_HEIGHT_PX))
-                    .px_3()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child("Diff")
-                    .child(
-                        icon_action_button("live-close-diff", IconName::PanelRightClose, palette)
-                            .test_support()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_diff(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .text_color(palette.fg_muted)
-                    .child("Live workspace diffs are unavailable."),
-            )
-            .into_any_element()
-    }
 }
 
 impl WorkbenchView {
@@ -510,11 +508,13 @@ impl WorkbenchView {
         if self.stage_view != StageView::Conversation
             || window.has_active_dialog(cx)
             || self.modal.is_some()
+            || self.batch_visible()
             || crate::ui::composing(window, cx)
             || self.daemon.status().navigation.active_thread().is_none()
         {
             return;
         }
+        self.cancel_navigation();
         let Some(reader) = self.reader_mut() else {
             return;
         };
@@ -532,7 +532,6 @@ impl WorkbenchView {
         });
         window.focus(&input.read(cx).focus_handle(cx), cx);
         reader.start_find(input, sub, cx);
-        self.workers.destination = None;
         cx.notify();
     }
 
@@ -549,7 +548,7 @@ impl WorkbenchView {
                 | ReadingAction::SearchAll
                 | ReadingAction::FindStep(_)
         ) {
-            self.workers.destination = None;
+            self.cancel_navigation();
         }
         let Some(reader) = self.reader_mut() else {
             return;
@@ -607,6 +606,33 @@ impl WorkbenchView {
                     });
                 }));
             }
+            ReadingAction::OpenTurnReview {
+                workspace_id,
+                paths,
+            } => {
+                self.open_turn_review_diff(workspace_id, paths, w, cx);
+                return;
+            }
+            ReadingAction::OpenEditLine(turn, row, target) => {
+                /// Keeps the source line visible briefly as focus moves into the inspector.
+                const LINE_FEEDBACK: std::time::Duration = std::time::Duration::from_millis(600);
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(LINE_FEEDBACK).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(reader) = this.reader_mut() {
+                            reader.set_edit_feedback(None);
+                            cx.notify();
+                        }
+                    });
+                });
+                reader.set_edit_feedback(Some((turn, row, task)));
+                self.navigate_live_diff_target(target, w, cx);
+                return;
+            }
+            ReadingAction::OpenDiffTarget(target) => {
+                self.navigate_live_diff_target(target, w, cx);
+                return;
+            }
             ReadingAction::Layout(id, key, bounds, prompt, seq) => {
                 if self.stage_view != StageView::Conversation
                     || self.daemon.status().navigation.active_thread() != Some(&id)
@@ -649,7 +675,10 @@ impl WorkbenchView {
             active: window.is_window_active(),
             visible: window.is_visible(),
             conversation: self.stage_view == StageView::Conversation,
-            blocked: window.has_active_dialog(cx) || self.modal.is_some(),
+            blocked: window.has_active_dialog(cx)
+                || self.modal.is_some()
+                || self.batch_visible()
+                || self.diff_is_overlay(),
             selected: model.navigation.active_thread(),
             connected: matches!(model.connection(), DaemonConnectionState::Connected { .. }),
             synced: model.synced,

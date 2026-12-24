@@ -9,11 +9,11 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    px,
+    AnyElement, App, Bounds, ClickEvent, Div, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, div, px,
 };
-use harn_protocol::{EventPayload, EventSeq, ThreadId};
+use harn_protocol::{EventPayload, EventSeq, ThreadId, WorkspaceId};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -46,20 +46,23 @@ pub(crate) enum DisclosureKey {
 }
 pub(super) type DisclosureState = HashMap<(TurnKey, DisclosureKey), Disclosure>;
 
+/// Preserves a stable turn and the clipped portion of its first visible block across reflow.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub(super) enum ReadingPosition {
+pub(crate) enum ReadingAnchor {
+    /// Keeps new events in view.
     #[default]
     FollowingTail,
+    /// Retains a detached reading position with a row offset for unmeasured blocks.
     Anchored {
         turn: TurnKey,
-        block: Option<BlockKey>,
+        block: Option<(BlockKey, f32)>,
         offset_in_item: f32,
     },
 }
 
 #[derive(Default)]
 pub(super) struct ThreadReading {
-    pub(super) position: ReadingPosition,
+    pub(super) position: ReadingAnchor,
     pub(super) disclosure: DisclosureState,
 }
 
@@ -86,6 +89,15 @@ pub(crate) enum ReadingAction {
     HoverRail(bool),
     Copy(String, String),
     CopyTurn(String, TurnKey),
+    /// Opens the live Diff panel filtered to one turn's normalized workspace paths.
+    OpenTurnReview {
+        workspace_id: WorkspaceId,
+        paths: std::collections::HashSet<String>,
+    },
+    /// Navigates the live Diff panel to a file header or verified line target.
+    OpenDiffTarget(crate::review::DiffJumpTarget),
+    /// Flashes the originating changed line while the inspector verifies its contents.
+    OpenEditLine(TurnKey, SharedString, crate::review::DiffJumpTarget),
     Layout(
         ThreadId,
         TurnKey,
@@ -197,6 +209,38 @@ fn tick_color(
 }
 
 impl LiveReader {
+    /// Activates a focusable reading control on pointer click or unmodified Enter and Space.
+    pub(super) fn reading_button(
+        &self,
+        id: impl Into<ElementId>,
+        action: ReadingAction,
+    ) -> Stateful<Div> {
+        let dispatch = self.dispatch.clone();
+        let activate = Rc::new(move |window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            dispatch(action.clone(), window, cx);
+        });
+        let click = activate.clone();
+        h_flex()
+            .id(id)
+            .tab_index(0)
+            .on_key_down(move |event, window, cx| {
+                let key = &event.keystroke;
+                if !key.modifiers.modified()
+                    && matches!(key.key.as_str(), "enter" | "space")
+                    && !crate::ui::composing(window, cx)
+                {
+                    activate(window, cx);
+                }
+            })
+            .on_click(move |event, window, cx| {
+                // GPUI may synthesize another click on key-up if focus stayed on the button.
+                if !matches!(event, ClickEvent::Keyboard(_)) {
+                    click(window, cx);
+                }
+            })
+    }
+
     /// Resolves manual and temporary search expansions together.
     pub(crate) fn open(&self, turn: &TurnKey, key: &DisclosureKey, auto: bool) -> bool {
         let id = (turn.clone(), key.clone());
@@ -350,37 +394,82 @@ impl LiveReader {
         (button, is_copied)
     }
 
-    pub(super) fn position(&self, cx: &App) -> ReadingPosition {
+    pub(super) fn position(&self, cx: &App) -> ReadingAnchor {
         let list = self.scroller.read(cx);
         if list.is_following_tail() {
-            return ReadingPosition::FollowingTail;
+            return ReadingAnchor::FollowingTail;
         }
         let offset = list.logical_scroll_top();
         let Some(turn) = self
             .rows
             .get(offset.item_ix.saturating_sub(usize::from(self.preamble)))
         else {
-            return ReadingPosition::FollowingTail;
+            return ReadingAnchor::FollowingTail;
         };
-        ReadingPosition::Anchored {
+        ReadingAnchor::Anchored {
             turn: turn.key.clone(),
-            block: turn.blocks.first().cloned(),
+            block: self.viewport.get().and_then(|viewport| {
+                self.painted_blocks
+                    .borrow()
+                    .iter()
+                    .filter(|(key, _, bounds)| {
+                        key == &turn.key
+                            && bounds.bottom() > viewport.top()
+                            && bounds.top() < viewport.bottom()
+                    })
+                    .min_by_key(|(_, _, bounds)| bounds.top())
+                    .map(|(_, key, bounds)| (key.clone(), (viewport.top() - bounds.top()).into()))
+            }),
             offset_in_item: offset.offset_in_item.into(),
         }
     }
 
-    pub(super) fn restore(&self, position: &ReadingPosition, cx: &mut App) {
+    /// Captures only geometry belonging to the displayed thread.
+    pub(crate) fn capture_anchor(&self, id: &ThreadId, cx: &App) -> Option<ReadingAnchor> {
+        (self.thread.as_ref() == Some(id)).then(|| self.position(cx))
+    }
+
+    /// Returns false until the projected turn is loaded, excluding live placeholder rows.
+    pub(crate) fn apply_anchor(&self, anchor: &ReadingAnchor, cx: &mut App) -> bool {
+        if let ReadingAnchor::Anchored { turn, block, .. } = anchor {
+            let Some(row) = self.row_for(turn).and_then(|i| self.projected_row(i)) else {
+                return false;
+            };
+            if let Some((key, _)) = block
+                && row.start == crate::timeline::TurnStart::PartialStart
+                && !row.blocks.contains(key)
+            {
+                return false;
+            }
+        }
+        self.restore(anchor, cx);
+        true
+    }
+
+    pub(super) fn restore(&self, position: &ReadingAnchor, cx: &mut App) {
         self.scroller.update(cx, |list, cx| match position {
-            ReadingPosition::FollowingTail => list.scroll_to_end(cx),
-            ReadingPosition::Anchored {
+            ReadingAnchor::FollowingTail => list.scroll_to_end(cx),
+            ReadingAnchor::Anchored {
                 turn,
                 offset_in_item,
-                ..
+                block,
             } => {
                 if let Some(&index) = self.positions.borrow().get(turn) {
                     let mut offset = list.logical_scroll_top();
+                    let mut y = px(*offset_in_item);
+                    if let Some((key, clipped)) = block
+                        && let Some(viewport) = self.viewport.get()
+                        && offset.item_ix == index
+                        && let Some((_, _, bounds)) = self
+                            .painted_blocks
+                            .borrow()
+                            .iter()
+                            .find(|(t, k, _)| t == turn && k == key)
+                    {
+                        y = offset.offset_in_item + (bounds.top() - viewport.top()) + px(*clipped);
+                    }
                     offset.item_ix = index;
-                    offset.offset_in_item = px(*offset_in_item);
+                    offset.offset_in_item = y.max(px(0.));
                     list.scroll_to_offset(offset, cx);
                 }
             }
@@ -404,6 +493,25 @@ impl LiveReader {
     /// Applies an explicit disclosure independently of temporary search expansions.
     pub(crate) fn toggle(&mut self, turn: TurnKey, key: DisclosureKey, open: bool, cx: &mut App) {
         let Some(id) = &self.thread else { return };
+        if open && matches!(key, DisclosureKey::Attachment(_)) {
+            let entry = self.reading.entry(id.clone()).or_default();
+            for ((existing_turn, existing_key), state) in &mut entry.disclosure {
+                if existing_turn == &turn
+                    && matches!(existing_key, DisclosureKey::Attachment(_))
+                    && existing_key != &key
+                    && *state == Disclosure::ManualOpen
+                {
+                    *state = Disclosure::ManualClosed;
+                }
+            }
+            if let Some(find) = &mut self.find {
+                find.temporary_open.retain(|(existing_turn, existing_key)| {
+                    !(existing_turn == &turn
+                        && matches!(existing_key, DisclosureKey::Attachment(_))
+                        && existing_key != &key)
+                });
+            }
+        }
         let index = (turn.clone(), key);
         if let Some(find) = &mut self.find {
             find.temporary_open.remove(&index);
@@ -798,6 +906,8 @@ impl LiveReader {
     pub(crate) fn container(&self, scroller: AnyElement, p: HarnPalette, cx: &App) -> AnyElement {
         let viewport = self.viewport.clone();
         let measured = self.measured.clone();
+        let blocks = self.measured_blocks.clone();
+        let painted = self.painted_blocks.clone();
         let dispatch = self.dispatch.clone();
         let frame = self.frame.clone();
         let list = self.scroller.clone();
@@ -809,6 +919,7 @@ impl LiveReader {
             .w_full()
             .on_children_prepainted(move |bounds, w, cx| {
                 viewport.set(bounds.first().copied());
+                *painted.borrow_mut() = std::mem::take(&mut *blocks.borrow_mut());
                 // Only the latest painted geometry can prove an outcome was visible.
                 let actions = std::mem::take(&mut *measured.borrow_mut());
                 let generation = frame.get() + 1;

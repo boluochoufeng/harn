@@ -97,10 +97,15 @@ impl WorkbenchView {
             }
         };
         let id = ws.id.clone();
+        let open_notes = self
+            .live_working_tree_header_stats(&ws.id)
+            .map_or(0, |stats| stats.open_notes);
         let summary_row = h_flex()
             .id("workspace-summary")
             .test_support()
             .aria_label(summary.clone())
+            .flex_wrap()
+            .items_center()
             .gap_2()
             .text_size(px(12.5))
             .text_color(p.fg_2)
@@ -112,6 +117,36 @@ impl WorkbenchView {
                         .text_size(px(12.))
                         .child(div().text_color(p.diff_add_fg).child(format!("+{add}")))
                         .child(div().text_color(p.diff_del_fg).child(format!("−{del}"))),
+                )
+            })
+            .child(
+                button("new-canvas-open-diff", "Open Diff", p)
+                    .bg(p.elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.open_live_diff_with_intent(crate::review::OpenIntent::Review, w, cx);
+                    })),
+            )
+            .when(open_notes > 0, |row| {
+                let label = if open_notes == 1 {
+                    "Review 1 note".to_owned()
+                } else {
+                    format!("Review {open_notes} notes")
+                };
+                row.child(
+                    button("new-canvas-review-notes", label, p)
+                        .bg(p.running_bg)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .text_color(p.running_fg)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.open_live_diff_with_intent(
+                                crate::review::OpenIntent::Review,
+                                w,
+                                cx,
+                            );
+                        })),
                 )
             });
         let mut header = v_flex()

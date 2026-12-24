@@ -323,7 +323,7 @@ fn workspace_palette_and_jump_apply_distinct_attention_priorities() {
 }
 
 #[test]
-fn selection_remembers_tabs_consumes_one_jump_and_falls_back_after_removal() {
+fn selection_remembers_tabs_and_prunes_projected_history_priority() {
     let mut c = catalog();
     let mut n = NavigationState::default();
     n.reconcile(&c, &Default::default(), None);
@@ -333,22 +333,17 @@ fn selection_remembers_tabs_consumes_one_jump_and_falls_back_after_removal() {
     assert!(n.active_thread().is_none());
     n.select_workspace(&c, &c.workspaces[1].id);
     assert_eq!(n.active_thread(), Some(&c.threads[1].id));
-    n.jump(&c.threads[3]);
-    n.jump(&c.threads[3]);
-    n.select_thread(&c.threads[0]);
-    n.jump_back(&c);
-    assert_eq!(n.active_thread(), Some(&c.threads[1].id));
-    n.select_thread(&c.threads[2]);
-    n.jump_back(&c);
-    assert_eq!(n.active_thread(), Some(&c.threads[2].id));
-    n.jump(&c.threads[1]);
+    n.set_return_priority(Some(c.threads[2].id.clone()));
+    n.select_thread(&c.threads[3]);
+    assert_eq!(n.jump_thread(), Some(&c.threads[2].id));
+    n.select_thread(&c.threads[1]);
     let removed = c.apply(Update::Catalog(Box::new(Change::ThreadRemoved {
         thread_id: "parent".parse().unwrap(),
         workspace_id: "branch".parse().unwrap(),
         detached_child_ids: vec![],
     })));
     n.reconcile(&c, &removed, None);
-    n.jump_back(&c);
+    assert_eq!(n.jump_thread(), None);
     assert_eq!(n.active_thread(), Some(&c.threads[1].id));
     n.select_thread(&c.threads[0]);
     let removed = c.apply(Update::Catalog(Box::new(Change::ThreadRemoved {

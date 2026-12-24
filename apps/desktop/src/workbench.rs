@@ -7,6 +7,8 @@ mod interaction;
 mod layout;
 mod lifecycle;
 mod live;
+mod navigation;
+mod review;
 mod sidebar;
 mod stage_header;
 #[cfg(test)]
@@ -27,8 +29,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, ParentElement as _, Render, Styled as _, Subscription,
-    Task, Window, div, px,
+    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, ParentElement as _, Render, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use harn_client::ClientConfig;
 use harn_protocol::ClientKind;
@@ -40,7 +42,7 @@ use bindings::{
     CloseWindow, FocusComposer, ToggleDaemonStatus, ToggleDiff, ToggleSidebar, ToggleTheme,
 };
 use layout::{
-    MAX_DIFF_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX,
+    DiffPresentation, MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX,
     MIN_STAGE_WIDTH_PX, PaneId, WorkbenchLayout,
 };
 
@@ -62,7 +64,10 @@ use crate::fixtures::{
 };
 #[cfg(test)]
 use crate::review::DiffSelectionSnapshot;
-use crate::review::{DiffDocument, ReviewPanelAction, ReviewState, render_diff_panel};
+use crate::review::{
+    DiffDocument, DiffPanelChrome, InlineCardAction, OpenIntent, ReviewPanelAction, ReviewState,
+    render_diff_panel,
+};
 use crate::ui::{HarnAppearance, HarnFonts, HarnPalette, apply_harn_theme};
 
 /// Historical turn count for the small control replay scenario.
@@ -93,9 +98,12 @@ pub(crate) struct WorkbenchView {
     appearance: HarnAppearance,
     fonts: HarnFonts,
     layout: WorkbenchLayout,
+    diff_is_overlay: bool,
+    diff_return_focus: Option<(PaneId, FocusHandle)>,
     stage_view: StageView,
     content: WorkbenchContent,
     daemon: DaemonController<Self>,
+    navigation: navigation::ReturnStack,
     workers: workers::Workers,
     copy_feedback: Option<Task<()>>,
     modal: Option<(DialogId, Entity<lifecycle::Modal>)>,
@@ -110,6 +118,7 @@ enum WorkbenchContent {
         editor: Box<composing::Editor>,
         neutral_stage_focus: FocusHandle,
         reader: Box<crate::conversation::LiveReader>,
+        review: Box<review::LiveReview>,
     },
     Fixture(Box<Fixture>),
 }
@@ -181,21 +190,29 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (editor, input) = composing::Editor::new(window, cx);
+        let initial_palette = HarnPalette::for_appearance(HarnAppearance::Dark);
+        let (review, review_sub) = review::LiveReview::new(initial_palette, cx);
+        let review_focus = review.view.focus_handle().clone();
+        let review_focus_sub = cx.on_focus_in(&review_focus, window, |this, _, cx| {
+            this.layout.set_focused_pane(PaneId::Diff);
+            cx.notify();
+        });
         let mut view = Self::shell(
             WorkbenchContent::Live {
                 decisions: Default::default(),
                 editor,
                 neutral_stage_focus: cx.focus_handle(),
                 reader: Box::new(crate::conversation::LiveReader::new(cx)),
+                review,
             },
             bootstrap,
-            vec![input],
+            vec![input, review_sub, review_focus_sub],
             window,
             cx,
         );
         view.mount_editor(window, cx);
         view.mount_reader(window, cx);
-        let _ = view.layout.toggle_diff();
+        let _ = view.layout.close_diff();
         view.focus_active_center(window, cx);
         view
     }
@@ -358,6 +375,7 @@ impl WorkbenchView {
         let (daemon, daemon_subs) = DaemonController::new(
             daemon_bootstrap,
             |this: &mut Self| &mut this.daemon,
+            Self::reconcile_navigation,
             window,
             cx,
         );
@@ -379,8 +397,11 @@ impl WorkbenchView {
             appearance: HarnAppearance::Dark,
             fonts: HarnFonts::global(cx),
             layout: WorkbenchLayout::new(),
+            diff_is_overlay: false,
+            diff_return_focus: None,
             stage_view: StageView::Conversation,
             daemon,
+            navigation: Default::default(),
             workers: Default::default(),
             copy_feedback: None,
             modal: None,
@@ -538,22 +559,36 @@ impl WorkbenchView {
     /// Returns the virtualized Diff viewer state entity.
     #[cfg(test)]
     fn diff_state(&self) -> &Entity<DiffState> {
-        let fixture = self.fixture();
-        fixture.review.diff_state()
+        self.review_state().diff_state()
     }
 
     /// Returns the active revisioned Diff domain document.
     #[cfg(test)]
     fn diff_document(&self) -> &DiffDocument {
-        let fixture = self.fixture();
-        fixture.review.document()
+        self.review_state().document()
     }
 
     /// Returns the latest resolved dual-side Diff selection snapshot, if any.
     #[cfg(test)]
     fn diff_selection(&self) -> Option<&DiffSelectionSnapshot> {
-        let fixture = self.fixture();
-        fixture.review.selection()
+        self.review_state().selection()
+    }
+
+    /// Returns the Diff inspector review state for headless GPUI verification.
+    #[cfg(test)]
+    fn diff_review(&self) -> &ReviewState {
+        self.review_state()
+    }
+
+    /// Returns mutable access to the Diff inspector review state for tests.
+    #[cfg(test)]
+    fn diff_review_mut(&mut self) -> &mut ReviewState {
+        self.review_state_mut()
+    }
+
+    /// Returns whether the Diff panel is currently rendered as a floating overlay drawer.
+    pub(super) const fn diff_is_overlay(&self) -> bool {
+        self.diff_is_overlay
     }
 
     /// Returns the current daemon connection state model.
@@ -583,6 +618,7 @@ impl WorkbenchView {
     fn toggle_daemon_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.stage_view {
             StageView::Conversation => {
+                self.cancel_navigation();
                 self.stage_view = StageView::DaemonStatus;
                 self.focus_active_center(window, cx);
             }
@@ -673,11 +709,13 @@ impl WorkbenchView {
     }
 
     fn open_diff_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.layout.diff().is_visible() {
-            let _ = self.layout.toggle_diff();
+        if matches!(&self.content, WorkbenchContent::Live { .. }) {
+            self.open_live_diff_with_intent(OpenIntent::Review, window, cx);
+            return;
         }
+        let _ = self.layout.open_diff();
         self.layout.set_focused_pane(PaneId::Diff);
-        let focus_handle = self.fixture().review.diff_state().focus_handle(cx);
+        let focus_handle = self.review_state().diff_state().focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
     }
@@ -694,28 +732,55 @@ impl WorkbenchView {
         }
     }
 
+    fn enter_diff_overlay(&mut self, window: &Window, cx: &App) {
+        self.diff_return_focus = window
+            .focused(cx)
+            .filter(|focus| !self.review_state().focus_handle().contains(focus, window))
+            .map(|focus| (self.layout.focused_pane(), focus));
+        self.disarm_composer_stop();
+        self.diff_is_overlay = true;
+    }
+
     fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let diff_had_focus = match &self.content {
-            WorkbenchContent::Fixture(f) => f.review.focus_handle().contains_focused(window, cx),
-            WorkbenchContent::Live { .. } => false,
-        };
-        let return_target = self.layout.toggle_diff();
         if !self.layout.diff().is_visible()
-            && (return_target == Some(PaneId::Composer) || diff_had_focus)
+            && matches!(&self.content, WorkbenchContent::Live { .. })
         {
-            self.focus_active_center(window, cx);
-        } else {
-            cx.notify();
+            self.open_live_diff_with_intent(OpenIntent::Review, window, cx);
+            return;
         }
+        let diff_had_focus = self
+            .review_state()
+            .focus_handle()
+            .contains_focused(window, cx);
+        let return_target = self.layout.toggle_diff();
+        if !self.layout.diff().is_visible() {
+            let was_overlay = self.diff_is_overlay;
+            self.diff_is_overlay = false;
+            if let Some(review) = self.live_review_mut() {
+                review.dismiss_controls();
+            }
+            if let Some((pane, focus)) = self.diff_return_focus.take()
+                && (was_overlay || diff_had_focus)
+                && self.root_focus.contains(&focus, window)
+            {
+                self.layout.set_focused_pane(pane);
+                window.focus(&focus, cx);
+                cx.notify();
+                return;
+            }
+            if return_target == Some(PaneId::Composer) || diff_had_focus {
+                self.focus_active_center(window, cx);
+                return;
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.appearance = self.appearance.toggled();
         apply_harn_theme(self.appearance, cx);
         let palette = HarnPalette::for_appearance(self.appearance);
-        if let WorkbenchContent::Fixture(f) = &mut self.content {
-            f.review.apply_palette(palette, cx);
-        }
+        self.review_state().apply_palette(palette, cx);
         cx.notify();
     }
 
@@ -871,6 +936,27 @@ impl WorkbenchView {
         {
             return false;
         }
+        if self.escape_review(window, cx) {
+            return true;
+        }
+        if let WorkbenchContent::Fixture(fixture) = &mut self.content
+            && fixture.review.escape_focused_inline_editor(window, cx)
+        {
+            self.layout.set_focused_pane(PaneId::Diff);
+            cx.notify();
+            return true;
+        }
+        // Close a narrow-window Diff overlay drawer before dismissing background conversation
+        // overlays or arming/firing double-Esc Stop.
+        if self.diff_is_overlay && self.layout.diff().is_visible() {
+            self.disarm_composer_stop();
+            self.toggle_diff(window, cx);
+            return true;
+        }
+        if self.stage_view == StageView::DaemonStatus {
+            self.show_conversation_stage(window, cx);
+            return true;
+        }
         if self.dismiss_editor(window, cx) {
             return true;
         }
@@ -879,10 +965,6 @@ impl WorkbenchView {
             return true;
         }
         if self.escape_queue(window, cx) || self.escape_question(window, cx) {
-            return true;
-        }
-        if self.stage_view == StageView::DaemonStatus {
-            self.show_conversation_stage(window, cx);
             return true;
         }
         if self.interrupt(cx) {
@@ -916,10 +998,83 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(&self.content, WorkbenchContent::Live { .. }) {
+            self.handle_live_review_action(action, window, cx);
+            return;
+        }
         match action {
             ReviewPanelAction::Refresh => self.refresh_diff_snapshot(cx),
             ReviewPanelAction::Close => self.toggle_diff(window, cx),
+            ReviewPanelAction::AddAnnotation(range) => {
+                let opened = self.fixture_mut().review.handle_add_annotation(
+                    &range,
+                    window,
+                    cx,
+                    Self::handle_fixture_inline_card_action,
+                );
+                if opened {
+                    self.layout.set_focused_pane(PaneId::Diff);
+                }
+                cx.notify();
+            }
+            ReviewPanelAction::InlineCard(card_action) => {
+                self.handle_fixture_inline_card_action(card_action, window, cx);
+            }
+            ReviewPanelAction::ToggleScopeMenu
+            | ReviewPanelAction::SelectScope(_)
+            | ReviewPanelAction::ClearTurnFilter
+            | ReviewPanelAction::DismissTargetBanner
+            | ReviewPanelAction::SwitchTargetScope(_)
+            | ReviewPanelAction::ViewTargetCurrentFile => {}
         }
+    }
+
+    fn handle_fixture_inline_card_action(
+        &mut self,
+        action: InlineCardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(&self.content, WorkbenchContent::Fixture(_)) {
+            return;
+        }
+        match action {
+            InlineCardAction::StartEdit(note_id) => {
+                if self.fixture_mut().review.start_inline_edit(
+                    &note_id,
+                    window,
+                    cx,
+                    Self::handle_fixture_inline_card_action,
+                ) {
+                    self.layout.set_focused_pane(PaneId::Diff);
+                }
+            }
+            InlineCardAction::Save(key) => {
+                if self
+                    .fixture_mut()
+                    .review
+                    .save_inline_editor(&key, window, cx)
+                {
+                    self.layout.set_focused_pane(PaneId::Diff);
+                }
+            }
+            InlineCardAction::Cancel(key) => {
+                if self
+                    .fixture_mut()
+                    .review
+                    .cancel_inline_editor(&key, window, cx)
+                {
+                    self.layout.set_focused_pane(PaneId::Diff);
+                }
+            }
+            InlineCardAction::Status(..)
+            | InlineCardAction::View(..)
+            | InlineCardAction::Changed(_) => {}
+            InlineCardAction::Delete(note_id) => {
+                self.fixture_mut().review.delete_inline_note(&note_id);
+            }
+        }
+        cx.notify();
     }
 
     fn handle_conversation_action(
@@ -989,24 +1144,38 @@ impl Render for WorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = HarnPalette::for_appearance(self.appearance);
         let sidebar_visible = self.layout.sidebar().is_visible();
-        let diff_visible = self.layout.diff().is_visible();
+        let viewport_width = f32::from(_window.viewport_size().width);
+        let diff_presentation = self.layout.diff_presentation(viewport_width);
+        if !diff_presentation.is_overlay() {
+            self.diff_return_focus = None;
+            self.diff_is_overlay = false;
+        } else if !self.diff_is_overlay {
+            self.enter_diff_overlay(_window, cx);
+        }
         let mono_font = self.fonts.mono.clone();
 
         if matches!(&self.content, WorkbenchContent::Live { .. }) {
             self.sync_decisions(_window, cx);
+            self.sync_review(cx);
             self.sync_editor(_window, cx);
         }
         let questions = self.has_questions();
         if let WorkbenchContent::Live { reader, editor, .. } = &mut self.content {
             reader.set_pending(editor.has_pending());
-            let mut width = f32::from(_window.viewport_size().width);
+            let mut width = viewport_width;
             if sidebar_visible {
                 width -= self.layout.sidebar_width_px();
             }
-            if diff_visible {
-                width -= self.layout.diff_width_px();
-            }
+            // Only docked Diff subtracts from the reading column; Overlay drawers float above.
+            width -= diff_presentation.docked_width_px();
             let status = self.daemon.status();
+            let workspace = status
+                .navigation
+                .active_workspace
+                .as_ref()
+                .and_then(|id| status.catalog.as_ref()?.workspace(id))
+                .map(|ws| (ws.id.clone(), ws.path.clone()));
+            reader.set_workspace(workspace);
             let thread = status
                 .navigation
                 .active_thread()
@@ -1021,25 +1190,38 @@ impl Render for WorkbenchView {
             reader.refresh_find(&status.timeline, Self::reader_mut, cx);
         }
         self.sync_workers(cx);
+        self.sync_navigation(_window, cx);
         let view = cx.entity().downgrade();
-        let mut split =
-            h_resizable(self.layout.split_layout_key()).on_resize(move |state, _, cx| {
-                let sizes: Vec<f32> = state
-                    .read(cx)
-                    .sizes()
-                    .iter()
-                    .map(|width| f32::from(*width))
-                    .collect();
-                let _ = view.update(cx, |this, cx| {
-                    this.layout.record_split_sizes(&sizes);
-                    cx.notify();
-                });
+        // GPUI remembers the first measured width. A constrained dock needs a fresh split
+        // when its budget changes so it can grow back to the preferred width.
+        let split_key = self.layout.split_layout_key_for(diff_presentation);
+        let split = match diff_presentation {
+            DiffPresentation::Docked {
+                effective_width_px, ..
+            } if effective_width_px < self.layout.diff_width_px() => {
+                h_resizable((split_key, effective_width_px.to_bits() as usize))
+            }
+            _ => h_resizable(split_key),
+        };
+        let mut split = split.on_resize(move |state, _, cx| {
+            let sizes: Vec<f32> = state
+                .read(cx)
+                .sizes()
+                .iter()
+                .map(|width| f32::from(*width))
+                .collect();
+            let _ = view.update(cx, |this, cx| {
+                this.layout
+                    .record_split_sizes_for(diff_presentation, &sizes);
+                cx.notify();
             });
+        });
 
         if sidebar_visible {
             split = split.child(
                 resizable_panel()
                     .size(px(self.layout.sidebar_width_px()))
+                    .fixed()
                     .size_range(px(MIN_SIDEBAR_WIDTH_PX)..px(MAX_SIDEBAR_WIDTH_PX))
                     .child(self.render_sidebar(palette, cx)),
             );
@@ -1085,17 +1267,27 @@ impl Render for WorkbenchView {
                     .into_any_element(),
                 }),
         );
-        if diff_visible {
+        if let DiffPresentation::Docked {
+            effective_width_px,
+            max_budget_px,
+        } = diff_presentation
+        {
+            let fixture_chrome = DiffPanelChrome::fixture();
             split = split.child(
                 resizable_panel()
-                    .size(px(self.layout.diff_width_px()))
-                    .size_range(px(MIN_DIFF_WIDTH_PX)..px(MAX_DIFF_WIDTH_PX))
+                    .size(px(effective_width_px))
+                    .fixed()
+                    .size_range(px(MIN_DIFF_WIDTH_PX)..px(max_budget_px))
                     .child(match &self.content {
-                        WorkbenchContent::Live { .. } => self.render_live_diff(palette, cx),
+                        WorkbenchContent::Live { .. } => {
+                            self.render_live_diff(diff_presentation, palette, cx)
+                        }
                         WorkbenchContent::Fixture(f) => render_diff_panel(
                             &f.review,
+                            &fixture_chrome,
+                            None,
                             palette,
-                            mono_font,
+                            mono_font.clone(),
                             Self::handle_review_panel_action,
                             cx,
                         )
@@ -1103,6 +1295,63 @@ impl Render for WorkbenchView {
                     }),
             );
         }
+
+        let overlay_drawer = if let DiffPresentation::Overlay { width_px } = diff_presentation {
+            let mut fixture_chrome = DiffPanelChrome::fixture();
+            fixture_chrome.is_overlay = true;
+            let drawer_panel = match &self.content {
+                WorkbenchContent::Live { .. } => {
+                    self.render_live_diff(diff_presentation, palette, cx)
+                }
+                WorkbenchContent::Fixture(f) => render_diff_panel(
+                    &f.review,
+                    &fixture_chrome,
+                    None,
+                    palette,
+                    mono_font,
+                    Self::handle_review_panel_action,
+                    cx,
+                )
+                .into_any_element(),
+            };
+            Some(
+                div()
+                    .id("diff-overlay-layer")
+                    .occlude()
+                    .test_support()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .child(
+                        div()
+                            .id("diff-overlay-scrim")
+                            .test_support()
+                            .flex_1()
+                            .h_full()
+                            .bg(palette.canvas.opacity(0.45))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.disarm_composer_stop();
+                                    this.toggle_diff(window, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("diff-overlay-drawer")
+                            .test_support()
+                            .w(px(width_px))
+                            .h_full()
+                            .flex_shrink_0()
+                            .shadow_lg()
+                            .child(drawer_panel),
+                    ),
+            )
+        } else {
+            None
+        };
 
         div()
             .id("harn-workbench-root")
@@ -1138,13 +1387,22 @@ impl Render for WorkbenchView {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputEnter, window, cx| {
-                // Consume `submit_on_enter`'s propagated Enter so macOS does not forward it back
-                // through `NSTextInputContext` and test `dispatch_keystroke` does not inject `\n`.
-                let input = match &this.content {
-                    WorkbenchContent::Live { editor, .. } => &editor.view.input,
-                    WorkbenchContent::Fixture(f) => f.conversation.composer(),
+                // Consume propagated Enter from Composer (`submit_on_enter`) and inline Diff note
+                // editors (`Mod+Enter`) so macOS does not forward it back through
+                // `NSTextInputContext` and test `dispatch_keystroke` does not inject `\n`.
+                let focused_composer = match &this.content {
+                    WorkbenchContent::Live { editor, .. } => {
+                        editor.view.input.focus_handle(cx).is_focused(window)
+                    }
+                    WorkbenchContent::Fixture(f) => f
+                        .conversation
+                        .composer()
+                        .focus_handle(cx)
+                        .is_focused(window),
                 };
-                if !input.focus_handle(cx).is_focused(window) {
+                let focused_inline_review =
+                    this.review_state().has_focused_inline_editor(window, cx);
+                if !focused_composer && !focused_inline_review {
                     cx.propagate();
                 }
             }))
@@ -1159,6 +1417,9 @@ impl Render for WorkbenchView {
                 this.toggle_sidebar(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDiff, window, cx| {
+                if this.batch_visible() {
+                    return;
+                }
                 if crate::ui::composing(window, cx) {
                     tracing::debug!(
                         action = "toggle_diff",
@@ -1169,6 +1430,9 @@ impl Render for WorkbenchView {
                 this.toggle_diff(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                if this.batch_visible() {
+                    return;
+                }
                 if crate::ui::composing(window, cx) {
                     tracing::debug!(
                         action = "focus_composer",
@@ -1194,6 +1458,9 @@ impl Render for WorkbenchView {
                 this.toggle_theme(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDaemonStatus, window, cx| {
+                if this.batch_visible() {
+                    return;
+                }
                 if crate::ui::composing(window, cx) {
                     tracing::debug!(
                         action = "toggle_daemon_status",
@@ -1212,6 +1479,7 @@ impl Render for WorkbenchView {
                     mods.control && !mods.platform
                 };
                 if primary
+                    && !this.batch_visible()
                     && !mods.alt
                     && !mods.shift
                     && let Ok(index @ 1..=9) = key.key.parse::<usize>()
@@ -1232,11 +1500,14 @@ impl Render for WorkbenchView {
                     guard.on_enter_key_up();
                 }
             }))
+            .relative()
             .size_full()
             .font_family(self.fonts.ui.clone())
             .bg(palette.canvas)
             .text_color(palette.fg)
             .child(split)
+            .children(overlay_drawer)
+            .children(self.render_batch_dialog(palette, cx))
     }
 }
 

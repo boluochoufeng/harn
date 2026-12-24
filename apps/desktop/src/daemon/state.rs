@@ -5,14 +5,15 @@ mod reconnect;
 
 pub(super) use reconnect::ErrorDisposition;
 use reconnect::Reconnect;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::timeline::{HistoryCoverage, StreamChunk, ThreadTimelineStore};
 use harn_client::{ClientConfig, ClientError, ClientErrorCategory, ConnectionError, TimeoutStage};
 use harn_protocol::{
-    EventAppendedNotification, EventSeq, SystemHelloResult, SystemStatusResult, ThreadEventCursor,
-    ThreadEventsResult, ThreadId, ThreadStreamSnapshotNotification,
+    EventAppendedNotification, EventPayload, EventSeq, SystemHelloResult, SystemStatusResult,
+    ThreadEventCursor, ThreadEventsResult, ThreadId, ThreadStreamSnapshotNotification,
+    ToolCallInput, ToolCallKind, WorkspaceId,
 };
 
 use crate::catalog::{CatalogState, DaemonOpId, NavigationState, RemovalLocks, Update};
@@ -278,6 +279,8 @@ pub(crate) struct DaemonStatusModel {
     pub(crate) synced: bool,
     /// Keeps deletion locks until response or connection teardown.
     pub(crate) locks: RemovalLocks,
+    /// Workspaces whose live diff caches were invalidated by committed thread/tool events.
+    dirty_diff_workspaces: HashSet<WorkspaceId>,
 }
 
 impl DaemonStatusModel {
@@ -307,7 +310,13 @@ impl DaemonStatusModel {
             navigation: NavigationState::default(),
             synced: false,
             locks: RemovalLocks::default(),
+            dirty_diff_workspaces: HashSet::new(),
         }
+    }
+
+    /// Drains workspaces invalidated by committed turn or file-change events since the last poll.
+    pub(super) fn take_dirty_diff_workspaces(&mut self) -> Vec<WorkspaceId> {
+        self.dirty_diff_workspaces.drain().collect()
     }
 
     /// Returns the resolved socket path for diagnostics.
@@ -367,6 +376,7 @@ impl DaemonStatusModel {
         self.status_error = None;
         self.status_request = None;
         self.locks = RemovalLocks::default();
+        self.dirty_diff_workspaces.clear();
     }
 
     /// Retires the old session before scheduling a new handshake.
@@ -459,17 +469,33 @@ impl DaemonStatusModel {
             Event::Appended(n) if self.synced => {
                 // Lag replay can precede the catalog boundary on the live wire.
                 self.observe_seq(n.seq);
-                if self
+                let Some(workspace_id) = self
                     .catalog
                     .as_ref()
                     .and_then(|c| c.thread(&n.thread_id))
-                    .is_none()
-                {
+                    .map(|t| t.workspace_id.clone())
+                else {
                     return false;
-                }
+                };
+                // Track diff invalidation across all threads in the workspace (including non-active
+                // sibling threads) before early-returning for non-active timeline updates.
+                let marks_diff_dirty = match &n.payload {
+                    EventPayload::TurnCompleted(_) => true,
+                    EventPayload::ToolResult(result) => {
+                        !result.file_changes.is_empty()
+                            || result.kind == ToolCallKind::FileChange
+                            || matches!(
+                                result.input.as_deref(),
+                                Some(ToolCallInput::FileChange { changes }) if !changes.is_empty()
+                            )
+                    }
+                    _ => false,
+                };
+                let dirty_added =
+                    marks_diff_dirty && self.dirty_diff_workspaces.insert(workspace_id);
                 let changed = self.navigation.active_thread() == Some(&n.thread_id);
                 self.append(*n);
-                return changed;
+                return changed || dirty_added;
             }
             Event::StreamSnapshot(n) if self.synced => {
                 let Some(t) = self.catalog.as_ref().and_then(|c| c.thread(&n.thread_id)) else {
@@ -488,6 +514,7 @@ impl DaemonStatusModel {
                 self.projection.0 += 1;
                 self.pending.clear();
                 self.errors.clear();
+                self.dirty_diff_workspaces.clear();
                 let statuses = next
                     .threads
                     .iter()
@@ -515,6 +542,7 @@ impl DaemonStatusModel {
                 self.synced = false;
                 self.pending.clear();
                 self.recovery.clear();
+                self.dirty_diff_workspaces.clear();
             }
             Event::Update(update) if self.synced => {
                 let catalog = self
@@ -1136,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_jump_origin_precedes_other_idle_conversations() {
+    fn idle_return_thread_precedes_other_idle_conversations() {
         let mut m = connected();
         let mut snapshot = running_catalog();
         let Event::Snapshot { catalog, .. } = &mut snapshot else {
@@ -1153,7 +1181,10 @@ mod tests {
         }
         m.apply_event(DaemonEvent(m.session, snapshot));
         select(&mut m, "z");
-        m.navigation.jump(&m.catalog.as_ref().unwrap().threads[0]);
+        m.navigation
+            .set_return_priority(m.navigation.active_thread().cloned());
+        m.navigation
+            .select_thread(&m.catalog.as_ref().unwrap().threads[0]);
         let bg = m.background_pages();
         assert_eq!(
             bg.iter().map(|r| r.thread.as_str()).collect::<Vec<_>>(),

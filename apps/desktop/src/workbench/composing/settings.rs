@@ -150,10 +150,14 @@ impl WorkbenchView {
             .map(|p| p.id.clone())
         };
         let configured = account.as_ref().is_some_and(|id| c.provider(id).is_some());
-        if id.is_none()
+        let needs_brief = id.is_none()
             || self.editor().draft().is_some_and(|d| {
                 editing::mention(&d.text, self.editor().view.input.read(cx).cursor()).is_some()
-            })
+            });
+        if needs_brief
+            && !self
+                .live_review()
+                .is_some_and(|review| review.fetching_working_tree(ws))
         {
             self.daemon.load_brief(ws.clone(), cx);
         }
@@ -167,7 +171,8 @@ impl WorkbenchView {
                 cx,
             );
         }
-        let config = self.configuration(ws, account);
+        let config =
+            self.configuration(ws, account, self.daemon.status().navigation.active_thread());
         if let Some(key) = &config.model_probe {
             self.daemon
                 .probe(key.clone(), ProbeFreshness::CachedOrProbe, cx);
@@ -175,17 +180,45 @@ impl WorkbenchView {
         self.editor_mut().config = config;
     }
 
+    /// Resolves workspace choices independently of any active thread session.
+    pub(in crate::workbench) fn review_thread_params(
+        &self,
+        ws: &WorkspaceId,
+    ) -> Option<harn_protocol::ThreadCreateParams> {
+        let catalog = self.daemon.status().catalog.as_ref()?;
+        let provider = new_provider(
+            &catalog.provider_instances,
+            self.editor()
+                .choices
+                .get(ws)
+                .and_then(|s| s.account.as_ref()),
+        )?;
+        let config = self.configuration(ws, Some(provider.id.clone()), None);
+        Some(harn_protocol::ThreadCreateParams {
+            workspace_id: ws.clone(),
+            client_request_id: Some(
+                harn_protocol::ClientRequestId::try_new(uuid::Uuid::new_v4().to_string())
+                    .expect("UUIDs are nonempty printable identifiers"),
+            ),
+            provider_instance_id: config.account?,
+            model_id: config.model,
+            permission_mode: config.permission,
+            title: Some("Review notes".into()),
+        })
+    }
+
     fn configuration(
         &self,
         ws: &WorkspaceId,
         account: Option<ProviderInstanceId>,
+        thread: Option<&ThreadId>,
     ) -> Configuration {
         let state = self.daemon.status();
         let c = state
             .catalog
             .as_ref()
             .expect("settings require a selected workspace");
-        let t = state.navigation.active_thread().and_then(|id| c.thread(id));
+        let t = thread.and_then(|id| c.thread(id));
         let mut cfg = Configuration {
             turn: t.and_then(|t| Some((t.id.clone(), t.status.active_turn_id()?.clone()))),
             ..Default::default()

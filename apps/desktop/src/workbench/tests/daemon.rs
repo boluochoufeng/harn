@@ -195,9 +195,19 @@ fn discovery_response(req: &RpcRequest) -> Option<RpcResponse> {
         "provider.probe_health" => {
             json!({"instances":[{"instance_id":params["instance_id"],"driver_kind":"codex","label":"Codex","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"}}}]})
         }
+        "annotation.list" => {
+            assert!(matches!(
+                params["reconcile"].as_str(),
+                Some("live" | "skip")
+            ));
+            json!({"annotations":[],"pending_batches":[]})
+        }
         "workspace.diff" => {
-            assert_eq!(params["detail"], "summary");
-            json!({"workspace_id":params["workspace_id"],"detail":"summary","scope":"working_tree","base_ref":"main","files":[],"total_additions":0,"total_deletions":0,"is_truncated":false})
+            assert!(matches!(
+                params["detail"].as_str(),
+                Some("summary" | "full")
+            ));
+            json!({"workspace_id":params["workspace_id"],"detail":params["detail"],"scope":params["scope"],"base_ref":"main","files":[],"total_additions":0,"total_deletions":0,"is_truncated":false})
         }
         _ => return None,
     };
@@ -1444,7 +1454,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
             "composer-send-circle",
             "sidebar-connect-ssh",
             "project-row-harn",
-            "live-diff",
+            "harn-diff-panel",
         ] {
             assert!(window.find_all(id).is_empty());
         }
@@ -1452,8 +1462,8 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
     });
     draw_frame(&mut vcx);
     vcx.update(|window, cx| {
-        assert_eq!(window.find_all("live-diff").len(), 1);
-        window.click("live-close-diff", cx);
+        assert_eq!(window.find_all("harn-diff-panel").len(), 1);
+        window.click("diff-collapse-btn", cx);
     });
     start.send(()).unwrap();
     wait_until(&mut vcx, WAIT_TIMEOUT, "resync in progress", |vcx| {

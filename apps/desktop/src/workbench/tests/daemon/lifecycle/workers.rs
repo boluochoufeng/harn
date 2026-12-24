@@ -446,7 +446,7 @@ fn leaving_the_assignment_cancels_backward_scroll_and_discards_late_pages(cx: &m
     );
     d.workers(&batch("a", "auto", vec![pending()]));
     d.wait("worker-outcome-a0");
-    d.cx.update(|_, cx| assert!(d.view.read(cx).workers.destination.is_none()));
+    d.cx.update(|_, cx| assert!(d.view.read(cx).navigation.target.is_none()));
     assert!(!d.has("worker-error") && d.requests.try_recv().is_err());
 }
 

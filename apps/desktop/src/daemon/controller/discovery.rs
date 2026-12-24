@@ -1,6 +1,7 @@
 //! Scopes provider capabilities and workspace summaries to a committed subscription.
 
 use super::{DaemonController, Operation};
+use crate::catalog::DaemonOpId;
 use crate::daemon::state::{ProjectionGen, SessionGen};
 use crate::provider::{ProbeKey, ProbeState, Probes};
 use gpui_kit::Context;
@@ -26,6 +27,7 @@ pub(super) struct Discovery {
     scope: (SessionGen, ProjectionGen),
     probes: Probes,
     briefs: HashMap<WorkspaceId, Brief>,
+    in_flight_briefs: HashMap<WorkspaceId, DaemonOpId>,
 }
 
 impl<V: 'static> DaemonController<V> {
@@ -40,6 +42,7 @@ impl<V: 'static> DaemonController<V> {
             self.discovery.scope = self.scope();
             self.discovery.probes.reset();
             self.discovery.briefs.clear();
+            self.discovery.in_flight_briefs.clear();
         }
     }
 
@@ -103,25 +106,57 @@ impl<V: 'static> DaemonController<V> {
     /// Reopens a failed summary for manual retry.
     pub(crate) fn retry_brief(&mut self, id: &WorkspaceId) {
         self.discovery.briefs.remove(id);
+        self.discovery.in_flight_briefs.remove(id);
+    }
+
+    /// Synchronizes the unified Working-tree `Brief` from an authoritative `WorkingTree` diff
+    /// response so `NewThreadCanvas`, `@` mentions, and `StageHeader` share one source of truth.
+    ///
+    /// Ignores `AgainstBase` responses to preserve strict scope isolation.
+    pub(crate) fn sync_brief_from_working_tree(&mut self, result: WorkspaceDiffResult) {
+        self.sync_discovery();
+        if result.scope != DiffScope::WorkingTree {
+            return;
+        }
+        self.discovery.in_flight_briefs.remove(&result.workspace_id);
+        self.discovery
+            .briefs
+            .insert(result.workspace_id.clone(), Brief::Ready(result));
+    }
+
+    /// Refreshes an already-loaded `WorkingTree` summary in the background without flashing a
+    /// loading placeholder over existing discovery data.
+    pub(crate) fn refresh_brief_in_background(&mut self, id: WorkspaceId, cx: &mut Context<V>) {
+        self.sync_discovery();
+        if self.brief(&id).is_some() {
+            self.request_brief(id, cx);
+        }
     }
 
     /// Requests only file metadata, never hunks.
     pub(crate) fn load_brief(&mut self, id: WorkspaceId, cx: &mut Context<V>) {
         self.sync_discovery();
-        if !self.status.synced || self.brief(&id).is_some() {
-            return;
+        if self.brief(&id).is_none() {
+            self.request_brief(id, cx);
         }
+    }
+
+    fn request_brief(&mut self, id: WorkspaceId, cx: &mut Context<V>) {
         let params = WorkspaceDiffParams {
             workspace_id: id.clone(),
             scope: DiffScope::WorkingTree,
             detail: DiffDetail::Summary,
         };
-        let Some((_, rx)) = self.request(Operation::Query, move |h| async move {
+        let Some((ticket, rx)) = self.request(Operation::Query, move |h| async move {
             h.workspace_diff(&params).await
         }) else {
             return;
         };
-        self.discovery.briefs.insert(id.clone(), Brief::Loading);
+        self.discovery.in_flight_briefs.insert(id.clone(), ticket);
+        self.discovery
+            .briefs
+            .entry(id.clone())
+            .or_insert(Brief::Loading);
         let scope = self.scope();
         let project = self.project;
         cx.spawn(async move |this, cx| {
@@ -139,10 +174,17 @@ impl<V: 'static> DaemonController<V> {
             };
             let _ = this.update(cx, |v, cx| {
                 let c = project(v);
-                if c.scope() == scope && c.status.synced {
-                    c.discovery.briefs.insert(id, brief);
-                    cx.notify();
+                // A Full response retires outstanding summaries. Only a new invalidation
+                // can subsequently refresh discovery without replacing the viewer document.
+                if c.scope() != scope
+                    || !c.status.synced
+                    || c.discovery.in_flight_briefs.get(&id) != Some(&ticket)
+                {
+                    return;
                 }
+                c.discovery.in_flight_briefs.remove(&id);
+                c.discovery.briefs.insert(id, brief);
+                cx.notify();
             });
         })
         .detach();

@@ -3,7 +3,7 @@
 use super::find::FindSession;
 use super::live_status::{HEIGHT, LiveStatusBar, StatusPlacement};
 use super::navigation::{
-    DisclosureKey as Key, Dispatch, ReadingAction, ReadingPosition, ThreadReading,
+    DisclosureKey as Key, Dispatch, ReadingAction, ReadingAnchor, ThreadReading,
 };
 use super::primitives::{
     format_clock_hm, format_duration_compact, format_tokens_compact, render_chevron,
@@ -27,12 +27,14 @@ use gpui_kit::{
 };
 use harn_protocol::{
     AssistantMessagePhase, EventPayload, SubAgentActivityKind, Thread, ThreadId, ThreadStatus,
-    ToolCallStatus,
+    ToolCallStatus, WorkspaceId,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+
+type BlockGeometry = Rc<RefCell<Vec<(TurnKey, BlockKey, gpui_kit::Bounds<gpui_kit::Pixels>)>>>;
 
 pub(super) type TextKey = (TurnKey, BlockKey);
 
@@ -52,18 +54,23 @@ pub(crate) struct LiveReader {
     pub(super) find: Option<FindSession>,
     pub(super) dispatch: Dispatch,
     pub(super) copied: Option<String>,
+    pub(super) edit_feedback: Option<(TurnKey, SharedString, gpui_kit::Task<()>)>,
     pub(super) breadcrumb: Option<(TurnKey, usize, String)>,
     pub(super) earlier: bool,
     pub(super) loading: bool,
     pub(super) rail_open: bool,
     pub(super) rail_hover: bool,
+    pub(super) measured_blocks: BlockGeometry,
+    pub(super) painted_blocks: BlockGeometry,
     pub(super) measured: Rc<RefCell<Vec<ReadingAction>>>,
     pub(super) frame: Rc<std::cell::Cell<u64>>,
     pub(super) viewport: Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
-    pub(super) anchor: Option<ReadingPosition>,
+    pub(super) anchor: Option<ReadingAnchor>,
     pub(super) earlier_focus: gpui_kit::FocusHandle,
     pub(super) scroller: Entity<MessageScrollerState>,
     pub(super) thread: Option<ThreadId>,
+    pub(super) workspace_id: Option<WorkspaceId>,
+    pub(super) workspace_root: Option<String>,
     pub(super) status: Option<ThreadStatus>,
     pub(super) rows: Vec<Arc<ProjectedTurn>>,
     pub(super) positions: Rc<RefCell<HashMap<TurnKey, usize>>>,
@@ -92,18 +99,23 @@ impl LiveReader {
             find: None,
             dispatch: Rc::new(|_, _, _| {}),
             copied: None,
+            edit_feedback: None,
             breadcrumb: None,
             earlier: false,
             loading: false,
             rail_open: false,
             rail_hover: false,
             viewport: Rc::default(),
+            measured_blocks: Rc::default(),
+            painted_blocks: Rc::default(),
             measured: Rc::default(),
             frame: Rc::default(),
             anchor: None,
             earlier_focus: cx.focus_handle(),
             scroller,
             thread: None,
+            workspace_id: None,
+            workspace_root: None,
             status: None,
             rows: vec![],
             positions: Rc::default(),
@@ -118,6 +130,35 @@ impl LiveReader {
             sources: HashMap::new(),
             replacement: 0,
         }
+    }
+
+    /// Updates the active workspace identity and root path used to normalize historical edit and
+    /// attachment paths for read-only Diff navigation.
+    pub(crate) fn set_workspace(&mut self, workspace: Option<(WorkspaceId, String)>) {
+        match workspace {
+            Some((id, root)) => {
+                self.workspace_id = Some(id);
+                self.workspace_root = Some(root);
+            }
+            None => {
+                self.workspace_id = None;
+                self.workspace_root = None;
+            }
+        }
+    }
+
+    /// Tracks the source row until the feedback timer expires or another jump supersedes it.
+    pub(crate) fn set_edit_feedback(
+        &mut self,
+        feedback: Option<(TurnKey, SharedString, gpui_kit::Task<()>)>,
+    ) {
+        self.edit_feedback = feedback;
+    }
+
+    /// Returns the reading width used for virtual row measurements.
+    #[cfg(test)]
+    pub(crate) fn reading_width(&self) -> f32 {
+        self.width
     }
 
     /// Borrows the list shared by measurement and rendering.
@@ -173,6 +214,8 @@ impl LiveReader {
             self.rail_hover = false;
             self.anchor = None;
             self.viewport.set(None);
+            self.painted_blocks.borrow_mut().clear();
+            self.measured_blocks.borrow_mut().clear();
             self.drawers.clear();
             self.selection = None;
             self.views.clear();
@@ -696,19 +739,28 @@ impl LiveReader {
                     _ => t.and_then(|t| self.committed(index, t, &b.key, p, cx)),
                 };
                 if let Some(item) = item {
-                    let mut wrap = div().w_full().child(item);
-                    if let Some(reveal) = b
+                    let measured = self.measured_blocks.clone();
+                    let turn = key.clone();
+                    let block = b.key.clone();
+                    let reveal = b
                         .decision()
-                        .and_then(|id| self.bar.read(cx).decision_target(id))
-                    {
-                        wrap = wrap.on_children_prepainted(move |bounds, w, _| {
-                            if let Some(card) = bounds.first()
-                                && reveal.replace(false)
-                            {
-                                w.request_autoscroll(*card);
-                            }
-                        });
-                    }
+                        .and_then(|id| self.bar.read(cx).decision_target(id));
+                    let wrap =
+                        div()
+                            .w_full()
+                            .child(item)
+                            .on_children_prepainted(move |bounds, w, _| {
+                                if let Some(card) = bounds.first() {
+                                    measured.borrow_mut().push((
+                                        turn.clone(),
+                                        block.clone(),
+                                        *card,
+                                    ));
+                                    if reveal.as_ref().is_some_and(|r| r.replace(false)) {
+                                        w.request_autoscroll(*card);
+                                    }
+                                }
+                            });
                     let element = wrap.id(("live-block", i)).into_any_element();
                     if b.work() && !is_pending_decision {
                         work_group.push(element);

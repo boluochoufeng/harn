@@ -21,10 +21,17 @@ use super::super::layout::{MAX_DIFF_WIDTH_PX, MIN_DIFF_WIDTH_PX, PaneId};
 use super::super::{ReplayDriver, WorkbenchView};
 use crate::fixtures::{DiffFixtureProfile, ReplayScenario, SampleCatalog, WorkbenchScenario};
 use crate::review::{
-    DiffAnchorSide, DiffDocument, DiffFileData, DiffFileKind, DiffLineKind, DiffSelectionKind,
-    INLINE_DIFF_MAX_LINES, resolve_selection_snapshot,
+    DiffAnchorSide, DiffDocument, DiffFileData, DiffFileKind, DiffHunkData, DiffLineKind,
+    DiffSelectionKind, INLINE_DIFF_MAX_LINES, InlineCardAction, InlineEditorKey, InlineNoteRecord,
+    ReviewPanelAction, SelectionEligibility, SelectionIneligibleReason, resolve_selection_snapshot,
 };
 use crate::ui::{HarnAppearance, apply_harn_theme};
+
+#[cfg(target_os = "macos")]
+const PRIMARY_ENTER: &str = "cmd-enter";
+
+#[cfg(not(target_os = "macos"))]
+const PRIMARY_ENTER: &str = "ctrl-enter";
 
 fn init_desktop_app(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -498,7 +505,9 @@ fn cross_screen_shift_and_drag_range_selection_preserve_offscreen_recycled_rows(
                 side: DiffAnchorSide::New,
                 start_line: 5,
                 end_line: 210,
-                annotation_eligible: false,
+                eligibility: SelectionEligibility::Ineligible(
+                    SelectionIneligibleReason::SpanExceedsLimit
+                ),
             }
         );
         assert_eq!(snap.lines.len(), 206);
@@ -617,7 +626,7 @@ fn cross_screen_shift_and_drag_range_selection_preserve_offscreen_recycled_rows(
                 side: DiffAnchorSide::New,
                 start_line: 10,
                 end_line: drag_end_line,
-                annotation_eligible: true,
+                eligibility: SelectionEligibility::Eligible,
             }
         );
         assert_eq!(snap.lines.len(), (drag_end_line - 10 + 1) as usize);
@@ -667,7 +676,7 @@ fn cross_screen_shift_and_drag_range_selection_preserve_offscreen_recycled_rows(
                 side: DiffAnchorSide::Old,
                 start_line: 12,
                 end_line: 14,
-                annotation_eligible: true,
+                eligibility: SelectionEligibility::Eligible,
             }
         );
         assert_eq!(snap.lines.len(), 3);
@@ -1251,6 +1260,851 @@ fn diff_chrome_click_focuses_diff_state_and_narrow_headers_stay_in_bounds(cx: &m
             diff_toggle.right() <= diff_body.left() && add_pane.right() <= diff_body.left(),
             "stage header buttons must stay left of diff panel: diff_left={:?}, diff_toggle={diff_toggle:?}, add_pane={add_pane:?}",
             diff_body.left()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn duplicate_deleted_and_added_files_and_renamed_old_side_isolate_selection_collapse_and_cards(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut visual_cx) = open_workbench_with(
+        WorkbenchScenario {
+            replay: ReplayScenario::Baseline,
+            diff: DiffFixtureProfile::SmallControl,
+            diff_refresh_interval: None,
+        },
+        size(px(1380.), px(880.)),
+        cx,
+    );
+
+    let next_rev = visual_cx.update(|_, cx| view.read(cx).diff_document().revision.next());
+    let deleted_dup = DiffFileData::new_from_hunks(
+        DiffFileKind::Deleted,
+        Some("src/recreated.rs".to_owned()),
+        None,
+        vec![
+            DiffHunkData::from_entries(
+                1,
+                0,
+                "",
+                vec![(
+                    DiffLineKind::Deleted,
+                    "pub fn legacy_recreated() {}".to_owned(),
+                )],
+            )
+            .with_fingerprint("fp_deleted_dup"),
+        ],
+    );
+    let added_dup = DiffFileData::new_from_hunks(
+        DiffFileKind::Added,
+        None,
+        Some("src/recreated.rs".to_owned()),
+        vec![
+            DiffHunkData::from_entries(
+                0,
+                1,
+                "",
+                vec![(
+                    DiffLineKind::Added,
+                    "pub fn fresh_recreated() {}".to_owned(),
+                )],
+            )
+            .with_fingerprint("fp_added_dup"),
+        ],
+    );
+    let renamed = DiffFileData::new_from_hunks(
+        DiffFileKind::Renamed,
+        Some("src/old_mod.rs".to_owned()),
+        Some("src/new_mod.rs".to_owned()),
+        vec![
+            DiffHunkData::from_entries(
+                10,
+                10,
+                "fn run()",
+                vec![
+                    (DiffLineKind::Context, "fn run() {".to_owned()),
+                    (DiffLineKind::Deleted, "    old_call();".to_owned()),
+                    (DiffLineKind::Added, "    new_call();".to_owned()),
+                    (DiffLineKind::Context, "}".to_owned()),
+                ],
+            )
+            .with_fingerprint("fp_renamed"),
+        ],
+    );
+    let doc = DiffDocument::new(next_rev, vec![deleted_dup, added_dup, renamed]);
+
+    let (del_vp, add_vp, ren_vp) = (
+        doc.viewer_identity(0).expect("del id").primary_path.clone(),
+        doc.viewer_identity(1).expect("add id").primary_path.clone(),
+        doc.viewer_identity(2).expect("ren id").primary_path.clone(),
+    );
+    assert_ne!(del_vp, add_vp);
+
+    visual_cx.update(|_, cx| {
+        view.update(cx, |wb, cx| {
+            wb.apply_diff_document(doc, cx);
+            cx.notify();
+        });
+    });
+    settle_frames(&mut visual_cx, 3);
+
+    // Hover and click the native Old-side `+` button on the renamed file (diff-file 2, old line
+    // index 1 -> L11 `    old_call();`) and verify the real `on_add_annotation` callback derives
+    // `old_path`, `hunk_fingerprint`, `expected_anchor`, and primary `viewer_path`.
+    let add_btn_pt = visual_cx.update(|window, _| {
+        window
+            .within(("diff-file", 2usize))
+            .within(("old", 1usize))
+            .find(("add-annotation", 1usize))
+            .bounds()
+            .center()
+    });
+    visual_cx.update(|window, cx| {
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: add_btn_pt,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window
+            .within(("diff-file", 2usize))
+            .within(("old", 1usize))
+            .click(("add-annotation", 1usize), cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    let ren_draft_key = visual_cx.update(|window, cx| {
+        let rev = view.read(cx).diff_review();
+        assert_eq!(rev.inline_drafts().len(), 1);
+        let draft = &rev.inline_drafts()[0];
+        assert_eq!(draft.anchor.viewer_path, ren_vp);
+        assert_eq!(draft.anchor.anchor_path, "src/old_mod.rs");
+        assert_eq!(draft.anchor.side, DiffAnchorSide::Old);
+        assert_eq!((draft.anchor.start_line, draft.anchor.end_line), (11, 11));
+        assert_eq!(draft.anchor.hunk_fingerprint.as_deref(), Some("fp_renamed"));
+        assert_eq!(
+            draft.anchor.expected_anchor.target_lines,
+            vec!["    old_call();"]
+        );
+        let key = InlineEditorKey::NewDraft(draft.id);
+        let input = rev
+            .editor_input(&key)
+            .expect("draft created by native `+` owns a focused editor");
+        input.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "Verify old call removal", window, cx);
+        });
+        key
+    });
+    visual_cx.update(|window, cx| {
+        let save_id = format!("{}-save", ren_draft_key.card_id());
+        window.click(save_id, cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    let saved_ren_card_id = visual_cx.update(|_, cx| {
+        let rev = view.read(cx).diff_review();
+        assert!(rev.inline_drafts().is_empty());
+        assert_eq!(rev.inline_notes().len(), 1);
+        let saved = &rev.inline_notes()[0];
+        assert_eq!(saved.viewer_path, ren_vp);
+        assert_eq!(saved.anchor_path, "src/old_mod.rs");
+        assert_eq!(saved.side, DiffAnchorSide::Old);
+        assert_eq!(saved.body_md, "Verify old call removal");
+        format!("diff-note-{}", saved.id)
+    });
+
+    // Clicking gutter on the added duplicate (file 1) selects ONLY the added file, not file 0.
+    visual_cx.update(|window, cx| {
+        window
+            .within(("diff-file", 1usize))
+            .within(("new", 0usize))
+            .within("new-gutter")
+            .click(("line", 0usize), cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        let snap = view
+            .read(cx)
+            .diff_selection()
+            .expect("added duplicate gutter click must resolve");
+        assert_eq!(snap.viewer_path, add_vp);
+        assert_eq!(snap.display_path, "src/recreated.rs");
+        assert_eq!(snap.lines[0].content, "pub fn fresh_recreated() {}");
+    });
+
+    // Collapsing only the deleted duplicate (file 0) must keep the added duplicate (file 1) expanded.
+    visual_cx.update(|window, cx| {
+        window
+            .within(("diff-file", 0usize))
+            .click("collapse-file", cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let state = view.read(cx).diff_state().read(cx);
+        assert!(state.is_file_collapsed(del_vp.as_str()));
+        assert!(!state.is_file_collapsed(add_vp.as_str()));
+        // Renamed Old-side inline note created via native `+` mounts cleanly beneath primary path.
+        assert!(window.find(saved_ren_card_id.clone()).visible());
+    });
+
+    // Context switch clears retained collapsed state from the prior context cleanly.
+    visual_cx.update(|_, cx| {
+        view.update(cx, |wb, cx| {
+            wb.diff_review_mut()
+                .set_context_collapsed_keys(std::collections::HashSet::new(), cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        let state = view.read(cx).diff_state().read(cx);
+        assert!(!state.is_file_collapsed(del_vp.as_str()));
+        assert!(!state.is_file_collapsed(add_vp.as_str()));
+    });
+}
+
+#[gpui_kit::test]
+fn inline_annotations_and_textarea_pool_survive_virtualization_ime_horizontal_scroll_and_old_context_guard(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut visual_cx) = open_workbench_with(
+        WorkbenchScenario {
+            replay: ReplayScenario::Baseline,
+            diff: DiffFixtureProfile::SmallControl,
+            diff_refresh_interval: None,
+        },
+        size(px(1380.), px(820.)),
+        cx,
+    );
+
+    let mod_path = "apps/desktop/src/workbench/diff.rs";
+    let (mod_vp, mod_key, mod_file_idx, mod_expected) = visual_cx.update(|_, cx| {
+        let doc = view.read(cx).diff_document();
+        let idx = doc
+            .files
+            .iter()
+            .position(|f| f.display_path() == mod_path)
+            .expect("modified fixture file present");
+        let id = doc.viewer_identity(idx).expect("viewer identity");
+        let snap = resolve_selection_snapshot(
+            doc,
+            &gpui_kit::component::diff::DiffLineRange::new(
+                id.primary_path.to_shared(),
+                KitDiffSide::Modified,
+                20,
+                20,
+            ),
+        )
+        .expect("line 20 snapshot resolves");
+        (
+            id.primary_path.clone(),
+            id.file_key.clone(),
+            idx,
+            snap.expected_anchor.expect("line 20 evidence"),
+        )
+    });
+
+    // Mount three notes on the exact same ultra-long line (New L20), and open editor on card 2.
+    visual_cx.update(|window, cx| {
+        view.update(cx, |wb, cx| {
+            for (id, body) in [
+                ("n1", "First note on long line"),
+                ("n2", "Second note being edited"),
+                ("n3", "Third note on same line"),
+            ] {
+                wb.diff_review_mut().insert_inline_note(InlineNoteRecord {
+                    id: id.to_owned(),
+                    file_key: mod_key.clone(),
+                    viewer_path: mod_vp.clone(),
+                    anchor_path: mod_path.to_owned(),
+                    side: DiffAnchorSide::New,
+                    start_line: 20,
+                    end_line: 20,
+                    hunk_fingerprint: None,
+                    expected_anchor: mod_expected.clone(),
+                    mounted: true,
+                    status_label: "Open".to_owned(),
+                    body_md: body.to_owned(),
+                });
+            }
+            wb.handle_review_panel_action(
+                ReviewPanelAction::InlineCard(InlineCardAction::StartEdit("n2".to_owned())),
+                window,
+                cx,
+            );
+            wb.diff_review_mut()
+                .scroll_to_line_and_sync(&mod_vp, DiffAnchorSide::New, 20, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 4);
+
+    let edit_key = InlineEditorKey::EditNote("n2".to_owned());
+    let editor_entity = visual_cx.update(|window, cx| {
+        assert!(window.find("diff-note-n1").visible());
+        assert!(window.find("diff-note-n2").visible());
+        assert!(window.find("diff-note-n3").visible());
+        let entity = view
+            .read(cx)
+            .diff_review()
+            .editor_input(&edit_key)
+            .expect("persistent editor entity allocated");
+        assert!(
+            entity.focus_handle(cx).is_focused(window),
+            "starting inline edit must focus its TextareaState"
+        );
+        entity
+    });
+
+    // Clicking inside the inline card must not let outer `harn-diff-panel` steal focus to DiffState.
+    let card_center = visual_cx.update(|window, _| window.find("diff-note-n2").bounds().center());
+    visual_cx.update(|window, cx| {
+        window.dispatch_event(
+            MouseDownEvent {
+                position: card_center,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            MouseUpEvent {
+                position: card_center,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        assert!(
+            editor_entity.focus_handle(cx).is_focused(window),
+            "outer harn-diff-panel must not steal focus from inline editor card"
+        );
+    });
+
+    // Plain Enter inserts a newline without saving; Chinese IME composition blocks Mod+Enter.
+    visual_cx.update(|window, cx| {
+        editor_entity.update(cx, |state, cx| {
+            state.replace_text_in_range(None, " + 中文修改", window, cx);
+        });
+        let enter = Keystroke::parse("enter").expect("valid enter");
+        let _ = window.dispatch_keystroke(enter, cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let val = editor_entity.read(cx).value().to_string();
+        assert!(
+            val.contains('\n'),
+            "plain Enter must insert newline: {val:?}"
+        );
+        assert_eq!(view.read(cx).diff_review().save_dispatch_count(), 0);
+
+        // Enter IME composition and verify Mod+Enter is suppressed without saving.
+        editor_entity.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+        });
+        let mod_enter = Keystroke::parse(PRIMARY_ENTER).expect("valid mod+enter");
+        let _ = window.dispatch_keystroke(mod_enter, cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        assert_eq!(
+            view.read(cx).diff_review().save_dispatch_count(),
+            0,
+            "Mod+Enter during IME composition must not save"
+        );
+        // Commit IME text.
+        editor_entity.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "你好", window, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 2);
+    let editor_entity_id = editor_entity.entity_id();
+
+    // Fill editor past its 6-row auto-grow cap and verify real internal vertical scrolling without
+    // letting outer Diff ScrollBounce consume the wheel gesture.
+    let (_, long_ix) = side_line_index(&view, mod_path, DiffAnchorSide::New, 20, &mut visual_cx);
+    visual_cx.update(|window, cx| {
+        editor_entity.update(cx, |state, cx| {
+            state.replace_text_in_range(
+                None,
+                "\nline_2\nline_3\nline_4\nline_5\nline_6\nline_7\nline_8\nline_9\nline_10\nline_11",
+                window,
+                cx,
+            );
+            state.set_scroll_offset(point(px(0.), px(0.)), cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 3);
+    let (before_editor_scroll_y, before_outer_row_top) = visual_cx.update(|window, cx| {
+        let wrap = window.find("diff-note-n2-editor-wrap").bounds();
+        assert!(
+            wrap.size.height <= px(162.),
+            "inline editor wrapper must remain height-bounded past auto_grow max: {wrap:?}"
+        );
+        let editor_y = editor_entity.read(cx).scroll_offset().y;
+        let outer_top = window
+            .within(("diff-file", mod_file_idx))
+            .within(("new", long_ix))
+            .find("source")
+            .bounds()
+            .top();
+        (editor_y, outer_top)
+    });
+    visual_cx.update(|window, cx| {
+        window.scroll(
+            "diff-note-n2-editor-wrap",
+            ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            cx,
+        );
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let after_editor_scroll_y = editor_entity.read(cx).scroll_offset().y;
+        let after_outer_row_top = window
+            .within(("diff-file", mod_file_idx))
+            .within(("new", long_ix))
+            .find("source")
+            .bounds()
+            .top();
+        assert!(
+            after_editor_scroll_y < before_editor_scroll_y,
+            "vertical wheel inside bounded inline textarea must scroll editor content internally: before={before_editor_scroll_y:?}, after={after_editor_scroll_y:?}"
+        );
+        assert!(
+            (after_outer_row_top - before_outer_row_top).abs() <= px(1.),
+            "internal inline textarea scroll must not move outer diff row: before={before_outer_row_top:?}, after={after_outer_row_top:?}"
+        );
+    });
+    let unsaved_before_scroll =
+        visual_cx.update(|_, cx| editor_entity.read(cx).value().to_string());
+
+    // Horizontal scroll on ultra-long line moves source content left while keeping card pinned.
+    let before_src = visual_cx.update(|window, _| {
+        window
+            .within(("diff-file", mod_file_idx))
+            .within(("new", long_ix))
+            .find("source")
+            .bounds()
+    });
+    visual_cx.update(|window, cx| {
+        window.scroll(
+            "diff-body",
+            ScrollDelta::Pixels(point(px(-220.), px(0.))),
+            cx,
+        );
+    });
+    settle_frames(&mut visual_cx, 3);
+    visual_cx.update(|window, _| {
+        let after_src = window
+            .within(("diff-file", mod_file_idx))
+            .within(("new", long_ix))
+            .find("source")
+            .bounds();
+        assert!(
+            after_src.left() < before_src.left(),
+            "horizontal scroll must move long source line left: before={before_src:?}, after={after_src:?}"
+        );
+        let body = window.find("diff-body").bounds();
+        let card = window.find("diff-note-n2").bounds();
+        assert!(
+            card.left() >= body.left() - px(2.) && card.right() <= body.right() + px(2.),
+            "inline card should stay pinned inside viewport on horizontal scroll: body={body:?}, card={card:?}"
+        );
+    });
+
+    // Scroll far away (triggering pinned sticky header + row recycling), collapse/expand, and refresh.
+    visual_cx.update(|_, cx| {
+        let first_vp = view
+            .read(cx)
+            .diff_document()
+            .viewer_identity(0)
+            .expect("first file id")
+            .primary_path
+            .clone();
+        view.update(cx, |wb, cx| {
+            wb.diff_review_mut()
+                .scroll_to_line_and_sync(&first_vp, DiffAnchorSide::New, 1, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 3);
+    visual_cx.update(|_, cx| {
+        let state = view.read(cx).diff_state().clone();
+        state.update(cx, |s, cx| {
+            s.set_file_collapsed(mod_vp.as_str(), true, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        let state = view.read(cx).diff_state().clone();
+        state.update(cx, |s, cx| {
+            s.set_file_collapsed(mod_vp.as_str(), false, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        let mut refreshed =
+            SampleCatalog::baseline_with_diff(DiffFixtureProfile::SmallControl).diff;
+        refreshed.revision = view.read(cx).diff_document().revision.next();
+        view.update(cx, |wb, cx| {
+            wb.apply_diff_document(refreshed, cx);
+            wb.diff_review_mut()
+                .scroll_to_line_and_sync(&mod_vp, DiffAnchorSide::New, 20, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 4);
+
+    // Editor entity survived recycling, collapse/expand, and diff refresh with exact entity ID.
+    visual_cx.update(|window, cx| {
+        let survived = view
+            .read(cx)
+            .diff_review()
+            .editor_input(&edit_key)
+            .expect("editor entity must survive virtualization, collapse, and refresh");
+        assert_eq!(survived.entity_id(), editor_entity_id);
+        assert_eq!(survived.read(cx).value().as_ref(), unsaved_before_scroll);
+        assert_eq!(
+            view.read(cx).diff_review().inline_notes()[0].body_md,
+            "First note on long line"
+        );
+        assert_eq!(
+            view.read(cx).diff_review().inline_notes()[2].body_md,
+            "Third note on same line"
+        );
+        // Focus editor and press Mod+Enter -> saves strictly once without double-save.
+        window.focus(&survived.focus_handle(cx), cx);
+        let mod_enter = Keystroke::parse(PRIMARY_ENTER).expect("valid mod+enter");
+        let _ = window.dispatch_keystroke(mod_enter, cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let rev = view.read(cx).diff_review();
+        assert_eq!(
+            rev.save_dispatch_count(),
+            1,
+            "Mod+Enter must dispatch inline save strictly once"
+        );
+        assert_eq!(rev.inline_notes()[1].body_md, unsaved_before_scroll);
+        assert!(
+            rev.diff_state().focus_handle(cx).is_focused(window),
+            "saving inline editor returns focus to DiffState"
+        );
+    });
+
+    // Real fixture refresh (`build_refreshed_diff` prepends 2 lines to SmallControl file 0):
+    // a note anchored to file 0 line 7 must relocate to line 9 rather than stay on wrong code.
+    let (first_path, first_vp, first_key, first_l7_expected) = visual_cx.update(|_, cx| {
+        let doc = view.read(cx).diff_document();
+        let file = &doc.files[0];
+        let id = doc.viewer_identity(0).expect("first id");
+        let snap = resolve_selection_snapshot(
+            doc,
+            &gpui_kit::component::diff::DiffLineRange::new(
+                id.primary_path.to_shared(),
+                KitDiffSide::Modified,
+                7,
+                7,
+            ),
+        )
+        .expect("file 0 line 7 resolves");
+        (
+            file.display_path().to_owned(),
+            id.primary_path.clone(),
+            id.file_key.clone(),
+            snap.expected_anchor.expect("line 7 evidence"),
+        )
+    });
+    visual_cx.update(|_, cx| {
+        view.update(cx, |wb, cx| {
+            wb.diff_review_mut().insert_inline_note(InlineNoteRecord {
+                id: "reloc-note".to_owned(),
+                file_key: first_key,
+                viewer_path: first_vp,
+                anchor_path: first_path,
+                side: DiffAnchorSide::New,
+                start_line: 7,
+                end_line: 7,
+                hunk_fingerprint: None,
+                expected_anchor: first_l7_expected,
+                mounted: true,
+                status_label: "Open".to_owned(),
+                body_md: "Relocate with prepended lines".to_owned(),
+            });
+            // Also seed a note with non-matching code to prove unverifiable notes are withheld.
+            wb.diff_review_mut().insert_inline_note(InlineNoteRecord {
+                id: "stale-note".to_owned(),
+                file_key: mod_key.clone(),
+                viewer_path: mod_vp.clone(),
+                anchor_path: mod_path.to_owned(),
+                side: DiffAnchorSide::New,
+                start_line: 20,
+                end_line: 20,
+                hunk_fingerprint: None,
+                expected_anchor: harn_protocol::ExpectedAnchor {
+                    target_lines: vec!["nonexistent_rewritten_line();".to_owned()],
+                    before_context: Vec::new(),
+                    after_context: Vec::new(),
+                },
+                mounted: true,
+                status_label: "Open".to_owned(),
+                body_md: "Preserved even when unmounted".to_owned(),
+            });
+            wb.refresh_diff_snapshot(cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 3);
+    visual_cx.update(|window, cx| {
+        let rev = view.read(cx).diff_review();
+        let relocated = rev
+            .inline_notes()
+            .iter()
+            .find(|n| n.id == "reloc-note")
+            .expect("reloc-note retained");
+        assert!(relocated.mounted);
+        assert_eq!(
+            (relocated.start_line, relocated.end_line),
+            (9, 9),
+            "saved note must relocate from L7 to L9 after refresh prepends 2 lines"
+        );
+        let stale = rev
+            .inline_notes()
+            .iter()
+            .find(|n| n.id == "stale-note")
+            .expect("stale-note text preserved");
+        assert!(!stale.mounted, "unverifiable note must not mount inline");
+        assert_eq!(stale.body_md, "Preserved even when unmounted");
+        assert!(window.try_find("diff-note-stale-note").is_none());
+    });
+
+    // Real pointer Old+Context gutter selection (separate mouse-down/up with frames between):
+    // native `+` must be suppressed so mouse-down capture cannot clear the Old selection and
+    // silently create a New-side draft on the Context row.
+    let (ren_path, ren_vp, ren_file_idx, ren_del_old, ren_ctx_old, ren_ctx_new) =
+        visual_cx.update(|_, cx| {
+            let doc = view.read(cx).diff_document();
+            let idx = doc
+                .files
+                .iter()
+                .position(|f| f.status == DiffFileKind::Renamed)
+                .expect("renamed file in SmallControl");
+            let file = &doc.files[idx];
+            let hunk = &file.hunks[0];
+            let pair = hunk
+                .lines
+                .windows(2)
+                .find_map(|w| {
+                    if w[0].kind == DiffLineKind::Context
+                        && w[1].kind == DiffLineKind::Deleted
+                        && let (Some(co), Some(cn), Some(do_line)) =
+                            (w[0].old_line, w[0].new_line, w[1].old_line)
+                    {
+                        Some((do_line, co, cn))
+                    } else {
+                        None
+                    }
+                })
+                .expect("context + deleted adjacent lines exist in renamed fixture");
+            (
+                file.display_path().to_owned(),
+                doc.viewer_identity(idx)
+                    .expect("ren id")
+                    .primary_path
+                    .clone(),
+                idx,
+                pair.0,
+                pair.1,
+                pair.2,
+            )
+        });
+    visual_cx.update(|_, cx| {
+        view.update(cx, |wb, cx| {
+            wb.diff_review_mut().scroll_to_line_and_sync(
+                &ren_vp,
+                DiffAnchorSide::Old,
+                ren_ctx_old,
+                cx,
+            );
+        });
+    });
+    settle_frames(&mut visual_cx, 4);
+
+    let (_, ctx_new_ix) = side_line_index(
+        &view,
+        &ren_path,
+        DiffAnchorSide::New,
+        ren_ctx_new,
+        &mut visual_cx,
+    );
+    let del_old_pt = line_gutter_center(
+        &view,
+        &ren_path,
+        DiffAnchorSide::Old,
+        ren_del_old,
+        &mut visual_cx,
+    );
+    let ctx_old_pt = visual_cx.update(|window, _| {
+        window
+            .within(("diff-file", ren_file_idx))
+            .within(("new", ctx_new_ix))
+            .within("old-gutter")
+            .find(("line", ctx_new_ix))
+            .bounds()
+            .center()
+    });
+    visual_cx.update(|window, cx| {
+        window.dispatch_event(
+            MouseDownEvent {
+                position: del_old_pt,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            MouseUpEvent {
+                position: del_old_pt,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        shift_click(window, ctx_old_pt, cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let rev = view.read(cx).diff_review();
+        assert!(rev.inline_drafts().is_empty());
+        assert!(
+            window.find("diff-selection-notice").visible(),
+            "ineligible Old+Context selection must surface selection notice immediately"
+        );
+        assert!(
+            window
+                .within(("diff-file", ren_file_idx))
+                .try_find(("add-annotation", ctx_new_ix))
+                .is_none(),
+            "native `+` must be suppressed on Context row during ineligible Old selection"
+        );
+    });
+
+    // Opening a valid New draft and pressing Escape cancels the editor without closing Diff panel.
+    visual_cx.update(|window, cx| {
+        let state = view.read(cx).diff_state().clone();
+        state.update(cx, |s, cx| s.set_selected_lines(None, cx));
+        let valid_click = gpui_kit::component::diff::DiffLineRange::new(
+            mod_vp.to_shared(),
+            KitDiffSide::Modified,
+            20,
+            20,
+        );
+        view.update(cx, |wb, cx| {
+            wb.handle_review_panel_action(
+                ReviewPanelAction::AddAnnotation(valid_click),
+                window,
+                cx,
+            );
+        });
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        assert_eq!(view.read(cx).diff_review().inline_drafts().len(), 1);
+        let esc = Keystroke::parse("escape").expect("valid escape");
+        let _ = window.dispatch_keystroke(esc, cx);
+    });
+    settle_frames(&mut visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let wb = view.read(cx);
+        assert!(wb.diff_review().inline_drafts().is_empty());
+        assert!(
+            wb.layout.diff().is_visible(),
+            "Escape inside inline editor must not close Diff panel"
+        );
+        assert!(wb.diff_state().focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
+fn refresh_inside_deleted_only_viewport_restores_deleted_file_instead_of_preceding_added_file(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut visual_cx) = open_workbench_with(
+        WorkbenchScenario {
+            replay: ReplayScenario::Baseline,
+            diff: DiffFixtureProfile::Stress {
+                target_lines: 50_000,
+            },
+            diff_refresh_interval: None,
+        },
+        size(px(1380.), px(820.)),
+        cx,
+    );
+
+    // File 0 is Added (1000 lines), File 1 is Deleted (240+ lines). Scroll into middle of File 1.
+    let deleted_vp = visual_cx.update(|_, cx| {
+        let doc = view.read(cx).diff_document();
+        assert_eq!(doc.files[0].status, DiffFileKind::Added);
+        assert_eq!(doc.files[1].status, DiffFileKind::Deleted);
+        doc.viewer_identity(1)
+            .expect("deleted id")
+            .primary_path
+            .clone()
+    });
+    visual_cx.update(|_, cx| {
+        view.update(cx, |wb, cx| {
+            wb.diff_review_mut()
+                .scroll_to_line_and_sync(&deleted_vp, DiffAnchorSide::Old, 120, cx);
+        });
+    });
+    settle_frames(&mut visual_cx, 4);
+
+    // Refresh with an updated revision of the same stress snapshot without manually re-scrolling.
+    visual_cx.update(|_, cx| {
+        let mut next = SampleCatalog::baseline_with_diff(DiffFixtureProfile::Stress {
+            target_lines: 50_000,
+        })
+        .diff;
+        next.revision = view.read(cx).diff_document().revision.next();
+        view.update(cx, |wb, cx| wb.apply_diff_document(next, cx));
+    });
+    settle_frames(&mut visual_cx, 4);
+
+    visual_cx.update(|_, cx| {
+        let state = view.read(cx).diff_state().read(cx);
+        let top_orig = state
+            .top_visible_line(KitDiffSide::Original)
+            .expect("deleted file viewport must keep Original visible line");
+        assert_eq!(
+            top_orig.path().as_ref(),
+            deleted_vp.as_str(),
+            "refresh inside Deleted-only viewport must stay in Deleted file, not jump to preceding Added file"
+        );
+        assert!(
+            (80..=160).contains(&top_orig.line()),
+            "restored Original line should stay near L120, got L{}",
+            top_orig.line()
         );
     });
 }

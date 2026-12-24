@@ -3,14 +3,14 @@
 mod actions;
 mod cards;
 
-use super::{StageView, WorkbenchContent, WorkbenchView, composing::button};
+use super::{WorkbenchContent, WorkbenchView, composing::button, navigation::TurnJumpTarget};
 use crate::{
     catalog::{CatalogState, DaemonOpId},
     conversation::{DisclosureKey, LiveReader},
-    daemon::{HistoryMode, Operation, ProjectionGen, SessionGen},
-    timeline::{HistoryCoverage, TurnKey},
+    daemon::{Operation, ProjectionGen, SessionGen},
+    timeline::TurnKey,
     ui::HarnPalette,
-    worker::{self, StopAllScope, TurnDestination},
+    worker::{self, StopAllScope},
 };
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -76,9 +76,8 @@ pub(super) struct Workers {
     active: Option<ThreadId>,
     rows: HashMap<TurnKey, Dependencies>,
     parent: Option<(ThreadStatus, bool, bool)>,
-    /// Retains a pending exact jump until its page arrives or navigation changes.
-    pub(super) destination: Option<TurnDestination>,
-    unavailable: Option<ThreadId>,
+    /// Identifies the worker whose requested assignment exhausted history.
+    pub(super) unavailable: Option<ThreadId>,
 }
 
 impl WorkbenchView {
@@ -105,14 +104,6 @@ impl WorkbenchView {
         if !s.synced {
             state.lookups.clear();
         }
-        if self.stage_view != StageView::Conversation
-            || state.destination.as_ref().is_some_and(|d| {
-                Some(&d.thread_id) != active
-                    || Some(&d.workspace_id) != s.navigation.active_workspace.as_ref()
-            })
-        {
-            state.destination = None;
-        }
         let Some(c) = s.catalog.as_deref() else {
             return;
         };
@@ -136,31 +127,6 @@ impl WorkbenchView {
             }
             true
         });
-        let Some(dest) = &state.destination else {
-            return;
-        };
-        let key = TurnKey::Turn(dest.turn_id.clone());
-        if reader
-            .row_for(&key)
-            .and_then(|index| reader.projected_row(index))
-            .is_some()
-        {
-            reader.jump(&key, cx);
-            state.destination = None;
-        } else if s.synced
-            && s.page_mode().is_none()
-            && !s.is_recovering(&dest.thread_id)
-            && s.history_error(&dest.thread_id).is_none()
-            && let Some(t) = s.timeline.get(&dest.thread_id)
-            && t.coverage() != HistoryCoverage::Unloaded
-        {
-            if t.earlier().is_some() {
-                self.daemon.load_earlier(HistoryMode::Earlier, cx);
-            } else {
-                state.unavailable = Some(dest.thread_id.clone());
-                state.destination = None;
-            }
-        }
     }
 
     fn open_worker(
@@ -181,20 +147,12 @@ impl WorkbenchView {
         let Some(t) = s.catalog.as_ref().and_then(|c| c.thread(id)) else {
             return;
         };
-        self.workers.destination = turn.map(|turn_id| TurnDestination {
-            thread_id: t.id.clone(),
+        let target = turn.map(|turn_id| TurnJumpTarget::WorkerAssignment {
             workspace_id: t.workspace_id.clone(),
+            thread_id: t.id.clone(),
             turn_id,
         });
-        self.workers.unavailable = None;
-        self.daemon.navigate(
-            |c, n| {
-                if let Some(thread) = c.thread(id) {
-                    n.jump(thread);
-                }
-            },
-            cx,
-        );
+        self.jump_thread(id, target, cx);
         self.show_conversation_stage(w, cx);
     }
 

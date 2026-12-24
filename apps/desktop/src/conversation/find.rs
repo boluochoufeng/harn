@@ -1,7 +1,7 @@
 //! Searches logical blocks without mounting virtualized text views.
 
 use super::live::{LiveReader, TextKey};
-use super::navigation::{DisclosureKey as Key, ReadingAction, ReadingPosition};
+use super::navigation::{DisclosureKey as Key, ReadingAction, ReadingAnchor};
 use super::work_rail::{attachment_meta, prompt_text, tool_input};
 use crate::{
     timeline::{BlockKey, LiveContent, ProjectedTurn, StreamItemKey, ThreadTimelineStore, TurnKey},
@@ -374,7 +374,7 @@ pub(super) struct Drawer {
 }
 
 pub(super) struct FindSession {
-    pub(super) before: ReadingPosition,
+    pub(super) before: ReadingAnchor,
     pub(super) temporary_open: HashSet<(TurnKey, Key)>,
     input: Entity<InputState>,
     _subscription: Subscription,
