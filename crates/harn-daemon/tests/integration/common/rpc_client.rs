@@ -187,7 +187,8 @@ impl RpcClient {
             .expect("unexpected EOF while waiting for frame")
     }
 
-    async fn recv_frame_or_eof(&mut self) -> Option<RpcFrame> {
+    /// Reads an optional response when shutdown may close a racing request.
+    pub(crate) async fn recv_frame_or_eof(&mut self) -> Option<RpcFrame> {
         let line = time::timeout(Duration::from_secs(5), self.reader.next_line())
             .await
             .expect("reading frame timed out")

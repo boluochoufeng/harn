@@ -291,116 +291,6 @@ fn is_keyword(word: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::theme::HarnPalette;
-    use super::highlight_code_4hue;
-
-    #[test]
-    fn highlights_rust_keywords_types_functions_strings_and_comments() {
-        let palette = HarnPalette::dark();
-        let code =
-            "pub fn toggle(x: Option<usize>) -> bool { // ok\n    let s = \"hi\";\n    run(1)\n}";
-        let runs = highlight_code_4hue(Some("rust"), code, &palette);
-        assert!(
-            runs.iter()
-                .any(|(_, style)| style.color == Some(palette.syn_kw))
-        );
-        assert!(
-            runs.iter()
-                .any(|(_, style)| style.color == Some(palette.syn_type))
-        );
-        assert!(
-            runs.iter()
-                .any(|(_, style)| style.color == Some(palette.syn_fn))
-        );
-        assert!(
-            runs.iter()
-                .any(|(_, style)| style.color == Some(palette.syn_str))
-        );
-        assert!(
-            runs.iter()
-                .any(|(_, style)| style.color == Some(palette.syn_comment))
-        );
-    }
-
-    #[test]
-    fn highlights_shell_and_toml_hash_comments_and_ignores_rust_hash_attributes() {
-        let palette = HarnPalette::dark();
-        let shell = "# run desktop tests\ncargo test --offline # inline";
-        let shell_runs = highlight_code_4hue(Some("sh"), shell, &palette);
-        let shell_comments: Vec<&str> = shell_runs
-            .iter()
-            .filter(|(_, style)| style.color == Some(palette.syn_comment))
-            .map(|(range, _)| &shell[range.clone()])
-            .collect();
-        assert_eq!(shell_comments, vec!["# run desktop tests", "# inline"]);
-
-        let toml = "[package]\nname = \"harn\" # crate name";
-        let toml_runs = highlight_code_4hue(Some("toml"), toml, &palette);
-        let toml_comments: Vec<&str> = toml_runs
-            .iter()
-            .filter(|(_, style)| style.color == Some(palette.syn_comment))
-            .map(|(range, _)| &toml[range.clone()])
-            .collect();
-        assert_eq!(toml_comments, vec!["# crate name"]);
-
-        let rust = "#[cfg(test)]\nmod tests {} // ok";
-        let rust_runs = highlight_code_4hue(Some("rust"), rust, &palette);
-        let rust_comments: Vec<&str> = rust_runs
-            .iter()
-            .filter(|(_, style)| style.color == Some(palette.syn_comment))
-            .map(|(range, _)| &rust[range.clone()])
-            .collect();
-        assert_eq!(rust_comments, vec!["// ok"]);
-    }
-
-    #[test]
-    fn highlights_sql_double_dash_comments_and_skips_unknown_languages() {
-        let palette = HarnPalette::dark();
-        let sql = "-- query active threads\nselect count(*) from threads;";
-        let sql_runs = highlight_code_4hue(Some("sql"), sql, &palette);
-        let sql_comments: Vec<&str> = sql_runs
-            .iter()
-            .filter(|(_, style)| style.color == Some(palette.syn_comment))
-            .map(|(range, _)| &sql[range.clone()])
-            .collect();
-        assert_eq!(sql_comments, vec!["-- query active threads"]);
-
-        assert!(highlight_code_4hue(Some("plaintext"), "// not highlighted", &palette).is_empty());
-        assert!(highlight_code_4hue(None, "fn main() {}", &palette).is_empty());
-    }
-
-    #[test]
-    fn highlights_normalized_typescript_and_javascript_language_names() {
-        let palette = HarnPalette::dark();
-        let ts = "export const label = \"harn\"; // ts comment";
-        let js = "function run() { return \"ok\"; } // js comment";
-
-        for (lang, src, comment) in [
-            ("typescript", ts, "// ts comment"),
-            ("javascript", js, "// js comment"),
-        ] {
-            let runs = highlight_code_4hue(Some(lang), src, &palette);
-            assert!(
-                !runs.is_empty(),
-                "expected syntax highlight runs for {lang}"
-            );
-            assert!(
-                runs.iter().any(|(range, style)| {
-                    style.color == Some(palette.syn_comment) && &src[range.clone()] == comment
-                }),
-                "expected comment highlight for {lang}"
-            );
-            assert!(
-                runs.iter()
-                    .any(|(_, style)| style.color == Some(palette.syn_str)),
-                "expected string highlight for {lang}"
-            );
-        }
-    }
-}
-
 fn external(url: &str) -> bool {
     let Some((scheme, authority)) = url.split_once("://") else {
         return false;
@@ -537,52 +427,6 @@ pub(crate) fn read_only_markdown(
         })
 }
 
-#[test]
-fn diff_highlighter_colors_hunks_additions_deletions_and_context() {
-    let palette = HarnPalette::dark();
-    let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n";
-    let runs = highlight_diff_lines(patch, &palette);
-    assert!(runs.iter().any(|(range, style)| {
-        &patch[range.clone()] == "@@ -1,2 +1,2 @@"
-            && style.background_color == Some(palette.elevated)
-    }));
-    assert!(runs.iter().any(|(range, style)| {
-        &patch[range.clone()] == "+new"
-            && style.color == Some(palette.diff_add_fg)
-            && style.background_color == Some(palette.diff_add_bg)
-    }));
-    assert!(runs.iter().any(|(range, style)| {
-        &patch[range.clone()] == "-old"
-            && style.color == Some(palette.diff_del_fg)
-            && style.background_color == Some(palette.diff_del_bg)
-    }));
-    assert!(runs.iter().any(|(range, style)| {
-        &patch[range.clone()] == " ctx"
-            && style.color == Some(palette.fg_2)
-            && style.background_color.is_none()
-    }));
-}
-
-#[test]
-fn markdown_only_opens_absolute_web_links() {
-    for link in ["https://example.com/a?q=b", "HTTP://localhost:8090"] {
-        assert!(external(link));
-    }
-    for link in [
-        "data:text/html,x",
-        "javascript:alert(1)",
-        "file:///tmp/a",
-        "http:example.com",
-        "https:///example.com",
-        "https://",
-        "/relative",
-        "https://bad host",
-        "https://x\\y",
-    ] {
-        assert!(!external(link), "{link}");
-    }
-}
-
 /// Exposes only finished, pointer-positioned selections to a conversation owner.
 pub(crate) fn selectable_markdown(
     view: &gpui_kit::Entity<gpui_kit::base::TextViewState>,
@@ -602,4 +446,160 @@ pub(crate) fn selectable_markdown(
             cx,
         );
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::theme::HarnPalette;
+    use super::{external, highlight_code_4hue, highlight_diff_lines};
+
+    #[test]
+    fn highlights_rust_keywords_types_functions_strings_and_comments() {
+        let palette = HarnPalette::dark();
+        let code =
+            "pub fn toggle(x: Option<usize>) -> bool { // ok\n    let s = \"hi\";\n    run(1)\n}";
+        let runs = highlight_code_4hue(Some("rust"), code, &palette);
+        assert!(
+            runs.iter()
+                .any(|(_, style)| style.color == Some(palette.syn_kw))
+        );
+        assert!(
+            runs.iter()
+                .any(|(_, style)| style.color == Some(palette.syn_type))
+        );
+        assert!(
+            runs.iter()
+                .any(|(_, style)| style.color == Some(palette.syn_fn))
+        );
+        assert!(
+            runs.iter()
+                .any(|(_, style)| style.color == Some(palette.syn_str))
+        );
+        assert!(
+            runs.iter()
+                .any(|(_, style)| style.color == Some(palette.syn_comment))
+        );
+    }
+
+    #[test]
+    fn highlights_shell_and_toml_hash_comments_and_ignores_rust_hash_attributes() {
+        let palette = HarnPalette::dark();
+        let shell = "# run desktop tests\ncargo test --offline # inline";
+        let shell_runs = highlight_code_4hue(Some("sh"), shell, &palette);
+        let shell_comments: Vec<&str> = shell_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &shell[range.clone()])
+            .collect();
+        assert_eq!(shell_comments, vec!["# run desktop tests", "# inline"]);
+
+        let toml = "[package]\nname = \"harn\" # crate name";
+        let toml_runs = highlight_code_4hue(Some("toml"), toml, &palette);
+        let toml_comments: Vec<&str> = toml_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &toml[range.clone()])
+            .collect();
+        assert_eq!(toml_comments, vec!["# crate name"]);
+
+        let rust = "#[cfg(test)]\nmod tests {} // ok";
+        let rust_runs = highlight_code_4hue(Some("rust"), rust, &palette);
+        let rust_comments: Vec<&str> = rust_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &rust[range.clone()])
+            .collect();
+        assert_eq!(rust_comments, vec!["// ok"]);
+    }
+
+    #[test]
+    fn highlights_sql_double_dash_comments_and_skips_unknown_languages() {
+        let palette = HarnPalette::dark();
+        let sql = "-- query active threads\nselect count(*) from threads;";
+        let sql_runs = highlight_code_4hue(Some("sql"), sql, &palette);
+        let sql_comments: Vec<&str> = sql_runs
+            .iter()
+            .filter(|(_, style)| style.color == Some(palette.syn_comment))
+            .map(|(range, _)| &sql[range.clone()])
+            .collect();
+        assert_eq!(sql_comments, vec!["-- query active threads"]);
+
+        assert!(highlight_code_4hue(Some("plaintext"), "// not highlighted", &palette).is_empty());
+        assert!(highlight_code_4hue(None, "fn main() {}", &palette).is_empty());
+    }
+
+    #[test]
+    fn highlights_normalized_typescript_and_javascript_language_names() {
+        let palette = HarnPalette::dark();
+        let ts = "export const label = \"harn\"; // ts comment";
+        let js = "function run() { return \"ok\"; } // js comment";
+
+        for (lang, src, comment) in [
+            ("typescript", ts, "// ts comment"),
+            ("javascript", js, "// js comment"),
+        ] {
+            let runs = highlight_code_4hue(Some(lang), src, &palette);
+            assert!(
+                !runs.is_empty(),
+                "expected syntax highlight runs for {lang}"
+            );
+            assert!(
+                runs.iter().any(|(range, style)| {
+                    style.color == Some(palette.syn_comment) && &src[range.clone()] == comment
+                }),
+                "expected comment highlight for {lang}"
+            );
+            assert!(
+                runs.iter()
+                    .any(|(_, style)| style.color == Some(palette.syn_str)),
+                "expected string highlight for {lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_highlighter_colors_hunks_additions_deletions_and_context() {
+        let palette = HarnPalette::dark();
+        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n";
+        let runs = highlight_diff_lines(patch, &palette);
+        assert!(runs.iter().any(|(range, style)| {
+            &patch[range.clone()] == "@@ -1,2 +1,2 @@"
+                && style.background_color == Some(palette.elevated)
+        }));
+        assert!(runs.iter().any(|(range, style)| {
+            &patch[range.clone()] == "+new"
+                && style.color == Some(palette.diff_add_fg)
+                && style.background_color == Some(palette.diff_add_bg)
+        }));
+        assert!(runs.iter().any(|(range, style)| {
+            &patch[range.clone()] == "-old"
+                && style.color == Some(palette.diff_del_fg)
+                && style.background_color == Some(palette.diff_del_bg)
+        }));
+        assert!(runs.iter().any(|(range, style)| {
+            &patch[range.clone()] == " ctx"
+                && style.color == Some(palette.fg_2)
+                && style.background_color.is_none()
+        }));
+    }
+
+    #[test]
+    fn markdown_only_opens_absolute_web_links() {
+        for link in ["https://example.com/a?q=b", "HTTP://localhost:8090"] {
+            assert!(external(link));
+        }
+        for link in [
+            "data:text/html,x",
+            "javascript:alert(1)",
+            "file:///tmp/a",
+            "http:example.com",
+            "https:///example.com",
+            "https://",
+            "/relative",
+            "https://bad host",
+            "https://x\\y",
+        ] {
+            assert!(!external(link), "{link}");
+        }
+    }
 }

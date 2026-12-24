@@ -26,6 +26,9 @@ pub const RPC_CODE_NOT_FOUND: i32 = -32001;
 /// Harn §4.4 error code: state transition is not permitted in the current state.
 pub const RPC_CODE_INVALID_STATE_TRANSITION: i32 = -32002;
 
+/// Indicates that active turns or operations prevented idle shutdown.
+pub const RPC_CODE_DAEMON_BUSY: i32 = -32003;
+
 /// Harn §4.4 error code: safe removal rejected due to uncommitted changes.
 pub const RPC_CODE_DIRTY_WORKSPACE: i32 = -32010;
 
@@ -154,6 +157,13 @@ pub enum RpcErrorKind {
     NotFound,
     /// Operation is disallowed in the entity's current state (`-32002`).
     InvalidStateTransition,
+    /// Rejects shutdown while turns or runtime-owned operations are active (`-32003`).
+    DaemonBusy {
+        /// Counts active agent turns preventing shutdown.
+        active_turns: u32,
+        /// Counts runtime-owned side effects preventing shutdown.
+        active_operations: u32,
+    },
     /// Safe workspace or project removal was blocked by uncommitted or untracked files (`-32010`).
     DirtyWorkspace {
         /// Number of uncommitted modified or untracked files.
@@ -221,6 +231,7 @@ impl RpcErrorKind {
         match self {
             Self::NotFound => RPC_CODE_NOT_FOUND,
             Self::InvalidStateTransition => RPC_CODE_INVALID_STATE_TRANSITION,
+            Self::DaemonBusy { .. } => RPC_CODE_DAEMON_BUSY,
             Self::WorkspacesChanged { .. } => RPC_CODE_WORKSPACES_CHANGED,
             Self::DirtyWorkspace { .. } => RPC_CODE_DIRTY_WORKSPACE,
             Self::BranchInUse { .. } => RPC_CODE_BRANCH_IN_USE,

@@ -1243,3 +1243,144 @@ async fn fs_list_dir_rpc_browses_directories_detects_git_repos_and_rejects_files
     drop(client);
     server.shutdown().await.unwrap();
 }
+
+fn shutdown_frame(id: i64) -> RpcFrame {
+    RpcFrame::Request(RpcRequest::new(
+        id.into(),
+        harn_protocol::METHOD_SYSTEM_SHUTDOWN,
+        None,
+    ))
+}
+
+#[tokio::test]
+async fn only_one_unix_shutdown_succeeds_and_invalid_params_leave_admission_open() {
+    let temp = ShortTempDir::new("dupstop");
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+    let server = DaemonServer::start(&config).await.unwrap();
+    let mut first = TestClient::connect(server.socket_path()).await;
+    let mut second = TestClient::connect(server.socket_path()).await;
+    let hello = first.hello(1, ClientKind::Desktop).await;
+    second.hello(1, ClientKind::Cli).await;
+    first
+        .send_frame(&RpcFrame::Request(RpcRequest::new(
+            2_i64.into(),
+            harn_protocol::METHOD_SYSTEM_SHUTDOWN,
+            Some(json!({"force":true})),
+        )))
+        .await;
+    assert!(
+        matches!(first.recv_frame().await, Some(RpcFrame::Response(RpcResponse::Err { error, .. })) if error.code == RPC_CODE_INVALID_PARAMS)
+    );
+    let task = tokio::spawn(server.run_until(std::future::pending()));
+    let frame = shutdown_frame(3);
+    tokio::join!(first.send_frame(&frame), second.send_frame(&frame));
+    let mut accepted = 0;
+    for client in [&mut first, &mut second] {
+        match client.recv_frame().await {
+            Some(RpcFrame::Response(RpcResponse::Ok { result, .. })) => {
+                assert_eq!(
+                    result,
+                    json!({"instance_id": hello.daemon.instance_id, "pid":hello.daemon.pid})
+                );
+                accepted += 1;
+                client.assert_closed().await;
+            }
+            Some(RpcFrame::Response(RpcResponse::Err { error, .. })) => assert_eq!(
+                error.kind(),
+                Some(&harn_protocol::RpcErrorKind::InvalidStateTransition)
+            ),
+            None => {}
+            other => panic!("unexpected shutdown reply {other:?}"),
+        }
+    }
+    assert_eq!(accepted, 1);
+    time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!config.socket_path().exists());
+    DaemonServer::start(&config)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn harnd_binary_commits_shutdown_even_when_the_requester_disconnects() {
+    for read_reply in [true, false] {
+        let temp = ShortTempDir::new("binstop");
+        let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_harnd"))
+            .arg("--data-dir")
+            .arg(config.data_dir())
+            .arg("--log-file")
+            .arg(config.home().log_file_path())
+            .env_remove("HARN_SOCKET")
+            .env("RUST_LOG", "info")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stream = time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(child.try_wait().unwrap().is_none());
+                if let Ok(stream) = UnixStream::connect(config.socket_path()).await {
+                    break stream;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (reader, writer) = stream.into_split();
+        let mut client = TestClient {
+            reader: BufReader::new(reader),
+            writer,
+        };
+        let hello = client.hello(1, ClientKind::Cli).await;
+        assert_eq!(Some(hello.daemon.pid), child.id());
+        client
+            .send_frame(&RpcFrame::Request(RpcRequest::new(
+                2_i64.into(),
+                harn_protocol::METHOD_PROJECT_ADD,
+                Some(json!({"root_path":temp.make_dir("repo"), "default_base_ref":"main"})),
+            )))
+            .await;
+        assert!(matches!(
+            client.recv_frame().await,
+            Some(RpcFrame::Response(RpcResponse::Ok { .. }))
+        ));
+        client.send_frame(&shutdown_frame(3)).await;
+        if read_reply {
+            let Some(RpcFrame::Response(RpcResponse::Ok { result, .. })) =
+                client.recv_frame().await
+            else {
+                panic!("expected shutdown confirmation");
+            };
+            assert_eq!(
+                result,
+                json!({"instance_id":hello.daemon.instance_id,"pid":hello.daemon.pid})
+            );
+            client.assert_closed().await;
+        }
+        drop(client);
+        assert!(
+            time::timeout(Duration::from_secs(10), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(!config.socket_path().exists());
+        assert!(
+            fs::read_to_string(config.home().log_file_path())
+                .unwrap()
+                .contains("harnd stopped serving")
+        );
+        let store = TursoStore::open(config.db_path()).await.unwrap();
+        assert_eq!(store.list_projects(None).await.unwrap().len(), 1);
+        store.close().await.unwrap();
+    }
+}

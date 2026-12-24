@@ -525,12 +525,15 @@ impl DaemonRuntime {
                     runs,
                     created_at_ms: now_unix_ms(),
                 };
-                let (dispatch, guards) = runtime
+                let turn_permits = runtime
+                    .admission
+                    .try_enter_turns(inputs.len(), &runtime.shutdown_tx)?;
+                let dispatch = runtime
                     .threads
                     .reserve_workers(runtime.store(), request, &inputs)
                     .await
                     .map_err(|e| map_store_error(&e))?;
-                Ok((dispatch, guards, inputs, publication))
+                Ok((dispatch, turn_permits, inputs, publication))
             }
             .await;
             let Ok((
@@ -541,14 +544,15 @@ impl DaemonRuntime {
                     reused_threads: reused,
                     events,
                 },
-                guards,
+                turn_permits,
                 inputs,
                 publication,
             )) = reservation
             else {
                 let result = match reservation {
                     Err(error) => Err(error),
-                    Ok((WorkerDispatch::Replayed(batch), _, _, publication)) => {
+                    Ok((WorkerDispatch::Replayed(batch), permits, _, publication)) => {
+                        drop(permits);
                         drop(publication);
                         Ok(WorkerDispatchResult { batch })
                     }
@@ -572,10 +576,10 @@ impl DaemonRuntime {
             }
             publication.publish_focus(runtime.store()).await;
             let mut claims = Vec::new();
-            let mut launches = inputs.into_iter().zip(guards);
+            let mut launches = inputs.into_iter().zip(turn_permits);
             for event in events {
                 let mut workspace_id = workspace.id.clone();
-                if let Some((input, turn_guard)) = launches.next() {
+                if let Some((input, turn_permit)) = launches.next() {
                     let thread = children
                         .remove(&event.thread_id)
                         .expect("each brief reserves one child");
@@ -586,7 +590,7 @@ impl DaemonRuntime {
                             .turn_id
                             .clone()
                             .expect("each brief starts a child turn"),
-                        turn_guard,
+                        turn_permit,
                         context: None,
                         input,
                         input_seq: Some(event.seq),

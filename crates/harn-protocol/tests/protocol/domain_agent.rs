@@ -10,15 +10,16 @@ use harn_protocol::{
     FileChangeKind, FocusCounts, HttpHeader, InvalidIdReason, LaunchOrigin, METHOD_PROJECT_ADD,
     METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION,
-    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
-    METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_RESOLVE_APPROVAL,
-    METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE,
-    McpServerSpec, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
-    NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, PermissionModeOption, ProjectId, ProtocolError,
-    ProviderInstanceId, QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow, RemoveMode,
-    SystemHelloParams, SystemHelloResult, SystemStatusResult, ThreadId, ThreadStatus, TurnId,
-    UsageReport, UsageScope, VcsKind, WorkspaceId,
+    METHOD_SYSTEM_SHUTDOWN, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
+    METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_PREFLIGHT_CREATE, McpServerSpec, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION,
+    PermissionModeOption, ProjectId, ProtocolError, ProviderInstanceId, QuotaBucket, QuotaCredits,
+    QuotaSnapshot, QuotaWindow, RemoveMode, SystemHelloParams, SystemHelloResult,
+    SystemShutdownResult, SystemStatusResult, ThreadId, ThreadStatus, TurnId, UsageReport,
+    UsageScope, VcsKind, WorkspaceId,
 };
 use serde_json::json;
 
@@ -251,6 +252,7 @@ fn approval_decision_wire_shapes_round_trip() {
 fn system_handshake_and_status_dtos_round_trip() {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(METHOD_SYSTEM_HELLO, "system.hello");
+    assert_eq!(METHOD_SYSTEM_SHUTDOWN, "system.shutdown");
     assert_eq!(METHOD_SYSTEM_STATUS, "system.status");
 
     let hello_params = SystemHelloParams {
@@ -343,6 +345,17 @@ fn system_handshake_and_status_dtos_round_trip() {
     assert_eq!(
         serde_json::from_value::<SystemHelloResult>(hello_val).unwrap(),
         hello_result
+    );
+
+    let shutdown = SystemShutdownResult {
+        instance_id: hello_result.daemon.instance_id,
+        pid: hello_result.daemon.pid,
+    };
+    let value = serde_json::to_value(&shutdown).unwrap();
+    assert_eq!(value, json!({"instance_id":"dmon_1","pid":123}));
+    assert_eq!(
+        serde_json::from_value::<SystemShutdownResult>(value).unwrap(),
+        shutdown
     );
 
     let status_result = SystemStatusResult {

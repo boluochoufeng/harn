@@ -163,6 +163,13 @@ async fn pending_hello_is_unix_only_and_cannot_dispatch_until_installation() {
             bridge
         }
     );
+    assert_eq!(
+        bridge
+            .call_err(METHOD_SYSTEM_SHUTDOWN, None::<()>)
+            .await
+            .code,
+        RPC_CODE_INVALID_REQUEST
+    );
     let targets: WorkerListTargetsResult =
         bridge.call(METHOD_WORKER_LIST_TARGETS, None::<()>).await;
     assert_eq!(targets.targets.len(), 1);

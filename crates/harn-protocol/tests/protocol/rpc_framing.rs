@@ -2,7 +2,7 @@
 
 use harn_protocol::{
     AnnotationId, JSONRPC_VERSION, MAX_FRAME_BYTES, ProtocolError, RPC_CODE_ANNOTATION_DETACHED,
-    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DAEMON_BUSY, RPC_CODE_DIRTY_WORKSPACE,
     RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
     RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
     RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
@@ -49,6 +49,15 @@ fn rpc_error_kind_exhaustive_section_4_4_codes_and_wire_shapes() {
         RPC_CODE_INVALID_STATE_TRANSITION,
         -32002,
         &json!({"kind": "invalid_state_transition"}),
+    );
+    assert_rpc_error_case(
+        &RpcErrorKind::DaemonBusy {
+            active_turns: 2,
+            active_operations: 3,
+        },
+        RPC_CODE_DAEMON_BUSY,
+        -32003,
+        &json!({"kind": "daemon_busy", "active_turns": 2, "active_operations": 3}),
     );
     assert_rpc_error_case(
         &RpcErrorKind::DirtyWorkspace {

@@ -16,7 +16,7 @@ use harn_protocol::{
 use harn_store::{NewProviderInstance, ProviderInstanceRecord, StoreError};
 
 use super::DaemonRuntime;
-use super::health_cache::ProbeCacheKey;
+use super::health_cache::{ProbeCacheKey, ProbeFlightToken};
 use super::mapping::{
     map_create_error, map_driver_error, map_store_error, parse_optional_quota, path_to_utf8,
     provider_to_dto, resolve_optional_label,
@@ -270,6 +270,7 @@ impl DaemonRuntime {
         Ok(ProviderProbeHealthResult { instances })
     }
 
+    /// Coalesces expendable health probes and admits only the resulting quota write.
     pub(super) async fn probe_single_instance(
         self: &Arc<Self>,
         inst: &ProviderInstanceRecord,
@@ -288,25 +289,45 @@ impl DaemonRuntime {
                 let (status, quota) = runtime
                     .execute_live_health_probe(&inst_owned, model_id)
                     .await;
-                if let Some(snapshot) = quota {
-                    let _ = runtime
-                        .quotas
-                        .record(
-                            runtime.store(),
-                            &runtime.projections,
-                            &inst_owned.id,
-                            inst_owned.driver_kind,
-                            snapshot,
-                            QuotaCommitOrder::RequestTicket {
-                                ticket: quota_ticket,
-                                flight: Some(&flight),
-                            },
-                        )
-                        .await;
+                if let Some(snapshot) = quota
+                    && let Err(error) = runtime
+                        .record_requested_quota(&inst_owned, snapshot, quota_ticket, Some(&flight))
+                        .await
+                {
+                    return ProviderHealthStatus::Unavailable { error };
                 }
                 status
             })
             .await
+    }
+
+    async fn record_requested_quota(
+        self: &Arc<Self>,
+        instance: &ProviderInstanceRecord,
+        snapshot: QuotaSnapshot,
+        ticket: u64,
+        flight: Option<&ProbeFlightToken>,
+    ) -> Result<Option<(QuotaSnapshot, i64)>, RpcErrorObject> {
+        let id = instance.id.clone();
+        let kind = instance.driver_kind;
+        let flight = flight.cloned();
+        self.run_owned(move |runtime| async move {
+            Ok(runtime
+                .quotas
+                .record(
+                    runtime.store(),
+                    &runtime.projections,
+                    &id,
+                    kind,
+                    snapshot,
+                    QuotaCommitOrder::RequestTicket {
+                        ticket,
+                        flight: flight.as_ref(),
+                    },
+                )
+                .await)
+        })
+        .await
     }
 
     async fn execute_live_health_probe(
@@ -412,25 +433,8 @@ impl DaemonRuntime {
             };
 
             let (quota_snapshot, updated_at_ms) = if let Some(snapshot) = quota {
-                let inst_id = inst.id.clone();
-                let driver_kind = inst.driver_kind;
                 match self
-                    .run_owned(move |runtime| async move {
-                        Ok(runtime
-                            .quotas
-                            .record(
-                                runtime.store(),
-                                &runtime.projections,
-                                &inst_id,
-                                driver_kind,
-                                snapshot,
-                                QuotaCommitOrder::RequestTicket {
-                                    ticket: quota_ticket,
-                                    flight: None,
-                                },
-                            )
-                            .await)
-                    })
+                    .record_requested_quota(&inst, snapshot, quota_ticket, None)
                     .await?
                 {
                     Some((effective_snapshot, recorded_at)) => {

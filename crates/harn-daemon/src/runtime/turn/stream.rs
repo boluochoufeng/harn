@@ -15,14 +15,13 @@ use harn_store::{NewEvent, StoreError};
 
 use super::{TurnEnd, TurnEventContext, TurnStep, terminal_error};
 use crate::ids::now_unix_ms;
+use crate::runtime::admission::TurnPermit;
 use crate::runtime::mapping::{
     classify_driver_error_code, classify_turn_failure, map_durable_content_driver_event,
     map_stream_delta_driver_event, next_stream_item,
 };
 use crate::runtime::quotas::QuotaCommitOrder;
-use crate::runtime::thread_runtime::{
-    ActiveTurnCountGuard, SessionSlot, close_session_bounded, take_slot_if_generation,
-};
+use crate::runtime::thread_runtime::{SessionSlot, close_session_bounded, take_slot_if_generation};
 use crate::runtime::workers::{
     MAX_RESULT_SUMMARY_BYTES, summarize_worker_diff, truncate_utf8, unavailable_change_report,
 };
@@ -127,7 +126,7 @@ pub(in crate::runtime) struct TurnStream {
     /// Yields provider events until terminal convergence.
     pub(super) stream: EventStream,
     /// Keeps the active count elevated throughout consumption.
-    pub(super) turn_guard: ActiveTurnCountGuard,
+    pub(super) turn_permit: TurnPermit,
 }
 
 impl DaemonRuntime {
@@ -146,7 +145,7 @@ impl DaemonRuntime {
             slot,
             session_generation,
             mut stream,
-            turn_guard,
+            turn_permit,
         } = turn;
         let ctx = TurnEventContext {
             thread_id: &thread_id,
@@ -272,10 +271,10 @@ impl DaemonRuntime {
         };
 
         drop(stream);
-        drop(turn_guard);
         if let Some(claim) = next_launch {
             self.spawn_launch(claim);
         }
+        drop(turn_permit);
     }
 
     async fn handle_driver_event_locked(

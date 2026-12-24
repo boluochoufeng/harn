@@ -147,6 +147,44 @@ impl WsTestClient {
 }
 
 #[tokio::test]
+async fn shutdown_requires_unix_regardless_of_announced_client_kind() {
+    let temp = ShortTempDir::new("wsstop");
+    let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
+        .with_ws_listen("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let server = DaemonServer::start(&config).await.unwrap();
+    for client_kind in [ClientKind::Cli, ClientKind::Desktop] {
+        let mut client = WsTestClient::connect(server.ws_local_addr().unwrap(), None)
+            .await
+            .unwrap();
+        let _: SystemHelloResult = client
+            .call_ok(
+                1,
+                METHOD_SYSTEM_HELLO,
+                Some(SystemHelloParams {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_kind,
+                }),
+            )
+            .await;
+        client
+            .send_frame(&RpcFrame::Request(RpcRequest::new(
+                2_i64.into(),
+                harn_protocol::METHOD_SYSTEM_SHUTDOWN,
+                None,
+            )))
+            .await;
+        assert!(
+            matches!(client.recv_frame().await, Some(RpcFrame::Response(RpcResponse::Err {error, ..}))
+            if error.code == RPC_CODE_INVALID_REQUEST && error.message.contains("Unix socket"))
+        );
+        let _: SystemStatusResult = client.call_ok(3, METHOD_SYSTEM_STATUS, None::<()>).await;
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn ws_bridge_disabled_by_default_and_rejects_non_loopback_addrs() {
     let temp = ShortTempDir::new("default");
     let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();

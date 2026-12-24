@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
         }) => {
             let mut session = Session::new(socket);
             let result = run(action, format, &mut session).await;
-            session.close().await;
+            session.disconnect().await;
             result.map_err(daemon::diagnostic)
         }
     }
@@ -63,6 +63,17 @@ async fn main() -> Result<()> {
 
 async fn run(action: Action, format: OutputFormat, session: &mut Session) -> Result<()> {
     match action {
+        Action::DaemonStop => {
+            let result = session.stop().await?;
+            print_ok_or_json(
+                format,
+                &result,
+                &format!(
+                    "harnd stopped (instance_id={}, pid={})",
+                    result.instance_id, result.pid
+                ),
+            )
+        }
         Action::Status => {
             let client = session.client().await?;
             let status = client.handle().status().await?;

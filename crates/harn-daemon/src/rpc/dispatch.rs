@@ -11,19 +11,19 @@ use harn_protocol::{
     METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
     METHOD_PROVIDER_REMOVE_INSTANCE, METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION,
-    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
-    METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_QUEUE,
-    METHOD_THREAD_RECONCILE_REQUEST, METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE,
-    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE, PROTOCOL_VERSION, ProjectAddParams,
-    ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
-    ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, ProviderSetSystemPromptParams,
-    RpcErrorData, RpcErrorObject, RpcFrame, RpcRequest, RpcResponse, SystemHelloParams,
-    SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadAnswerQuestionParams, ThreadCancelTurnParams,
-    ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadListParams,
-    ThreadMarkReadParams, ThreadQueueParams, ThreadReconcileRequestParams,
+    METHOD_SYSTEM_SHUTDOWN, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
+    METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
+    METHOD_THREAD_QUEUE, METHOD_THREAD_RECONCILE_REQUEST, METHOD_THREAD_RESOLVE_APPROVAL,
+    METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DIFF,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE,
+    PROTOCOL_VERSION, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
+    ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
+    ProviderRemoveInstanceParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
+    RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
+    ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams,
+    ThreadListParams, ThreadMarkReadParams, ThreadQueueParams, ThreadReconcileRequestParams,
     ThreadResolveApprovalParams, ThreadSendMessageParams, WorkspaceCreateParams,
     WorkspaceCreatePreflightParams, WorkspaceDiffParams, WorkspaceListParams,
     WorkspaceRemoveParams,
@@ -57,7 +57,12 @@ pub(super) async fn dispatch_frame(
         ConnectionPhase::WorkerBridge(ref identity) => {
             handle_ready_frame(frame, Some(identity), runtime).await
         }
-        ConnectionPhase::Ready => handle_ready_frame(frame, None, runtime).await,
+        ConnectionPhase::Ready(kind) => match frame {
+            RpcFrame::Request(req) if req.method == METHOD_SYSTEM_SHUTDOWN => {
+                handle_shutdown(req, kind, runtime)
+            }
+            _ => handle_ready_frame(frame, None, runtime).await,
+        },
     }
 }
 
@@ -135,7 +140,7 @@ async fn handle_handshake_frame(
         }
     };
 
-    *phase = ConnectionPhase::Ready;
+    *phase = ConnectionPhase::Ready(kind);
     tracing::debug!(client_kind = ?params.client_kind, "completed system.hello handshake");
     FrameAction::Respond(RpcResponse::ok(req.id, payload))
 }
@@ -197,6 +202,30 @@ fn check_protocol_version(actual_protocol_version: u32) -> Option<RpcErrorObject
         "actual_protocol_version": actual_protocol_version,
     })));
     Some(error)
+}
+
+fn handle_shutdown(req: RpcRequest, kind: TransportKind, runtime: &DaemonRuntime) -> FrameAction {
+    if kind != TransportKind::Unix {
+        return FrameAction::Respond(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_request(
+                "system.shutdown is only permitted over the local Unix socket",
+            ),
+        ));
+    }
+    if !is_empty_params(req.params.as_ref()) {
+        return FrameAction::Respond(RpcResponse::err(
+            Some(req.id),
+            RpcErrorObject::invalid_params("system.shutdown does not accept parameters"),
+        ));
+    }
+    match runtime.request_idle_shutdown() {
+        Ok((result, commit)) => FrameAction::RespondThenShutdown {
+            response: encode_result(req.id, &req.method, result),
+            commit,
+        },
+        Err(error) => FrameAction::Respond(RpcResponse::err(Some(req.id), error)),
+    }
 }
 
 async fn handle_ready_frame(

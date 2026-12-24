@@ -119,7 +119,17 @@ async fn harn_status_human_and_json_end_to_end() {
     .unwrap();
     assert!(env_sock_output.status.success());
 
-    server.shutdown().await.unwrap();
+    let socket_path = server.socket_path().to_owned();
+    let task = tokio::spawn(server.run_until(std::future::pending()));
+    let stopped: harn_protocol::SystemShutdownResult =
+        run_harn_json(&socket_path, &["daemon", "stop", "--json"]).await;
+    assert_eq!(stopped.pid, std::process::id());
+    assert_eq!(
+        stopped.instance_id.as_str(),
+        report["daemon"]["instance_id"]
+    );
+    assert!(!socket_path.exists());
+    task.await.unwrap().unwrap();
 }
 
 #[test]

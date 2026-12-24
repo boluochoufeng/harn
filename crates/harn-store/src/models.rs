@@ -783,6 +783,58 @@ pub struct DeletedThread {
     pub affected_worker_batches: Vec<WorkerBatchSummary>,
 }
 
+/// Binds the launch to a single durable request namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LaunchReceipt {
+    /// Tracks a direct thread submission.
+    Direct(ClientRequestId),
+    /// Reserves the reviewed notes until delivery is resolved.
+    AnnotationBatch(AnnotationBatchClaim),
+}
+
+impl LaunchReceipt {
+    /// Returns the correlation key recorded on the user message.
+    #[must_use]
+    pub fn id(&self) -> &ClientRequestId {
+        match self {
+            Self::Direct(id) => id,
+            Self::AnnotationBatch(batch) => &batch.client_request_id,
+        }
+    }
+}
+
+/// Describes the notes reserved atomically with a running turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationBatchClaim {
+    /// Identifies the single-use submission.
+    pub client_request_id: ClientRequestId,
+    /// Scopes all selected notes to the destination workspace.
+    pub workspace_id: WorkspaceId,
+    /// Records the identity of the submitted payload.
+    pub request_fingerprint: String,
+    /// Specifies the versions of notes included in the prompt.
+    pub items: Vec<AnnotationBatchItem>,
+}
+
+/// Pairs filtered notes with all outstanding deliveries from one read transaction.
+#[derive(Debug)]
+pub struct AnnotationSnapshot {
+    /// Lists records matching the filters.
+    pub annotations: Vec<AnnotationRecord>,
+    /// Lists outstanding deliveries throughout the workspace.
+    pub pending_batches: Vec<PendingAnnotationBatch>,
+}
+
+/// Returns the receipt and affected rows from a committed settlement.
+#[derive(Debug)]
+pub struct SettledBatch {
+    /// Describes the final decision.
+    pub receipt: AnnotationBatchReceipt,
+    /// Lists affected records in request order.
+    pub annotations: Vec<AnnotationRecord>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,56 +911,4 @@ mod tests {
             Err(StoreError::CorruptedData { .. })
         ));
     }
-}
-
-/// Binds the launch to a single durable request namespace.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LaunchReceipt {
-    /// Tracks a direct thread submission.
-    Direct(ClientRequestId),
-    /// Reserves the reviewed notes until delivery is resolved.
-    AnnotationBatch(AnnotationBatchClaim),
-}
-
-impl LaunchReceipt {
-    /// Returns the correlation key recorded on the user message.
-    #[must_use]
-    pub fn id(&self) -> &ClientRequestId {
-        match self {
-            Self::Direct(id) => id,
-            Self::AnnotationBatch(batch) => &batch.client_request_id,
-        }
-    }
-}
-
-/// Describes the notes reserved atomically with a running turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnnotationBatchClaim {
-    /// Identifies the single-use submission.
-    pub client_request_id: ClientRequestId,
-    /// Scopes all selected notes to the destination workspace.
-    pub workspace_id: WorkspaceId,
-    /// Records the identity of the submitted payload.
-    pub request_fingerprint: String,
-    /// Specifies the versions of notes included in the prompt.
-    pub items: Vec<AnnotationBatchItem>,
-}
-
-/// Pairs filtered notes with all outstanding deliveries from one read transaction.
-#[derive(Debug)]
-pub struct AnnotationSnapshot {
-    /// Lists records matching the filters.
-    pub annotations: Vec<AnnotationRecord>,
-    /// Lists outstanding deliveries throughout the workspace.
-    pub pending_batches: Vec<PendingAnnotationBatch>,
-}
-
-/// Returns the receipt and affected rows from a committed settlement.
-#[derive(Debug)]
-pub struct SettledBatch {
-    /// Describes the final decision.
-    pub receipt: AnnotationBatchReceipt,
-    /// Lists affected records in request order.
-    pub annotations: Vec<AnnotationRecord>,
 }

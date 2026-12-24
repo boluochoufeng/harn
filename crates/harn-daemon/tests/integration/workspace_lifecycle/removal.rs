@@ -1258,6 +1258,16 @@ async fn workspace_create_survives_client_disconnect_and_shutdown_drain_beyond_5
         .await;
     create_entered.notified().await;
     drop(c_disconnect);
+    let busy = observer
+        .call_err(harn_protocol::METHOD_SYSTEM_SHUTDOWN, None::<()>)
+        .await;
+    assert!(matches!(
+        busy.kind(),
+        Some(harn_protocol::RpcErrorKind::DaemonBusy {
+            active_turns: 0,
+            active_operations: 1..
+        })
+    ));
 
     let deadline = time::Instant::now() + Duration::from_secs(5);
     loop {

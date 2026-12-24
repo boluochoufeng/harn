@@ -129,7 +129,7 @@ impl DaemonRuntime {
             if !matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Ready)
                 || thread.hold_auto_wake
                 || self.workspaces.guards.is_removing(&thread.workspace_id)
-                || *self.shutdown_tx.borrow()
+                || self.admission.is_stopping(&self.shutdown_tx)
             {
                 return Ok(None);
             }
@@ -243,7 +243,8 @@ impl DaemonRuntime {
         };
         let payload = EventPayload::WorkerWake(WorkerWakeEvent { runs: runs.clone() });
         let input = TurnInput::WorkerWake { runs };
-        let (seq, turn_guard) = self
+        let turn_permit = self.admission.try_enter_turn(&self.shutdown_tx)?;
+        let (seq, ()) = self
             .transition_status_with_event_and_broadcast(
                 &thread.id,
                 &thread.workspace_id,
@@ -297,7 +298,7 @@ impl DaemonRuntime {
         Ok(ClaimedTurn {
             thread,
             turn_id,
-            turn_guard,
+            turn_permit,
             input,
             context: None,
             input_seq: Some(seq),
@@ -412,7 +413,7 @@ impl DaemonRuntime {
         publication.publish_worker_batch(batch);
         drop(publication);
         if mode == WorkerWakeMode::Auto
-            && !*self.shutdown_tx.borrow()
+            && !self.admission.is_stopping(&self.shutdown_tx)
             && let Some(claim) = self.schedule_next_turn_locked(parent).await
         {
             drop(guard);

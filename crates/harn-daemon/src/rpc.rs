@@ -21,8 +21,8 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::framing::{BoundedLineReader, FramingError, map_protocol_error, write_rpc_frame};
 use crate::runtime::{
-    BridgeIdentity, BroadcastEnvelope, BroadcastMessage, DaemonRuntime, StreamEnvelope,
-    StreamMessage, stored_event_to_dto,
+    BridgeIdentity, BroadcastEnvelope, BroadcastMessage, DaemonRuntime, ShutdownCommit,
+    StreamEnvelope, StreamMessage, stored_event_to_dto,
 };
 use dispatch::{dispatch_frame, execute_request, execute_worker_bridge_request};
 pub(crate) use ws::serve_ws_connection;
@@ -67,7 +67,7 @@ enum TransportKind {
 
 enum ConnectionPhase {
     AwaitingHello(TransportKind),
-    Ready,
+    Ready(TransportKind),
     WorkerBridge(BridgeIdentity),
 }
 
@@ -180,6 +180,10 @@ enum FrameAction {
     Continue,
     Respond(RpcResponse),
     RespondAndClose(RpcResponse),
+    RespondThenShutdown {
+        response: RpcResponse,
+        commit: ShutdownCommit,
+    },
     Spawn(RpcRequest, Option<BridgeIdentity>),
     Subscribe {
         response: RpcResponse,
@@ -654,6 +658,14 @@ where
                 log_connection_io_error("write", &io_err);
             }
             transport.close().await;
+            false
+        }
+        FrameAction::RespondThenShutdown { response, commit } => {
+            if let Err(io_err) = transport.send_frame(&RpcFrame::Response(response)).await {
+                log_connection_io_error("write", &io_err);
+            }
+            transport.close().await;
+            commit.trigger();
             false
         }
         FrameAction::Spawn(request, bridge) => {

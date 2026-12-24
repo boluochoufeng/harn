@@ -51,6 +51,8 @@ pub(crate) struct RunCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Status,
+    /// Stops the connected daemon if idle.
+    DaemonStop,
     Project(ProjectCommand),
     Workspace(WorkspaceCommand),
     Provider(ProviderCommand),
@@ -211,6 +213,8 @@ struct Cli {
 enum TopSubcommand {
     #[command(about = "Show harnd status, Focus Bar counts, and host metrics")]
     Status(StatusArgs),
+    #[command(subcommand, about = "Manage the local daemon")]
+    Daemon(DaemonSubcommand),
     #[command(about = "List, register, or remove local projects")]
     Project(ProjectArgs),
     #[command(
@@ -225,6 +229,12 @@ enum TopSubcommand {
     Thread(ThreadArgs),
     #[command(about = "List targets, dispatch workers, and inspect or cancel runs")]
     Worker(WorkerArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonSubcommand {
+    #[command(about = "Stop harnd if no turns or operations are active")]
+    Stop(OutputArgs),
 }
 
 #[derive(Debug, Args)]
@@ -907,6 +917,9 @@ where
 impl Cli {
     fn into_command(self) -> Result<Command> {
         let (format, action) = match self.command {
+            TopSubcommand::Daemon(DaemonSubcommand::Stop(args)) => {
+                (args.format(), Action::DaemonStop)
+            }
             TopSubcommand::Status(args) => (
                 if args.json {
                     OutputFormat::Json
@@ -1483,6 +1496,33 @@ mod tests {
                     .contains("--branch requires --workspace-mode new-child")
             );
         }
+    }
+
+    #[test]
+    fn parses_daemon_stop() {
+        for (args, socket, format) in [
+            (&["daemon", "stop"][..], None, OutputFormat::Human),
+            (
+                &["--socket", "/tmp/a.sock", "daemon", "stop", "--json"],
+                Some("/tmp/a.sock"),
+                OutputFormat::Json,
+            ),
+            (
+                &["daemon", "stop", "--socket=/tmp/b.sock"],
+                Some("/tmp/b.sock"),
+                OutputFormat::Human,
+            ),
+        ] {
+            assert_eq!(
+                parse_args(os_args(args)).unwrap(),
+                Command::Run(RunCommand {
+                    action: Action::DaemonStop,
+                    socket: socket.map(PathBuf::from),
+                    format
+                })
+            );
+        }
+        assert!(parse_args(os_args(&["daemon", "stop", "--force"])).is_err());
     }
 
     #[test]

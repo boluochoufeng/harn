@@ -221,6 +221,146 @@ async fn wait_for_queue_completion(client: &mut RpcClient, parent: &Thread) {
     wait_status(client, parent, &parent.id, ThreadStatus::Ready).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_races_direct_send_and_worker_dispatch_without_partial_claims() {
+    use harn_store::{Store, TursoStore};
+    for method in [METHOD_THREAD_SEND_MESSAGE, METHOD_WORKER_DISPATCH] {
+        let temp = ShortTempDir::new("stoprace");
+        let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+        let (server, _driver, mut work, parent) = setup_with_config(&temp, config.clone()).await;
+        let mut stop = RpcClient::connect(server.socket_path()).await;
+        let params = if method == METHOD_THREAD_SEND_MESSAGE {
+            serde_json::json!({"thread_id":parent.id, "text":"hold_open"})
+        } else {
+            serde_json::to_value(request(&parent, WorkerWakeMode::Manual, &["hold_open"])).unwrap()
+        };
+        let barrier = tokio::sync::Barrier::new(2);
+        let ((), shutdown) = tokio::join!(
+            async {
+                barrier.wait().await;
+                work.send_request(42_i64.into(), method, Some(params)).await;
+            },
+            async {
+                barrier.wait().await;
+                stop.call_raw(METHOD_SYSTEM_SHUTDOWN, None::<()>).await
+            },
+        );
+        let response = work.recv_frame_or_eof().await;
+        let accepted = match shutdown {
+            RpcResponse::Ok { .. } => {
+                if let Some(frame) = response {
+                    assert!(
+                        matches!(frame, RpcFrame::Response(RpcResponse::Err {error, ..})
+                        if error.message == "daemon is shutting down")
+                    );
+                }
+                false
+            }
+            RpcResponse::Err { error, .. } => {
+                assert!(matches!(
+                    error.kind(),
+                    Some(RpcErrorKind::DaemonBusy { .. })
+                ));
+                assert!(matches!(
+                    response,
+                    Some(RpcFrame::Response(RpcResponse::Ok { .. }))
+                ));
+                true
+            }
+        };
+        drop((work, stop));
+        server.shutdown().await.unwrap();
+        let store = TursoStore::open(config.db_path()).await.unwrap();
+        let batches = store
+            .list_worker_batches(Some(&parent.id), None)
+            .await
+            .unwrap();
+        let events = store
+            .list_thread_events(&parent.id, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.len(),
+            usize::from(accepted && method == METHOD_WORKER_DISPATCH)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::UserMessage(_))),
+            accepted && method == METHOD_THREAD_SEND_MESSAGE
+        );
+        if !accepted {
+            assert!(events.is_empty());
+            assert_eq!(
+                store.get_thread(&parent.id).await.unwrap().unwrap().status,
+                ThreadStatus::Idle
+            );
+            assert_eq!(
+                store
+                    .list_threads(Some(&parent.workspace_id))
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_is_busy_from_child_launch_through_parent_wake() {
+    let temp = ShortTempDir::new("wkstop");
+    let (server, driver, mut client, parent) = setup(&temp).await;
+    let (launching, start) = driver.pause_next_start();
+    let batch = dispatch(
+        &mut client,
+        &request(&parent, WorkerWakeMode::Auto, &["wait_complete"]),
+    )
+    .await;
+    time::timeout(CHECKPOINT_TIMEOUT, launching.notified())
+        .await
+        .unwrap();
+    let busy = client.call_err(METHOD_SYSTEM_SHUTDOWN, None::<()>).await;
+    assert!(matches!(
+        busy.kind(),
+        Some(RpcErrorKind::DaemonBusy {
+            active_turns: 1,
+            active_operations: 1..
+        })
+    ));
+    start.notify_one();
+    let (waking, wake) = driver.pause_next_start();
+    driver.telemetry().finish.notify_one();
+    time::timeout(CHECKPOINT_TIMEOUT, async {
+        let ready = waking.notified();
+        tokio::pin!(ready);
+        loop {
+            tokio::select! {
+                () = &mut ready => break,
+                error = client.call_err(METHOD_SYSTEM_SHUTDOWN, None::<()>) => {
+                    assert!(matches!(error.kind(), Some(RpcErrorKind::DaemonBusy { .. })));
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut observer = RpcClient::connect(server.socket_path()).await;
+    let busy = observer.call_err(METHOD_SYSTEM_SHUTDOWN, None::<()>).await;
+    assert!(matches!(
+        busy.kind(),
+        Some(RpcErrorKind::DaemonBusy {
+            active_turns: 1,
+            active_operations: 1..
+        })
+    ));
+    assert_eq!(wakes(&server, &parent).await[0][0].batch_id, batch.batch_id);
+    wake.notify_one();
+    wait_status(&mut observer, &parent, &parent.id, ThreadStatus::Ready).await;
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn parallel_auto_is_ordered_scoped_and_merged_before_queue() {
     let temp = ShortTempDir::new("merged");

@@ -64,6 +64,7 @@ impl CacheInner {
 }
 
 /// Capability token tying an in-flight probe task to its singleflight slot and generation.
+#[derive(Clone)]
 pub(crate) struct ProbeFlightToken {
     inner: Arc<Mutex<CacheInner>>,
     key: ProbeCacheKey,

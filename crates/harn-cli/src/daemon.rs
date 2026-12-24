@@ -1,7 +1,11 @@
 //! Owns the CLI command's daemon session and presents shared client errors.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use harn_client::{
@@ -9,8 +13,19 @@ use harn_client::{
 };
 use harn_protocol::{
     ClientKind, METHOD_PROJECT_REMOVE, METHOD_SYSTEM_HELLO, METHOD_WORKSPACE_REMOVE, RpcErrorKind,
-    RpcErrorObject, WorkspaceId,
+    RpcErrorObject, SystemShutdownResult, WorkspaceId,
 };
+use tokio::net::UnixStream;
+use tokio::time;
+
+/// Bounds the CLI wait for the accepted daemon to release its endpoint.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Limits filesystem checks while harnd drains connections and closes storage.
+const STOP_POLL: Duration = Duration::from_millis(25);
+/// Allows normal socket removal before probing for a stale listener.
+const STOP_CONNECT_GRACE: Duration = Duration::from_millis(100);
+/// Keeps fallback probes below the listener backlog while harnd drains without accepting.
+const STOP_CONNECT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Defers connection until the command has validated its local inputs.
 pub(super) struct Session {
@@ -51,15 +66,78 @@ impl Session {
         Ok(self.notifications.insert(receiver))
     }
 
+    /// Requests idle shutdown and waits for the original endpoint to be released.
+    ///
+    /// # Errors
+    ///
+    /// Reports connection, admission, socket inspection and teardown failures.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancelling the wait cannot revoke an accepted shutdown.
+    pub(super) async fn stop(&mut self) -> Result<SystemShutdownResult> {
+        let client = self.client().await?;
+        let path = client.socket_path().to_owned();
+        let inode =
+            endpoint_id(&path).with_context(|| format!("failed to inspect {}", path.display()))?;
+        let result = client.handle().shutdown().await?;
+        self.disconnect().await;
+        time::timeout(STOP_TIMEOUT, wait_for_release(&path, inode))
+            .await
+            .with_context(|| {
+                format!(
+                    "harnd accepted shutdown but {} is still listening after {STOP_TIMEOUT:?}",
+                    path.display()
+                )
+            })?
+            .with_context(|| format!("failed to check harnd endpoint {}", path.display()))?;
+        Ok(result)
+    }
+
     /// Reports shutdown failures without changing the command's result.
-    pub(super) async fn close(self) {
-        if let Some(client) = self.client
+    pub(super) async fn disconnect(&mut self) {
+        if let Some(client) = self.client.take()
             && let Err(error) = client.close().await
         {
             eprintln!("warning: failed to close harnd connection: {error}");
         }
         // Dropping a pending or active subscription before local close is fatal.
-        drop(self.notifications);
+        drop(self.notifications.take());
+    }
+}
+
+fn endpoint_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+async fn wait_for_release(path: &Path, inode: (u64, u64)) -> std::io::Result<()> {
+    let mut next_probe = time::Instant::now() + STOP_CONNECT_GRACE;
+    loop {
+        match endpoint_id(path) {
+            Ok(current) if current != inode => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+            Ok(_) => {}
+        }
+        if time::Instant::now() >= next_probe {
+            match UnixStream::connect(path).await {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(err) => return Err(err),
+                Ok(_) => {}
+            }
+            next_probe = time::Instant::now() + STOP_CONNECT_PROBE_INTERVAL;
+        }
+        time::sleep(STOP_POLL).await;
     }
 }
 
@@ -121,6 +199,15 @@ pub(super) fn diagnostic(error: anyhow::Error) -> anyhow::Error {
 fn format_rpc_error(method: Option<&str>, error: &RpcErrorObject) -> String {
     let mut out = format!("harnd returned error ({}): {}", error.code, error.message);
     match error.kind() {
+        Some(RpcErrorKind::DaemonBusy {
+            active_turns,
+            active_operations,
+        }) => {
+            let _ = write!(
+                out,
+                "\n  active_turns: {active_turns}\n  active_operations: {active_operations}\n  hint: wait for work to finish and retry `harn daemon stop`"
+            );
+        }
         Some(RpcErrorKind::DirtyWorkspace {
             dirty_files,
             dirty_workspace_ids,
@@ -188,6 +275,79 @@ mod tests {
             .into(),
         )
         .to_string()
+    }
+
+    struct SocketDir(PathBuf);
+
+    impl Drop for SocketDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_wait_distinguishes_a_live_listener_a_replacement_and_a_stale_socket() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!("/tmp/harn-stop-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = SocketDir(root);
+        let path = dir.0.join("daemon.sock");
+        let link = dir.0.join("alias.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let original = endpoint_id(&path).unwrap();
+        assert_eq!(endpoint_id(&link).unwrap(), original);
+        assert!(
+            time::timeout(
+                STOP_CONNECT_GRACE + STOP_POLL * 2,
+                wait_for_release(&path, original)
+            )
+            .await
+            .is_err()
+        );
+        fs::rename(&path, dir.0.join("original.sock")).unwrap();
+        time::timeout(STOP_POLL, wait_for_release(&link, original))
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement = tokio::net::UnixListener::bind(&path).unwrap();
+        time::timeout(STOP_CONNECT_GRACE, wait_for_release(&path, original))
+            .await
+            .unwrap()
+            .unwrap();
+        let current = endpoint_id(&path).unwrap();
+        drop((listener, replacement));
+        time::timeout(Duration::from_secs(2), wait_for_release(&path, current))
+            .await
+            .unwrap()
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        wait_for_release(&path, current).await.unwrap();
+    }
+
+    #[test]
+    fn busy_shutdown_includes_counts_and_retry_hint() {
+        let message = rpc_message(
+            harn_protocol::METHOD_SYSTEM_SHUTDOWN,
+            RpcErrorObject::from_kind(
+                RpcErrorKind::DaemonBusy {
+                    active_turns: 2,
+                    active_operations: 4,
+                },
+                "busy",
+            ),
+        );
+        for detail in [
+            "-32003",
+            "active_turns: 2",
+            "active_operations: 4",
+            "retry `harn daemon stop`",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
     }
 
     #[test]

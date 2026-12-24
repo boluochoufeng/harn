@@ -70,7 +70,7 @@ impl OwnedSocket {
         &self.path
     }
 
-    async fn cleanup_async(self) -> Result<(), DaemonError> {
+    async fn cleanup_async(self, data_dir_lock: FileLock) -> Result<(), DaemonError> {
         let Self {
             path,
             inode,
@@ -79,6 +79,7 @@ impl OwnedSocket {
 
         tokio::task::spawn_blocking(move || {
             let remove_res = remove_owned_socket(&path, inode);
+            drop(data_dir_lock);
             drop(lock_file);
             remove_res
         })
@@ -230,8 +231,8 @@ async fn bind_daemon_socket(config: &DaemonConfig) -> Result<BoundSocket, Daemon
     let owned_socket = OwnedSocket::new(socket_path.to_path_buf(), lock_file)?;
 
     if let Err(err) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
-        let _ = owned_socket.cleanup_async().await;
         drop(listener);
+        let _ = owned_socket.cleanup_async(data_dir_lock).await;
         return Err(DaemonError::io(
             "set daemon socket permissions",
             Some(socket_path.to_path_buf()),
@@ -544,7 +545,8 @@ impl DaemonServer {
             Ok(bound) => bound,
             Err(err) => {
                 close_unstarted_store(store).await;
-                let _ = socket.cleanup_async().await;
+                drop(listener);
+                let _ = socket.cleanup_async(data_dir_lock).await;
                 return Err(err);
             }
         };
@@ -604,8 +606,8 @@ impl DaemonServer {
                 {
                     let _ = unwrapped.close().await;
                 }
-                let _ = files.socket.cleanup_async().await;
                 drop(listener);
+                let _ = files.socket.cleanup_async(files.data_dir_lock).await;
                 return Err(err);
             }
         };
@@ -688,6 +690,7 @@ impl DaemonServer {
             }
         };
 
+        runtime.mark_stopping();
         accept_loop.signal_shutdown();
         let accept_res = match early_res {
             Some(res) => res,
@@ -716,6 +719,7 @@ impl DaemonServer {
             ..
         } = self;
 
+        runtime.mark_stopping();
         accept_loop.signal_shutdown();
         let accept_res = accept_loop.join_in_place().await;
 
@@ -768,9 +772,8 @@ async fn finish_shutdown(
     tracing::info!("harnd stopped serving");
     let log_res = files.log.flush();
     drop(files.log);
-    drop(files.data_dir_lock);
-    let socket_res = files.socket.cleanup_async().await;
     drop(listener);
+    let socket_res = files.socket.cleanup_async(files.data_dir_lock).await;
 
     accept_outcome?;
     runtime_res?;

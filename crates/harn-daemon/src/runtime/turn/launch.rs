@@ -20,12 +20,11 @@ use harn_store::{
 use super::scheduler::{TurnInput, UserTurnSource, WakeSubmission};
 use super::{QueueMutation, TurnEnd, TurnStream, TurnTransition, terminal_error};
 use crate::ids::next_turn_id;
+use crate::runtime::admission::TurnPermit;
 use crate::runtime::mapping::{
     classify_driver_error_code, map_driver_error, map_store_error, user_message_payload,
 };
-use crate::runtime::thread_runtime::{
-    ActiveTurnCountGuard, SessionSlot, close_session_bounded, take_slot_if_generation,
-};
+use crate::runtime::thread_runtime::{SessionSlot, close_session_bounded, take_slot_if_generation};
 use crate::runtime::workers::{
     auth::BridgeIdentity, build_worker_brief_prompt, build_worker_wake_prompt, can_dispatch_workers,
 };
@@ -42,7 +41,7 @@ pub(in crate::runtime) struct ClaimedTurn {
     /// Identifies the launch generation.
     pub(in crate::runtime) turn_id: TurnId,
     /// Counts the reservation until the consumer exits.
-    pub(in crate::runtime) turn_guard: ActiveTurnCountGuard,
+    pub(in crate::runtime) turn_permit: TurnPermit,
     /// Preserves preflight reads, deferring wake preparation until after claim.
     pub(in crate::runtime) context: Option<Result<SendContext, RpcErrorObject>>,
     /// Determines the provider prompt and terminal ownership.
@@ -174,7 +173,7 @@ impl DaemonRuntime {
             let ClaimedTurn {
                 thread,
                 turn_id,
-                turn_guard,
+                turn_permit,
                 context,
                 input,
                 input_seq,
@@ -214,7 +213,7 @@ impl DaemonRuntime {
                             WakeSubmission::Unsent,
                         )
                         .await;
-                    drop(turn_guard);
+                    drop(turn_permit);
                     return Err(err);
                 }
             };
@@ -223,7 +222,7 @@ impl DaemonRuntime {
                 .finish_launch_cancel_if_requested(&thread, &turn_id, &slot, &input)
                 .await?
             {
-                drop(turn_guard);
+                drop(turn_permit);
                 return Err(launch_cancelled_error());
             }
             if let Some(sid) = launched.provider_session_id.as_deref() {
@@ -316,7 +315,7 @@ impl DaemonRuntime {
                                 session_generation,
                                 provider_session_id,
                                 stream,
-                                turn_guard,
+                                turn_permit,
                                 result: match &input {
                                     TurnInput::WorkerBrief { brief, .. } => {
                                         Some(super::stream::WorkerResult::new(
@@ -337,7 +336,7 @@ impl DaemonRuntime {
                 Ok(SendTurnOutcome::CancelledDuringLaunch) => {
                     self.finish_launch_cancel_if_requested(&thread, &turn_id, &slot, &input)
                         .await?;
-                    drop(turn_guard);
+                    drop(turn_permit);
                     Err(launch_cancelled_error())
                 }
                 Err(driver_err) => {
@@ -351,7 +350,7 @@ impl DaemonRuntime {
                             WakeSubmission::Uncertain,
                         )
                         .await;
-                    drop(turn_guard);
+                    drop(turn_permit);
                     Err(err)
                 }
             }
@@ -383,7 +382,8 @@ impl DaemonRuntime {
         let running_status = ThreadStatus::Running {
             turn_id: turn_id.clone(),
         };
-        let (input, user_seq, turn_guard) = match source {
+        let turn_permit = self.admission.try_enter_turn(&self.shutdown_tx)?;
+        let (input, user_seq) = match source {
             UserTurnSource::Dequeued(queue) => {
                 let payload = user_message_payload(&message, None);
                 let input = TurnInput::User {
@@ -391,7 +391,7 @@ impl DaemonRuntime {
                     receipt: None,
                 };
                 // Dequeue and record the prompt together so a restart cannot replay a claimed item.
-                let (seq, guard) = self
+                let (seq, ()) = self
                     .transition_status_with_event_and_broadcast(
                         &current.id,
                         &current.workspace_id,
@@ -407,7 +407,7 @@ impl DaemonRuntime {
                     )
                     .await
                     .map_err(|err| map_store_error(&err))?;
-                (input, Some(seq), guard)
+                (input, Some(seq))
             }
             UserTurnSource::Direct(request) => {
                 let publication = self.projections.mutation().await;
@@ -424,7 +424,7 @@ impl DaemonRuntime {
                     message,
                     receipt: request,
                 };
-                let guard = self.threads.claim(&current.id, &turn_id, &input).await;
+                self.threads.claim(&current.id, &turn_id, &input).await;
                 publication
                     .publish_status_and_focus(
                         self.store(),
@@ -433,13 +433,13 @@ impl DaemonRuntime {
                         running_status,
                     )
                     .await;
-                (input, None, guard)
+                (input, None)
             }
         };
         Ok(ClaimedTurn {
             thread: current,
             turn_id,
-            turn_guard,
+            turn_permit,
             context: Some(Ok(context)),
             input,
             input_seq: user_seq,

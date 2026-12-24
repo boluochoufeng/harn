@@ -1,5 +1,6 @@
 //! Daemon runtime coordinating drivers, deterministic thread state machine, ledger, and events.
 
+mod admission;
 mod events;
 mod health_cache;
 mod mapping;
@@ -23,17 +24,18 @@ use std::time::Duration;
 use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger};
 use harn_protocol::{
     ApprovalId, DaemonIdentity, EventPayload, ProviderInstanceId, RpcErrorObject,
-    ThreadStreamSnapshotNotification, WorkspaceId,
+    SystemShutdownResult, ThreadStreamSnapshotNotification, WorkspaceId,
 };
 use harn_store::{Store, StoreError};
 use harn_vcs::WorkspaceVcs;
 use tokio::sync::{broadcast, oneshot, watch};
-use tokio::task::JoinSet;
 use tokio::time;
 
 use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
 use crate::workspace::Workspaces;
+use admission::Admission;
+pub(crate) use admission::ShutdownCommit;
 #[cfg(test)]
 pub(crate) use events::EventBus;
 pub(crate) use events::{BroadcastEnvelope, BroadcastMessage};
@@ -65,20 +67,6 @@ const BOOT_RECONCILE_ERROR_CODE: &str = "daemon_restarted";
 /// Human-readable message persisted when a thread is reconciled on daemon boot.
 const BOOT_RECONCILE_ERROR_MESSAGE: &str = "daemon restarted while turn was active";
 
-struct OwnedOpsState {
-    shutting_down: bool,
-    tasks: JoinSet<()>,
-}
-
-impl OwnedOpsState {
-    fn new() -> Self {
-        Self {
-            shutting_down: false,
-            tasks: JoinSet::new(),
-        }
-    }
-}
-
 struct PendingDecisionItem {
     approval_id: ApprovalId,
     secret_ids: HashSet<String>,
@@ -97,9 +85,7 @@ pub(crate) struct DaemonRuntime {
     quotas: Quotas,
     /// In-memory TTL cache and singleflight coordinator for `provider.probe_health`.
     health_cache: HealthProbeCache,
-    /// Runtime-owned side-effecting operations that survive client disconnects and are drained on
-    /// daemon shutdown before closing sessions and reclaiming the store.
-    owned_ops: Mutex<OwnedOpsState>,
+    admission: Admission,
     usage_ledger: Mutex<UsageLedger>,
     /// Owns live turns and session teardown across workspace and daemon shutdown.
     pub(crate) threads: ThreadRuntime,
@@ -168,7 +154,7 @@ impl DaemonRuntime {
             workspaces: Workspaces::new(worktrees_dir),
             quotas: Quotas::hydrate(instances),
             health_cache: HealthProbeCache::new(),
-            owned_ops: Mutex::new(OwnedOpsState::new()),
+            admission: Admission::new(),
             usage_ledger: Mutex::new(UsageLedger::new()),
             threads: ThreadRuntime::new(),
             projections: Arc::new(ProjectionHub::new()),
@@ -192,9 +178,27 @@ impl DaemonRuntime {
         self.cgroup_available
     }
 
+    /// Counts turns from reservation through cleanup, including caller-owned session closes.
     #[must_use]
     pub(crate) fn active_turn_count(&self) -> u32 {
-        self.threads.active_turn_count()
+        self.admission.active_turn_count()
+    }
+
+    /// Reserves shutdown for a local caller before it writes the response.
+    ///
+    /// # Errors
+    ///
+    /// Reports active work or a shutdown already in progress.
+    pub(crate) fn request_idle_shutdown(
+        &self,
+    ) -> Result<(SystemShutdownResult, ShutdownCommit), RpcErrorObject> {
+        self.admission
+            .request_idle_shutdown(&self.identity, &self.shutdown_tx)
+    }
+
+    /// Stops accepting mutations before the server drains connections.
+    pub(crate) fn mark_stopping(&self) {
+        self.admission.mark_stopping()
     }
 
     #[must_use]
@@ -252,6 +256,10 @@ impl DaemonRuntime {
     /// Spawns a side-effecting operation on the daemon runtime so it survives client disconnects
     /// and is drained before sessions close and the store shuts down.
     ///
+    /// # Errors
+    ///
+    /// Reports admission failure, task failure, or the operation's error.
+    ///
     /// # Cancel safety
     ///
     /// Cancel-safe: dropping the returned future cancels only the caller's wait on the oneshot
@@ -279,16 +287,7 @@ impl DaemonRuntime {
         &self,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), RpcErrorObject> {
-        let mut state = self
-            .owned_ops
-            .lock()
-            .expect("owned operations mutex poisoned");
-        if state.shutting_down || *self.shutdown_tx.borrow() {
-            return Err(RpcErrorObject::internal_error("daemon is shutting down"));
-        }
-        while state.tasks.try_join_next().is_some() {}
-        state.tasks.spawn(task);
-        Ok(())
+        self.admission.spawn_owned(&self.shutdown_tx, task)
     }
 
     /// Requests shutdown when the durable state cannot be determined.
@@ -299,12 +298,13 @@ impl DaemonRuntime {
             .expect("fatal shutdown cause must remain available");
         if !*self.shutdown_tx.borrow() {
             *fatal = Some(error);
+            self.admission.mark_stopping();
             self.shutdown_tx.send_replace(true);
         }
     }
 
     /// Aborts expendable health probes, drains accepted runtime-owned operations, closes every
-    /// active [`AgentSession`] concurrently, and drains background turn consumer tasks so the
+    /// active [`harn_agent::AgentSession`] concurrently, and drains background turn consumer tasks so the
     /// store can be uniquely reclaimed and flushed.
     ///
     /// # Errors
@@ -312,17 +312,13 @@ impl DaemonRuntime {
     /// Returns [`DaemonError::OwnedOperationsDrainTimeout`] if runtime-owned operations did not
     /// finish within [`OWNED_OPS_SHUTDOWN_DRAIN_TIMEOUT`], or [`DaemonError::Store`] if a terminal
     /// write failure initiated shutdown.
+    ///
+    /// # Cancel safety
+    ///
+    /// Drive the drain to completion before closing storage.
     pub(crate) async fn shutdown(&self) -> Result<(), DaemonError> {
+        let mut owned_tasks = self.admission.begin_forced_shutdown_and_take_tasks();
         self.health_cache.shutdown().await;
-
-        let mut owned_tasks = {
-            let mut state = self
-                .owned_ops
-                .lock()
-                .expect("owned operations mutex poisoned");
-            state.shutting_down = true;
-            std::mem::take(&mut state.tasks)
-        };
 
         let drain_outcome = if owned_tasks.is_empty() {
             Ok(())
@@ -391,9 +387,12 @@ mod tests {
 
     use super::*;
     use crate::ids::{next_turn_id, now_unix_ms};
-    use crate::runtime::health_cache::ProbeCacheKey;
-    use crate::runtime::quotas::QuotaCommitOrder;
     use crate::runtime::turn::{QueueMutation, TurnTransition};
+    use harn_agent::{
+        AgentDriver, AgentSession, BoxFuture, DriverError, DriverHealth, DriverInstanceProfile,
+        DriverProbeSpec, SessionStartSpec,
+    };
+    use tokio::sync::Notify;
 
     struct TestEnvironment {
         root: PathBuf,
@@ -571,7 +570,11 @@ mod tests {
         let turn = next_turn_id();
         let wake = turn::TurnInput::WorkerWake { runs: vec![] };
         // No durable claim exists, so confirmation must fail in the store.
-        let count = runtime.threads.claim(&thread.id, &turn, &wake).await;
+        let count = runtime
+            .admission
+            .try_enter_turn(&runtime.shutdown_tx)
+            .unwrap();
+        runtime.threads.claim(&thread.id, &turn, &wake).await;
         runtime
             .record_wake_locked(&parent, &turn, &wake, turn::WakeSubmission::Submitted)
             .await
@@ -685,103 +688,171 @@ mod tests {
         close_runtime(env, runtime).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn invalidated_probe_blocked_on_projection_barrier_cannot_persist_quota() {
-        let (env, runtime, inst) = runtime_with_provider("barrier").await;
-        let key = ProbeCacheKey {
-            instance_id: inst.id.clone(),
-            model_id: None,
-        };
-        let barrier_write = runtime.projections.snapshot_boundary().await;
-        let commit_entered = Arc::new(tokio::sync::Notify::new());
-        let rt_clone = Arc::clone(&runtime);
-        let inst_id = inst.id.clone();
-        let entered_clone = Arc::clone(&commit_entered);
+    #[derive(Default)]
+    struct QuotaProbe {
+        started: Notify,
+        release: Notify,
+        returned: Notify,
+    }
 
-        let probe_handle = tokio::spawn(async move {
-            let rt_inner = Arc::clone(&rt_clone);
-            rt_clone
-                .health_cache
-                .probe_or_get(key, ProbeFreshness::CachedOrProbe, move |flight| {
-                    let rt = Arc::clone(&rt_inner);
-                    let id = inst_id.clone();
-                    let entered = Arc::clone(&entered_clone);
-                    async move {
-                        let ticket = rt.quotas.allocate_ticket();
-                        entered.notify_waiters();
-                        let snapshot = QuotaSnapshot {
-                            model_groups: Vec::new(),
-                            plan_type: Some("pro".to_owned()),
-                            ordinary_usage_allowed: Some(true),
-                            buckets: vec![harn_protocol::QuotaBucket {
-                                limit_id: "primary".to_owned(),
-                                limit_name: Some("Primary".to_owned()),
-                                primary: Some(harn_protocol::QuotaWindow {
-                                    used_percent: 42,
-                                    window_duration_mins: Some(300),
-                                    resets_at_ms: None,
-                                }),
-                                secondary: None,
-                                credits: None,
-                                spend_control_reached: Some(false),
-                                plan_type: Some("pro".to_owned()),
-                                rate_limit_reached_type: None,
-                            }],
-                        };
-                        let _ = rt
-                            .quotas
-                            .record(
-                                rt.store(),
-                                &rt.projections,
-                                &id,
-                                DriverKind::Codex,
-                                snapshot,
-                                QuotaCommitOrder::RequestTicket {
-                                    ticket,
-                                    flight: Some(&flight),
-                                },
-                            )
-                            .await;
-                        ProviderHealthStatus::Healthy {
-                            cli_version: Some("1.0".to_owned()),
-                            supports_system_prompt_append: None,
-                            quota_support:
-                                harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                            tier: None,
-                            auth: AuthStatus::Unknown,
-                            models: Vec::new(),
-                            allowed_permission_modes: Vec::new(),
-                            default_permission_mode: Some("auto".to_owned()),
-                        }
-                    }
+    impl AgentDriver for QuotaProbe {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Codex
+        }
+
+        fn instance_profile(&self) -> DriverInstanceProfile {
+            harn_agent::codex::CodexDriver::new().instance_profile()
+        }
+
+        fn probe_health(
+            &self,
+            _: DriverProbeSpec,
+        ) -> BoxFuture<'_, Result<DriverHealth, DriverError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.returned.notify_one();
+                Ok(DriverHealth {
+                    kind: self.kind(),
+                    agent_name: None,
+                    cli_version: None,
+                    supports_system_prompt_append: None,
+                    quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+                    tier: None,
+                    auth: AuthStatus::Unknown,
+                    models: vec![],
+                    allowed_permission_modes: vec![],
+                    default_permission_mode: None,
+                    quota: Some(QuotaSnapshot {
+                        model_groups: vec![],
+                        plan_type: Some("pro".into()),
+                        ordinary_usage_allowed: Some(true),
+                        buckets: vec![],
+                    }),
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _: SessionStartSpec,
+        ) -> BoxFuture<'_, Result<Box<dyn AgentSession>, DriverError>> {
+            panic!("health checks cannot start sessions")
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_excludes_late_probe_writes_and_counts_admitted_quota_commits() {
+        for scenario in ["late", "invalidated", "committed"] {
+            let (env, mut runtime, inst) = runtime_with_provider(scenario).await;
+            let driver = Arc::new(QuotaProbe::default());
+            Arc::get_mut(&mut runtime)
+                .unwrap()
+                .drivers
+                .register(driver.clone());
+            let barrier = runtime.projections.snapshot_boundary().await;
+            let rt = Arc::clone(&runtime);
+            let id = inst.id.clone();
+            let probe = tokio::spawn(async move {
+                rt.provider_probe_health(harn_protocol::ProviderProbeHealthParams {
+                    instance_id: Some(id),
+                    model_id: None,
+                    freshness: ProbeFreshness::ForceRefresh,
                 })
                 .await
+                .unwrap()
+            });
+            time::timeout(Duration::from_secs(5), driver.started.notified())
+                .await
+                .unwrap();
+            let commit = if scenario == "late" {
+                Some(runtime.request_idle_shutdown().unwrap().1)
+            } else {
+                None
+            };
+            driver.release.notify_one();
+            time::timeout(Duration::from_secs(5), driver.returned.notified())
+                .await
+                .unwrap();
+            if commit.is_none() {
+                // On the current-thread runtime the probe yields only after spawning the write.
+                assert!(matches!(runtime.request_idle_shutdown(), Err(error)
+                    if matches!(error.kind(), Some(harn_protocol::RpcErrorKind::DaemonBusy { active_turns: 0, active_operations: 1 }))));
+                if scenario == "invalidated" {
+                    runtime.health_cache.invalidate_instance(&inst.id);
+                }
+            }
+            drop(barrier);
+            let result = probe.await.unwrap();
+            if scenario == "late" {
+                assert!(
+                    matches!(&result.instances[0].health, ProviderHealthStatus::Unavailable {error} if error.message == "daemon is shutting down")
+                );
+                assert!(!*runtime.shutdown_tx.borrow());
+            }
+            drop(commit);
+            let stored = env
+                .store
+                .get_provider_instance(&inst.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.quota_snapshot_json.is_some(),
+                scenario == "committed"
+            );
+            assert_eq!(
+                runtime.quotas.current_snapshot(&inst.id).is_some(),
+                scenario == "committed"
+            );
+            close_runtime(env, runtime).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_races_a_catalog_write_before_the_projection_lock() {
+        let (env, runtime, inst) = runtime_with_provider("race-write").await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let other = barrier.clone();
+        let projection = runtime.projections.snapshot_boundary().await;
+        let rt = Arc::clone(&runtime);
+        let id = inst.id.clone();
+        let write = tokio::spawn(async move {
+            other.wait().await;
+            rt.provider_set_worker_access(harn_protocol::ProviderSetWorkerAccessParams {
+                provider_instance_id: id,
+                access: harn_protocol::WorkerAccess::Disabled,
+            })
+            .await
         });
-
-        commit_entered.notified().await;
-        // Let the probe acquire `quota_update_lock` and block on `projection_barrier.read()`.
-        time::sleep(Duration::from_millis(30)).await;
-        // Invalidate the flight while it is waiting on `projection_barrier`, then release barrier.
-        runtime.health_cache.invalidate_instance(&inst.id);
-        drop(barrier_write);
-
-        let _ = probe_handle.await.unwrap();
-
-        let persisted = runtime
+        barrier.wait().await;
+        let stop = runtime.request_idle_shutdown();
+        drop(projection);
+        let result = write.await.unwrap();
+        let stored = env
             .store
             .get_provider_instance(&inst.id)
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            persisted.quota_snapshot_json.is_none(),
-            "invalidated probe blocked on projection_barrier must not persist quota"
-        );
-        assert!(
-            runtime.quotas.current_snapshot(&inst.id).is_none(),
-            "invalidated probe must not populate QuotaTracker"
-        );
-
+        match stop {
+            Ok((_, commit)) => {
+                assert_eq!(result.unwrap_err().message, "daemon is shutting down");
+                assert!(stored.allow_as_worker);
+                commit.trigger();
+            }
+            Err(error) => {
+                assert!(matches!(
+                    error.kind(),
+                    Some(harn_protocol::RpcErrorKind::DaemonBusy {
+                        active_operations: 1,
+                        ..
+                    })
+                ));
+                result.unwrap();
+                assert!(!stored.allow_as_worker);
+            }
+        }
         close_runtime(env, runtime).await.unwrap();
     }
 }

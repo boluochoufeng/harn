@@ -165,6 +165,17 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
 
     let _sent: ThreadSendMessageResult =
         run_harn_json(&sock, &["thread", "send", tid, "wait_cancel", "--json"]).await;
+    let busy = run_harn(&sock, &["daemon", "stop", "--json"]).await;
+    assert!(!busy.status.success());
+    let details = String::from_utf8(busy.stderr).unwrap();
+    for field in [
+        "-32003",
+        "active_turns: 1",
+        "active_operations:",
+        "retry `harn daemon stop`",
+    ] {
+        assert!(details.contains(field), "{details}");
+    }
     let cancelled: ThreadCancelTurnResult =
         run_harn_json(&sock, &["thread", "cancel", tid, "--json"]).await;
     assert!(cancelled.ok);

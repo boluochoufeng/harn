@@ -541,6 +541,16 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
     time::timeout(Duration::from_secs(5), start_entered.notified())
         .await
         .expect("send1 should enter start_session");
+    let busy = client2
+        .call_err(harn_protocol::METHOD_SYSTEM_SHUTDOWN, None::<()>)
+        .await;
+    assert!(matches!(
+        busy.kind(),
+        Some(harn_protocol::RpcErrorKind::DaemonBusy {
+            active_turns: 1,
+            active_operations: 1..
+        })
+    ));
 
     // While Client 1 is mid-launch, Client 2 attempts a competing `send_batch` to `thread_b`, and
     // Client 3 attempts to mutate `body_md`. Both must queue behind the per-workspace lock.

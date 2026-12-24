@@ -5,6 +5,7 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME_BYTES = 16777216;
 export const JSONRPC_VERSION = "2.0";
 export const METHOD_SYSTEM_HELLO = "system.hello";
+export const METHOD_SYSTEM_SHUTDOWN = "system.shutdown";
 export const METHOD_SYSTEM_STATUS = "system.status";
 export const METHOD_SYSTEM_SUBSCRIBE_EVENTS = "system.subscribe_events";
 export const METHOD_FS_LIST_DIR = "fs.list_dir";
@@ -67,6 +68,7 @@ export const RPC_CODE_INVALID_PARAMS = -32602;
 export const RPC_CODE_INTERNAL_ERROR = -32603;
 export const RPC_CODE_NOT_FOUND = -32001;
 export const RPC_CODE_INVALID_STATE_TRANSITION = -32002;
+export const RPC_CODE_DAEMON_BUSY = -32003;
 export const RPC_CODE_WORKSPACES_CHANGED = -32013;
 export const RPC_CODE_DIRTY_WORKSPACE = -32010;
 export const RPC_CODE_BRANCH_IN_USE = -32011;
@@ -2528,7 +2530,15 @@ export type RpcErrorData = RpcErrorKind | JsonValue;
 /**
  * Structured Harn application error details carried in JSON-RPC `error.data` (§4.4).
  */
-export type RpcErrorKind = { "kind": "not_found" } | { "kind": "invalid_state_transition" } | { "kind": "dirty_workspace",
+export type RpcErrorKind = { "kind": "not_found" } | { "kind": "invalid_state_transition" } | { "kind": "daemon_busy",
+/**
+ * Counts active agent turns preventing shutdown.
+ */
+active_turns: number,
+/**
+ * Counts runtime-owned side effects preventing shutdown.
+ */
+active_operations: number, } | { "kind": "dirty_workspace",
 /**
  * Number of uncommitted modified or untracked files.
  */
@@ -2741,6 +2751,19 @@ daemon: DaemonIdentity,
  * Latest persisted canonical event sequence cursor.
  */
 latest_event_seq: EventSeq, };
+
+/**
+ * Identifies the idle daemon that accepted `system.shutdown`.
+ */
+export type SystemShutdownResult = {
+/**
+ * Identifies the daemon boot that accepted shutdown.
+ */
+instance_id: DaemonInstanceId,
+/**
+ * Reports the process identifier of the shutting-down daemon.
+ */
+pid: number, };
 
 /**
  * Result returned by `harnd` for `system.status`.

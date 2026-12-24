@@ -70,6 +70,12 @@ impl ClientHandle {
         .await
     }
 
+    rpc!(
+        shutdown,
+        METHOD_SYSTEM_SHUTDOWN,
+        Standard,
+        SystemShutdownResult
+    );
     rpc!(status, METHOD_SYSTEM_STATUS, Standard, SystemStatusResult);
     rpc!(
         fs_list_dir,

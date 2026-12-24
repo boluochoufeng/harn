@@ -380,8 +380,8 @@ impl DaemonRuntime {
             {
                 // Keep the turn active until the evicted session exits, blocking concurrent cancels
                 // from exposing `Idle` early.
-                let guard = self
-                    .threads
+                let guard = self.admission.enter_closing_turn();
+                self.threads
                     .claim_closing(&thread.id, turn_id, reason)
                     .await;
                 drop(thread_guard);

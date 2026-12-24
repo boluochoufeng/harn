@@ -36,7 +36,7 @@ use crate::domain::{
 };
 use crate::error::{
     RPC_CODE_ANCHOR_MISMATCH, RPC_CODE_ANNOTATION_CONFLICT, RPC_CODE_ANNOTATION_DETACHED,
-    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DAEMON_BUSY, RPC_CODE_DIRTY_WORKSPACE,
     RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
     RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
     RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
@@ -85,8 +85,9 @@ use crate::rpc::{
 };
 use crate::system::{
     ClientKind, DaemonIdentity, DaemonLogging, LaunchOrigin, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, SystemHelloParams, SystemHelloResult,
-    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
+    METHOD_SYSTEM_SHUTDOWN, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
+    SystemHelloParams, SystemHelloResult, SystemShutdownResult, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult,
 };
 use crate::thread::{
     DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
@@ -176,6 +177,7 @@ impl TypeVisitor for DeclCollector<'_> {
 const STRING_CONSTANTS: &[(&str, &str)] = &[
     ("JSONRPC_VERSION", JSONRPC_VERSION),
     ("METHOD_SYSTEM_HELLO", METHOD_SYSTEM_HELLO),
+    ("METHOD_SYSTEM_SHUTDOWN", METHOD_SYSTEM_SHUTDOWN),
     ("METHOD_SYSTEM_STATUS", METHOD_SYSTEM_STATUS),
     (
         "METHOD_SYSTEM_SUBSCRIBE_EVENTS",
@@ -282,6 +284,7 @@ const RPC_CODE_CONSTANTS: &[(&str, i32)] = &[
         "RPC_CODE_INVALID_STATE_TRANSITION",
         RPC_CODE_INVALID_STATE_TRANSITION,
     ),
+    ("RPC_CODE_DAEMON_BUSY", RPC_CODE_DAEMON_BUSY),
     ("RPC_CODE_WORKSPACES_CHANGED", RPC_CODE_WORKSPACES_CHANGED),
     ("RPC_CODE_DIRTY_WORKSPACE", RPC_CODE_DIRTY_WORKSPACE),
     ("RPC_CODE_BRANCH_IN_USE", RPC_CODE_BRANCH_IN_USE),
@@ -429,6 +432,7 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<DaemonIdentity>();
     collector.collect::<SystemHelloParams>();
     collector.collect::<SystemHelloResult>();
+    collector.collect::<SystemShutdownResult>();
     collector.collect::<SystemStatusResult>();
     collector.collect::<SystemSubscribeEventsParams>();
     collector.collect::<SystemSubscribeEventsResult>();

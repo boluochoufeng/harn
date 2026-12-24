@@ -346,7 +346,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
 
         // Start turn 1 (held open by `release_turn1`), enqueue turn 2 while turn 1 is running,
         // then release turn 1 so the stream consumer's automatic queue dispatch enters the stalled
-        // `session.send_turn` outside `run_owned`.
+        // `session.send_turn` in a background launch.
         let turn1: ThreadSendMessageResult = client
             .call(
                 METHOD_THREAD_SEND_MESSAGE,
@@ -380,10 +380,30 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
             .await;
 
         let second_entered = Arc::clone(&driver.second_send_entered);
+        let busy = client
+            .call_err(harn_protocol::METHOD_SYSTEM_SHUTDOWN, None::<()>)
+            .await;
+        assert!(matches!(
+            busy.kind(),
+            Some(harn_protocol::RpcErrorKind::DaemonBusy {
+                active_turns: 1,
+                ..
+            })
+        ));
         release_turn1.notify_one();
         time::timeout(Duration::from_secs(2), second_entered.notified())
             .await
             .expect("auto-queued turn 2 should enter stalled session.send_turn");
+        let busy = client
+            .call_err(harn_protocol::METHOD_SYSTEM_SHUTDOWN, None::<()>)
+            .await;
+        assert!(matches!(
+            busy.kind(),
+            Some(harn_protocol::RpcErrorKind::DaemonBusy {
+                active_turns: 1,
+                active_operations: 1..
+            })
+        ));
         drop(client);
 
         time::timeout(Duration::from_secs(2), server.shutdown())

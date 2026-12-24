@@ -1,4 +1,4 @@
-//! `system.*` handshake and status RPC method constants and DTOs.
+//! `system.*` lifecycle and status RPC method constants and DTOs.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -11,6 +11,9 @@ pub const METHOD_SYSTEM_HELLO: &str = "system.hello";
 
 /// JSON-RPC method name for querying `harnd` runtime and Focus Bar status.
 pub const METHOD_SYSTEM_STATUS: &str = "system.status";
+
+/// Requests idle shutdown over the daemon's Unix socket.
+pub const METHOD_SYSTEM_SHUTDOWN: &str = "system.shutdown";
 
 /// JSON-RPC method name for subscribing to replayed and live server push notifications.
 pub const METHOD_SYSTEM_SUBSCRIBE_EVENTS: &str = "system.subscribe_events";
@@ -143,6 +146,15 @@ pub struct SystemStatusResult {
     pub memory_rss_bytes: Option<u64>,
     /// Reports cgroups v2 availability on Linux and `None` on other hosts.
     pub cgroup_available: Option<bool>,
+}
+
+/// Identifies the idle daemon that accepted `system.shutdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SystemShutdownResult {
+    /// Identifies the daemon boot that accepted shutdown.
+    pub instance_id: DaemonInstanceId,
+    /// Reports the process identifier of the shutting-down daemon.
+    pub pid: u32,
 }
 
 /// Parameters for `system.subscribe_events`.

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -44,7 +44,6 @@ pub(crate) struct ThreadRuntime {
     next_session_generation: AtomicU64,
     active_turns: AsyncMutex<HashMap<ThreadId, ActiveTurnState>>,
     turn_tasks: AsyncMutex<HashMap<TurnId, (ThreadId, JoinHandle<()>)>>,
-    active_turn_count: Arc<AtomicU32>,
 }
 
 struct ActiveTurnState {
@@ -136,17 +135,6 @@ pub(super) enum CancelOwner {
     Caller,
 }
 
-/// Counts a turn from its claim through the end of its consumer.
-pub(super) struct ActiveTurnCountGuard {
-    counter: Arc<AtomicU32>,
-}
-
-impl Drop for ActiveTurnCountGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Associates a live session with its eviction guard.
 pub(super) struct SessionRecord {
     /// Revokes bridge access when the record leaves the slot.
@@ -170,13 +158,7 @@ impl ThreadRuntime {
             next_session_generation: AtomicU64::new(1),
             active_turns: AsyncMutex::new(HashMap::new()),
             turn_tasks: AsyncMutex::new(HashMap::new()),
-            active_turn_count: Arc::new(AtomicU32::new(0)),
         }
-    }
-
-    /// Counts launching, streaming, and caller-owned closing turns.
-    pub(super) fn active_turn_count(&self) -> u32 {
-        self.active_turn_count.load(Ordering::Acquire)
     }
 
     /// Serializes status, decision and queue changes for one thread.
@@ -261,13 +243,8 @@ impl ThreadRuntime {
     }
 
     /// Reserves the launch phase before releasing the thread lock.
-    pub(super) async fn claim(
-        &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-        input: &TurnInput,
-    ) -> ActiveTurnCountGuard {
-        self.claim_locked(
+    pub(super) async fn claim(&self, thread_id: &ThreadId, turn_id: &TurnId, input: &TurnInput) {
+        Self::claim_locked(
             &mut *self.active_turns.lock().await,
             thread_id,
             turn_id,
@@ -276,30 +253,28 @@ impl ThreadRuntime {
     }
 
     /// Keeps cancellation and teardown behind the reservation until every child has an owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error without installing any child claims.
     pub(super) async fn reserve_workers(
         &self,
         store: &dyn Store,
         batch: NewWorkerBatch,
         inputs: &[TurnInput],
-    ) -> Result<(WorkerDispatch, Vec<ActiveTurnCountGuard>), StoreError> {
+    ) -> Result<WorkerDispatch, StoreError> {
         let mut active = self.active_turns.lock().await;
         let dispatch = store.dispatch_worker_batch(batch).await?;
-        let guards = match &dispatch {
-            WorkerDispatch::Created { batch, .. } => batch
-                .runs
-                .iter()
-                .zip(inputs)
-                .map(|(run, input)| {
-                    let child = run
-                        .worker_thread_id
-                        .as_ref()
-                        .expect("reserved workers exist at dispatch commit");
-                    self.claim_locked(&mut active, child, &run.child_turn_id, input)
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        Ok((dispatch, guards))
+        if let WorkerDispatch::Created { batch, .. } = &dispatch {
+            for (run, input) in batch.runs.iter().zip(inputs) {
+                let child = run
+                    .worker_thread_id
+                    .as_ref()
+                    .expect("reserved workers exist at dispatch commit");
+                Self::claim_locked(&mut active, child, &run.child_turn_id, input);
+            }
+        }
+        Ok(dispatch)
     }
 
     /// Reserves the closing phase before releasing the thread lock for a caller-evicted session.
@@ -308,7 +283,7 @@ impl ThreadRuntime {
         thread_id: &ThreadId,
         turn_id: &TurnId,
         cancel_reason: Option<WorkerCancelReason>,
-    ) -> ActiveTurnCountGuard {
+    ) {
         let mut active = self.active_turns.lock().await;
         let previous = active.insert(
             thread_id.clone(),
@@ -325,16 +300,14 @@ impl ThreadRuntime {
             previous.is_none(),
             "caller-owned close requires no active turn entry for thread {thread_id}"
         );
-        self.track_active_turn()
     }
 
     fn claim_locked(
-        &self,
         active: &mut HashMap<ThreadId, ActiveTurnState>,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         input: &TurnInput,
-    ) -> ActiveTurnCountGuard {
+    ) {
         active.insert(
             thread_id.clone(),
             ActiveTurnState {
@@ -347,14 +320,6 @@ impl ThreadRuntime {
                 cancel_reason: None,
             },
         );
-        self.track_active_turn()
-    }
-
-    fn track_active_turn(&self) -> ActiveTurnCountGuard {
-        self.active_turn_count.fetch_add(1, Ordering::AcqRel);
-        ActiveTurnCountGuard {
-            counter: Arc::clone(&self.active_turn_count),
-        }
     }
 
     /// Removes only the finishing turn, preserving any queued successor.
@@ -769,7 +734,7 @@ impl ThreadRuntime {
     /// Closes all sessions and joins consumers before the store is reclaimed.
     pub(super) async fn shutdown(&self) {
         self.worker_auth.revoke_all();
-        // Precondition: `DaemonRuntime::shutdown` has already drained/aborted `owned_ops`, so no
+        // Precondition: `DaemonRuntime::shutdown` has already drained/aborted admitted operations, so no
         // turn remains in `Launching` or `Closing` that needs a barrier wait.
         let slots = self
             .sessions

@@ -33,6 +33,33 @@ async fn check<T: std::fmt::Debug + PartialEq + serde::de::DeserializeOwned>(
 }
 
 #[tokio::test]
+async fn shutdown_preserves_typed_busy_counts() {
+    let (client, mut peer) = Peer::connect().await;
+    let handle = client.handle();
+    let busy = RpcErrorKind::DaemonBusy {
+        active_turns: 1,
+        active_operations: 2,
+    };
+    let (result, ()) = tokio::join!(handle.shutdown(), async {
+        let req = peer.request().await;
+        assert_eq!(req.method, p::METHOD_SYSTEM_SHUTDOWN);
+        write_frame(
+            &mut peer.writer,
+            &RpcFrame::Response(RpcResponse::err(
+                Some(req.id),
+                RpcErrorObject::from_kind(busy.clone(), "busy"),
+            )),
+        )
+        .await;
+    });
+    assert!(
+        matches!(result, Err(ClientError::Rpc {method:p::METHOD_SYSTEM_SHUTDOWN, error})
+        if error.code == p::RPC_CODE_DAEMON_BUSY && error.kind() == Some(&busy))
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn all_post_handshake_methods() {
     let (mut client, mut peer) = Peer::connect().await;
     let (mut stalled, _silent_peer) = Peer::connect().await;
@@ -83,6 +110,13 @@ async fn all_post_handshake_methods() {
     let thread = json!({"role":{"kind":"user"},"hold_auto_wake":false,"id":"t","workspace_id":"w","provider_instance_id":"a",
         "title":"test","status":{"state":"idle"},"total_input_tokens":0,"total_output_tokens":0,"created_at_ms":1,"updated_at_ms":2});
 
+    rpc!(
+        10,
+        shutdown,
+        "system.shutdown",
+        SystemShutdownResult,
+        json!({"instance_id": "dmon_test", "pid":123})
+    );
     rpc!(
         10,
         status,
