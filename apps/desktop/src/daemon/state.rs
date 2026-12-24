@@ -31,12 +31,17 @@ pub(crate) struct SessionGen(u64);
 pub(crate) enum DaemonBootstrap {
     /// Disables the background bridge and socket I/O for offline fixture sessions.
     Disabled,
-    /// Spawns the background bridge and immediately initiates a connection using the resolved
-    /// configuration (or surfaces the resolution error immediately).
-    AutoConnect(Result<ClientConfig, ClientError>),
-    /// Spawns the background bridge without dialing until the user requests a connection.
-    #[cfg(test)]
-    Manual(Result<ClientConfig, ClientError>),
+    /// Dials an existing endpoint without launching.
+    ConnectOnly(ClientConfig),
+    /// Allows the initial dial to launch a local daemon.
+    EnsureLocal {
+        config: ClientConfig,
+        launch_env: crate::env::LaunchEnvMode,
+    },
+    /// Waits for an explicit connection request.
+    Manual(ClientConfig),
+    /// Presents a resolution failure without starting a runtime.
+    ConfigurationError(DaemonErrorReport),
 }
 
 /// Latest handshake and runtime status snapshot fetched from a connected `harnd` instance.
@@ -97,6 +102,9 @@ impl DaemonErrorReport {
             rpc_code: err.rpc_error().map(|error| error.code),
         };
         report.headline = match err {
+            ClientError::DaemonExecutable(_) => "Daemon installation error",
+            ClientError::DaemonLaunch{..} => "Daemon launch failed",
+            ClientError::ShutdownTimeout{..} => "Daemon shutdown timed out",
             ClientError::SocketPath(_) => "Socket configuration error",
             ClientError::SocketNotFound { .. } => "Daemon socket not found",
             ClientError::ConnectionRefused { .. } => "Daemon connection refused",
@@ -125,7 +133,14 @@ impl DaemonErrorReport {
                 _ => "Protocol error",
             },
             ClientError::InvalidPayload { .. } | ClientError::Encode { .. } => "Protocol error",
-            ClientError::Rpc { .. } => "Daemon returned an RPC error",
+            ClientError::Rpc { error,.. } => {
+                if let Some(harn_protocol::RpcErrorKind::DaemonBusy { active_turns,active_operations }) = error.kind() {
+                    report.detail = format!(
+                        "active_turns={active_turns} · active_operations={active_operations}. Wait for work to finish and try again."
+                    );
+                    "Daemon busy"
+                } else { "Daemon returned an RPC error" }
+            },
             ClientError::NotificationsNotTaken | ClientError::NotificationsUnavailable
             | ClientError::SubscriptionPending | ClientError::AlreadySubscribed
             | ClientError::SubscriptionUncertain => "Daemon subscription error",
@@ -210,6 +225,12 @@ pub(super) enum Event {
     Update(Update),
     /// Releases a typed result only after preceding UI updates.
     RpcCompleted(DaemonOpId, Box<dyn FnOnce() + Send>),
+    /// Describes the resolved environment even when the subsequent dial fails.
+    LaunchEnv(crate::env::LaunchEnvSource),
+    /// Preserves a healthy session when shutdown is rejected.
+    StopRejected(DaemonErrorReport),
+    /// Reports release of the requested local endpoint.
+    Stopped,
     /// Confirms an explicit socket close.
     Disconnected,
     /// Terminates the session and releases outstanding operations.
@@ -267,6 +288,8 @@ pub(crate) struct DaemonStatusModel {
     pub(super) ops: DaemonOpId,
     status_request: Option<DaemonOpId>,
     disconnecting: bool,
+    /// Identifies the last environment selected for local startup.
+    pub(crate) launch_source: Option<crate::env::LaunchEnvSource>,
     /// Reports a diagnostic failure without discarding a healthy subscription.
     pub(crate) status_error: Option<DaemonErrorReport>,
     /// Retains the last complete catalog during reconnects and lag recovery.
@@ -303,6 +326,7 @@ impl DaemonStatusModel {
             ops: DaemonOpId::default(),
             status_request: None,
             disconnecting: false,
+            launch_source: None,
             status_error: None,
             catalog: None,
             navigation: NavigationState::default(),
@@ -325,6 +349,11 @@ impl DaemonStatusModel {
     /// Returns the current connection state.
     pub(crate) const fn connection(&self) -> &DaemonConnectionState {
         &self.connection
+    }
+
+    /// Returns the latest sequence observed on this subscription.
+    pub(crate) fn event_cursor(&self) -> Option<EventSeq> {
+        self.observed
     }
 
     /// Reports pending transport or diagnostic activity.
@@ -406,12 +435,17 @@ impl DaemonStatusModel {
         self.status_request
     }
 
+    /// Suppresses retry after loss during a requested shutdown.
+    pub(super) fn suppress_reconnect(&mut self) {
+        self.reconnect.manual_disconnect = true;
+        self.reconnect.attempt = 0;
+    }
+
     /// Makes outstanding events stale immediately while waiting for socket close.
     pub(super) fn begin_disconnect(&mut self) -> SessionGen {
         self.invalidate();
         self.reconnect.ever_connected = false;
-        self.reconnect.manual_disconnect = true;
-        self.reconnect.attempt = 0;
+        self.suppress_reconnect();
         self.disconnecting = true;
         self.connection = DaemonConnectionState::Disconnected;
         self.session
@@ -437,6 +471,12 @@ impl DaemonStatusModel {
                     sync: ConnectedSyncState::Refreshing,
                 };
             }
+            Event::LaunchEnv(source) => self.launch_source = Some(source),
+            Event::Stopped => {
+                self.begin_disconnect();
+                self.disconnecting = false;
+            }
+            Event::StopRejected(report) => self.status_error = Some(report),
             Event::Disconnected if self.disconnecting => self.disconnecting = false,
             Event::Failed(error) if !self.disconnecting => {
                 self.invalidate();

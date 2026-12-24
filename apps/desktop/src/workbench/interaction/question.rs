@@ -244,7 +244,7 @@ impl WorkbenchView {
             return false;
         };
         if self.review_owns_keys()
-            || self.stage_view != StageView::Conversation
+            || self.settings_open()
             || self.modal.is_some()
             || w.has_active_dialog(cx)
             || self.editing_queue()

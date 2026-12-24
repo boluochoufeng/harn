@@ -6,18 +6,28 @@ pub(crate) use discovery::Brief;
 use std::collections::HashMap;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{Context, FocusHandle, Subscription, Task, Window};
+use gpui_kit::{Context, Subscription, Task, Window};
 use harn_client::{ClientConfig, ClientError};
 use harn_protocol::ThreadId;
 use tokio::sync::{mpsc, watch};
 
-use super::bridge::DaemonBridge;
+use super::bridge::{DaemonBridge, LocalLaunch};
+use crate::{
+    DesktopLifecycle,
+    env::{LaunchEnvCache, LaunchEnvMode},
+};
+
 use super::state::{
     DaemonBootstrap, DaemonConnectionState, DaemonErrorReport, DaemonEvent, DaemonStatusModel,
     HistoryRequest,
 };
 use super::{HistoryMode, Operation};
 use crate::catalog::DaemonOpId;
+
+enum LocalAction {
+    Stop,
+    Restart(harn_protocol::DaemonInstanceId),
+}
 
 /// Bounds the number of ordered daemon events processed per GPUI update.
 const EVENT_BATCH_SIZE: usize = 128;
@@ -52,7 +62,9 @@ pub(crate) struct DaemonController<V> {
     event_task: Option<Task<()>>,
     history_tasks: HashMap<ThreadId, (HistoryRequest, Task<()>)>,
     reconnect_task: Option<Task<()>>,
-    focus_handle: FocusHandle,
+    launch_env: LaunchEnvMode,
+    cache: LaunchEnvCache,
+    pending: Option<LocalAction>,
 }
 
 impl<V: 'static> DaemonController<V> {
@@ -65,8 +77,12 @@ impl<V: 'static> DaemonController<V> {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> (Self, Vec<Subscription>) {
-        let focus_handle = cx.focus_handle();
-        let (target, status, bridge_pair) = init_daemon_bootstrap(bootstrap);
+        let cache = cx.default_global::<DesktopLifecycle>().launch_env.clone();
+        let launch_env = match &bootstrap {
+            DaemonBootstrap::EnsureLocal { launch_env, .. } => *launch_env,
+            _ => LaunchEnvMode::detect(),
+        };
+        let (target, status, bridge_pair) = init_daemon_bootstrap(bootstrap, &cache);
         let mut subscriptions = Vec::new();
 
         let (bridge, stopped_rx, event_task) = match bridge_pair {
@@ -76,6 +92,7 @@ impl<V: 'static> DaemonController<V> {
                     while let Some(event) = event_rx.recv().await {
                         let ok = this
                             .update_in(cx, |view, window, cx| {
+                                let dialog = window.has_active_dialog(cx);
                                 let mut apply = |event: DaemonEvent| {
                                     use super::state::Event;
                                     let membership = matches!(
@@ -84,14 +101,14 @@ impl<V: 'static> DaemonController<V> {
                                             | Event::Update(crate::catalog::Update::Catalog(_))
                                             | Event::Ordered(..)
                                     );
-                                    let changed = project(view).status.apply_event(event);
+                                    let changed = project(view).apply_event(event, cx);
                                     if membership && changed {
                                         reconcile(view);
                                     }
                                     changed
                                 };
                                 // A removal review must see even a transient change to its member set.
-                                let changed = if window.has_active_dialog(cx) {
+                                let changed = if dialog {
                                     apply(event)
                                 } else {
                                     apply_batch(apply, event, &mut event_rx)
@@ -146,10 +163,121 @@ impl<V: 'static> DaemonController<V> {
                 event_task,
                 history_tasks: HashMap::new(),
                 reconnect_task: None,
-                focus_handle,
+                launch_env,
+                cache,
+                pending: None,
             },
             subscriptions,
         )
+    }
+
+    fn apply_event(&mut self, event: DaemonEvent, cx: &mut Context<V>) -> bool {
+        use super::state::Event;
+        if event.0 == self.status.session {
+            match event.1 {
+                Event::Stopped => {
+                    self.status.apply_event(event);
+                    match self.pending.take() {
+                        Some(LocalAction::Restart(previous)) => self.launch(Some(previous)),
+                        _ => cx.global_mut::<DesktopLifecycle>().daemon_stopped_by_user = true,
+                    }
+                    return true;
+                }
+                Event::StopRejected(_) | Event::Failed(_) if self.pending.is_some() => {
+                    self.pending = None;
+                    if matches!(event.1, Event::Failed(_)) {
+                        self.status.suppress_reconnect();
+                    }
+                }
+                Event::Connected(_) if self.local() => {
+                    cx.global_mut::<DesktopLifecycle>().daemon_stopped_by_user = false
+                }
+                _ => {}
+            }
+        }
+        self.status.apply_event(event)
+    }
+
+    /// Identifies a home-backed endpoint managed by this desktop.
+    pub(crate) fn local(&self) -> bool {
+        self.target
+            .as_ref()
+            .and_then(|c| c.target().home())
+            .is_some()
+    }
+
+    /// Distinguishes deliberate local shutdown from a detached session.
+    pub(crate) fn stopped_by_user(&self, cx: &gpui_kit::App) -> bool {
+        self.local()
+            && matches!(
+                self.status.connection(),
+                DaemonConnectionState::Disconnected
+            )
+            && cx.global::<DesktopLifecycle>().daemon_stopped_by_user
+    }
+
+    /// Blocks competing lifecycle actions until shutdown finishes.
+    pub(crate) fn stopping(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Starts a new local daemon if the endpoint is absent.
+    pub(crate) fn start_local_daemon(&mut self, cx: &mut Context<V>) {
+        if self.local()
+            && self.can_quick_refresh()
+            && !matches!(
+                self.status.connection(),
+                DaemonConnectionState::Connected { .. }
+            )
+        {
+            cx.global_mut::<DesktopLifecycle>().daemon_stopped_by_user = false;
+            self.launch(None);
+            cx.notify();
+        }
+    }
+
+    fn launch(&mut self, previous: Option<harn_protocol::DaemonInstanceId>) {
+        if let (Some(bridge), Some(config)) = (&self.bridge, self.target.clone()) {
+            self.history_tasks.clear();
+            self.reconnect_task = None;
+            let (session, op) = self.status.begin_connect();
+            bridge.ensure_local(
+                session,
+                op,
+                config,
+                LocalLaunch {
+                    cache: self.cache.clone(),
+                    mode: self.launch_env,
+                    previous,
+                },
+            );
+        }
+    }
+
+    /// Requests idle shutdown while retaining the session on rejection.
+    pub(crate) fn stop_local_daemon(&mut self) {
+        self.shutdown(LocalAction::Stop);
+    }
+
+    /// Retains the current instance identity until the replacement handshake.
+    pub(crate) fn restart_local_daemon(&mut self) {
+        if let DaemonConnectionState::Connected { snapshot, .. } = self.status.connection() {
+            self.shutdown(LocalAction::Restart(
+                snapshot.hello.daemon.instance_id.clone(),
+            ));
+        }
+    }
+
+    fn shutdown(&mut self, action: LocalAction) {
+        if self.local()
+            && self.can_refresh()
+            && let Some(bridge) = &self.bridge
+        {
+            self.pending = Some(action);
+            self.reconnect_task = None;
+            self.status.status_error = None;
+            bridge.stop_local_daemon(self.status.session);
+        }
     }
 
     /// Keeps the error visible while a single session-scoped timer is pending.
@@ -157,7 +285,7 @@ impl<V: 'static> DaemonController<V> {
         let Some(delay) = self.status.reconnect_delay() else {
             return;
         };
-        if self.reconnect_task.is_some() {
+        if self.stopping() || self.reconnect_task.is_some() {
             return;
         }
         let session = self.status.session;
@@ -191,6 +319,9 @@ impl<V: 'static> DaemonController<V> {
 
     /// Initiates a fresh connect/reconnect attempt, returning `true` if state transitioned.
     pub(crate) fn connect(&mut self) -> bool {
+        if self.stopping() {
+            return false;
+        }
         let Some(config) = self.target.clone() else {
             return false;
         };
@@ -433,6 +564,9 @@ impl<V: 'static> DaemonController<V> {
 
     /// Initiates an explicit disconnect, returning `true` if state transitioned.
     pub(crate) fn disconnect(&mut self) -> bool {
+        if self.stopping() {
+            return false;
+        }
         let Some(bridge) = &self.bridge else {
             return false;
         };
@@ -467,21 +601,15 @@ impl<V: 'static> DaemonController<V> {
         &self.status
     }
 
-    /// Returns the focus handle for the full-stage Daemon Status diagnostics page.
-    #[must_use]
-    pub(crate) const fn focus_handle(&self) -> &FocusHandle {
-        &self.focus_handle
-    }
-
     /// Returns `true` when connecting or reconnecting can be initiated.
     #[must_use]
-    pub(super) const fn can_connect(&self) -> bool {
-        self.target.is_some() && self.bridge.is_some()
+    pub(crate) const fn can_connect(&self) -> bool {
+        self.target.is_some() && self.bridge.is_some() && self.pending.is_none()
     }
 
     /// Returns `true` when an active connected session is idle and ready for an in-place refresh.
     #[must_use]
-    pub(super) const fn can_refresh(&self) -> bool {
+    pub(crate) const fn can_refresh(&self) -> bool {
         self.can_connect()
             && matches!(
                 self.status.connection(),
@@ -500,8 +628,8 @@ impl<V: 'static> DaemonController<V> {
 
     /// Returns `true` when an active or pending connection can be disconnected.
     #[must_use]
-    pub(super) fn can_disconnect(&self) -> bool {
-        self.bridge.is_some()
+    pub(crate) fn can_disconnect(&self) -> bool {
+        self.can_connect()
             && (self.status.reconnect_delay().is_some()
                 || matches!(
                     self.status.connection(),
@@ -526,35 +654,34 @@ impl<V: 'static> DaemonController<V> {
 
 fn init_daemon_bootstrap(
     daemon: DaemonBootstrap,
+    cache: &LaunchEnvCache,
 ) -> (Option<ClientConfig>, DaemonStatusModel, Option<BridgePair>) {
-    match daemon {
-        DaemonBootstrap::Disabled => (
-            None,
-            DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected),
-            None,
-        ),
-        DaemonBootstrap::AutoConnect(config_res) => start_daemon_with_config(config_res, true),
-        #[cfg(test)]
-        DaemonBootstrap::Manual(config_res) => start_daemon_with_config(config_res, false),
-    }
-}
-
-fn start_daemon_with_config(
-    config_res: Result<ClientConfig, ClientError>,
-    auto_connect: bool,
-) -> (Option<ClientConfig>, DaemonStatusModel, Option<BridgePair>) {
-    let config = match config_res {
-        Ok(cfg) => cfg,
-        Err(err) => {
+    let (config, auto_connect, launch) = match daemon {
+        DaemonBootstrap::Disabled => {
             return (
                 None,
-                DaemonStatusModel::new_with_target(
-                    None,
-                    DaemonConnectionState::Error(DaemonErrorReport::from_client_error(&err)),
-                ),
+                DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected),
                 None,
             );
         }
+        DaemonBootstrap::ConfigurationError(error) => {
+            return (
+                None,
+                DaemonStatusModel::new_with_target(None, DaemonConnectionState::Error(error)),
+                None,
+            );
+        }
+        DaemonBootstrap::Manual(config) => (config, false, None),
+        DaemonBootstrap::ConnectOnly(config) => (config, true, None),
+        DaemonBootstrap::EnsureLocal { config, launch_env } => (
+            config,
+            true,
+            Some(LocalLaunch {
+                cache: cache.clone(),
+                mode: launch_env,
+                previous: None,
+            }),
+        ),
     };
     let target_socket = config.socket_path().to_path_buf();
     let (bridge, event_rx) = match DaemonBridge::spawn() {
@@ -578,9 +705,16 @@ fn start_daemon_with_config(
         Some(target_socket),
         DaemonConnectionState::Disconnected,
     );
+    if config.target().home().is_some() {
+        model.launch_source = cache.source();
+    }
     if auto_connect {
         let (session, op_id) = model.begin_connect();
-        bridge.connect(session, op_id, config.clone());
+        if let Some(launch) = launch {
+            bridge.ensure_local(session, op_id, config.clone(), launch);
+        } else {
+            bridge.connect(session, op_id, config.clone());
+        }
     }
     (Some(config), model, Some((bridge, event_rx)))
 }

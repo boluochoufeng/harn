@@ -193,6 +193,9 @@ impl WorkbenchView {
 
     /// Freezes the current open revisions and chooses an available workspace thread.
     pub(super) fn open_batch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open() || self.modal.is_some() {
+            return;
+        }
         let Some(ws) = self
             .live_review()
             .filter(|r| r.enabled())

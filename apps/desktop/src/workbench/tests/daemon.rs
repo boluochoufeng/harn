@@ -1,5 +1,6 @@
 //! Cross-platform headless GPUI tests for daemon status rendering, focus, and bridge teardown.
 mod lifecycle;
+mod settings;
 
 use std::fs;
 use std::future::Future;
@@ -30,9 +31,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::oneshot;
 
+use super::super::WorkbenchView;
 use super::super::bindings::configure_app_bindings;
 use super::super::layout::{PaneId, PanelVisibility};
-use super::super::{StageView, WorkbenchView};
 use crate::daemon::{
     ConnectedSyncState, DaemonBootstrap, DaemonConnectionState, ProtocolVersionMismatchInfo,
 };
@@ -243,6 +244,10 @@ async fn write_response(writer: &mut tokio::net::unix::WriteHalf<'_>, response: 
 }
 
 async fn accept_and_verify_desktop_hello(listener: &UnixListener) -> UnixStream {
+    accept_hello(listener, sample_hello()).await
+}
+
+async fn accept_hello(listener: &UnixListener, hello: SystemHelloResult) -> UnixStream {
     let (mut stream, _) = listener
         .accept()
         .await
@@ -264,7 +269,7 @@ async fn accept_and_verify_desktop_hello(listener: &UnixListener) -> UnixStream 
         &mut wh,
         RpcResponse::ok(
             req.id,
-            serde_json::to_value(sample_hello()).expect("hello serializes"),
+            serde_json::to_value(hello).expect("hello serializes"),
         ),
     )
     .await;
@@ -464,7 +469,7 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
 
     let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
 
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "connected state", |vcx| {
         vcx.update(|_, cx| {
@@ -492,10 +497,9 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         window.click("quota-settings-btn", cx);
     });
     draw_frame(&mut visual_cx);
-    assert_eq!(
-        visual_cx.update(|_, cx| view.read(cx).stage_view()),
-        StageView::DaemonStatus
-    );
+    visual_cx.update(|w, cx| w.click("settings-tab-daemon", cx));
+    draw_frame(&mut visual_cx);
+    assert!(visual_cx.update(|_, cx| view.read(cx).settings_open()));
 
     assert_eq!(
         element_label(&mut visual_cx, "daemon-status-badge"),
@@ -602,7 +606,7 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
     let missing_path = sock.path().to_path_buf();
     let cfg = ClientConfig::resolve(Some(&missing_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
 
     wait_until(
         &mut visual_cx,
@@ -651,13 +655,10 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
     );
 
     visual_cx.update(|window, cx| {
-        window.click("daemon-back-btn", cx);
+        window.click("settings-close-btn", cx);
     });
     draw_frame(&mut visual_cx);
-    assert_eq!(
-        visual_cx.update(|_, cx| view.read(cx).stage_view()),
-        StageView::Conversation
-    );
+    assert!(!visual_cx.update(|_, cx| view.read(cx).settings_open()));
 
     visual_cx.update(|window, cx| {
         assert!(neutral(view.read(cx)).is_focused(window));
@@ -698,7 +699,7 @@ fn surfaces_protocol_version_mismatch_details(cx: &mut TestAppContext) {
 
     let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
 
     wait_until(
         &mut visual_cx,
@@ -761,8 +762,7 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
         .unwrap()
         .with_connect_timeout(Duration::from_secs(2))
         .with_rpc_timeout(Duration::from_millis(500));
-    let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::Manual(Ok(cfg)), cx);
+    let (view, mut visual_cx, _window) = open_daemon_workbench(DaemonBootstrap::Manual(cfg), cx);
 
     visual_cx.update(|_, cx| {
         assert_eq!(
@@ -884,7 +884,7 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
 
     let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
 
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "initial connect", |vcx| {
         vcx.update(|_, cx| {
@@ -990,7 +990,7 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
 
     let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
 
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "server RPC error", |vcx| {
         vcx.update(
@@ -1067,7 +1067,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         draw_frame(&mut visual_cx);
         visual_cx.update(|window, cx| {
             let wb = view.read(cx);
-            assert_eq!(wb.stage_view(), StageView::Conversation);
+            assert!(!wb.settings_open());
             assert!(neutral(wb).is_focused(window));
         });
     }
@@ -1112,7 +1112,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
 
     let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
 
     wait_until(&mut visual_cx, WAIT_TIMEOUT, "connected state", |vcx| {
         vcx.update(|_, cx| {
@@ -1150,51 +1150,36 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     );
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.stage_view(), StageView::Conversation);
+        assert!(!wb.settings_open());
         assert!(neutral(wb).is_focused(window));
     });
 
-    // Open DaemonStatus via Mod+,; move focus to sidebar; collapse sidebar via Mod+B.
-    // Focus must return to `daemon_status_focus` (not unmounted Composer) so Escape still works.
     dispatch_key(&mut visual_cx, PRIMARY_COMMA);
-    visual_cx.update(|window, cx| {
-        let sidebar_focus = {
-            let wb = view.read(cx);
-            assert_eq!(wb.stage_view(), StageView::DaemonStatus);
-            assert!(wb.daemon.focus_handle().is_focused(window));
-            wb.sidebar_focus.clone()
-        };
-        window.focus(&sidebar_focus, cx);
-    });
-    draw_frame(&mut visual_cx);
     dispatch_key(&mut visual_cx, PRIMARY_B);
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.layout.sidebar(), PanelVisibility::Collapsed);
-        assert_eq!(wb.layout.focused_pane(), PaneId::Stage);
-        assert!(wb.daemon.focus_handle().is_focused(window));
+        assert!(wb.settings_open());
+        assert_eq!(wb.layout.sidebar(), PanelVisibility::Visible);
+        assert!(wb.settings.focus.is_focused(window));
     });
-
-    // Escape returns from DaemonStatus to Conversation and focuses the neutral stage.
     dispatch_key(&mut visual_cx, "escape");
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.stage_view(), StageView::Conversation);
+        assert!(!wb.settings_open());
         assert!(neutral(wb).is_focused(window));
     });
 
-    // Re-open DaemonStatus via Mod+,, then verify Mod+L cannot target an absent composer.
+    // Composer shortcuts cannot steal modal focus.
     dispatch_key(&mut visual_cx, PRIMARY_COMMA);
-    assert_eq!(
-        visual_cx.update(|_, cx| view.read(cx).stage_view()),
-        StageView::DaemonStatus
-    );
+    assert!(visual_cx.update(|_, cx| view.read(cx).settings_open()));
     dispatch_key(&mut visual_cx, PRIMARY_L);
     visual_cx.update(|window, cx| {
         let wb = view.read(cx);
-        assert_eq!(wb.stage_view(), StageView::DaemonStatus);
-        assert!(wb.daemon.focus_handle().is_focused(window));
+        assert!(wb.settings_open());
+        assert!(wb.settings.focus.is_focused(window));
     });
+    visual_cx.update(|w, cx| w.click("settings-tab-daemon", cx));
+    draw_frame(&mut visual_cx);
     visual_cx.update(|window, cx| {
         window.click("daemon-disconnect-btn", cx);
     });
@@ -1209,7 +1194,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         element_label(&mut visual_cx, "daemon-status-badge"),
         "Disconnected"
     );
-    dispatch_key(&mut visual_cx, PRIMARY_B);
+    dispatch_key(&mut visual_cx, "escape");
     assert_eq!(
         element_label(&mut visual_cx, "sidebar-env-local"),
         "Local · Disconnected"
@@ -1260,7 +1245,7 @@ fn window_close_cancels_hung_rpc_stops_bridge_and_leaves_listener_healthy(cx: &m
         .with_connect_timeout(Duration::from_secs(10))
         .with_rpc_timeout(Duration::from_secs(10));
     let (view, mut visual_cx, window_handle) =
-        open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg.clone())), cx);
+        open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg.clone()), cx);
 
     in_flight_rx
         .recv_timeout(WAIT_TIMEOUT)
@@ -1384,7 +1369,7 @@ fn live_tabs_limit_hints_and_show_only_known_mixed_provider_labels(cx: &mut Test
         assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
     let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
-    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
     wait_until(&mut vcx, WAIT_TIMEOUT, "mixed provider tabs", |vcx| {
         vcx.update(|window, _| !window.find_all("tab-0").is_empty())
     });
@@ -1448,7 +1433,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
         assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
     let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
-    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
     wait_until(&mut vcx, WAIT_TIMEOUT, "empty catalog", |vcx| {
         vcx.update(|_, cx| view.read(cx).daemon_state().synced)
     });
@@ -1628,7 +1613,7 @@ fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut
         assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
     let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
-    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
     wait_until(&mut vcx, WAIT_TIMEOUT, "initial projection", |vcx| {
         vcx.update(|_, cx| view.read(cx).daemon_state().synced)
     });

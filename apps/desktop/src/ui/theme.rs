@@ -92,7 +92,10 @@ fn pick_first_installed<S: AsRef<str>>(
 }
 
 /// Supported desktop window appearance modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum HarnAppearance {
     /// Warm-Neutral Obsidian dark workbench theme (default).
     #[default]

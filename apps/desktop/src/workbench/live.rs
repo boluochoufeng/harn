@@ -1,7 +1,7 @@
 //! Presents committed local workspaces, thread metadata and read-only connection states.
 
 use super::sidebar::WorkspaceRow;
-use super::{PaneId, StageView, WorkbenchView};
+use super::{PaneId, WorkbenchView};
 use crate::conversation::{LiveReader, ReadingAction, Visibility};
 use crate::daemon::DaemonConnectionState;
 use crate::daemon::{HistoryMode, Operation};
@@ -102,7 +102,7 @@ impl WorkbenchView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.reset_navigation();
                             this.daemon.select_workspace(&id, cx);
-                            this.stage_view = StageView::Conversation;
+
                             this.layout.set_focused_pane(PaneId::Sidebar);
                             window.focus(&this.sidebar_focus, cx);
                             cx.notify();
@@ -219,6 +219,9 @@ impl WorkbenchView {
                     ("Synchronizing workspaces…".to_owned(), false)
                 }
                 DaemonConnectionState::Error(e) => (status.failure_label(e), true),
+                DaemonConnectionState::Disconnected if self.daemon.stopped_by_user(cx) => {
+                    ("Stopped by user".to_owned(), true)
+                }
                 DaemonConnectionState::Disconnected => ("Disconnected".to_owned(), true),
             };
             let message = if status.catalog.is_some() {
@@ -279,7 +282,9 @@ impl WorkbenchView {
                     .child(Icon::new(banner_icon).size(px(13.)).text_color(banner_fg))
                     .child(div().flex_1().min_w_0().truncate().child(message))
                     .child(banner_button("live-diagnostics", "Daemon Status").on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_daemon_status(window, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings(super::settings::Tab::Daemon, window, cx)
+                        }),
                     ))
                     .when(status.retry_label().is_some(), |el| {
                         el.child(
@@ -288,10 +293,17 @@ impl WorkbenchView {
                         )
                     })
                     .when(offline && self.daemon.can_quick_refresh(), |el| {
-                        el.child(
-                            banner_button("live-reconnect", "Reconnect")
-                                .on_click(cx.listener(|this, _, _, cx| this.connect_daemon(cx))),
-                        )
+                        if self.daemon.stopped_by_user(cx) {
+                            el.child(banner_button("live-start", "Start Local Daemon").on_click(
+                                cx.listener(|this, _, _, cx| this.daemon.start_local_daemon(cx)),
+                            ))
+                        } else {
+                            el.child(
+                                banner_button("live-reconnect", "Reconnect").on_click(
+                                    cx.listener(|this, _, _, cx| this.connect_daemon(cx)),
+                                ),
+                            )
+                        }
                     }),
             );
         }
@@ -505,7 +517,7 @@ impl WorkbenchView {
     }
 
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stage_view != StageView::Conversation
+        if self.settings_open()
             || window.has_active_dialog(cx)
             || self.modal.is_some()
             || self.batch_visible()
@@ -634,7 +646,7 @@ impl WorkbenchView {
                 return;
             }
             ReadingAction::Layout(id, key, bounds, prompt, seq) => {
-                if self.stage_view != StageView::Conversation
+                if self.settings_open()
                     || self.daemon.status().navigation.active_thread() != Some(&id)
                 {
                     return;
@@ -674,7 +686,7 @@ impl WorkbenchView {
             live: matches!(self.content, super::WorkbenchContent::Live { .. }),
             active: window.is_window_active(),
             visible: window.is_visible(),
-            conversation: self.stage_view == StageView::Conversation,
+            conversation: !self.settings_open(),
             blocked: window.has_active_dialog(cx)
                 || self.modal.is_some()
                 || self.batch_visible()

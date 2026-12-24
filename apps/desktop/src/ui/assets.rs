@@ -1,5 +1,4 @@
-//! Application asset source combining GPUI Kit component icons with extra Lucide icons used
-//! across the Harn workbench.
+//! Combines GPUI Kit icons with the workbench’s selected Lucide assets.
 
 use std::borrow::Cow;
 
@@ -9,6 +8,7 @@ use gpui_kit::{AssetSource, Result, SharedString};
 icon_assets!(
     HarnExtraIcons,
     [
+        Activity,
         ArrowDown,
         ArrowLeft,
         ArrowRightLeft,
@@ -25,6 +25,7 @@ icon_assets!(
         CodeXml,
         CornerDownRight,
         CornerLeftUp,
+        Cpu,
         FileCode,
         FileDiff,
         FilePenLine,
@@ -46,6 +47,7 @@ icon_assets!(
         ShieldAlert,
         ShieldCheck,
         ShieldX,
+        SlidersHorizontal,
         SquarePen,
         Terminal,
         TriangleAlert,
@@ -117,6 +119,7 @@ mod tests {
         }
 
         let extra_icons = [
+            LucideIcon::Activity,
             LucideIcon::ArrowDown,
             LucideIcon::ArrowLeft,
             LucideIcon::ArrowRightLeft,
@@ -133,6 +136,7 @@ mod tests {
             LucideIcon::CodeXml,
             LucideIcon::CornerDownRight,
             LucideIcon::CornerLeftUp,
+            LucideIcon::Cpu,
             LucideIcon::FileCode,
             LucideIcon::FileDiff,
             LucideIcon::FilePenLine,
@@ -154,6 +158,7 @@ mod tests {
             LucideIcon::ShieldAlert,
             LucideIcon::ShieldCheck,
             LucideIcon::ShieldX,
+            LucideIcon::SlidersHorizontal,
             LucideIcon::SquarePen,
             LucideIcon::Terminal,
             LucideIcon::TriangleAlert,

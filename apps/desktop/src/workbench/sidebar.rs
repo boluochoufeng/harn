@@ -11,7 +11,7 @@ use gpui_kit::{
     WindowControlArea, div, px, relative,
 };
 
-use super::{StageView, WorkbenchContent, WorkbenchView};
+use super::{WorkbenchContent, WorkbenchView};
 use crate::daemon::{ConnectedSyncState, DaemonConnectionState};
 use crate::fixtures::{SampleWorkspace, SampleWorkspaceKind};
 use crate::ui::{
@@ -156,6 +156,9 @@ impl WorkbenchView {
                         .retry_label()
                         .unwrap_or_else(|| report.headline.clone())
                 ),
+                DaemonConnectionState::Disconnected if self.daemon.stopped_by_user(cx) => {
+                    "Local · Stopped by user".to_owned()
+                }
                 DaemonConnectionState::Disconnected => "Local · Disconnected".to_owned(),
             }
         };
@@ -168,6 +171,7 @@ impl WorkbenchView {
             .child(
                 h_flex()
                     .id("sidebar-env-local")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .aria_label(env_aria)
                     .test_support()
                     .flex_1()
@@ -179,7 +183,7 @@ impl WorkbenchView {
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.hover))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_daemon_status(window, cx);
+                        this.open_settings(super::settings::Tab::Daemon, window, cx);
                     }))
                     .child(
                         div()
@@ -540,7 +544,7 @@ impl WorkbenchView {
     }
 
     fn render_quota_hud(&self, palette: HarnPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_daemon_status = self.stage_view == StageView::DaemonStatus;
+        let settings_open = self.settings_open();
         let (title, metric, primary_pct, any_attention) = match &self.content {
             WorkbenchContent::Fixture(_) => (
                 "Codex (Local)".to_owned(),
@@ -669,20 +673,21 @@ impl WorkbenchView {
             .child(
                 h_flex()
                     .id("quota-settings-btn")
-                    .aria_label("Daemon status")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .aria_label("Settings")
                     .test_support()
                     .h(px(42.))
                     .w(px(36.))
                     .flex_shrink_0()
                     .justify_center()
                     .rounded(px(8.))
-                    .bg(if is_daemon_status {
+                    .bg(if settings_open {
                         palette.active
                     } else {
                         palette.elevated
                     })
                     .border_1()
-                    .border_color(if is_daemon_status {
+                    .border_color(if settings_open {
                         palette.border_strong
                     } else {
                         palette.border
@@ -690,7 +695,7 @@ impl WorkbenchView {
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.hover).border_color(palette.border_strong))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_daemon_status(window, cx);
+                        this.toggle_settings(window, cx);
                     }))
                     .child(
                         Icon::new(IconName::Settings)

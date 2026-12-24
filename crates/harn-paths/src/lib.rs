@@ -1,5 +1,10 @@
 //! Shared filesystem layout and daemon endpoint resolution.
 
+mod executable;
+pub use executable::{
+    DaemonBinaryError, ENV_HARN_DAEMON_BIN, resolve_daemon_executable,
+    resolve_daemon_executable_with_env,
+};
 use std::env;
 use std::ffi::OsString;
 use std::io;

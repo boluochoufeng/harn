@@ -78,6 +78,29 @@ pub enum ClientError {
     #[error("{0}")]
     SocketPath(#[from] PathResolutionError),
 
+    /// Reports an invalid or missing local daemon installation.
+    #[error("{0}")]
+    DaemonExecutable(#[from] harn_paths::DaemonBinaryError),
+    /// Records startup diagnostics for the selected binary.
+    #[error("could not start {executable}: {detail} (log: {log_path})")]
+    DaemonLaunch {
+        /// Identifies the attempted executable.
+        executable: PathBuf,
+        /// Locates the daemon's startup diagnostics.
+        log_path: PathBuf,
+        /// Records a numeric exit code when available.
+        exit_status: Option<i32>,
+        /// Explains the spawn, exit or readiness failure.
+        detail: String,
+    },
+    /// Reports an accepted shutdown whose endpoint stayed active.
+    #[error("harnd accepted shutdown but {path} is still listening after {timeout:?}")]
+    ShutdownTimeout {
+        /// Identifies the original endpoint.
+        path: PathBuf,
+        /// Records the release budget.
+        timeout: Duration,
+    },
     /// Target Unix socket path does not exist on disk.
     #[error("daemon socket not found at {}: {source}", path.display())]
     SocketNotFound {
@@ -284,17 +307,19 @@ impl ClientError {
         use ClientErrorCategory as Category;
         match self {
             Self::SocketPath(_)
+            | Self::DaemonExecutable(_)
             | Self::NotificationsNotTaken
             | Self::NotificationsUnavailable
             | Self::SubscriptionPending
             | Self::AlreadySubscribed
             | Self::SubscriptionUncertain => Category::Configuration,
             Self::SocketNotFound { .. }
+            | Self::DaemonLaunch { .. }
             | Self::ConnectionRefused { .. }
             | Self::Connect { .. }
             | Self::Closed
             | Self::Io { .. } => Category::Connection,
-            Self::Timeout { .. } => Category::Timeout,
+            Self::Timeout { .. } | Self::ShutdownTimeout { .. } => Category::Timeout,
             Self::ProtocolVersionMismatch { .. }
             | Self::Encode { .. }
             | Self::InvalidPayload { .. } => Category::Protocol,

@@ -802,3 +802,24 @@ fn empty_tool_output_skips_drawer_allocation_and_footer_copy_uses_assistant_repl
         );
     });
 }
+
+#[gpui_kit::test]
+fn settings_suspends_visible_completion_receipts_until_dismissal(cx: &mut TestAppContext) {
+    let mut d = Desktop::open_with_history(cx, true);
+    d.primary(",");
+    history(
+        &mut d,
+        vec![
+            milestone(1, "user_message", json!({"text":"question"})),
+            milestone(2, "turn_completed", json!({"turn_id":"t"})),
+        ],
+        false,
+    );
+    d.wait("live-turn-t");
+    next_frame(&mut d);
+    assert!(d.requests.try_recv().is_err());
+    d.key("escape");
+    next_frame(&mut d);
+    let req = d.request("thread.mark_read");
+    assert_eq!(req.params.unwrap()["mode"]["completed_seq"], 2);
+}

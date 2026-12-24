@@ -8,12 +8,15 @@ use std::thread;
 use std::time::Duration;
 
 use super::coalesce::Buffer;
+use crate::env::{LaunchEnvCache, LaunchEnvMode};
+
 use harn_client::{
-    ClientConfig, ClientError, ClientHandle, DaemonClient, NotificationReceiver, ServerNotification,
+    ClientConfig, ClientError, ClientHandle, ConnectionPolicy, DaemonClient, LaunchOptions,
+    NotificationReceiver, ServerNotification,
 };
 use harn_protocol::{
-    CatalogChangedNotification, EventAppendedNotification, SystemSubscribeEventsParams,
-    ThreadStreamSnapshotNotification,
+    CatalogChangedNotification, DaemonInstanceId, EventAppendedNotification, LaunchOrigin,
+    SystemSubscribeEventsParams, ThreadStreamSnapshotNotification,
 };
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -22,6 +25,19 @@ use tokio::time;
 
 use super::state::{DaemonErrorReport, DaemonEvent, DaemonSnapshot, Event, SessionGen};
 use crate::catalog::{DaemonOpId, Projection, Update};
+
+/// Bounds endpoint release after the server accepts shutdown.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Supplies environment discovery and identity checks for a single local launch.
+pub(super) struct LocalLaunch {
+    /// Shares the last GUI probe with reopened windows.
+    pub(super) cache: LaunchEnvCache,
+    /// Selects the shell discovery strategy.
+    pub(super) mode: LaunchEnvMode,
+    /// Forces a fresh environment and a different daemon after restart.
+    pub(super) previous: Option<DaemonInstanceId>,
+}
 
 /// OS thread name assigned to the background Unix socket I/O runtime.
 const DAEMON_IO_THREAD_NAME: &str = "harn-daemon-io";
@@ -50,7 +66,8 @@ type RpcTask = Pin<Box<dyn Future<Output = Result<Completion, ClientError>> + Se
 type Rpc = Box<dyn FnOnce(ClientHandle) -> RpcTask + Send>;
 
 enum DaemonCommand {
-    Connect(SessionGen, DaemonOpId, ClientConfig),
+    Connect(SessionGen, DaemonOpId, ClientConfig, Option<LocalLaunch>),
+    Stop(SessionGen),
     Request(SessionGen, Rpc),
     Disconnect(SessionGen),
     Shutdown,
@@ -156,7 +173,23 @@ impl DaemonBridge {
 
     /// Starts a new subscription and an independent status query.
     pub(super) fn connect(&self, session: SessionGen, op: DaemonOpId, config: ClientConfig) {
-        self.send(DaemonCommand::Connect(session, op, config));
+        self.send(DaemonCommand::Connect(session, op, config, None));
+    }
+
+    /// Starts a local connection with optional replacement identity verification.
+    pub(super) fn ensure_local(
+        &self,
+        session: SessionGen,
+        op: DaemonOpId,
+        config: ClientConfig,
+        launch: LocalLaunch,
+    ) {
+        self.send(DaemonCommand::Connect(session, op, config, Some(launch)));
+    }
+
+    /// Requests idle shutdown on the active subscription socket.
+    pub(super) fn stop_local_daemon(&self, session: SessionGen) {
+        self.send(DaemonCommand::Stop(session));
     }
 
     /// Refreshes diagnostics in place.
@@ -269,18 +302,35 @@ async fn run_bridge_loop(
     'bridge: while let Some(command) = next.take() {
         let (session, terminal) = match command {
             DaemonCommand::Shutdown => break,
-            DaemonCommand::Request(..) => {
+            DaemonCommand::Request(..) | DaemonCommand::Stop(..) => {
                 next = commands.recv().await;
                 continue;
             }
             DaemonCommand::Disconnect(session) => (session, Event::Disconnected),
-            DaemonCommand::Connect(session, op, config) => {
-                let connect = DaemonClient::connect(&config);
+            DaemonCommand::Connect(session, op, config, launch) => {
+                let launch = launch.filter(|_| config.target().home().is_some());
+                let previous = launch.as_ref().and_then(|l| l.previous.as_ref());
+                let connect = async {
+                    let policy = if let Some(launch) = &launch {
+                        let env = launch.cache.resolve(launch.mode, previous.is_some()).await;
+                        events
+                            .send(DaemonEvent(session, Event::LaunchEnv(env.source)))
+                            .await
+                            .map_err(|_| ClientError::Closed)?;
+                        ConnectionPolicy::EnsureRunning(
+                            LaunchOptions::new(LaunchOrigin::Desktop).with_env_overrides(env.vars),
+                        )
+                    } else {
+                        ConnectionPolicy::ConnectOnly
+                    };
+                    DaemonClient::connect_with_policy(&config, &policy).await
+                };
                 tokio::pin!(connect);
                 let result = loop {
                     tokio::select! {
+                        biased;
                         command = commands.recv() => match command {
-                            Some(DaemonCommand::Request(..)) => continue,
+                            Some(DaemonCommand::Request(..) | DaemonCommand::Stop(..)) => continue,
                             other => {
                                 next = other;
                                 continue 'bridge;
@@ -289,8 +339,15 @@ async fn run_bridge_loop(
                         result = &mut connect => break result,
                     }
                 };
-                let error = match result {
-                    Err(e) => DaemonErrorReport::from_client_error(&e),
+                let terminal = match result {
+                    Err(e) => Event::Failed(DaemonErrorReport::from_client_error(&e)),
+                    Ok(client) if previous == Some(&client.hello().daemon.instance_id) => {
+                        close_bounded(client).await;
+                        Event::Failed(DaemonErrorReport::configuration(
+                            "Restart failed",
+                            "Connected to the same daemon instance after shutdown.",
+                        ))
+                    }
                     Ok(mut client) => {
                         let mut notifications = client
                             .take_notifications()
@@ -299,7 +356,7 @@ async fn run_bridge_loop(
                             session,
                             events: &events,
                             projection: Projection::default(),
-                            client: &client,
+                            client: &mut client,
                             commands: &mut commands,
                             tasks: JoinSet::new(),
                             buffer: Buffer::default(),
@@ -311,15 +368,16 @@ async fn run_bridge_loop(
                         // Dropping the sole receiver on an open client is a fatal transport error.
                         drop(notifications);
                         match result {
+                            Ok(DaemonCommand::Stop(_)) => Event::Stopped,
                             Ok(command) => {
                                 next = Some(command);
                                 continue;
                             }
-                            Err(error) => error,
+                            Err(error) => Event::Failed(error),
                         }
                     }
                 };
-                (session, Event::Failed(error))
+                (session, terminal)
             }
         };
         // A full UI queue must not prevent shutdown or a superseding connection.
@@ -332,7 +390,7 @@ async fn run_bridge_loop(
                     break;
                 }
                 command = commands.recv() => match command {
-                    Some(DaemonCommand::Request(..)) => continue,
+                    Some(DaemonCommand::Request(..) | DaemonCommand::Stop(..)) => continue,
                     other => {
                         next = other;
                         break;
@@ -360,15 +418,54 @@ struct ActiveSession<'a> {
     buffer: Buffer,
     milestones: Vec<EventAppendedNotification>,
     streams: Vec<ThreadStreamSnapshotNotification>,
-    client: &'a DaemonClient,
+    client: &'a mut DaemonClient,
     commands: &'a mut mpsc::UnboundedReceiver<DaemonCommand>,
     tasks: JoinSet<Result<Completion, ClientError>>,
 }
 
 impl ActiveSession<'_> {
     // Requests can arrive while the UI queue is full. Only lifecycle commands end the session.
-    fn dispatch(&mut self, command: Option<DaemonCommand>) -> Option<DaemonCommand> {
-        match command.unwrap_or(DaemonCommand::Shutdown) {
+    async fn dispatch(
+        &mut self,
+        command: Option<DaemonCommand>,
+    ) -> Result<Option<DaemonCommand>, DaemonErrorReport> {
+        Ok(match command.unwrap_or(DaemonCommand::Shutdown) {
+            DaemonCommand::Stop(session) => {
+                if session != self.session {
+                    return Ok(None);
+                }
+                let handle = self.client.handle();
+                // Only lifecycle commands preempt teardown. The expected EOF must not race the reply.
+                let stop = async {
+                    match self.client.try_shutdown_and_wait(STOP_TIMEOUT).await {
+                        Ok(_) => Ok(Some(DaemonCommand::Stop(session))),
+                        Err(e) => {
+                            let report = DaemonErrorReport::from_client_error(&e);
+                            if !self.client.is_open() {
+                                return Err(report);
+                            }
+                            self.events
+                                .send(DaemonEvent(session, Event::StopRejected(report)))
+                                .await
+                                .map_err(|_| projection_error("UI receiver closed"))?;
+                            Ok(None)
+                        }
+                    }
+                };
+                tokio::pin!(stop);
+                loop {
+                    tokio::select! {
+                        command = self.commands.recv() => match command.unwrap_or(DaemonCommand::Shutdown) {
+                            DaemonCommand::Request(id, call) if id == session => {
+                                self.tasks.spawn(call(handle.clone()));
+                            }
+                            DaemonCommand::Request(..) | DaemonCommand::Stop(..) => {}
+                            control => return Ok(Some(control)),
+                        },
+                        result = &mut stop => return result,
+                    }
+                }
+            }
             DaemonCommand::Request(session, call) => {
                 if session == self.session {
                     self.tasks.spawn(call(self.client.handle()));
@@ -376,7 +473,7 @@ impl ActiveSession<'_> {
                 None
             }
             control => Some(control),
-        }
+        })
     }
 
     async fn emit(&mut self, event: Event) -> Result<Option<DaemonCommand>, DaemonErrorReport> {
@@ -430,7 +527,7 @@ impl ActiveSession<'_> {
                     return Ok(None);
                 }
                 command = self.commands.recv() => {
-                    if let Some(control) = self.dispatch(command) {
+                    if let Some(control) = self.dispatch(command).await? {
                         return Ok(Some(control));
                     }
                 }
@@ -480,7 +577,7 @@ impl ActiveSession<'_> {
             }
             pending = tokio::select! {
                 command = self.commands.recv() => {
-                    if let Some(control) = self.dispatch(command) {
+                    if let Some(control) = self.dispatch(command).await? {
                         return Ok(control);
                     }
                     None
@@ -1159,6 +1256,47 @@ mod tests {
         assert!(!model.is_busy());
         assert!(read_req(&mut reader).await.is_none());
         bridge.close().await;
+    }
+
+    #[test]
+    fn bridge_shutdown_preempts_wait_for_socket_release() {
+        build_test_rt().block_on(async {
+            time::timeout(Duration::from_secs(3), async {
+                let socket = TempSocket::new();
+                let listener = socket.bind();
+                let (bridge, _events) = DaemonBridge::spawn().unwrap();
+                let mut model =
+                    DaemonStatusModel::new_with_target(None, DaemonConnectionState::Disconnected);
+                let (session, op) = model.begin_connect();
+                bridge.connect(
+                    session,
+                    op,
+                    ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
+                );
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (rh, mut wh) = stream.split();
+                let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+                handshake(&mut reader, &mut wh).await;
+                bridge.stop_local_daemon(session);
+                let req = read_req(&mut reader).await.unwrap();
+                assert_eq!(req.method, harn_protocol::METHOD_SYSTEM_SHUTDOWN);
+                let daemon = sample_hello().daemon;
+                send_ok(
+                    &mut wh,
+                    req.id,
+                    json!({"instance_id":daemon.instance_id,"pid":daemon.pid}),
+                )
+                .await;
+                assert!(read_req(&mut reader).await.is_none());
+                // Keep the endpoint bound until the client has probed it for release.
+                let _probe = listener.accept().await.unwrap();
+                time::timeout(Duration::from_millis(200), bridge.close())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
     }
 
     #[test]

@@ -9,9 +9,9 @@ use gpui_kit::{
     Pixels, PlatformInput, Point, Size, TestAppContext, VisualTestContext, Window, px, size,
 };
 
+use super::super::WorkbenchView;
 use super::super::bindings::configure_app_bindings;
 use super::super::layout::PanelVisibility;
-use super::super::{StageView, WorkbenchView};
 use crate::conversation::SubmitTrigger;
 use crate::ui::{HarnAppearance, apply_harn_theme};
 
@@ -844,6 +844,26 @@ fn build_heavy_200_line_paste() -> String {
 }
 
 #[gpui_kit::test]
+fn settings_menu_cannot_dismiss_during_composition(cx: &mut TestAppContext) {
+    let (view, mut cx) = open_workbench(cx);
+    dispatch_key(&mut cx, PRIMARY_COMMA);
+    cx.update(|w, cx| {
+        let composer = view
+            .read(cx)
+            .fixture()
+            .conversation
+            .composer()
+            .focus_handle(cx);
+        w.focus(&composer, cx);
+        set_marked(&view, "nihao", w, cx);
+    });
+    draw_frame(&mut cx);
+    cx.update(|w, cx| assert!(crate::ui::composing(w, cx)));
+    dispatch_action(&mut cx, super::super::bindings::OpenSettings);
+    assert!(view.read_with(&cx, |wb, _| wb.settings_open()));
+}
+
+#[gpui_kit::test]
 fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut TestAppContext) {
     let (view, mut cx) = open_workbench(cx);
     cx.write_to_clipboard(ClipboardItem::new_string("SHOULD_NOT_PASTE".to_owned()));
@@ -911,7 +931,7 @@ fn ime_composition_suppresses_all_editing_chords_and_escape_unmarks(cx: &mut Tes
             assert_eq!(wb.layout.sidebar(), PanelVisibility::Visible);
             assert_eq!(wb.layout.diff(), PanelVisibility::Visible);
             assert_eq!(wb.appearance, HarnAppearance::Dark);
-            assert_eq!(wb.stage_view(), StageView::Conversation);
+            assert!(!wb.settings_open());
         });
     }
 

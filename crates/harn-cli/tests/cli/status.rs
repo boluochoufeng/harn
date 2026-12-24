@@ -195,3 +195,84 @@ fn harn_help_version_and_invalid_args() {
     assert!(!missing_cmd.status.success());
     assert_ne!(missing_cmd.stderr, b"");
 }
+
+#[test]
+fn home_operations_launch_once_and_inspection_never_launches() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let temp = ShortTempDir::new("boot");
+    let binary = temp.root.join("harnd");
+    let marker = temp.root.join("launched");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+echo "$@" >> "$MARKER"
+test -z "$HARN_HOME$HARN_SOCKET$HARN_WS_LISTEN" || exit 1
+test "$1" = --data-dir && test "$3" = --socket && test "$4" = "$2/run/harnd.sock" || exit 2
+test "$5" = --log-file && test "$6" = "$2/logs/harnd.log" || exit 3
+test "$7" = --launch-origin && test "$8" = cli || exit 4
+export TEST_LAUNCH_DIR="$2"
+exec "$TEST_BINARY" --exact status::launched_server
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harn"));
+        cmd.env("HARN_HOME", temp.data_dir())
+            .env_remove("HARN_SOCKET")
+            .env("HARN_WS_LISTEN", "127.0.0.1:0")
+            .env("HARN_DAEMON_BIN", &binary)
+            .env("TEST_BINARY", std::env::current_exe().unwrap())
+            .env("MARKER", &marker);
+        cmd
+    };
+    let socket = temp.root.join("absent");
+    for output in [
+        command().arg("status").output(),
+        command().args(["daemon", "stop"]).output(),
+        command()
+            .args(["project", "ls", "--socket"])
+            .arg(&socket)
+            .output(),
+        command()
+            .args(["project", "ls"])
+            .env("HARN_SOCKET", &socket)
+            .output(),
+    ] {
+        let output = output.unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("failed to connect"));
+    }
+    assert!(!marker.exists());
+    let run = || command().args(["project", "ls"]).output().unwrap();
+    let results = std::thread::scope(|scope| {
+        let other = scope.spawn(run);
+        [run(), other.join().unwrap()]
+    });
+    let status = command().args(["status", "--json"]).output().unwrap();
+    let stop = command().args(["daemon", "stop"]).output().unwrap();
+    for output in results.iter().chain([&status, &stop]) {
+        assert!(output.status.success(), "{output:?}");
+    }
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(report["daemon"]["launch_origin"], "cli");
+    assert!(marker.exists());
+    assert!(!temp.data_dir().join("run/harnd.sock").exists());
+}
+
+#[tokio::test]
+async fn launched_server() {
+    // The CLI test target links the server library but Cargo does not build dependency binaries.
+    let Some(dir) = std::env::var_os("TEST_LAUNCH_DIR") else {
+        return;
+    };
+    let config = DaemonConfig::from_data_dir(dir)
+        .unwrap()
+        .with_launch_origin(harn_protocol::LaunchOrigin::Cli);
+    let server = DaemonServer::start(&config).await.unwrap();
+    server
+        .run_until(tokio::time::sleep(std::time::Duration::from_secs(20)))
+        .await
+        .unwrap();
+}

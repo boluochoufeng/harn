@@ -16,18 +16,23 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui-kit = "1"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
+dirs = "6"
+serde.workspace = true
+harn-paths = { path = "../../crates/harn-paths" }
 serde_json.workspace = true
 harn-client = { path = "../../crates/harn-client" }
 harn-protocol = { path = "../../crates/harn-protocol" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 gpui-kit = { version = "1", features = ["test-support"] }
 harn-protocol = { path = "../../crates/harn-protocol", features = ["framing"] }
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

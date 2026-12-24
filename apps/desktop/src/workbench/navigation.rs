@@ -1,6 +1,6 @@
 //! Owns return history, deferred reading restoration and exact projected turn navigation.
 
-use super::{PaneId, StageView, WorkbenchContent, WorkbenchView, review::InspectorSnapshot};
+use super::{PaneId, WorkbenchContent, WorkbenchView, review::InspectorSnapshot};
 use crate::{
     conversation::ReadingAnchor,
     daemon::HistoryMode,
@@ -268,7 +268,7 @@ impl WorkbenchView {
             },
             cx,
         );
-        self.stage_view = StageView::Conversation;
+
         self.navigation.target = target;
         self.navigation.focus = Some(PaneId::Stage);
         cx.notify();
@@ -299,7 +299,7 @@ impl WorkbenchView {
             },
             cx,
         );
-        self.stage_view = StageView::Conversation;
+
         self.restore_inspector(entry.inspector_snapshot, cx);
         self.navigation.focus = Some(entry.focus_pane);
         self.navigation.restore =
@@ -317,7 +317,7 @@ impl WorkbenchView {
 
     /// Runs after the editor, reader projection and inspector have switched owners.
     pub(super) fn sync_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stage_view != StageView::Conversation {
+        if self.settings_open() {
             return;
         }
         self.restore_navigation_focus(window, cx);

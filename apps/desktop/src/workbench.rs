@@ -1,5 +1,4 @@
-//! Root GPUI workbench shell coordinating sidebar navigation, split sizing, focus routing, and
-//! domain controllers (`conversation`, `review`, `daemon`).
+//! Coordinates workbench navigation, layout, focus and domain controllers.
 
 mod bindings;
 mod composing;
@@ -9,6 +8,7 @@ mod lifecycle;
 mod live;
 mod navigation;
 mod review;
+mod settings;
 mod sidebar;
 mod stage_header;
 #[cfg(test)]
@@ -38,9 +38,9 @@ use harn_protocol::ClientKind;
 use tokio::sync::watch;
 
 pub(crate) use bindings::configure_app_bindings;
-use bindings::{
-    CloseWindow, FocusComposer, ToggleDaemonStatus, ToggleDiff, ToggleSidebar, ToggleTheme,
-};
+use bindings::{CloseWindow, FocusComposer, ToggleDiff, ToggleSidebar, ToggleTheme};
+#[cfg(target_os = "macos")]
+pub(crate) use bindings::{OpenDaemonSettings, OpenGeneralSettings, OpenSettings};
 use layout::{
     DiffPresentation, MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX,
     MIN_STAGE_WIDTH_PX, PaneId, WorkbenchLayout,
@@ -52,9 +52,7 @@ use crate::conversation::{
 };
 #[cfg(test)]
 use crate::daemon::DaemonStatusModel;
-use crate::daemon::{
-    DaemonBootstrap, DaemonController, DaemonPageAction, DaemonPageChrome, render_status_page,
-};
+use crate::daemon::{DaemonBootstrap, DaemonController, DaemonErrorReport};
 #[cfg(test)]
 use crate::fixtures::DiffFixtureProfile;
 use crate::fixtures::{
@@ -72,15 +70,6 @@ use crate::ui::{HarnAppearance, HarnFonts, HarnPalette, apply_harn_theme};
 
 /// Historical turn count for the small control replay scenario.
 const SMALL_CONTROL_HISTORY_TURNS: usize = 6;
-
-/// Active content view rendered inside the center pane of the workbench.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StageView {
-    /// Conversation reading stage and bottom composer.
-    Conversation,
-    /// Local `harnd` status and RPC diagnostics view.
-    DaemonStatus,
-}
 
 /// Controls whether a replay scenario advances automatically on a timer or manually in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +89,7 @@ pub(crate) struct WorkbenchView {
     layout: WorkbenchLayout,
     diff_is_overlay: bool,
     diff_return_focus: Option<(PaneId, FocusHandle)>,
-    stage_view: StageView,
+    settings: settings::Settings,
     content: WorkbenchContent,
     daemon: DaemonController<Self>,
     navigation: navigation::ReturnStack,
@@ -136,6 +125,20 @@ struct Fixture {
     diff_refresh_task: Option<Task<()>>,
 }
 
+impl crate::DesktopLifecycle {
+    fn bootstrap(&self, config: Result<ClientConfig, harn_client::ClientError>) -> DaemonBootstrap {
+        match config {
+            Err(e) => DaemonBootstrap::ConfigurationError(DaemonErrorReport::from_client_error(&e)),
+            Ok(config) if config.target().home().is_none() => DaemonBootstrap::ConnectOnly(config),
+            Ok(config) if self.daemon_stopped_by_user => DaemonBootstrap::Manual(config),
+            Ok(config) => DaemonBootstrap::EnsureLocal {
+                config,
+                launch_env: crate::env::LaunchEnvMode::detect(),
+            },
+        }
+    }
+}
+
 impl WorkbenchView {
     /// Opens a local subscription unless an explicit offline scenario was selected.
     pub(crate) fn startup(
@@ -153,7 +156,8 @@ impl WorkbenchView {
                 cx,
             ),
             None => Self::new_with_daemon(
-                DaemonBootstrap::AutoConnect(ClientConfig::resolve(None, ClientKind::Desktop)),
+                cx.default_global::<crate::DesktopLifecycle>()
+                    .bootstrap(ClientConfig::resolve(None, ClientKind::Desktop)),
                 window,
                 cx,
             ),
@@ -190,7 +194,8 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (editor, input) = composing::Editor::new(window, cx);
-        let initial_palette = HarnPalette::for_appearance(HarnAppearance::Dark);
+        let initial_palette =
+            HarnPalette::for_appearance(cx.default_global::<crate::DesktopLifecycle>().appearance);
         let (review, review_sub) = review::LiveReview::new(initial_palette, cx);
         let review_focus = review.view.focus_handle().clone();
         let review_focus_sub = cx.on_focus_in(&review_focus, window, |this, _, cx| {
@@ -264,7 +269,8 @@ impl WorkbenchView {
             .thread(&active_thread_id)
             .map_or(0, |thread| thread.turns.len());
 
-        let initial_palette = HarnPalette::for_appearance(HarnAppearance::Dark);
+        let initial_palette =
+            HarnPalette::for_appearance(cx.default_global::<crate::DesktopLifecycle>().appearance);
 
         let (review, review_sub) = ReviewState::new(
             catalog.diff.clone(),
@@ -386,20 +392,13 @@ impl WorkbenchView {
             this.layout.set_focused_pane(PaneId::Sidebar);
             cx.notify();
         }));
-        subscriptions.push(
-            cx.on_focus_in(daemon.focus_handle(), window, |this, _, cx| {
-                this.layout.set_focused_pane(PaneId::Stage);
-                cx.notify();
-            }),
-        );
-
         Self {
-            appearance: HarnAppearance::Dark,
+            appearance: cx.global::<crate::DesktopLifecycle>().appearance,
             fonts: HarnFonts::global(cx),
             layout: WorkbenchLayout::new(),
             diff_is_overlay: false,
             diff_return_focus: None,
-            stage_view: StageView::Conversation,
+            settings: settings::Settings::new(cx),
             daemon,
             navigation: Default::default(),
             workers: Default::default(),
@@ -597,12 +596,6 @@ impl WorkbenchView {
         self.daemon.status()
     }
 
-    /// Returns the active center-pane view.
-    #[cfg(test)]
-    fn stage_view(&self) -> StageView {
-        self.stage_view
-    }
-
     /// Returns whether the background daemon event consumer task is still retained.
     #[cfg(test)]
     fn has_daemon_event_task(&self) -> bool {
@@ -615,43 +608,17 @@ impl WorkbenchView {
         self.daemon.stopped_watcher()
     }
 
-    fn toggle_daemon_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.stage_view {
-            StageView::Conversation => {
-                self.cancel_navigation();
-                self.stage_view = StageView::DaemonStatus;
-                self.focus_active_center(window, cx);
-            }
-            StageView::DaemonStatus => self.show_conversation_stage(window, cx),
-        }
-    }
-
-    fn show_conversation_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stage_view = StageView::Conversation;
-        self.focus_active_center(window, cx);
-    }
-
     fn focus_active_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.stage_view {
-            StageView::Conversation => {
-                if let WorkbenchContent::Live {
-                    neutral_stage_focus,
-                    ..
-                } = &self.content
-                {
-                    self.layout.set_focused_pane(PaneId::Stage);
-                    window.focus(neutral_stage_focus, cx);
-                    cx.notify();
-                } else {
-                    self.focus_composer(window, cx)
-                }
-            }
-            StageView::DaemonStatus => {
-                self.layout.set_focused_pane(PaneId::Stage);
-                let focus_handle = self.daemon.focus_handle().clone();
-                window.focus(&focus_handle, cx);
-                cx.notify();
-            }
+        if let WorkbenchContent::Live {
+            neutral_stage_focus,
+            ..
+        } = &self.content
+        {
+            self.layout.set_focused_pane(PaneId::Stage);
+            window.focus(neutral_stage_focus, cx);
+            cx.notify();
+        } else {
+            self.focus_composer(window, cx)
         }
     }
 
@@ -777,7 +744,20 @@ impl WorkbenchView {
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.appearance = self.appearance.toggled();
+        self.set_appearance(self.appearance.toggled(), cx);
+    }
+
+    fn set_appearance(&mut self, appearance: HarnAppearance, cx: &mut Context<Self>) {
+        self.appearance = appearance;
+        let lifecycle = cx.global_mut::<crate::DesktopLifecycle>();
+        lifecycle.appearance = appearance;
+        if matches!(self.content, WorkbenchContent::Live { .. })
+            && let Err(error) = lifecycle
+                .prefs_store
+                .save(&crate::prefs::DesktopPrefs { appearance })
+        {
+            tracing::warn!(%error,"Failed to save desktop preferences");
+        }
         apply_harn_theme(self.appearance, cx);
         let palette = HarnPalette::for_appearance(self.appearance);
         self.review_state().apply_palette(palette, cx);
@@ -839,12 +819,7 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let returning_to_stage = self.stage_view == StageView::DaemonStatus;
-        self.stage_view = StageView::Conversation;
         if self.fixture().active_workspace_id == workspace_id {
-            if returning_to_stage {
-                cx.notify();
-            }
             return;
         }
         self.fixture_mut().active_workspace_id = workspace_id.to_owned();
@@ -863,12 +838,7 @@ impl WorkbenchView {
     }
 
     fn select_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let returning_to_stage = self.stage_view == StageView::DaemonStatus;
-        self.stage_view = StageView::Conversation;
         if self.fixture().active_thread_id == thread_id {
-            if returning_to_stage {
-                cx.notify();
-            }
             return;
         }
         self.fixture_mut().active_thread_id = thread_id.to_owned();
@@ -936,6 +906,10 @@ impl WorkbenchView {
         {
             return false;
         }
+        if self.settings_open() {
+            self.dismiss_settings(window, cx);
+            return true;
+        }
         if self.escape_review(window, cx) {
             return true;
         }
@@ -951,10 +925,6 @@ impl WorkbenchView {
         if self.diff_is_overlay && self.layout.diff().is_visible() {
             self.disarm_composer_stop();
             self.toggle_diff(window, cx);
-            return true;
-        }
-        if self.stage_view == StageView::DaemonStatus {
-            self.show_conversation_stage(window, cx);
             return true;
         }
         if self.dismiss_editor(window, cx) {
@@ -975,21 +945,6 @@ impl WorkbenchView {
             return true;
         }
         false
-    }
-
-    fn handle_daemon_page_action(
-        &mut self,
-        action: DaemonPageAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            DaemonPageAction::ToggleSidebar => self.toggle_sidebar(window, cx),
-            DaemonPageAction::ReturnToConversation => self.show_conversation_stage(window, cx),
-            DaemonPageAction::Connect => self.connect_daemon(cx),
-            DaemonPageAction::Refresh => self.refresh_daemon_status(cx),
-            DaemonPageAction::Disconnect => self.disconnect_daemon(cx),
-        }
     }
 
     fn handle_review_panel_action(
@@ -1183,7 +1138,7 @@ impl Render for WorkbenchView {
             reader.sync(thread, &status.timeline, status.synced, width, cx);
             reader.prepare(
                 status,
-                self.stage_view == StageView::Conversation && !questions,
+                self.settings.tab.is_none() && !questions,
                 palette,
                 cx,
             );
@@ -1229,42 +1184,28 @@ impl Render for WorkbenchView {
         split = split.child(
             resizable_panel()
                 .size_range(px(MIN_STAGE_WIDTH_PX)..px(4000.))
-                .child(match self.stage_view {
-                    StageView::Conversation => match &self.content {
-                        WorkbenchContent::Live {
-                            neutral_stage_focus,
-                            ..
-                        } => self.render_live_stage(neutral_stage_focus, palette, cx),
-                        WorkbenchContent::Fixture(f) => {
-                            let chrome = StageChrome {
-                                header: self.render_stage_header(palette, cx),
-                                active_thread: f.catalog.thread(&f.active_thread_id),
-                                composer_focused: self.layout.focused_pane() == PaneId::Composer,
-                                min_width_px: MIN_STAGE_WIDTH_PX,
-                            };
-                            render_stage(
-                                &f.conversation,
-                                chrome,
-                                palette,
-                                Self::render_stage_turn_row,
-                                Self::handle_conversation_action,
-                                cx,
-                            )
-                            .into_any_element()
-                        }
-                    },
-                    StageView::DaemonStatus => render_status_page(
-                        &self.daemon,
-                        DaemonPageChrome {
-                            sidebar_collapsed: !sidebar_visible,
+                .child(match &self.content {
+                    WorkbenchContent::Live {
+                        neutral_stage_focus,
+                        ..
+                    } => self.render_live_stage(neutral_stage_focus, palette, cx),
+                    WorkbenchContent::Fixture(f) => {
+                        let chrome = StageChrome {
+                            header: self.render_stage_header(palette, cx),
+                            active_thread: f.catalog.thread(&f.active_thread_id),
+                            composer_focused: self.layout.focused_pane() == PaneId::Composer,
                             min_width_px: MIN_STAGE_WIDTH_PX,
-                        },
-                        palette,
-                        mono_font.clone(),
-                        Self::handle_daemon_page_action,
-                        cx,
-                    )
-                    .into_any_element(),
+                        };
+                        render_stage(
+                            &f.conversation,
+                            chrome,
+                            palette,
+                            Self::render_stage_turn_row,
+                            Self::handle_conversation_action,
+                            cx,
+                        )
+                        .into_any_element()
+                    }
                 }),
         );
         if let DiffPresentation::Docked {
@@ -1364,7 +1305,9 @@ impl Render for WorkbenchView {
             }))
             .on_action(
                 cx.listener(|this, _: &bindings::NextAttention, window, cx| {
-                    this.next_attention(window, cx)
+                    if !this.settings_open() {
+                        this.next_attention(window, cx)
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &bindings::JumpBack, window, cx| {
@@ -1414,10 +1357,12 @@ impl Render for WorkbenchView {
                     );
                     return;
                 }
-                this.toggle_sidebar(window, cx);
+                if !this.settings_open() {
+                    this.toggle_sidebar(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleDiff, window, cx| {
-                if this.batch_visible() {
+                if this.settings_open() || this.batch_visible() {
                     return;
                 }
                 if crate::ui::composing(window, cx) {
@@ -1430,7 +1375,7 @@ impl Render for WorkbenchView {
                 this.toggle_diff(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
-                if this.batch_visible() {
+                if this.settings_open() || this.batch_visible() {
                     return;
                 }
                 if crate::ui::composing(window, cx) {
@@ -1443,7 +1388,6 @@ impl Render for WorkbenchView {
                 if matches!(this.content, WorkbenchContent::Fixture(_))
                     || this.daemon.status().navigation.active_workspace.is_some()
                 {
-                    this.stage_view = StageView::Conversation;
                     this.focus_composer(window, cx);
                 }
             }))
@@ -1457,19 +1401,22 @@ impl Render for WorkbenchView {
                 }
                 this.toggle_theme(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleDaemonStatus, window, cx| {
-                if this.batch_visible() {
-                    return;
-                }
-                if crate::ui::composing(window, cx) {
-                    tracing::debug!(
-                        action = "toggle_daemon_status",
-                        "ignored action during IME composition"
-                    );
-                    return;
-                }
-                this.toggle_daemon_status(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &bindings::OpenSettings, w, cx| this.toggle_settings(w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &bindings::OpenGeneralSettings, w, cx| {
+                    this.open_settings(settings::Tab::General, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &bindings::OpenDaemonSettings, w, cx| {
+                    this.open_settings(settings::Tab::Daemon, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &bindings::AddProject, w, cx| this.open_add_project(w, cx)),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 let mods = key.modifiers;
@@ -1479,6 +1426,7 @@ impl Render for WorkbenchView {
                     mods.control && !mods.platform
                 };
                 if primary
+                    && !this.settings_open()
                     && !this.batch_visible()
                     && !mods.alt
                     && !mods.shift
@@ -1508,6 +1456,7 @@ impl Render for WorkbenchView {
             .child(split)
             .children(overlay_drawer)
             .children(self.render_batch_dialog(palette, cx))
+            .children(self.render_settings(viewport_width, palette, cx))
     }
 }
 

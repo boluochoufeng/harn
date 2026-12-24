@@ -1,9 +1,10 @@
 //! JSON-RPC 2.0 Unix-socket test client shared across daemon integration tests.
 
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::time::Duration;
 
-use harn_daemon::BoundedLineReader;
+use harn_daemon::{BoundedLineReader, FramingError};
 use harn_protocol::{
     ClientKind, MAX_FRAME_BYTES, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
     NOTIF_FOCUS_COUNTS_CHANGED, PROTOCOL_VERSION, RequestId, RpcErrorObject, RpcFrame,
@@ -141,20 +142,34 @@ impl RpcClient {
         }
     }
 
+    /// Writes a complete request when the connection must remain open.
     pub(crate) async fn send_request<P: Serialize>(
         &mut self,
         id: RequestId,
         method: &str,
         params: Option<P>,
     ) {
+        self.try_send_request(id, method, params)
+            .await
+            .expect("request write should succeed");
+    }
+
+    /// Sends a request whose write may race peer shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns socket write or flush failures.
+    pub(crate) async fn try_send_request<P: Serialize>(
+        &mut self,
+        id: RequestId,
+        method: &str,
+        params: Option<P>,
+    ) -> io::Result<()> {
         let params_val = params.map(|p| serde_json::to_value(p).expect("params should serialize"));
         let line = encode_ndjson_line(&RpcFrame::Request(RpcRequest::new(id, method, params_val)))
             .expect("request frame should encode");
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .expect("write should succeed");
-        self.writer.flush().await.expect("flush should succeed");
+        self.writer.write_all(line.as_bytes()).await?;
+        self.writer.flush().await
     }
 
     pub(crate) async fn call_raw<P: Serialize>(
@@ -189,10 +204,22 @@ impl RpcClient {
 
     /// Reads an optional response when shutdown may close a racing request.
     pub(crate) async fn recv_frame_or_eof(&mut self) -> Option<RpcFrame> {
-        let line = time::timeout(Duration::from_secs(5), self.reader.next_line())
+        let line = match time::timeout(Duration::from_secs(5), self.reader.next_line())
             .await
             .expect("reading frame timed out")
-            .expect("frame read failed")?;
+        {
+            Ok(line) => line?,
+            // Linux can reset a Unix socket when shutdown leaves unread request bytes.
+            Err(FramingError::Io(err))
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return None;
+            }
+            Err(err) => panic!("frame read failed: {err}"),
+        };
         Some(decode_frame(&line).expect("server frame must be valid JSON-RPC"))
     }
 

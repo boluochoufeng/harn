@@ -137,3 +137,72 @@ fn length_counts_bytes_after_resolution_and_only_for_selected_socket() {
     assert!(resolve_daemon_paths_with_env(home, None, cwd, |_| None).is_err());
     assert!(resolve_daemon_paths_with_env(home, Some(Path::new("/s")), cwd, |_| None).is_ok());
 }
+
+#[test]
+fn executable_precedence_and_broken_packages() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let root = env::current_dir()
+        .unwrap()
+        .join(format!(".harnd-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let installed = bin.join("harnd");
+    let sibling = root.join("harnd");
+    let client = env::current_exe().unwrap();
+    symlink(&client, &installed).unwrap();
+    let resolve = |override_path: Option<&Path>, path: &Path| {
+        resolve_daemon_executable_with_env(
+            || Ok(root.join("harn")),
+            |k| match k {
+                ENV_HARN_DAEMON_BIN => override_path.map(|p| p.as_os_str().to_owned()),
+                "PATH" => Some(path.as_os_str().to_owned()),
+                _ => None,
+            },
+        )
+    };
+    let relative = bin.strip_prefix(env::current_dir().unwrap()).unwrap();
+    assert!(matches!(
+        resolve(None, relative),
+        Err(DaemonBinaryError::NotFound)
+    ));
+    let paths = env::join_paths([Path::new(""), relative, &root, &bin]).unwrap();
+    assert_eq!(resolve(None, Path::new(&paths)).unwrap(), installed);
+    symlink(root.join("missing"), &sibling).unwrap();
+    assert!(matches!(
+        resolve(None, &bin),
+        Err(DaemonBinaryError::InvalidSibling(_))
+    ));
+    fs::remove_file(&sibling).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    assert!(matches!(
+        resolve(None, &bin),
+        Err(DaemonBinaryError::InvalidSibling(_))
+    ));
+    fs::remove_dir(&sibling).unwrap();
+    fs::write(&sibling, "").unwrap();
+    assert!(matches!(
+        resolve(None, &bin),
+        Err(DaemonBinaryError::InvalidSibling(_))
+    ));
+    assert_eq!(resolve(Some(&client), &bin).unwrap(), client);
+    fs::remove_file(&sibling).unwrap();
+    symlink(&client, &sibling).unwrap();
+    assert_eq!(resolve(None, &bin).unwrap(), sibling);
+    let plain = root.join("plain");
+    fs::write(&plain, "").unwrap();
+    for invalid in [
+        Path::new(""),
+        Path::new(" "),
+        &root.join("missing"),
+        &plain,
+        &bin,
+    ] {
+        assert!(matches!(
+            resolve(Some(invalid), &bin),
+            Err(DaemonBinaryError::InvalidOverride(_))
+        ));
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -752,6 +752,7 @@ mod unix_client {
     //! Exercises multiplexing and typed APIs over real Unix sockets.
     use super::*;
 
+    mod bootstrap;
     mod lifecycle;
     mod methods;
     mod multiplex;

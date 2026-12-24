@@ -37,8 +37,18 @@ impl ClientConfig {
         socket_override: Option<&Path>,
         client_kind: ClientKind,
     ) -> Result<Self, ClientError> {
+        Self::from_target(resolve_client_target(socket_override)?, client_kind)
+    }
+
+    /// Builds a session configuration from a known target without reading the environment.
+    ///
+    /// # Errors
+    ///
+    /// Rejects endpoint paths exceeding the Unix socket limit.
+    pub fn from_target(target: DaemonTarget, client_kind: ClientKind) -> Result<Self, ClientError> {
+        harn_paths::validate_socket_path_len(target.socket_path())?;
         Ok(Self {
-            target: resolve_client_target(socket_override)?,
+            target,
             client_kind,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
@@ -113,6 +123,22 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_targets_obey_the_unix_socket_limit() {
+        let path = std::path::PathBuf::from("x".repeat(harn_paths::MAX_SOCKET_PATH_BYTES + 1));
+        for target in [
+            DaemonTarget::Home(harn_paths::HarnHome::try_new(&path).unwrap()),
+            DaemonTarget::ExplicitSocket(path),
+        ] {
+            assert!(matches!(
+                ClientConfig::from_target(target, ClientKind::Desktop),
+                Err(ClientError::SocketPath(
+                    harn_paths::PathResolutionError::SocketPathTooLong { .. }
+                ))
+            ));
+        }
+    }
 
     #[test]
     fn client_config_applies_defaults_and_overrides() {

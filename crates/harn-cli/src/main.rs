@@ -53,7 +53,14 @@ async fn main() -> Result<()> {
             format,
             socket,
         }) => {
-            let mut session = Session::new(socket);
+            use harn_client::{ConnectionPolicy, LaunchOptions};
+            let policy = match action {
+                Action::DaemonStop | Action::Status => ConnectionPolicy::ConnectOnly,
+                _ => ConnectionPolicy::EnsureRunning(LaunchOptions::new(
+                    harn_protocol::LaunchOrigin::Cli,
+                )),
+            };
+            let mut session = Session::new(socket, policy);
             let result = run(action, format, &mut session).await;
             session.disconnect().await;
             result.map_err(daemon::diagnostic)

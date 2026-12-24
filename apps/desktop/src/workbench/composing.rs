@@ -6,7 +6,7 @@ pub(super) use controls::button;
 mod delivery;
 mod settings;
 
-use super::{PaneId, StageView, WorkbenchContent, WorkbenchView};
+use super::{PaneId, WorkbenchContent, WorkbenchView};
 use crate::composer::{
     SubmitTrigger,
     draft::{Draft, DraftBook, DraftKey, DraftRevision},
@@ -359,7 +359,8 @@ impl WorkbenchView {
 
     /// Opens a local draft without allocating a thread.
     pub(super) fn new_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some()
+        if self.settings_open()
+            || self.modal.is_some()
             || self.batch_visible()
             || w.has_active_dialog(cx)
             || crate::ui::composing(w, cx)
@@ -371,7 +372,7 @@ impl WorkbenchView {
         };
         self.reset_navigation();
         self.daemon.navigate(|_, n| n.new_thread(id), cx);
-        self.stage_view = StageView::Conversation;
+
         self.switch_draft(w, cx);
         self.focus_composer(w, cx);
     }
@@ -426,7 +427,7 @@ impl WorkbenchView {
             || !state.synced
             || !w.is_window_active()
             || self.modal.is_some()
-            || self.stage_view != StageView::Conversation
+            || self.settings.tab.is_some()
             || editor.mention.is_some()
             || editor.paste.is_some()
             || editor.view.input.read(cx).is_composing()
@@ -619,7 +620,7 @@ impl WorkbenchView {
     }
 
     fn editor_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.stage_view != StageView::Conversation
+        if self.settings_open()
             || w.has_active_dialog(cx)
             || self.modal.is_some()
             || crate::ui::composing(w, cx)
@@ -699,7 +700,7 @@ impl WorkbenchView {
 
     /// Binds a second Escape to the same visible turn within the confirmation interval.
     pub(super) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.daemon.status().synced || self.stage_view != StageView::Conversation {
+        if !self.daemon.status().synced || self.settings_open() {
             return false;
         }
         let WorkbenchContent::Live { editor, .. } = &mut self.content else {
@@ -748,7 +749,7 @@ impl WorkbenchView {
         if let Some(id) = target {
             self.cancel_navigation();
             self.daemon.select_thread(&id, cx);
-            self.stage_view = StageView::Conversation;
+
             self.switch_draft(w, cx);
             self.focus_composer(w, cx);
         } else {

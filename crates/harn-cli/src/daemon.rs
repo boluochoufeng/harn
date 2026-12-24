@@ -1,56 +1,56 @@
 //! Owns the CLI command's daemon session and presents shared client errors.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use harn_client::{
-    ClientConfig, ClientError, ConnectionError, DaemonClient, NotificationReceiver, TimeoutStage,
+    ClientConfig, ClientError, ConnectionError, ConnectionPolicy, DaemonClient,
+    NotificationReceiver, TimeoutStage,
 };
 use harn_protocol::{
     ClientKind, METHOD_PROJECT_REMOVE, METHOD_SYSTEM_HELLO, METHOD_WORKSPACE_REMOVE, RpcErrorKind,
     RpcErrorObject, SystemShutdownResult, WorkspaceId,
 };
-use tokio::net::UnixStream;
-use tokio::time;
 
 /// Bounds the CLI wait for the accepted daemon to release its endpoint.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Limits filesystem checks while harnd drains connections and closes storage.
-const STOP_POLL: Duration = Duration::from_millis(25);
-/// Allows normal socket removal before probing for a stale listener.
-const STOP_CONNECT_GRACE: Duration = Duration::from_millis(100);
-/// Keeps fallback probes below the listener backlog while harnd drains without accepting.
-const STOP_CONNECT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Defers connection until the command has validated its local inputs.
 pub(super) struct Session {
     socket: Option<PathBuf>,
+    policy: ConnectionPolicy,
     client: Option<DaemonClient>,
     notifications: Option<NotificationReceiver>,
 }
 
 impl Session {
     /// Records the optional socket override without resolving it.
-    pub(super) fn new(socket: Option<PathBuf>) -> Self {
+    pub(super) fn new(socket: Option<PathBuf>, policy: ConnectionPolicy) -> Self {
         Self {
             socket,
+            policy,
             client: None,
             notifications: None,
         }
     }
 
     /// Opens the command's single connection on first use.
+    ///
+    /// # Errors
+    ///
+    /// Reports endpoint resolution, launch or handshake failures.
+    ///
+    /// # Cancel safety
+    ///
+    /// A daemon started before cancellation continues independently.
     pub(super) async fn client(&mut self) -> Result<&DaemonClient> {
         if let Some(ref client) = self.client {
             return Ok(client);
         }
         let config = ClientConfig::resolve(self.socket.as_deref(), ClientKind::Cli)?;
-        let client = DaemonClient::connect(&config)
+        let client = DaemonClient::connect_with_policy(&config, &self.policy)
             .await
             .map_err(|error| connect_error(config.socket_path(), error))?;
         Ok(self.client.insert(client))
@@ -76,22 +76,13 @@ impl Session {
     ///
     /// Cancelling the wait cannot revoke an accepted shutdown.
     pub(super) async fn stop(&mut self) -> Result<SystemShutdownResult> {
-        let client = self.client().await?;
-        let path = client.socket_path().to_owned();
-        let inode =
-            endpoint_id(&path).with_context(|| format!("failed to inspect {}", path.display()))?;
-        let result = client.handle().shutdown().await?;
-        self.disconnect().await;
-        time::timeout(STOP_TIMEOUT, wait_for_release(&path, inode))
-            .await
-            .with_context(|| {
-                format!(
-                    "harnd accepted shutdown but {} is still listening after {STOP_TIMEOUT:?}",
-                    path.display()
-                )
-            })?
-            .with_context(|| format!("failed to check harnd endpoint {}", path.display()))?;
-        Ok(result)
+        self.client().await?;
+        Ok(self
+            .client
+            .take()
+            .expect("client initialized the command session")
+            .shutdown_and_wait(STOP_TIMEOUT)
+            .await?)
     }
 
     /// Reports shutdown failures without changing the command's result.
@@ -103,41 +94,6 @@ impl Session {
         }
         // Dropping a pending or active subscription before local close is fatal.
         drop(self.notifications.take());
-    }
-}
-
-fn endpoint_id(path: &Path) -> std::io::Result<(u64, u64)> {
-    let metadata = fs::metadata(path)?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-async fn wait_for_release(path: &Path, inode: (u64, u64)) -> std::io::Result<()> {
-    let mut next_probe = time::Instant::now() + STOP_CONNECT_GRACE;
-    loop {
-        match endpoint_id(path) {
-            Ok(current) if current != inode => return Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err),
-            Ok(_) => {}
-        }
-        if time::Instant::now() >= next_probe {
-            match UnixStream::connect(path).await {
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    return Ok(());
-                }
-                Err(err)
-                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(err) => return Err(err),
-                Ok(_) => {}
-            }
-            next_probe = time::Instant::now() + STOP_CONNECT_PROBE_INTERVAL;
-        }
-        time::sleep(STOP_POLL).await;
     }
 }
 
@@ -162,6 +118,10 @@ pub(super) fn diagnostic(error: anyhow::Error) -> anyhow::Error {
         return error;
     };
     let message = match client {
+        ClientError::DaemonExecutable(error) => format!("cannot locate harnd: {error}"),
+        ClientError::DaemonLaunch { .. } | ClientError::ShutdownTimeout { .. } => {
+            client.to_string()
+        }
         ClientError::SocketNotFound { path, source }
         | ClientError::ConnectionRefused { path, source } => {
             format!(
@@ -275,57 +235,6 @@ mod tests {
             .into(),
         )
         .to_string()
-    }
-
-    struct SocketDir(PathBuf);
-
-    impl Drop for SocketDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[tokio::test]
-    async fn endpoint_wait_distinguishes_a_live_listener_a_replacement_and_a_stale_socket() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = PathBuf::from(format!("/tmp/harn-stop-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let dir = SocketDir(root);
-        let path = dir.0.join("daemon.sock");
-        let link = dir.0.join("alias.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        let original = endpoint_id(&path).unwrap();
-        assert_eq!(endpoint_id(&link).unwrap(), original);
-        assert!(
-            time::timeout(
-                STOP_CONNECT_GRACE + STOP_POLL * 2,
-                wait_for_release(&path, original)
-            )
-            .await
-            .is_err()
-        );
-        fs::rename(&path, dir.0.join("original.sock")).unwrap();
-        time::timeout(STOP_POLL, wait_for_release(&link, original))
-            .await
-            .unwrap()
-            .unwrap();
-        let replacement = tokio::net::UnixListener::bind(&path).unwrap();
-        time::timeout(STOP_CONNECT_GRACE, wait_for_release(&path, original))
-            .await
-            .unwrap()
-            .unwrap();
-        let current = endpoint_id(&path).unwrap();
-        drop((listener, replacement));
-        time::timeout(Duration::from_secs(2), wait_for_release(&path, current))
-            .await
-            .unwrap()
-            .unwrap();
-        fs::remove_file(&path).unwrap();
-        wait_for_release(&path, current).await.unwrap();
     }
 
     #[test]

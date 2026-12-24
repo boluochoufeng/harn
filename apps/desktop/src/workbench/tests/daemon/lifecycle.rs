@@ -94,7 +94,7 @@ impl Desktop {
         let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop)
             .unwrap()
             .with_extended_rpc_timeout(timeout);
-        let (view, mut cx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+        let (view, mut cx, _) = open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
         wait_until(&mut cx, WAIT_TIMEOUT, "live tabs", |cx| {
             cx.update(|w, _| w.try_find("tab-Build").is_some())
         });
@@ -865,12 +865,12 @@ fn tabs_navigate_by_visible_order_and_deleted_origins_are_pruned(cx: &mut TestAp
     d.wait("harn-diff-panel");
     d.command("toggle theme");
     d.cx.update(|_, cx| assert_eq!(d.view.read(cx).appearance, HarnAppearance::Light));
-    d.command("daemon status");
-    d.cx.update(|_, cx| assert_eq!(d.view.read(cx).stage_view, StageView::DaemonStatus));
+    d.command("settings");
+    d.wait("settings-modal");
     d.primary("k");
+    d.cx.update(|_, cx| assert!(d.view.read(cx).modal.is_none()));
     d.key("escape");
-    d.cx.update(|_, cx| assert_eq!(d.view.read(cx).stage_view, StageView::DaemonStatus));
-    d.key("escape");
+    d.cx.update(|_, cx| assert!(!d.view.read(cx).settings_open()));
     d.wait("tab-Build");
 }
 
@@ -1730,4 +1730,72 @@ fn history_chains_and_switches_threads_without_drawing_a_frame(cx: &mut TestAppC
     d.ok(req, json!({"events":[],"has_more":false}));
     d.wait("live-empty-thread");
     d.active_thread("Review");
+}
+
+#[gpui_kit::test]
+fn settings_narrow_window_arbitrates_navigation_and_persists_theme(cx: &mut TestAppContext) {
+    use crate::{DesktopLifecycle, prefs::PrefsStore};
+    let mut d = Desktop::open(cx);
+    let path = d._socket.path().with_extension("prefs");
+    d.cx.update(|_, cx| {
+        cx.global_mut::<DesktopLifecycle>().prefs_store =
+            PrefsStore::at(path.join("preferences.json"))
+    });
+    d.cx.simulate_resize(size(px(820.), px(540.)));
+    draw_frame(&mut d.cx);
+    d.click("quota-settings-btn");
+    d.cx.update(|w, cx| {
+        assert!(matches!(
+            d.view.read(cx).settings.tab,
+            Some(crate::workbench::settings::Tab::Providers)
+        ));
+        let frame = w.find("settings-modal").bounds();
+        assert_eq!(frame.size, size(px(788.), px(508.)));
+        assert_eq!(frame.left(), px(16.));
+        assert_eq!(frame.top(), px(16.));
+        assert_eq!(w.find("settings-rail").bounds().size.width, px(152.));
+        assert!(w.find("settings-close-btn").bounds().right() < frame.right());
+    });
+    for id in [
+        "settings-tab-workers",
+        "settings-tab-providers",
+        "settings-tab-general",
+    ] {
+        d.click(id);
+    }
+    d.click("settings-theme-light");
+    d.cx.update(|_, cx| {
+        let app = cx.global::<DesktopLifecycle>();
+        assert_eq!(app.prefs_store.load().appearance, HarnAppearance::Light);
+        assert_eq!(app.appearance, HarnAppearance::Light);
+        assert_eq!(d.view.read(cx).appearance, HarnAppearance::Light);
+    });
+    d.primary("shift-t");
+    d.cx.update(|_, cx| {
+        assert_eq!(
+            cx.global::<DesktopLifecycle>()
+                .prefs_store
+                .load()
+                .appearance,
+            HarnAppearance::Dark
+        )
+    });
+    d.click("settings-tab-daemon");
+    assert!(d.has("daemon-external-socket"));
+    assert!(d.has("daemon-row-instance"));
+    for id in ["daemon-start-btn", "daemon-stop-btn", "daemon-restart-btn"] {
+        assert!(!d.has(id));
+    }
+    d.primary("k");
+    d.primary("n");
+    d.cx.update(|w, cx| {
+        assert!(!w.has_active_dialog(cx));
+        assert!(d.view.read(cx).settings.focus.is_focused(w));
+    });
+    d.primary(",");
+    assert!(!d.has("settings-modal"));
+    d.primary(",");
+    d.click("settings-close-btn");
+    assert!(!d.has("settings-modal"));
+    fs::remove_dir_all(path).unwrap();
 }

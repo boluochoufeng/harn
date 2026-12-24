@@ -114,7 +114,7 @@ fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
         }
     });
     let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
-    let (view, mut cx, window) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
+    let (view, mut cx, window) = open_daemon_workbench(DaemonBootstrap::ConnectOnly(cfg), cx);
     cx.update(|_, cx| view.update(cx, |v, _| v.daemon.set_retry_delay(DELAY)));
     let mut d = Desktop {
         view,

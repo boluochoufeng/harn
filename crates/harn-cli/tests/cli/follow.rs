@@ -1,5 +1,8 @@
 //! Exercises replay, subscription and signal ordering against a scripted Unix socket peer.
 
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
@@ -51,6 +54,14 @@ async fn send(socket: &mut BufReader<UnixStream>, frame: RpcFrame) {
 }
 
 async fn follow(args: &[&str], script: impl AsyncFnOnce(&mut Peer)) -> Output {
+    follow_with_stdout(args, Stdio::piped(), script).await
+}
+
+async fn follow_with_stdout(
+    args: &[&str],
+    stdout: Stdio,
+    script: impl AsyncFnOnce(&mut Peer),
+) -> Output {
     time::timeout(SCRIPT_TIMEOUT, async {
         let temp = ShortTempDir::new("follow");
         let path = temp.root.join("h.sock");
@@ -61,7 +72,7 @@ async fn follow(args: &[&str], script: impl AsyncFnOnce(&mut Peer)) -> Output {
             .arg(path)
             .args(["thread", "send", "thr_1", "hello", "--follow"])
             .args(args)
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -383,8 +394,12 @@ async fn interrupt_during_live_follow_closes_without_cancelling_turn() {
 
 #[tokio::test]
 async fn closed_stdout_returns_a_write_error_during_replay() {
-    let output = follow(&["--json"], async |peer| {
-        drop(peer.child.stdout.take());
+    // Concurrent macOS spawns can inherit a pipe reader before CLOEXEC is set.
+    // Socket shutdown disables writes across every duplicate of the child's stdout.
+    let (writer, _reader) = StdUnixStream::pair().unwrap();
+    let stdout = Stdio::from(OwnedFd::from(writer.try_clone().unwrap()));
+    let output = follow_with_stdout(&["--json"], stdout, async |peer| {
+        writer.shutdown(Shutdown::Write).unwrap();
         peer.notify(NOTIF_EVENT_APPENDED, completed()).await;
     })
     .await;

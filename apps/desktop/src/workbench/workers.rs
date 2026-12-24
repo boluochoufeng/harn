@@ -153,7 +153,7 @@ impl WorkbenchView {
             turn_id,
         });
         self.jump_thread(id, target, cx);
-        self.show_conversation_stage(w, cx);
+        self.focus_active_center(w, cx);
     }
 
     fn invalidate_workers(

@@ -25,7 +25,7 @@ pub(super) enum PaletteCommand {
     Add,
     Create(ProjectId, Option<WorkspaceId>),
     Remove(Target),
-    Status,
+    Settings,
     Sidebar,
     Diff,
     Theme,
@@ -58,7 +58,7 @@ impl PaletteCommand {
             Self::Remove(Target::Project(_)) => "Remove Project",
             Self::Remove(Target::Thread(_)) => "Delete Thread",
             Self::Remove(_) => "Remove Workspace",
-            Self::Status => "Daemon Status",
+            Self::Settings => "Settings",
             Self::Sidebar => "Toggle Sidebar",
             Self::Diff => "Toggle Diff",
             Self::Theme => "Toggle Theme",
@@ -80,7 +80,7 @@ impl PaletteCommand {
                     .is_none()
                     .then_some("Workspace removed");
             }
-            Self::Status | Self::Sidebar | Self::Diff | Self::Theme => return None,
+            Self::Settings | Self::Sidebar | Self::Diff | Self::Theme => return None,
             Self::Remove(Target::Thread(id)) => {
                 let Some(c) = catalog else {
                     return Some("Thread removed");
@@ -200,7 +200,7 @@ impl Palette {
                 }
             }
         }
-        actions.extend([Status, Sidebar, Diff, Theme]);
+        actions.extend([Settings, Sidebar, Diff, Theme]);
         for action in actions {
             let (label, disabled) = action.display(status);
             items.push(CommandItem::new().label(label).disabled(disabled));
@@ -405,7 +405,7 @@ impl WorkbenchView {
             let id = t.id.clone();
             self.reset_navigation();
             self.daemon.select_thread(&id, cx);
-            self.show_conversation_stage(window, cx);
+            self.focus_active_center(window, cx);
         }
     }
 
@@ -441,12 +441,12 @@ impl WorkbenchView {
         match cmd {
             PaletteCommand::Thread(id) => {
                 self.jump_thread(&id, None, cx);
-                self.show_conversation_stage(window, cx);
+                self.focus_active_center(window, cx);
             }
             PaletteCommand::Workspace(id) => {
                 self.reset_navigation();
                 self.daemon.select_workspace(&id, cx);
-                self.show_conversation_stage(window, cx);
+                self.focus_active_center(window, cx);
             }
             PaletteCommand::Add => {
                 self.present(Form::Add(ProjectForm::new(window, cx)), window, cx)
@@ -467,11 +467,7 @@ impl WorkbenchView {
                     self.present(Form::Remove(r), window, cx);
                 }
             }
-            PaletteCommand::Status => {
-                self.cancel_navigation();
-                self.stage_view = crate::workbench::StageView::DaemonStatus;
-                self.focus_active_center(window, cx);
-            }
+            PaletteCommand::Settings => self.toggle_settings(window, cx),
             PaletteCommand::Sidebar => self.toggle_sidebar(window, cx),
             PaletteCommand::Diff => self.toggle_diff(window, cx),
             PaletteCommand::Theme => self.toggle_theme(cx),

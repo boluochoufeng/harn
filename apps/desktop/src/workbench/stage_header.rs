@@ -166,7 +166,7 @@ impl WorkbenchView {
                         TabId::Live(id) => {
                             this.reset_navigation();
                             this.daemon.select_thread(id, cx);
-                            this.show_conversation_stage(window, cx);
+                            this.focus_active_center(window, cx);
                         }
                         TabId::Fixture(id) => {
                             window.focus(this.fixture().conversation.stage_focus(), cx);

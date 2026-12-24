@@ -3,7 +3,7 @@
 mod approval;
 mod question;
 
-use super::{StageView, WorkbenchContent, WorkbenchView, composing::button};
+use super::{WorkbenchContent, WorkbenchView, composing::button};
 use crate::{
     daemon::{DaemonStatusModel, Operation},
     decision::{self, Key},
@@ -125,11 +125,7 @@ impl WorkbenchView {
             return;
         };
         let s = self.daemon.status();
-        let selected = if self.stage_view == StageView::Conversation {
-            selected(s)
-        } else {
-            None
-        };
+        let selected = selected(s);
         let reconnect = decisions.session != s.session;
         decisions.session = s.session;
         decisions
@@ -172,6 +168,7 @@ impl WorkbenchView {
                 editor.hide_controls();
                 if !review_owns_keys
                     && !w.has_active_dialog(cx)
+                    && self.settings.tab.is_none()
                     && self.modal.is_none()
                     && reader.find_input().is_none()
                     && !editor.editing_active_queue()

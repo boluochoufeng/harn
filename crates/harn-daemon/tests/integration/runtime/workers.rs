@@ -235,17 +235,29 @@ async fn shutdown_races_direct_send_and_worker_dispatch_without_partial_claims()
             serde_json::to_value(request(&parent, WorkerWakeMode::Manual, &["hold_open"])).unwrap()
         };
         let barrier = tokio::sync::Barrier::new(2);
-        let ((), shutdown) = tokio::join!(
+        let (sent, shutdown) = tokio::join!(
             async {
                 barrier.wait().await;
-                work.send_request(42_i64.into(), method, Some(params)).await;
+                work.try_send_request(42_i64.into(), method, Some(params))
+                    .await
             },
             async {
                 barrier.wait().await;
                 stop.call_raw(METHOD_SYSTEM_SHUTDOWN, None::<()>).await
             },
         );
-        let response = work.recv_frame_or_eof().await;
+        let response = match sent {
+            Ok(()) => work.recv_frame_or_eof().await,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                None
+            }
+            Err(err) => panic!("work request failed: {err}"),
+        };
         let accepted = match shutdown {
             RpcResponse::Ok { .. } => {
                 if let Some(frame) = response {

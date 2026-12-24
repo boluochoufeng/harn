@@ -166,6 +166,15 @@ impl DaemonClient {
     ///
     /// Cancellation aborts any workers that have yet to finish.
     pub async fn close(mut self) -> Result<(), ClientError> {
+        self.close_session().await
+    }
+
+    /// Joins both halves after accepted shutdown or explicit client close.
+    ///
+    /// # Errors
+    ///
+    /// Reports writer shutdown errors and worker task failures.
+    pub(crate) async fn close_session(&mut self) -> Result<(), ClientError> {
         self.handle.shared.close();
         join_workers(&mut self.workers).await
     }

@@ -16,7 +16,10 @@ actions!(
         CloseWindow,
         ToggleSidebar,
         ToggleDiff,
-        ToggleDaemonStatus,
+        OpenSettings,
+        OpenDaemonSettings,
+        OpenGeneralSettings,
+        AddProject,
         FocusComposer,
         ToggleTheme,
     ]
@@ -74,50 +77,80 @@ pub(crate) fn configure_app_bindings(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-,", ToggleDaemonStatus, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-,", ToggleDaemonStatus, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
     ]);
 
     cx.on_action(|_: &Quit, cx| {
         cx.quit();
     });
 
+    let menu = |name: &'static str, items| Menu {
+        name: name.into(),
+        items,
+        disabled: false,
+    };
     cx.set_menus(vec![
-        Menu {
-            name: "Harn".into(),
-            items: vec![
-                MenuItem::action("Close Window", CloseWindow),
+        menu(
+            "Harn",
+            vec![
+                MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("Quit Harn", Quit),
             ],
-            disabled: false,
-        },
-        Menu {
-            name: "Edit".into(),
-            items: vec![
+        ),
+        menu(
+            "File",
+            vec![
+                MenuItem::action("New Thread", NewThread),
+                MenuItem::action("New Workspace…", NewWorkspace),
+                MenuItem::action("Add Project…", AddProject),
+                MenuItem::separator(),
+                MenuItem::action("Close Window", CloseWindow),
+            ],
+        ),
+        menu(
+            "Edit",
+            vec![
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
                 MenuItem::separator(),
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
-                MenuItem::separator(),
                 MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Find in Thread…", FindInThread),
             ],
-            disabled: false,
-        },
-        Menu {
-            name: "View".into(),
-            items: vec![
+        ),
+        menu(
+            "View",
+            vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Diff Panel", ToggleDiff),
-                MenuItem::separator(),
-                MenuItem::action("Focus Composer", FocusComposer),
-                MenuItem::action("Daemon Status", ToggleDaemonStatus),
                 MenuItem::action("Toggle Theme", ToggleTheme),
             ],
-            disabled: false,
-        },
+        ),
+        menu(
+            "Go",
+            vec![
+                MenuItem::action("Command Palette…", OpenPalette),
+                MenuItem::action("Next Attention", NextAttention),
+                MenuItem::action("Jump Back", JumpBack),
+                MenuItem::action("Focus Composer", FocusComposer),
+            ],
+        ),
+        menu(
+            "Window",
+            vec![MenuItem::action("Close Window", CloseWindow)],
+        ),
+        menu(
+            "Help",
+            vec![
+                MenuItem::action("Keyboard Shortcuts", OpenGeneralSettings),
+                MenuItem::action("Daemon Diagnostics", OpenDaemonSettings),
+            ],
+        ),
     ]);
 }

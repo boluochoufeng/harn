@@ -22,6 +22,7 @@ impl ErrorDisposition {
     pub(super) fn classify(error: &ClientError) -> Self {
         match error {
             ClientError::SocketNotFound { .. }
+            | ClientError::DaemonLaunch { .. }
             | ClientError::ConnectionRefused { .. }
             | ClientError::Connect { .. } => Self::DaemonUnavailable,
             _ => match error.category() {
