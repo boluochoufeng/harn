@@ -192,7 +192,7 @@ fn discovery_response(req: &RpcRequest) -> Option<RpcResponse> {
     let params = req.params.as_ref()?;
     let result = match req.method.as_str() {
         "provider.probe_health" => {
-            json!({"instances":[{"instance_id":params["instance_id"],"driver_kind":"codex","label":"Codex","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"}}}]})
+            json!({"instance_id":params["instance_id"],"health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"}}})
         }
         "annotation.list" => {
             assert!(matches!(
@@ -1325,8 +1325,8 @@ fn live_snapshot() -> serde_json::Value {
         "root_workspace_id":"main","default_base_ref":"main","created_at_ms":1,"updated_at_ms":1}],
         "workspaces":[workspace("main",None),workspace("child",Some("main"))],
         "threads":[thread("Build",None),thread("Review",Some("Build"))],
-        "provider_instances":[{"id":"account","label":"Codex","driver_kind":"codex",
-            "allow_as_worker":true,"created_at_ms":1,"updated_at_ms":1}]})
+        "provider_instances":[{"id":"account","settings":{"label":"Codex","worker_access":"enabled"},"driver_kind":"codex",
+            "revision":1,"isolation":{"mode":"host_default"},"created_at_ms":1,"updated_at_ms":1}]})
 }
 
 #[gpui_kit::test]
@@ -1346,7 +1346,7 @@ fn live_tabs_limit_hints_and_show_only_known_mixed_provider_labels(cx: &mut Test
         let mut snapshot = live_snapshot();
         let mut other = snapshot["provider_instances"][0].clone();
         other["id"] = json!("other");
-        other["label"] = json!("Work");
+        other["settings"]["label"] = json!("Work");
         snapshot["provider_instances"]
             .as_array_mut()
             .unwrap()

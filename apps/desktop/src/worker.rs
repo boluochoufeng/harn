@@ -229,7 +229,7 @@ mod tests {
                     "outcome":{"kind":"cancelled","reason":"worker_cancel"}})
             };
             json!({"run_id":format!("{id}{i}"),"child_turn_id":"t","created_at_ms":1,"status":status,
-                "provider":{"driver_kind":"codex","label":"Provider"},"brief":"task",
+                "provider":{"instance_id":"account","driver_kind":"codex","label":"Provider"},"brief":"task",
                 "workspace":{"mode":"inherit"},"write_access":"read_only"})
         }).collect::<Vec<_>>();
         serde_json::from_value(

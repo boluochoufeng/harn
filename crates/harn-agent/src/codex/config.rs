@@ -14,9 +14,6 @@ use crate::error::DriverError;
 pub(crate) use crate::redaction::SecretRedactor;
 use crate::{WORKER_BRIDGE_BOOTSTRAP_ENV, WORKER_BRIDGE_SERVER_NAME, WorkerBridgeSpec};
 
-/// Default Codex CLI executable name resolved via `PATH`.
-pub const DEFAULT_CODEX_EXECUTABLE: &str = "codex";
-
 /// Default timeout for startup/health-probe handshake RPC sequences.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -42,7 +39,9 @@ pub struct CodexDriverConfig {
 impl Default for CodexDriverConfig {
     fn default() -> Self {
         Self {
-            executable: PathBuf::from(DEFAULT_CODEX_EXECUTABLE),
+            executable: harn_protocol::driver_descriptor(DriverKind::Codex)
+                .executable
+                .into(),
             extra_args: Vec::new(),
             client_info: CodexClientInfo::harn_default(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,

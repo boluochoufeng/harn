@@ -319,9 +319,11 @@ fn decode_run(row: &Row) -> Result<WorkerRunSummary, StoreError> {
             .transpose()?,
         child_turn_id: TurnId::try_new(req_text(row, 8, "worker_runs.child_turn_id")?)?,
         provider: WorkerProviderSnapshot {
-            instance_id: opt_text(row, 9, "worker_runs.provider_instance_id")?
-                .map(ProviderInstanceId::try_new)
-                .transpose()?,
+            instance_id: ProviderInstanceId::try_new(req_text(
+                row,
+                9,
+                "worker_runs.provider_instance_id",
+            )?)?,
             driver_kind: req_text(row, 10, "worker_runs.provider_driver_kind")?
                 .parse()
                 .map_err(

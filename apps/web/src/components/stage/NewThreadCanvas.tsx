@@ -1,3 +1,4 @@
+import { AuthInstructions, authGuidanceFromError } from "@/components/ui/AuthInstructions";
 import { AlertTriangle, FileDiff, KeyRound, Terminal } from "lucide-react";
 import type { ProviderHealthStatus } from "@/generated/protocol";
 import { useWorkbench } from "@/state/workbenchStore";
@@ -29,6 +30,7 @@ export function NewThreadCanvas({
   const hasProviders = wb.providerInstances.length > 0;
   const unavailableError =
     effectiveHealth?.state === "unavailable" ? effectiveHealth.error : null;
+  const authGuidance = authGuidanceFromError(unavailableError);
   const installHint =
     unavailableError?.data &&
     typeof unavailableError.data === "object" &&
@@ -172,6 +174,11 @@ export function NewThreadCanvas({
         ))}
       </div>
 
+      {wb.draftAccount.kind === "removed" && (
+        <div role="alert" className="mt-4 rounded-lg bg-[var(--harn-decision-bg)] p-3 text-[13px] text-[var(--harn-decision-fg)]">
+          The selected account was removed. Your draft is saved. Choose another account before sending.
+        </div>
+      )}
       {!hasProviders && (
         <div
           className="mt-5 flex w-full max-w-[560px] flex-col items-start gap-2.5 rounded-[10px] p-3.5 text-left text-[12.5px]"
@@ -208,9 +215,10 @@ export function NewThreadCanvas({
         >
           <div className="inline-flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={13} />
-            <span>Selected provider driver is unavailable</span>
+            <span>{authGuidance ? "Sign-in required" : "Selected provider driver is unavailable"}</span>
           </div>
           <div style={{ color: "var(--harn-fg)" }}>{unavailableError.message}</div>
+          {authGuidance && <AuthInstructions guidance={authGuidance} />}
           {installHint && (
             <code className="harn-mono text-[11.5px]" style={{ color: "var(--harn-fg-2)" }}>
               {installHint}
@@ -230,10 +238,7 @@ export function NewThreadCanvas({
               color: "var(--harn-decision-fg)",
             }}
           >
-            <div>
-              {effectiveHealth.auth.login_hint ??
-                "Sign in to this provider CLI before starting a session."}
-            </div>
+            <AuthInstructions guidance={effectiveHealth.auth.guidance} />
             <button
               type="button"
               onClick={() => wb.setAuxShellOpen(true)}

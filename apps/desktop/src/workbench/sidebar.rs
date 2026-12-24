@@ -563,19 +563,32 @@ impl WorkbenchView {
                 let active_inst =
                     active_provider_id.and_then(|pid| providers.iter().find(|p| &p.id == pid));
                 let hud_inst = active_inst
-                    .filter(|p| p.quota_snapshot.is_some())
-                    .or_else(|| providers.iter().find(|p| p.quota_snapshot.is_some()))
+                    .filter(|p| {
+                        catalog
+                            .and_then(|c| c.quotas.get(&p.id))
+                            .is_some_and(|q| q.snapshot.is_some())
+                    })
+                    .or_else(|| {
+                        providers.iter().find(|p| {
+                            catalog
+                                .and_then(|c| c.quotas.get(&p.id))
+                                .is_some_and(|q| q.snapshot.is_some())
+                        })
+                    })
                     .or(active_inst)
                     .or_else(|| providers.first());
                 let primary_pct = hud_inst
-                    .and_then(|p| p.quota_snapshot.as_ref())
+                    .and_then(|p| catalog?.quotas.get(&p.id)?.snapshot.as_ref())
                     .and_then(|q| q.buckets.first())
                     .and_then(|b| b.primary.as_ref())
                     .map(|w| w.used_percent);
-                let any_attention = providers
-                    .iter()
-                    .any(|p| p.quota_availability.is_rate_limited());
-                let label = hud_inst.map_or_else(|| "Providers".to_owned(), |p| p.label.clone());
+                let any_attention = providers.iter().any(|p| {
+                    catalog
+                        .and_then(|c| c.quotas.get(&p.id))
+                        .is_some_and(|q| q.state.is_rate_limited())
+                });
+                let label =
+                    hud_inst.map_or_else(|| "Providers".to_owned(), |p| p.settings.label.clone());
                 let metric = primary_pct
                     .map_or_else(|| providers.len().to_string(), |pct| format!("{pct}%"));
                 (label, metric, primary_pct, any_attention)

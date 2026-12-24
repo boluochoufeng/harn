@@ -40,9 +40,6 @@ use crate::io::{
 /// Guard preventing infinite loops if a malformed `model/list` response repeats pagination cursors.
 const MAX_MODEL_LIST_PAGES: usize = 64;
 
-const CODEX_INSTALL_HINT: &str =
-    "Install Codex CLI (`npm install -g @openai/codex`) and ensure `codex` is on PATH.";
-
 /// Live native driver communicating with `codex app-server --stdio`.
 ///
 /// Never mutates host process environment variables or `~/.codex/config.toml`; isolated account
@@ -84,7 +81,10 @@ impl CodexDriver {
         &self,
         isolated_home: Option<&Path>,
     ) -> Result<DriverHealth, DriverError> {
-        self.probe(isolated_home, "health", run_health_probe).await
+        self.probe(isolated_home, "health", async |proc, init| {
+            run_health_probe(proc, init, isolated_home).await
+        })
+        .await
     }
 
     async fn probe<T>(
@@ -153,6 +153,7 @@ impl CodexDriver {
         let mut proc = spawn_codex_process(&self.config, &launch_args)?;
 
         let mut translator = CodexTranslator::new();
+        translator.isolated_home = spec.isolated_home_dir.clone();
         let startup_res = tokio::time::timeout(
             self.config.handshake_timeout(),
             run_session_handshake(&mut proc, &mut translator, &self.config, &spec, target_mode),
@@ -209,10 +210,16 @@ impl AgentDriver for CodexDriver {
         DriverKind::Codex
     }
 
+    fn executable(&self) -> std::path::PathBuf {
+        self.config.executable().into()
+    }
     fn instance_profile(&self) -> DriverInstanceProfile {
         DriverInstanceProfile {
-            accepts_system_prompt_append: false,
-            supports_model_scoped_probe: false,
+            accepts_system_prompt_append: harn_protocol::driver_descriptor(self.kind())
+                .system_prompt
+                == harn_protocol::SystemPromptSupport::RequiresAgentAdvertisement,
+            supports_model_scoped_probe: harn_protocol::driver_descriptor(self.kind()).model_probe
+                == harn_protocol::ModelProbeSupport::PerModel,
             restart_session_after_interrupt: false,
             static_default_permission_mode: Some(CodexPermissionMode::Auto.mode_id()),
         }
@@ -392,7 +399,11 @@ fn spawn_codex_process(
                 "failed to launch `{}`: {err}",
                 config.executable().display()
             ),
-            install_hint: Some(CODEX_INSTALL_HINT.to_owned()),
+            install_hint: Some(
+                harn_protocol::driver_descriptor(DriverKind::Codex)
+                    .install
+                    .summary,
+            ),
         },
         _ => DriverError::Runtime {
             message: format!("failed to spawn `{}`: {err}", config.executable().display()),
@@ -435,6 +446,7 @@ async fn initialize_probe(
 async fn run_health_probe(
     proc: &mut SpawnedCodex,
     init_info: CodexInitializeResult,
+    isolated_home: Option<&Path>,
 ) -> Result<DriverHealth, DriverError> {
     let cli_version = extract_cli_version(init_info.user_agent.as_deref());
 
@@ -445,7 +457,7 @@ async fn run_health_probe(
         .await?;
     let acct_result: CodexAccountReadResult = serde_json::from_value(acct_val)
         .map_err(|err| DriverError::protocol_json("failed to decode account/read result", err))?;
-    let auth = acct_result.to_auth_status();
+    let auth = acct_result.to_auth_status(isolated_home);
 
     let models = fetch_all_models(proc).await?;
 
@@ -476,10 +488,10 @@ async fn run_health_probe(
 
     Ok(DriverHealth {
         supports_system_prompt_append: None,
-        quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+        quota_support: harn_protocol::driver_descriptor(DriverKind::Codex).quota_support,
         tier: None,
         kind: DriverKind::Codex,
-        agent_name: Some("Codex".to_owned()),
+        agent_name: Some(harn_protocol::driver_descriptor(DriverKind::Codex).display_name),
         cli_version,
         auth,
         models,
@@ -553,11 +565,11 @@ async fn run_session_handshake(
     let acct_req = build_account_read_request(acct_id.clone());
     proc.call_translated_rpc(translator, &acct_id, &acct_req, "account/read")
         .await?;
-    if let Some(AuthStatus::Unauthenticated { login_hint }) = translator.auth_status() {
+    if let Some(AuthStatus::Unauthenticated { guidance }) = translator.auth_status() {
         return Err(DriverError::Unauthenticated {
             driver: DriverKind::Codex,
             detail: "Codex account is not authenticated for this home directory".to_owned(),
-            login_hint: login_hint.clone(),
+            guidance: guidance.clone(),
         });
     }
 

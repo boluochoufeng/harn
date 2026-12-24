@@ -97,7 +97,11 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
     assert_eq!(
         health.auth,
         AuthStatus::Unauthenticated {
-            login_hint: Some("Authenticate using Mock ACP: Mock Login".to_owned()),
+            guidance: harn_agent::build_auth_guidance(
+                harn_protocol::DriverKind::Qwen,
+                Some(&home),
+                Some("Authenticate using Mock ACP: Mock Login")
+            ),
         }
     );
 
@@ -1112,7 +1116,11 @@ async fn prompt_rpc_errors_keep_authentication_and_numeric_code_classification()
             1,
             "auth-required",
             TurnFailureKind::Unauthorized {
-                http_status_code: None,
+                guidance: harn_agent::build_auth_guidance(
+                    harn_protocol::DriverKind::Qwen,
+                    Some(&root.path().join("home")),
+                    Some("prompt rejected"),
+                ),
             },
         ),
         (

@@ -25,9 +25,11 @@ export const METHOD_ANNOTATION_UPDATE = "annotation.update";
 export const METHOD_ANNOTATION_DELETE = "annotation.delete";
 export const METHOD_ANNOTATION_SEND_BATCH = "annotation.send_batch";
 export const METHOD_PROVIDER_LIST_INSTANCES = "provider.list_instances";
+export const METHOD_PROVIDER_UPDATE_INSTANCE = "provider.update_instance";
+export const METHOD_PROVIDER_REMOVAL_IMPACT = "provider.removal_impact";
+export const METHOD_PROVIDER_DISCOVER_DRIVERS = "provider.discover_drivers";
 export const METHOD_PROVIDER_ADD_INSTANCE = "provider.add_instance";
 export const METHOD_PROVIDER_REMOVE_INSTANCE = "provider.remove_instance";
-export const METHOD_PROVIDER_SET_SYSTEM_PROMPT = "provider.set_system_prompt";
 export const METHOD_PROVIDER_PROBE_HEALTH = "provider.probe_health";
 export const METHOD_PROVIDER_REFRESH_QUOTA = "provider.refresh_quota";
 export const METHOD_THREAD_LIST = "thread.list";
@@ -41,7 +43,6 @@ export const METHOD_THREAD_MARK_READ = "thread.mark_read";
 export const METHOD_THREAD_RESOLVE_APPROVAL = "thread.resolve_approval";
 export const METHOD_THREAD_ANSWER_QUESTION = "thread.answer_question";
 export const METHOD_THREAD_EVENTS = "thread.events";
-export const METHOD_PROVIDER_SET_WORKER_ACCESS = "provider.set_worker_access";
 export const METHOD_WORKER_LIST_TARGETS = "worker.list_targets";
 export const METHOD_WORKER_DISPATCH = "worker.dispatch";
 export const METHOD_WORKER_STATUS = "worker.status";
@@ -75,6 +76,8 @@ export const RPC_CODE_BRANCH_IN_USE = -32011;
 export const RPC_CODE_ANNOTATION_CONFLICT = -32014;
 export const RPC_CODE_ANCHOR_MISMATCH = -32015;
 export const RPC_CODE_ANNOTATION_DETACHED = -32012;
+export const RPC_CODE_PROVIDER_CONFLICT = -32016;
+export const RPC_CODE_AUTHENTICATION_REQUIRED = -32023;
 export const RPC_CODE_DRIVER_UNAVAILABLE = -32020;
 export const RPC_CODE_RATE_LIMITED = -32021;
 export const RPC_CODE_CGROUP_OOM = -32022;
@@ -648,6 +651,32 @@ incomplete?: boolean, };
 export type AssistantMessagePhase = "commentary" | "final_answer";
 
 /**
+ * Specifies how to sign in to the selected account.
+ */
+export type AuthAction = { "kind": "run_command",
+/**
+ * Includes the account environment.
+ */
+command: string, } | { "kind": "open_cli",
+/**
+ * Includes the account environment.
+ */
+command: string, } | { "kind": "follow_provider_instructions" };
+
+/**
+ * Guides authentication in the correct credential environment.
+ */
+export type AuthGuidance = {
+/**
+ * Explains how to authenticate.
+ */
+instructions: string,
+/**
+ * Supplies an action for this account.
+ */
+action: AuthAction, };
+
+/**
  * Authentication state observed for a provider instance during health probing.
  */
 export type AuthStatus = { "state": "authenticated",
@@ -660,9 +689,9 @@ auth_mode: string,
  */
 plan_type?: string | null, } | { "state": "unauthenticated",
 /**
- * Optional user-facing hint explaining how to authenticate.
+ * Guides login for this account.
  */
-login_hint?: string | null, } | { "state": "unknown" };
+guidance: AuthGuidance, } | { "state": "unknown" };
 
 /**
  * Controls automatic delivery for a parent.
@@ -686,19 +715,7 @@ turn_id: TurnId, };
 /**
  * Updates the most recent [`CatalogSnapshotNotification`] on unfiltered subscriptions.
  */
-export type CatalogChangedNotification = { "kind": "provider_worker_access_updated",
-/**
- * Identifies the affected account.
- */
-instance_id: ProviderInstanceId,
-/**
- * Reports whether new assignments are allowed.
- */
-allow_as_worker: boolean,
-/**
- * Records the change in Unix milliseconds.
- */
-updated_at_ms: number, } | { "kind": "thread_hold_auto_wake_updated",
+export type CatalogChangedNotification = { "kind": "thread_hold_auto_wake_updated",
 /**
  * Identifies the affected parent.
  */
@@ -762,19 +779,7 @@ instance: ProviderInstance, } | { "kind": "provider_instance_removed",
 /**
  * Identifier of the deleted provider account.
  */
-instance_id: ProviderInstanceId, } | { "kind": "provider_system_prompt_updated",
-/**
- * Identifies the affected provider account.
- */
-instance_id: ProviderInstanceId,
-/**
- * Replaces the appended instructions or clears them when null.
- */
-system_prompt_append: string | null,
-/**
- * Records the change time in Unix epoch milliseconds.
- */
-updated_at_ms: number, };
+instance_id: ProviderInstanceId, };
 
 /**
  * Supplies the catalog underlying the accompanying thread and quota projections.
@@ -1134,6 +1139,103 @@ export type DispatchOrigin = { "kind": "agent_turn",
 source_turn_id: TurnId, } | { "kind": "explicit" };
 
 /**
+ * Describes local executable availability.
+ */
+export type DriverAvailability = { "state": "available",
+/**
+ * Identifies the resolved executable.
+ */
+executable_path: string,
+/**
+ * Reports the first version line if the command succeeded.
+ */
+version?: string, } | { "state": "not_installed" } | { "state": "error",
+/**
+ * Explains the discovery failure.
+ */
+message: string, };
+
+/**
+ * Defines capabilities shared by all accounts of a driver.
+ */
+export type DriverDescriptor = {
+/**
+ * Identifies the backend.
+ */
+kind: DriverKind,
+/**
+ * Names the driver in account pickers.
+ */
+display_name: string,
+/**
+ * Summarizes its integration.
+ */
+description: string,
+/**
+ * Names the default executable on PATH.
+ */
+executable: string,
+/**
+ * Guides setup when missing.
+ */
+install: DriverInstallGuidance,
+/**
+ * Selects the managed environment.
+ */
+isolation: DriverIsolationKind,
+/**
+ * Describes quota retrieval.
+ */
+quota_support: ProviderQuotaSupport,
+/**
+ * Governs saved instructions.
+ */
+system_prompt: SystemPromptSupport,
+/**
+ * Determines how effort changes apply.
+ */
+effort_scope: ReasoningEffortScope,
+/**
+ * Controls model-specific discovery.
+ */
+model_probe: ModelProbeSupport,
+/**
+ * Explains worker permission guarantees.
+ */
+worker_protection: WorkerProtectionNotes, };
+
+/**
+ * Reports one local CLI check.
+ */
+export type DriverDiscovery = {
+/**
+ * Identifies the checked driver.
+ */
+driver_kind: DriverKind,
+/**
+ * Reports executable discovery and version.
+ */
+availability: DriverAvailability, };
+
+/**
+ * Describes how to install a missing CLI.
+ */
+export type DriverInstallGuidance = {
+/**
+ * Explains the installation requirement.
+ */
+summary: string,
+/**
+ * Provides a copyable install command when available.
+ */
+command?: string, };
+
+/**
+ * Selects the credential environment.
+ */
+export type DriverIsolationKind = "codex_home" | "home_and_xdg";
+
+/**
  * Supported agent runtime driver backend.
  */
 export type DriverKind = "codex" | "agy" | "qwen" | "cursor";
@@ -1160,6 +1262,10 @@ export type EnvironmentId = string;
  * Structured runtime or turn error persisted in the canonical event stream.
  */
 export type ErrorEvent = {
+/**
+ * Guides sign-in after an authentication failure.
+ */
+auth_guidance?: AuthGuidance,
 /**
  * Machine-readable error code (for example, `"rate_limited"`, `"transient_error"`).
  */
@@ -1515,6 +1621,11 @@ is_default: boolean,
  * Known reasoning effort support for this model.
  */
 reasoning_efforts: ReasoningEffortCatalog, };
+
+/**
+ * Describes model-specific health probing.
+ */
+export type ModelProbeSupport = "none" | "per_model";
 
 /**
  * Quotas shared by a named subset of the provider's models.
@@ -1874,30 +1985,26 @@ body_text: string,
 attachments: Array<PromptAttachment>, };
 
 /**
- * Parameters for `provider.add_instance`.
+ * Registers a new account.
  */
 export type ProviderAddInstanceParams = {
 /**
- * Agent runtime driver backend kind.
+ * Selects the runtime backend.
  */
 driver_kind: DriverKind,
 /**
- * Human-readable account label.
+ * Defaults to private credentials.
  */
-label: string,
+isolation: HomeIsolation,
 /**
- * Credential home directory isolation policy (defaults to [`HomeIsolation::Managed`]).
+ * Supplies the initial configuration.
  */
-isolation: HomeIsolation, };
+settings: ProviderSettings, };
 
 /**
- * Result returned by `provider.add_instance`.
+ * Requests local CLI discovery.
  */
-export type ProviderAddInstanceResult = {
-/**
- * Newly created provider account instance.
- */
-instance: ProviderInstance, };
+export type ProviderDiscoverDriversParams = Record<symbol, never>;
 
 /**
  * Health probe outcome for a single provider account instance.
@@ -1911,10 +2018,6 @@ cli_version?: string | null,
  * Reports CLI support for appended instructions when applicable.
  */
 supports_system_prompt_append?: boolean | null,
-/**
- * Identifies how to refresh quota for this account.
- */
-quota_support: ProviderQuotaSupport,
 /**
  * Subscription reported by the session handshake, when available.
  */
@@ -1941,51 +2044,35 @@ default_permission_mode?: string | null, } | { "state": "unavailable",
 error: RpcErrorObject, };
 
 /**
- * Persisted provider account instance metadata returned over RPC.
+ * Describes one configured provider account.
  */
 export type ProviderInstance = {
 /**
- * Indicates whether the account accepts worker assignments.
- */
-allow_as_worker: boolean,
-/**
- * Unique provider instance identifier.
+ * Identifies the account.
  */
 id: ProviderInstanceId,
 /**
- * Agent runtime driver backend kind.
+ * Selects the runtime backend.
  */
 driver_kind: DriverKind,
 /**
- * Human-readable account display label.
+ * Reports the effective login location.
  */
-label: string,
+isolation: ProviderIsolation,
 /**
- * Optional isolated credential home directory (`None` inherits the host default).
+ * Contains the current editable configuration.
  */
-isolated_home_dir?: string | null,
+settings: ProviderSettings,
 /**
- * Supplies additional instructions when opening a supported session.
+ * Increases on each configuration change.
  */
-system_prompt_append?: string | null,
+revision: number,
 /**
- * Reports account availability evaluated by the daemon.
- */
-quota_availability: QuotaAvailability,
-/**
- * Latest persisted quota snapshot, if available.
- */
-quota_snapshot?: QuotaSnapshot | null,
-/**
- * Timestamp of `quota_snapshot` in Unix epoch milliseconds, if available.
- */
-quota_updated_at_ms?: number | null,
-/**
- * Creation timestamp in Unix epoch milliseconds.
+ * Records creation in Unix milliseconds.
  */
 created_at_ms: number,
 /**
- * Last modification timestamp in Unix epoch milliseconds.
+ * Records the last edit in Unix milliseconds.
  */
 updated_at_ms: number, };
 
@@ -1998,14 +2085,6 @@ export type ProviderInstanceHealth = {
  */
 instance_id: ProviderInstanceId,
 /**
- * Driver backend kind.
- */
-driver_kind: DriverKind,
-/**
- * Account display label.
- */
-label: string,
-/**
  * Structured health outcome.
  */
 health: ProviderHealthStatus, };
@@ -2016,68 +2095,59 @@ health: ProviderHealthStatus, };
 export type ProviderInstanceId = string;
 
 /**
- * Result returned by `provider.list_instances`.
+ * Reports the effective credential location.
  */
-export type ProviderListInstancesResult = {
+export type ProviderIsolation = { "mode": "host_default" } | { "mode": "managed",
 /**
- * Configured provider account instances in deterministic order.
+ * Locates the private credential root.
  */
-instances: Array<ProviderInstance>, };
+home_dir: string, };
 
 /**
- * Parameters for `provider.probe_health`.
+ * Probes one account.
  */
 export type ProviderProbeHealthParams = {
 /**
- * Optional target provider instance (`None` probes all registered instances).
+ * Identifies the account.
  */
-instance_id?: ProviderInstanceId | null,
+instance_id: ProviderInstanceId,
 /**
  * Selects a model in a temporary session to discover its reasoning options.
  */
-model_id?: string | null,
+model_id?: string,
 /**
  * Cache freshness policy (defaults to [`ProbeFreshness::CachedOrProbe`]).
  */
 freshness: ProbeFreshness, };
 
 /**
- * Result returned by `provider.probe_health`.
+ * Projects current quota independently of configuration.
  */
-export type ProviderProbeHealthResult = {
+export type ProviderQuota = {
 /**
- * Health probe reports in deterministic instance order.
- */
-instances: Array<ProviderInstanceHealth>, };
-
-/**
- * Refreshed quota snapshot entry returned by `provider.refresh_quota`.
- */
-export type ProviderQuotaEntry = {
-/**
- * Explains why a bulk refresh returned cached data for this instance.
- */
-refresh_error?: string | null,
-/**
- * Provider instance identifier.
+ * Identifies the account.
  */
 instance_id: ProviderInstanceId,
 /**
- * Driver backend kind.
+ * Reports availability evaluated by the daemon.
  */
-driver_kind: DriverKind,
+state: QuotaDisplayState,
 /**
- * Reports account availability evaluated by the daemon.
+ * Contains the most recent merged driver report.
  */
-quota_availability: QuotaAvailability,
+snapshot?: QuotaSnapshot,
 /**
- * Latest quota snapshot, if the driver reported quota data.
+ * Dates the report in Unix milliseconds.
  */
-quota_snapshot?: QuotaSnapshot | null,
+snapshot_at_ms?: number,
 /**
- * Timestamp of `quota_snapshot` in Unix epoch milliseconds, if present.
+ * Dates a runtime rate limit in Unix milliseconds.
  */
-updated_at_ms?: number | null, };
+limited_at_ms?: number,
+/**
+ * Dates its known reset in Unix milliseconds.
+ */
+limit_reset_at_ms?: number, };
 
 /**
  * Describes how an instance refreshes its quota snapshot.
@@ -2085,75 +2155,140 @@ updated_at_ms?: number | null, };
 export type ProviderQuotaSupport = "none" | "included_in_health_probe" | "independent";
 
 /**
- * Parameters for `provider.refresh_quota`.
+ * Locates a thread blocking account removal.
+ */
+export type ProviderReferencingThread = {
+/**
+ * Identifies the referencing thread.
+ */
+thread_id: ThreadId,
+/**
+ * Selects its workspace.
+ */
+workspace_id: WorkspaceId,
+/**
+ * Names its workspace.
+ */
+workspace_name: string,
+/**
+ * Selects its project.
+ */
+project_id: ProjectId,
+/**
+ * Names its project.
+ */
+project_name: string,
+/**
+ * Names the thread.
+ */
+title: string,
+/**
+ * Reports its current activity.
+ */
+status: ThreadStatus,
+/**
+ * Distinguishes root and worker conversations.
+ */
+role: ThreadRole, };
+
+/**
+ * Refreshes one account from its driver.
  */
 export type ProviderRefreshQuotaParams = {
 /**
- * Optional target provider instance (`None` refreshes all registered instances).
- */
-instance_id?: ProviderInstanceId | null, };
-
-/**
- * Result returned by `provider.refresh_quota`.
- */
-export type ProviderRefreshQuotaResult = {
-/**
- * Refreshed quota entries in deterministic instance order.
- */
-quotas: Array<ProviderQuotaEntry>, };
-
-/**
- * Parameters for `provider.remove_instance`.
- */
-export type ProviderRemoveInstanceParams = {
-/**
- * Identifier of the provider account instance to remove.
+ * Identifies the account.
  */
 instance_id: ProviderInstanceId, };
 
 /**
- * Result returned by `provider.remove_instance`.
+ * Reports removal blockers and retained credentials.
  */
-export type ProviderRemoveInstanceResult = {
-/**
- * Identifier of the removed provider account instance.
- */
-instance_id: ProviderInstanceId, };
-
-/**
- * Parameters for `provider.set_system_prompt`, returning the updated [`ProviderInstance`].
- */
-export type ProviderSetSystemPromptParams = {
-/**
- * Identifies the provider account whose instructions change.
- */
-instance_id: ProviderInstanceId,
-/**
- * Replaces the appended instructions. Empty or whitespace-only text clears them.
- */
-system_prompt_append: string, };
-
-/**
- * Changes an account's dispatch eligibility.
- */
-export type ProviderSetWorkerAccessParams = {
+export type ProviderRemovalImpact = {
 /**
  * Identifies the account.
  */
-provider_instance_id: ProviderInstanceId,
+instance_id: ProviderInstanceId,
 /**
- * Selects the new policy.
+ * Records the observed configuration revision.
  */
-access: WorkerAccess, };
+revision: number,
+/**
+ * Locates managed credentials preserved on disk.
+ */
+retained_home?: string,
+/**
+ * Lists threads blocking deletion.
+ */
+referencing_threads: Array<ProviderReferencingThread>, };
 
 /**
- * Reports the committed access change.
+ * Requests a removal preflight.
  */
-export type ProviderSetWorkerAccessResult = {
+export type ProviderRemovalImpactParams = {
 /**
- * Records the change in Unix milliseconds.
+ * Identifies the account.
  */
-updated_at_ms: number, };
+instance_id: ProviderInstanceId, };
+
+/**
+ * Removes an unused account.
+ */
+export type ProviderRemoveInstanceParams = {
+/**
+ * Identifies the account.
+ */
+instance_id: ProviderInstanceId,
+/**
+ * Guards against concurrent edits.
+ */
+expected_revision: number, };
+
+/**
+ * Reports the removed account.
+ */
+export type ProviderRemoveInstanceResult = {
+/**
+ * Identifies the account.
+ */
+instance_id: ProviderInstanceId,
+/**
+ * Locates managed credentials preserved on disk.
+ */
+retained_home?: string, };
+
+/**
+ * Groups settings replaced together on each edit.
+ */
+export type ProviderSettings = {
+/**
+ * Names the account within its driver.
+ */
+label: string,
+/**
+ * Supplies additional instructions for future sessions.
+ */
+system_prompt?: string,
+/**
+ * Controls eligibility for new worker assignments.
+ */
+worker_access: WorkerAccess, };
+
+/**
+ * Replaces settings at a known revision.
+ */
+export type ProviderUpdateInstanceParams = {
+/**
+ * Identifies the account.
+ */
+instance_id: ProviderInstanceId,
+/**
+ * Guards against concurrent edits.
+ */
+expected_revision: number,
+/**
+ * Supplies all editable fields.
+ */
+settings: ProviderSettings, };
 
 /**
  * User answers submitted for a previously asked question prompt.
@@ -2343,16 +2478,6 @@ context?: PromptContext,
 reasoning_effort?: string, };
 
 /**
- * Current quota availability status of a registered provider account at a given timestamp.
- */
-export type QuotaAvailability = { "state": "unknown" } | { "state": "available" } | { "state": "rate_limited",
-/**
- * Earliest known future reset timestamp in Unix epoch milliseconds among the actively
- * limiting windows or runtime marks, or `None` when the blocking limit has no known reset.
- */
-earliest_reset_at_ms?: number, };
-
-/**
  * Single named quota bucket (for example, `"codex"` or a model-specific bucket).
  */
 export type QuotaBucket = {
@@ -2407,6 +2532,16 @@ unlimited: boolean,
 balance?: string | null, };
 
 /**
+ * Current quota availability status of a registered provider account at a given timestamp.
+ */
+export type QuotaDisplayState = { "state": "unsupported" } | { "state": "unknown" } | { "state": "available" } | { "state": "rate_limited",
+/**
+ * Earliest known future reset timestamp in Unix epoch milliseconds among the actively
+ * limiting windows or runtime marks, or `None` when the blocking limit has no known reset.
+ */
+earliest_reset_at_ms?: number, };
+
+/**
  * Multi-bucket account quota snapshot supporting sparse push merges.
  */
 export type QuotaSnapshot = {
@@ -2426,27 +2561,6 @@ model_groups?: Array<ModelQuotaGroup>,
  * Account quota buckets ordered deterministically by `limit_id`.
  */
 buckets: Array<QuotaBucket>, };
-
-/**
- * Payload for [`NOTIF_QUOTA_UPDATED`] (`quota.updated`).
- */
-export type QuotaUpdatedNotification = {
-/**
- * Provider account instance whose quota state changed.
- */
-provider_instance_id: ProviderInstanceId,
-/**
- * Reports account availability evaluated by the daemon.
- */
-quota_availability: QuotaAvailability,
-/**
- * Latest merged quota snapshot, if observed.
- */
-quota_snapshot?: QuotaSnapshot | null,
-/**
- * Snapshot timestamp in Unix epoch milliseconds.
- */
-updated_at_ms?: number | null, };
 
 /**
  * Sliding-window quota utilization snapshot.
@@ -2490,6 +2604,11 @@ id: string,
  * Display label supplied by the driver.
  */
 label?: string, };
+
+/**
+ * Selects when reasoning effort takes effect.
+ */
+export type ReasoningEffortScope = "turn" | "session";
 
 /**
  * Records ordered reasoning sections for one provider item.
@@ -2564,9 +2683,17 @@ annotation_ids: Array<AnnotationId>, } | { "kind": "annotation_conflict",
 /**
  * Lists the affected notes in request order.
  */
-annotation_ids: Array<AnnotationId>, } | { "kind": "anchor_mismatch" } | { "kind": "driver_unavailable",
+annotation_ids: Array<AnnotationId>, } | { "kind": "anchor_mismatch" } | { "kind": "provider_conflict",
 /**
- * Optional user-facing installation or login hint.
+ * Supplies the authoritative configuration.
+ */
+current: ProviderInstance, } | { "kind": "authentication_required",
+/**
+ * Guides login for this account.
+ */
+guidance: AuthGuidance, } | { "kind": "driver_unavailable",
+/**
+ * Optional user-facing installation hint.
  */
 install_hint?: string | null, } | { "kind": "rate_limited",
 /**
@@ -2751,6 +2878,11 @@ daemon: DaemonIdentity,
  * Latest persisted canonical event sequence cursor.
  */
 latest_event_seq: EventSeq, };
+
+/**
+ * Describes appended instruction support.
+ */
+export type SystemPromptSupport = "unsupported" | "requires_agent_advertisement";
 
 /**
  * Identifies the idle daemon that accepted `system.shutdown`.
@@ -4012,9 +4144,9 @@ read_write: string, };
  */
 export type WorkerProviderSnapshot = {
 /**
- * Links to the account while it exists.
+ * Preserves the original account identifier.
  */
-instance_id: ProviderInstanceId | null,
+instance_id: ProviderInstanceId,
 /**
  * Identifies the driver at dispatch.
  */
@@ -4207,17 +4339,13 @@ driver_kind: DriverKind,
  */
 label: string,
 /**
- * Explains the driver's actual permission guarantees.
- */
-protection: WorkerProtectionNotes,
-/**
  * Lists available models and reasoning efforts.
  */
 models: Array<ModelInfo>,
 /**
  * Reports current quota availability.
  */
-quota_availability: QuotaAvailability, };
+quota_state: QuotaDisplayState, };
 
 /**
  * Describes one assignment in caller order.
@@ -4635,3 +4763,80 @@ removed_workspace_ids: Array<WorkspaceId>,
  * [`WorkspaceChildPolicy::KeepChildren`].
  */
 detached_child_ids: Array<WorkspaceId>, };
+
+export const DRIVER_DESCRIPTORS: readonly DriverDescriptor[] = [
+  {
+    "kind": "codex",
+    "display_name": "Codex",
+    "description": "OpenAI Codex app-server with quota tracking",
+    "executable": "codex",
+    "install": {
+      "summary": "Install Codex CLI and ensure `codex` is on PATH.",
+      "command": "npm install -g @openai/codex"
+    },
+    "isolation": "codex_home",
+    "quota_support": "included_in_health_probe",
+    "system_prompt": "unsupported",
+    "effort_scope": "turn",
+    "model_probe": "none",
+    "worker_protection": {
+      "read_only": "Sandboxed read-only (prompts on escalation)",
+      "read_write": "Workspace-write sandbox (auto-review on escalation)"
+    }
+  },
+  {
+    "kind": "agy",
+    "display_name": "Antigravity",
+    "description": "Antigravity CLI with quota tracking",
+    "executable": "agy",
+    "install": {
+      "summary": "Install Antigravity CLI and ensure `agy` is on PATH."
+    },
+    "isolation": "home_and_xdg",
+    "quota_support": "independent",
+    "system_prompt": "requires_agent_advertisement",
+    "effort_scope": "session",
+    "model_probe": "per_model",
+    "worker_protection": {
+      "read_only": "Prompts before edits & commands",
+      "read_write": "Default edit mode (auto / accept-edits / default by advertised support; no OS sandbox)"
+    }
+  },
+  {
+    "kind": "qwen",
+    "display_name": "Qwen Code",
+    "description": "Qwen Code CLI",
+    "executable": "qwen",
+    "install": {
+      "summary": "Install Qwen Code CLI and ensure `qwen` is on PATH.",
+      "command": "npm install -g @qwen-code/qwen-code"
+    },
+    "isolation": "home_and_xdg",
+    "quota_support": "none",
+    "system_prompt": "unsupported",
+    "effort_scope": "session",
+    "model_probe": "per_model",
+    "worker_protection": {
+      "read_only": "Blocks writes & shell (subject to saved Qwen rules)",
+      "read_write": "Default edit mode (auto / acceptEdits / default by advertised support; no OS sandbox)"
+    }
+  },
+  {
+    "kind": "cursor",
+    "display_name": "Cursor Agent",
+    "description": "Cursor Agent CLI (cursor-agent)",
+    "executable": "cursor-agent",
+    "install": {
+      "summary": "Install Cursor Agent CLI and ensure `cursor-agent` is on PATH."
+    },
+    "isolation": "home_and_xdg",
+    "quota_support": "none",
+    "system_prompt": "unsupported",
+    "effort_scope": "session",
+    "model_probe": "per_model",
+    "worker_protection": {
+      "read_only": "Advisory read-only (no runtime shell block)",
+      "read_write": "Agent mode (no OS/shell sandbox from worktree)"
+    }
+  }
+];

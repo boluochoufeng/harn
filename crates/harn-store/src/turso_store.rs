@@ -16,7 +16,7 @@ use harn_protocol::{
     AnnotationBatchReceipt, AnnotationId, AnnotationReconcileBatchParams,
     AnnotationSettleBatchParams, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin,
     EnvironmentId, EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
-    ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId, WorkerAccess,
+    ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId,
     WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess,
     WorkspaceId,
 };
@@ -27,9 +27,9 @@ use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, AnnotationSnapshot, DeletedThread, EnvironmentRecord,
     LaunchReceipt, NewAnnotation, NewEvent, NewProject, NewProviderInstance, NewRootWorkspace,
-    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord, ReconciledBoot,
-    SettledBatch, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
-    WorkerDispatch, WorkspaceRecord,
+    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
+    ProviderQuotaRecord, ReconciledBoot, SettledBatch, StoredEvent, StoredWorkspaceEvent,
+    ThreadRecord, ThreadTransitionCommit, UpdateProviderInstance, WorkerDispatch, WorkspaceRecord,
 };
 use crate::store::{BoxFuture, Store};
 use codec::map_turso_error;
@@ -339,63 +339,70 @@ impl Store for TursoStore {
         self.get_provider_instance_read(instance_id)
     }
 
-    fn set_provider_system_prompt(
+    fn update_provider_instance(
+        &self,
+        update: UpdateProviderInstance,
+    ) -> BoxFuture<'_, Result<ProviderInstanceRecord, StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::UpdateProviderInstance { update, reply })
+            })
+            .await
+        })
+    }
+    fn upsert_provider_quota(
+        &self,
+        quota: ProviderQuotaRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::UpsertProviderQuota { quota, reply })
+            })
+            .await
+        })
+    }
+    fn delete_provider_quota(
         &self,
         instance_id: &ProviderInstanceId,
-        append: Option<String>,
-        updated_at_ms: i64,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let instance_id = instance_id.clone();
         Box::pin(async move {
             self.send_write(|reply| {
-                WriteCommand::Catalog(CatalogWrite::SetProviderSystemPrompt {
+                WriteCommand::Catalog(CatalogWrite::DeleteProviderQuota { instance_id, reply })
+            })
+            .await
+        })
+    }
+    fn list_provider_quotas(&self) -> BoxFuture<'_, Result<Vec<ProviderQuotaRecord>, StoreError>> {
+        self.list_provider_quotas_read()
+    }
+    fn list_provider_referencing_threads(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> BoxFuture<'_, Result<Vec<harn_protocol::ProviderReferencingThread>, StoreError>> {
+        self.list_provider_referencing_threads_read(instance_id)
+    }
+    fn delete_provider_instance(
+        &self,
+        instance_id: &ProviderInstanceId,
+        expected_revision: u64,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let instance_id = instance_id.clone();
+        Box::pin(async move {
+            self.send_write(|reply| {
+                WriteCommand::Catalog(CatalogWrite::DeleteProviderInstance {
                     instance_id,
-                    append,
-                    updated_at_ms,
+                    expected_revision,
                     reply,
                 })
             })
             .await
         })
     }
-
-    fn update_provider_quota(
-        &self,
-        instance_id: &ProviderInstanceId,
-        quota_json: String,
-        updated_at_ms: i64,
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let instance_id = instance_id.clone();
-        Box::pin(async move {
-            self.send_write(|reply| {
-                WriteCommand::Catalog(CatalogWrite::UpdateProviderQuota {
-                    instance_id,
-                    quota_json,
-                    updated_at_ms,
-                    reply,
-                })
-            })
-            .await
-        })
-    }
-
     fn list_provider_instances(
         &self,
     ) -> BoxFuture<'_, Result<Vec<ProviderInstanceRecord>, StoreError>> {
         self.list_provider_instances_read()
-    }
-
-    fn delete_provider_instance(
-        &self,
-        instance_id: &ProviderInstanceId,
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let instance_id = instance_id.clone();
-        Box::pin(async move {
-            self.send_write(|reply| {
-                WriteCommand::Catalog(CatalogWrite::DeleteProviderInstance { instance_id, reply })
-            })
-            .await
-        })
     }
 
     fn reconcile_request(
@@ -570,26 +577,6 @@ impl Store for TursoStore {
                     delta_input,
                     delta_output,
                     event,
-                    reply,
-                })
-            })
-            .await
-        })
-    }
-
-    fn set_provider_worker_access(
-        &self,
-        instance_id: &ProviderInstanceId,
-        access: WorkerAccess,
-        updated_at_ms: i64,
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let instance_id = instance_id.clone();
-        Box::pin(async move {
-            self.send_write(|reply| {
-                WriteCommand::Worker(WorkerWrite::Access {
-                    instance_id,
-                    access,
-                    updated_at_ms,
                     reply,
                 })
             })

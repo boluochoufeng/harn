@@ -1,3 +1,4 @@
+import { HarnRpcError } from "@/rpc";
 import { useState } from "react";
 import { Bot, Cpu, Terminal } from "lucide-react";
 import type { ProviderInstance } from "@/generated/protocol";
@@ -15,7 +16,7 @@ function WorkerAccountRow({
   inst: ProviderInstance;
   divided: boolean;
 }) {
-  const { setProviderWorkerAccess } = useWorkbench();
+  const { updateProviderAccount } = useWorkbench();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -24,9 +25,16 @@ function WorkerAccountRow({
     setSaving(true);
     setError(null);
     try {
-      await setProviderWorkerAccess(inst.id, inst.allow_as_worker ? "disabled" : "enabled");
+      await updateProviderAccount(inst.id, inst.revision, {
+        ...inst.settings,
+        worker_access: inst.settings.worker_access === "enabled" ? "disabled" : "enabled",
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not update worker access");
+      if (err instanceof HarnRpcError && err.structuredKind?.kind === "provider_conflict") {
+        setError("This account changed. Review the latest settings and try again.");
+      } else {
+        setError(err instanceof Error ? err.message : "Could not update worker access");
+      }
     } finally {
       setSaving(false);
     }
@@ -40,7 +48,7 @@ function WorkerAccountRow({
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-[13px] font-medium" style={{ color: "var(--harn-fg)" }}>
-            {inst.label}
+            {inst.settings.label}
           </span>
           <span
             className="rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium"
@@ -50,7 +58,7 @@ function WorkerAccountRow({
               color: "var(--harn-fg-muted)",
             }}
           >
-            {inst.isolated_home_dir ? "Isolated" : "Default login"}
+            {inst.isolation.mode === "managed" ? "Isolated" : "Default login"}
           </span>
         </div>
         {error && (
@@ -63,19 +71,19 @@ function WorkerAccountRow({
       <button
         type="button"
         role="switch"
-        aria-label={`Allow as worker for ${inst.label}`}
-        aria-checked={inst.allow_as_worker}
+        aria-label={`Allow as worker for ${inst.settings.label}`}
+        aria-checked={inst.settings.worker_access === "enabled"}
         disabled={saving}
         onClick={() => void toggle()}
         className="flex h-[18px] w-[32px] shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
         style={{
-          background: inst.allow_as_worker ? "var(--harn-ink-bg)" : "var(--harn-border-strong)",
+          background: inst.settings.worker_access === "enabled" ? "var(--harn-ink-bg)" : "var(--harn-border-strong)",
         }}
       >
         <span
-          className={`size-3.5 rounded-full transition-transform ${inst.allow_as_worker ? "translate-x-[14px]" : ""}`}
+          className={`size-3.5 rounded-full transition-transform ${inst.settings.worker_access === "enabled" ? "translate-x-[14px]" : ""}`}
           style={{
-            background: inst.allow_as_worker ? "var(--harn-ink-fg)" : "var(--harn-fg)",
+            background: inst.settings.worker_access === "enabled" ? "var(--harn-ink-fg)" : "var(--harn-fg)",
           }}
         />
       </button>
@@ -135,7 +143,7 @@ export function WorkersSettingsSection({ onOpenProviders }: { onOpenProviders: (
           {groups.map(({ driverKind, instances }) => {
             const driverName = driverDisplayName(driverKind);
             const notes = driverWorkerProtectionNotes(driverKind);
-            const enabledCount = instances.filter((inst) => inst.allow_as_worker).length;
+            const enabledCount = instances.filter((inst) => inst.settings.worker_access === "enabled").length;
             return (
               <section
                 key={driverKind}

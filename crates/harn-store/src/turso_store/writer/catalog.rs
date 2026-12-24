@@ -7,16 +7,13 @@ use tokio::sync::oneshot;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Value};
 
-use super::super::codec::{
-    map_turso_error, opt_i64_value, opt_str_value, opt_string_value, req_text,
-};
+use super::super::codec::{map_turso_error, opt_i64_value, opt_str_value, req_text};
 use crate::error::StoreError;
 use crate::models::{
     NewProject, NewProviderInstance, NewRootWorkspace, NewWorkspace, ProjectRecord,
-    ProviderInstanceRecord, WorkspaceRecord, validate_event_payload_json,
+    ProviderInstanceRecord, ProviderQuotaRecord, UpdateProviderInstance, WorkspaceRecord,
+    validate_event_payload_json,
 };
-
-use super::now_unix_ms;
 
 /// Serializes project, workspace and provider mutations.
 pub(in crate::turso_store) enum CatalogWrite {
@@ -45,20 +42,21 @@ pub(in crate::turso_store) enum CatalogWrite {
         instance: NewProviderInstance,
         reply: oneshot::Sender<Result<ProviderInstanceRecord, StoreError>>,
     },
+    UpdateProviderInstance {
+        update: UpdateProviderInstance,
+        reply: oneshot::Sender<Result<ProviderInstanceRecord, StoreError>>,
+    },
+    UpsertProviderQuota {
+        quota: ProviderQuotaRecord,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    DeleteProviderQuota {
+        instance_id: ProviderInstanceId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     DeleteProviderInstance {
         instance_id: ProviderInstanceId,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    SetProviderSystemPrompt {
-        instance_id: ProviderInstanceId,
-        append: Option<String>,
-        updated_at_ms: i64,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    UpdateProviderQuota {
-        instance_id: ProviderInstanceId,
-        quota_json: String,
-        updated_at_ms: i64,
+        expected_revision: u64,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
 }
@@ -93,28 +91,22 @@ pub(super) async fn dispatch_catalog(conn: &mut Connection, command: CatalogWrit
         CatalogWrite::CreateProviderInstance { instance, reply } => {
             let _ = reply.send(exec_create_provider_instance(conn, instance).await);
         }
-        CatalogWrite::DeleteProviderInstance { instance_id, reply } => {
-            let _ = reply.send(exec_delete_provider_instance(conn, &instance_id).await);
+        CatalogWrite::UpdateProviderInstance { update, reply } => {
+            let _ = reply.send(exec_update_provider_instance(conn, update).await);
         }
-        CatalogWrite::SetProviderSystemPrompt {
+        CatalogWrite::UpsertProviderQuota { quota, reply } => {
+            let _ = reply.send(exec_upsert_provider_quota(conn, quota).await);
+        }
+        CatalogWrite::DeleteProviderQuota { instance_id, reply } => {
+            let _ = reply.send(exec_delete_provider_quota(conn, instance_id).await);
+        }
+        CatalogWrite::DeleteProviderInstance {
             instance_id,
-            append,
-            updated_at_ms,
+            expected_revision,
             reply,
         } => {
-            let _ = reply.send(
-                exec_set_provider_system_prompt(conn, &instance_id, append, updated_at_ms).await,
-            );
-        }
-        CatalogWrite::UpdateProviderQuota {
-            instance_id,
-            quota_json,
-            updated_at_ms,
-            reply,
-        } => {
-            let _ = reply.send(
-                exec_update_provider_quota(conn, &instance_id, quota_json, updated_at_ms).await,
-            );
+            let _ = reply
+                .send(exec_delete_provider_instance(conn, instance_id, expected_revision).await);
         }
     }
 }
@@ -337,110 +329,172 @@ async fn exec_delete_workspaces(
     .await
 }
 
+fn access_name(access: harn_protocol::WorkerAccess) -> &'static str {
+    match access {
+        harn_protocol::WorkerAccess::Enabled => "enabled",
+        harn_protocol::WorkerAccess::Disabled => "disabled",
+        _ => unreachable!("schema covers all worker policies"),
+    }
+}
+
 async fn exec_create_provider_instance(
     conn: &Connection,
     instance: NewProviderInstance,
 ) -> Result<ProviderInstanceRecord, StoreError> {
-    let updated_at_ms = instance.created_at_ms;
+    let isolation = match instance.isolation {
+        harn_protocol::HomeIsolation::Managed => "managed",
+        harn_protocol::HomeIsolation::HostDefault => "host_default",
+        _ => unreachable!("schema covers all home policies"),
+    };
     conn.execute(
-        "INSERT INTO provider_instances \
-         (id, driver_kind, label, isolated_home_dir, quota_snapshot_json, \
-          quota_updated_at_ms, created_at_ms, updated_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)",
-        vec![
-            Value::Text(instance.id.as_str().to_owned()),
-            Value::Text(instance.driver_kind.as_str().to_owned()),
-            Value::Text(instance.label.clone()),
-            opt_str_value(instance.isolated_home_dir.as_deref()),
-            Value::Integer(instance.created_at_ms),
-            Value::Integer(updated_at_ms),
-        ],
-    )
-    .await
-    .map_err(map_turso_error)?;
-
+        "INSERT INTO provider_instances
+            (id, driver_kind, isolation, label, system_prompt, worker_access, revision, created_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+        (
+            instance.id.as_str(),
+            instance.driver_kind.as_str(),
+            isolation,
+            instance.label.as_str(),
+            instance.system_prompt.as_deref(),
+            access_name(instance.worker_access),
+            instance.created_at_ms,
+        ),
+    ).await.map_err(map_turso_error)?;
     Ok(ProviderInstanceRecord {
-        allow_as_worker: true,
         id: instance.id,
         driver_kind: instance.driver_kind,
         label: instance.label,
-        isolated_home_dir: instance.isolated_home_dir,
-        system_prompt_append: None,
-        quota_snapshot_json: None,
-        quota_updated_at_ms: None,
+        system_prompt: instance.system_prompt,
+        worker_access: instance.worker_access,
+        isolation: instance.isolation,
+        revision: 1,
         created_at_ms: instance.created_at_ms,
-        updated_at_ms,
+        updated_at_ms: instance.created_at_ms,
     })
 }
 
+async fn checked_provider(
+    conn: &Connection,
+    id: &ProviderInstanceId,
+    expected_revision: u64,
+) -> Result<ProviderInstanceRecord, StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT id, driver_kind, isolation, label, system_prompt, worker_access,
+                revision, created_at_ms, updated_at_ms
+         FROM provider_instances WHERE id = ?1",
+            [id.as_str()],
+        )
+        .await
+        .map_err(map_turso_error)?;
+    let row = rows
+        .next()
+        .await
+        .map_err(map_turso_error)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "provider_instance",
+            id: id.to_string(),
+        })?;
+    let current = super::super::codec::decode_provider_instance_row(&row)?;
+    if current.revision != expected_revision {
+        return Err(StoreError::ProviderConflict {
+            current: Box::new(current),
+        });
+    }
+    Ok(current)
+}
+
+async fn exec_update_provider_instance(
+    conn: &mut Connection,
+    update: UpdateProviderInstance,
+) -> Result<ProviderInstanceRecord, StoreError> {
+    super::immediate(conn, async |tx| {
+        let current = checked_provider(tx, &update.instance_id, update.expected_revision).await?;
+        if current.label == update.label
+            && current.worker_access == update.worker_access
+            && current.system_prompt == update.system_prompt
+        {
+            return Ok(current);
+        }
+        tx.execute(
+            "UPDATE provider_instances
+             SET label = ?1, system_prompt = ?2, worker_access = ?3,
+                 revision = revision + 1, updated_at_ms = ?4
+             WHERE id = ?5",
+            (
+                update.label.as_str(),
+                update.system_prompt.as_deref(),
+                access_name(update.worker_access),
+                update.updated_at_ms,
+                update.instance_id.as_str(),
+            ),
+        )
+        .await
+        .map_err(map_turso_error)?;
+        Ok(ProviderInstanceRecord {
+            label: update.label,
+            system_prompt: update.system_prompt,
+            worker_access: update.worker_access,
+            revision: current.revision + 1,
+            updated_at_ms: update.updated_at_ms,
+            ..current
+        })
+    })
+    .await
+}
+
 async fn exec_delete_provider_instance(
-    conn: &Connection,
-    instance_id: &ProviderInstanceId,
+    conn: &mut Connection,
+    id: ProviderInstanceId,
+    expected_revision: u64,
 ) -> Result<(), StoreError> {
-    let affected = conn
-        .execute(
-            "DELETE FROM provider_instances WHERE id = ?1",
-            [Value::Text(instance_id.as_str().to_owned())],
-        )
-        .await
-        .map_err(map_turso_error)?;
-
-    if affected == 0 {
-        return Err(StoreError::NotFound {
-            entity: "provider_instance",
-            id: instance_id.to_string(),
-        });
-    }
-    Ok(())
+    super::immediate(conn, async |tx| {
+        checked_provider(tx, &id, expected_revision).await?;
+        tx.execute("DELETE FROM provider_instances WHERE id=?1", [id.as_str()])
+            .await
+            .map_err(map_turso_error)?;
+        Ok(())
+    })
+    .await
 }
 
-async fn exec_set_provider_system_prompt(
+async fn exec_upsert_provider_quota(
     conn: &Connection,
-    instance_id: &ProviderInstanceId,
-    append: Option<String>,
-    updated_at_ms: i64,
+    q: ProviderQuotaRecord,
 ) -> Result<(), StoreError> {
-    let affected = conn.execute(
-        "UPDATE provider_instances SET system_prompt_append = ?1, updated_at_ms = ?2 WHERE id = ?3",
-        vec![opt_string_value(append), Value::Integer(updated_at_ms), Value::Text(instance_id.to_string())],
-    ).await.map_err(map_turso_error)?;
-    if affected == 0 {
-        return Err(StoreError::NotFound {
-            entity: "provider_instance",
-            id: instance_id.to_string(),
-        });
+    if let Some(json) = &q.snapshot_json {
+        validate_event_payload_json(json)?;
     }
+    conn.execute(
+        "INSERT INTO provider_quotas
+            (instance_id, snapshot_json, snapshot_at_ms, limited_at_ms, limit_reset_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(instance_id) DO UPDATE SET
+            snapshot_json = excluded.snapshot_json,
+            snapshot_at_ms = excluded.snapshot_at_ms,
+            limited_at_ms = excluded.limited_at_ms,
+            limit_reset_at_ms = excluded.limit_reset_at_ms",
+        (
+            q.instance_id.as_str(),
+            q.snapshot_json,
+            q.snapshot_at_ms,
+            q.limited_at_ms,
+            q.limit_reset_at_ms,
+        ),
+    )
+    .await
+    .map_err(map_turso_error)?;
     Ok(())
 }
-
-async fn exec_update_provider_quota(
+async fn exec_delete_provider_quota(
     conn: &Connection,
-    instance_id: &ProviderInstanceId,
-    quota_json: String,
-    updated_at_ms: i64,
+    id: ProviderInstanceId,
 ) -> Result<(), StoreError> {
-    validate_event_payload_json(&quota_json)?;
-    let now = now_unix_ms().max(updated_at_ms);
-    let affected = conn
-        .execute(
-            "UPDATE provider_instances \
-             SET quota_snapshot_json = ?1, quota_updated_at_ms = ?2, updated_at_ms = ?3 \
-             WHERE id = ?4",
-            vec![
-                Value::Text(quota_json),
-                Value::Integer(updated_at_ms),
-                Value::Integer(now),
-                Value::Text(instance_id.as_str().to_owned()),
-            ],
-        )
-        .await
-        .map_err(map_turso_error)?;
-
-    if affected == 0 {
-        return Err(StoreError::NotFound {
-            entity: "provider_instance",
-            id: instance_id.to_string(),
-        });
-    }
+    conn.execute(
+        "DELETE FROM provider_quotas WHERE instance_id=?1",
+        [id.as_str()],
+    )
+    .await
+    .map_err(map_turso_error)?;
     Ok(())
 }

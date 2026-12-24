@@ -21,7 +21,7 @@ use super::agy::{self, auto_review};
 use super::config::AcpDialect;
 use super::drift::{DriftKind, DriftRecorder};
 use super::elicitation::PendingElicitation;
-use super::transport::{ACP_ERR_AUTH_REQUIRED, PromptOutcome};
+use super::transport::PromptOutcome;
 
 pub(super) struct PendingPermission {
     pub request_id: acp::RequestId,
@@ -753,17 +753,13 @@ impl Turn {
 
 fn turn_failure(error: &DriverError) -> TurnFailure {
     let (kind, message) = match error {
-        DriverError::ProviderRpc {
-            code: ACP_ERR_AUTH_REQUIRED,
-            message,
-        }
-        | DriverError::Unauthenticated {
-            detail: message, ..
+        DriverError::Unauthenticated {
+            detail, guidance, ..
         } => (
             TurnFailureKind::Unauthorized {
-                http_status_code: None,
+                guidance: guidance.clone(),
             },
-            message.clone(),
+            detail.clone(),
         ),
         DriverError::ProviderRpc { code, message } => (
             TurnFailureKind::Other {

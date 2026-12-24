@@ -17,10 +17,9 @@ use harn_agent::{
 use harn_protocol::{
     ApprovalAction, ApprovalDecision, ApprovalId, AssistantMessagePhase, DriverKind, EnvironmentId,
     EventPayload, PermissionModeOption, ProjectAddResult, ProjectId, ProjectListResult,
-    ProviderAddInstanceResult, ProviderInstanceId, ProviderListInstancesResult,
-    ProviderProbeHealthResult, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot, QuotaWindow,
-    ThreadId, ThreadListResult, ThreadStatus, TurnId, UserMessageEvent, WorkspaceId,
-    WorkspaceListResult,
+    ProviderInstance, ProviderInstanceHealth, ProviderInstanceId, ProviderQuota, QuotaBucket,
+    QuotaSnapshot, QuotaWindow, ThreadId, ThreadListResult, ThreadStatus, TurnId, UserMessageEvent,
+    WorkspaceId, WorkspaceListResult,
 };
 use harn_store::{
     NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, VcsKind,
@@ -101,7 +100,9 @@ pub(crate) async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, Provi
             id: provider_id.clone(),
             driver_kind: DriverKind::Codex,
             label: "Codex".to_owned(),
-            isolated_home_dir: None,
+            isolation: harn_protocol::HomeIsolation::HostDefault,
+            worker_access: Default::default(),
+            system_prompt: None,
             created_at_ms: 1_200,
         })
         .await
@@ -497,7 +498,7 @@ pub(crate) async fn setup_cli_project_ws_provider(
     .await;
     assert_eq!(ws_list.workspaces.len(), 1);
 
-    let provider_added: ProviderAddInstanceResult = run_harn_json(
+    let provider_added: ProviderInstance = run_harn_json(
         sock,
         &[
             "provider",
@@ -509,37 +510,27 @@ pub(crate) async fn setup_cli_project_ws_provider(
         ],
     )
     .await;
-    let provider_list: ProviderListInstancesResult =
+    let provider_list: Vec<ProviderInstance> =
         run_harn_json(sock, &["provider", "ls", "--json"]).await;
-    assert_eq!(provider_list.instances.len(), 1);
+    assert_eq!(provider_list.len(), 1);
 
-    let probed: ProviderProbeHealthResult = run_harn_json(
+    let probed: ProviderInstanceHealth = run_harn_json(
         sock,
-        &[
-            "provider",
-            "probe",
-            provider_added.instance.id.as_str(),
-            "--json",
-        ],
+        &["provider", "probe", provider_added.id.as_str(), "--json"],
     )
     .await;
-    assert_eq!(probed.instances.len(), 1);
+    assert_eq!(probed.instance_id, provider_added.id);
 
-    let quota: ProviderRefreshQuotaResult = run_harn_json(
+    let quota: ProviderQuota = run_harn_json(
         sock,
-        &[
-            "provider",
-            "quota",
-            provider_added.instance.id.as_str(),
-            "--json",
-        ],
+        &["provider", "quota", provider_added.id.as_str(), "--json"],
     )
     .await;
-    assert_eq!(quota.quotas.len(), 1);
+    assert_eq!(quota.instance_id, provider_added.id);
 
     (
         project_added.workspace.id.as_str().to_owned(),
-        provider_added.instance.id.as_str().to_owned(),
+        provider_added.id.as_str().to_owned(),
     )
 }
 

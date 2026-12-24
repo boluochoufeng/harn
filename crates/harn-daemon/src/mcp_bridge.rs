@@ -115,6 +115,21 @@ async fn handle(
                 Ok((method, args)) => {
                     let rpc = RpcRequest::new(id.clone(), method, Some(args));
                     match exchange(daemon, rpc).await? {
+                        RpcResponse::Ok { result, .. } if method == METHOD_WORKER_LIST_TARGETS => {
+                            let list: harn_protocol::WorkerListTargetsResult =
+                                serde_json::from_value(result).map_err(io::Error::other)?;
+                            let mut notes = serde_json::Map::new();
+                            for target in &list.targets {
+                                notes.entry(target.driver_kind.as_str()).or_insert_with(|| {
+                                    json!(
+                                        harn_protocol::driver_descriptor(target.driver_kind)
+                                            .worker_protection
+                                    )
+                                });
+                            }
+                            Ok(json!({"targets": list.targets, "worker_protection": notes})
+                                .to_string())
+                        }
                         RpcResponse::Ok { result, .. } => Ok(result.to_string()),
                         RpcResponse::Err { error, .. } => Err(error.message),
                     }
@@ -172,7 +187,7 @@ fn tools() -> Value {
     json!({"tools": [
         {
             "name": "worker_list_targets",
-            "description": "List available worker accounts, models and quotas.",
+            "description": "List worker accounts, models, quota states and driver protection notes.",
             "annotations": read,
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         },

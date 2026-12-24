@@ -164,6 +164,7 @@ export type TimelineItem =
       additionalDetails?: string | null;
       resetAtMs?: number | null;
       limitMb?: number | null;
+      authGuidance?: import("@/generated/protocol").AuthGuidance;
       installHint?: string | null;
       transient: boolean;
     }
@@ -1092,6 +1093,7 @@ function applyTurnEvents(
           additionalDetails: payload.additional_details ?? null,
           resetAtMs: payload.reset_at_ms ?? null,
           limitMb: payload.limit_mb ?? null,
+          authGuidance: payload.auth_guidance,
           installHint: payload.install_hint ?? null,
           transient: payload.transient,
         });

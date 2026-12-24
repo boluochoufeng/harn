@@ -452,7 +452,7 @@ fn enqueue_freezes_inherited_effort_and_keeps_attachments_on_edit(cx: &mut TestA
     d.push("projection.snapshot_end", json!({}));
     d.error(stale, RpcErrorKind::NotFound);
     let health = d.request("provider.probe_health");
-    d.ok(health,json!({"instances":[{"instance_id":"account","driver_kind":"qwen","label":"Local","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":[{"id":"model","display_name":"Model","is_default":true,"reasoning_efforts":{"state":"supported","options":[{"id":"high"}],"default":"high"}}]}}]}));
+    d.ok(health,json!({"instance_id":"account","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":[{"id":"model","display_name":"Model","is_default":true,"reasoning_efforts":{"state":"supported","options":[{"id":"high"}],"default":"high"}}]}}));
     d.ready_editor();
     d.running("Build", "t");
     d.wait("composer-queue");

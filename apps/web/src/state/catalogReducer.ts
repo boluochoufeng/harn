@@ -8,7 +8,7 @@ import type {
   ProjectId,
   ProviderInstance,
   ProviderInstanceId,
-  QuotaUpdatedNotification,
+  ProviderQuota,
   Thread,
   ThreadId,
   ThreadModelChangedNotification,
@@ -25,6 +25,7 @@ export interface CatalogState {
   workspaces: Workspace[];
   threads: Thread[];
   providerInstances: ProviderInstance[];
+  quotasById: Record<ProviderInstanceId, ProviderQuota>;
   focusCounts: FocusCounts;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
@@ -37,6 +38,7 @@ export function createInitialCatalogState(): CatalogState {
     workspaces: [],
     threads: [],
     providerInstances: [],
+    quotasById: {},
     focusCounts: { needs_decision: 0, ready: 0, error: 0 },
     sessionModels: {},
     queues: {},
@@ -122,6 +124,7 @@ export function applyCatalogSnapshot(
       workspaces: [...snapshot.workspaces],
       threads,
       providerInstances: [...snapshot.provider_instances],
+      quotasById: {},
       focusCounts: computeFocusCounts(threads),
       sessionModels: {},
       queues: {},
@@ -181,7 +184,7 @@ export function applyCatalogChanged(
         state:
           providerInstances.length === state.providerInstances.length
             ? state
-            : { ...state, providerInstances },
+            : { ...state, providerInstances, quotasById: omitKeys(state.quotasById, providerInstanceIds) },
         removed: { ...EMPTY_CATALOG_REMOVALS, providerInstanceIds },
       };
     }
@@ -195,21 +198,6 @@ export function applyCatalogChanged(
         ),
       };
       break;
-    case "provider_worker_access_updated":
-    case "provider_system_prompt_updated": {
-      const idx = state.providerInstances.findIndex((i) => i.id === change.instance_id);
-      if (idx < 0) return { state, removed: EMPTY_CATALOG_REMOVALS };
-      const providerInstances = state.providerInstances.slice();
-      providerInstances[idx] = {
-        ...providerInstances[idx]!,
-        ...(change.kind === "provider_worker_access_updated"
-          ? { allow_as_worker: change.allow_as_worker }
-          : { system_prompt_append: change.system_prompt_append }),
-        updated_at_ms: change.updated_at_ms,
-      };
-      next = { ...state, providerInstances };
-      break;
-    }
     case "project_removed":
     case "workspaces_removed": {
       const workspaceIds = new Set(change.removed_workspace_ids);
@@ -276,19 +264,10 @@ export function applyThreadStatusChanged(
 
 export function applyQuotaUpdated(
   state: CatalogState,
-  notif: QuotaUpdatedNotification,
+  notif: ProviderQuota,
 ): CatalogState {
-  const idx = state.providerInstances.findIndex((i) => i.id === notif.provider_instance_id);
-  if (idx < 0) return state;
-  const providerInstances = state.providerInstances.slice();
-  const previous = providerInstances[idx]!;
-  providerInstances[idx] = {
-    ...previous,
-    quota_availability: notif.quota_availability,
-    quota_snapshot: notif.quota_snapshot ?? previous.quota_snapshot,
-    quota_updated_at_ms: notif.updated_at_ms ?? previous.quota_updated_at_ms,
-  };
-  return { ...state, providerInstances };
+  if (!state.providerInstances.some((p) => p.id === notif.instance_id)) return state;
+  return { ...state, quotasById: { ...state.quotasById, [notif.instance_id]: notif } };
 }
 
 export function applyFocusCountsChanged(

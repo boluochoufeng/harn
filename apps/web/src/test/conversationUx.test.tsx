@@ -32,6 +32,7 @@ import {
   METHOD_WORKSPACE_LIST,
   NOTIF_CATALOG_CHANGED,
   NOTIF_CATALOG_SNAPSHOT,
+  NOTIF_PROJECTION_SNAPSHOT_END,
   NOTIF_EVENT_APPENDED,
   NOTIF_THREAD_QUEUE_CHANGED,
   NOTIF_THREAD_STATUS_CHANGED,
@@ -248,6 +249,7 @@ class Phase1TestTransport implements RpcTransport {
               provider_instances: this.instances.map((i) => ({ ...i })),
             },
           });
+          this.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
         }
         return { latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
       }
@@ -256,16 +258,12 @@ class Phase1TestTransport implements RpcTransport {
       case METHOD_WORKSPACE_LIST:
         return { workspaces: [...this.workspaces] } as RpcMethodMap[M]["result"];
       case METHOD_PROVIDER_LIST_INSTANCES:
-        return { instances: [...this.instances] } as RpcMethodMap[M]["result"];
+        return [...this.instances] as RpcMethodMap[M]["result"];
       case METHOD_PROVIDER_PROBE_HEALTH:
         return {
-          instances: this.instances.map((inst) => ({
-            instance_id: inst.id,
-            driver_kind: inst.driver_kind,
-            label: inst.label,
-            health: {
+          instance_id: (params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"]).instance_id,
+          health: {
               state: "healthy" as const,
-              quota_support: "included_in_health_probe",
               cli_version: "0.173.0",
               auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "pro" },
               models: [{ id: "gpt-5.4", display_name: "gpt-5.4", is_default: true, reasoning_efforts: { state: "unsupported" } }],
@@ -276,7 +274,6 @@ class Phase1TestTransport implements RpcTransport {
               ],
               default_permission_mode: "auto",
             },
-          })),
         } as RpcMethodMap[M]["result"];
       case METHOD_WORKER_STATUS:
         return { batches: this.historicalBatches } as RpcMethodMap[M]["result"];
@@ -623,12 +620,9 @@ function makeSeed() {
   const instance: ProviderInstance = {
     id: "prov_codex",
     driver_kind: "codex",
-    label: "Codex · Work",
-    allow_as_worker: true,
-    isolated_home_dir: "~/.harn/homes/codex-work",
-    quota_availability: { state: "unknown" },
-    quota_snapshot: null,
-    quota_updated_at_ms: null,
+    settings: { label: "Codex · Work", worker_access: "enabled" },
+    revision: 1,
+    isolation: { mode: "managed", home_dir: "~/.harn/homes/codex-work" },
     created_at_ms: now,
     updated_at_ms: now,
   };

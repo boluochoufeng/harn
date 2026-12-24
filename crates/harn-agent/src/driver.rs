@@ -177,6 +177,12 @@ pub trait AgentDriver: Send + Sync {
     /// Returns the driver backend kind.
     fn kind(&self) -> DriverKind;
 
+    /// Returns the command or absolute override used for local discovery.
+    fn executable(&self) -> std::path::PathBuf {
+        harn_protocol::driver_descriptor(self.kind())
+            .executable
+            .into()
+    }
     /// Describes the configured instance without starting a subprocess.
     fn instance_profile(&self) -> DriverInstanceProfile;
 

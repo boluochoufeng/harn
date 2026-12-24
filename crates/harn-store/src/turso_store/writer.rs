@@ -221,8 +221,8 @@ mod tests {
              INSERT INTO workspaces (id, project_id, name, vcs_kind, path, branch_or_change,
                                      base_ref, sort_order, created_at_ms, updated_at_ms)
              VALUES ('ws_1', 'prj_1', 'main', 'project_folder', '/repo', 'main', 'main', 0, 0, 0);
-             INSERT INTO provider_instances (id, driver_kind, label, created_at_ms, updated_at_ms)
-             VALUES ('prv_1', 'codex', 'test', 0, 0);
+             INSERT INTO provider_instances (id, driver_kind, label, isolation,worker_access,revision,created_at_ms, updated_at_ms)
+             VALUES ('prv_1', 'codex', 'test','managed','enabled',1, 0, 0);
              INSERT INTO threads (id, workspace_id, provider_instance_id, title, status,
                                   created_at_ms, updated_at_ms)
              VALUES ('thr_1', 'ws_1', 'prv_1', 'test', 'idle', 0, 0);

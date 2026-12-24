@@ -37,7 +37,7 @@ pub enum ServerNotification {
     /// Carries a [`protocol::NOTIF_FOCUS_COUNTS_CHANGED`] update.
     FocusCountsChanged(protocol::FocusCounts),
     /// Carries a [`protocol::NOTIF_QUOTA_UPDATED`] update.
-    QuotaUpdated(protocol::QuotaUpdatedNotification),
+    QuotaUpdated(protocol::ProviderQuota),
     /// Carries a [`protocol::NOTIF_WORKER_BATCH_CHANGED`] update.
     WorkerBatchChanged(Box<protocol::WorkerBatchChangedNotification>),
     /// Carries a [`protocol::NOTIF_PROJECTION_SNAPSHOT_END`] update.

@@ -21,12 +21,11 @@ use harn_protocol::{
     METHOD_THREAD_MARK_READ, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED,
     NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, ProbeFreshness, ProjectAddParams,
     ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderInstanceId, ProviderProbeHealthParams,
-    RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame, RpcNotification, RpcRequest, RpcResponse,
-    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, ThreadCreateParams, ThreadCreateResult, ThreadId,
-    ThreadListResult, ThreadMarkReadParams, ThreadStatus, TurnId, UserMessageEvent, WorkspaceId,
-    decode_frame, encode_frame,
+    ProviderInstanceId, ProviderProbeHealthParams, RPC_CODE_INVALID_REQUEST, RequestId, RpcFrame,
+    RpcNotification, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult,
+    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadId, ThreadListResult, ThreadMarkReadParams,
+    ThreadStatus, TurnId, UserMessageEvent, WorkspaceId, decode_frame, encode_frame,
 };
 use harn_store::{NewEvent, NewProject, NewProviderInstance, NewThread, Store, TursoStore};
 use tokio::io::AsyncWriteExt as _;
@@ -395,7 +394,9 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             id: provider_id.clone(),
             driver_kind: DriverKind::Codex,
             label: "Codex Seed".to_owned(),
-            isolated_home_dir: None,
+            isolation: harn_protocol::HomeIsolation::HostDefault,
+            worker_access: Default::default(),
+            system_prompt: None,
             created_at_ms: 1_200,
         })
         .await
@@ -478,6 +479,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             harn_protocol::NOTIF_CATALOG_SNAPSHOT,
             NOTIF_THREAD_STATUS_CHANGED,
             NOTIF_FOCUS_COUNTS_CHANGED,
+            harn_protocol::NOTIF_QUOTA_UPDATED,
             harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END,
         ]
     );
@@ -509,6 +511,10 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
     assert_eq!(initial_status.method, NOTIF_THREAD_STATUS_CHANGED);
     let initial_focus = subscriber.recv_notification().await;
     assert_eq!(initial_focus.method, NOTIF_FOCUS_COUNTS_CHANGED);
+    assert_eq!(
+        subscriber.recv_notification().await.method,
+        harn_protocol::NOTIF_QUOTA_UPDATED
+    );
     assert_eq!(
         subscriber.recv_notification().await.method,
         harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
@@ -550,13 +556,17 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             }),
         )
         .await;
-    let provider: ProviderAddInstanceResult = actor
+    let provider: harn_protocol::ProviderInstance = actor
         .call_ok(
             5,
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Codex · Live Test".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Codex · Live Test".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: harn_protocol::HomeIsolation::Managed,
             }),
         )
@@ -568,7 +578,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: proj.workspace.id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: Some("auto".to_owned()),
                 title: Some("WS Thread".to_owned()),
@@ -585,6 +595,12 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
         let change = subscriber.recv_notification().await;
         assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
         assert_eq!(change.params.unwrap()["kind"], kind);
+        if kind == "provider_instance_upserted" {
+            assert_eq!(
+                subscriber.recv_notification().await.method,
+                harn_protocol::NOTIF_QUOTA_UPDATED
+            );
+        }
     }
 
     let listed: ThreadListResult = actor
@@ -694,13 +710,17 @@ async fn ws_concurrent_rpc_dispatch_unblocks_fast_queries_and_shuts_down_cleanly
     let mut client = WsTestClient::connect(ws_addr, None).await.unwrap();
     let _ = client.hello(1).await;
 
-    let prov: ProviderAddInstanceResult = client
+    let prov: harn_protocol::ProviderInstance = client
         .call_ok(
             2,
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Slow Codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Slow Codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: harn_protocol::HomeIsolation::Managed,
             }),
         )
@@ -714,7 +734,7 @@ async fn ws_concurrent_rpc_dispatch_unblocks_fast_queries_and_shuts_down_cleanly
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(
                 serde_json::to_value(ProviderProbeHealthParams {
-                    instance_id: Some(prov.instance.id),
+                    instance_id: prov.id,
                     model_id: None,
                     freshness: ProbeFreshness::ForceRefresh,
                 })

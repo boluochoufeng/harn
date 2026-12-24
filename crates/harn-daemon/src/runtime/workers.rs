@@ -21,15 +21,14 @@ use crate::ids::{
 };
 use futures_util::future::join_all;
 use harn_protocol::{
-    AuthStatus, AutoWakeHold, CatalogChangedNotification, DispatchOrigin, DriverKind,
-    EventAppendedNotification, ProbeFreshness, ProviderHealthStatus, ProviderSetWorkerAccessParams,
-    ProviderSetWorkerAccessResult, RpcErrorKind, RpcErrorObject, ThreadId, ThreadStatus, TurnId,
-    WorkerAccess, WorkerBriefEvent, WorkerCancelParams, WorkerCancelReason, WorkerCancelResult,
-    WorkerDeliveryState, WorkerDispatchParams, WorkerDispatchResult, WorkerListTargetsResult,
-    WorkerRunId, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace, WorkerStatusParams,
-    WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget, WorkerTaskTarget,
-    WorkerWakeMode, WorkerWakeNowParams, WorkerWakeNowResult, WorkerWorkspaceMode,
-    WorkerWriteAccess,
+    AuthStatus, AutoWakeHold, DispatchOrigin, DriverKind, EventAppendedNotification,
+    ProbeFreshness, ProviderHealthStatus, RpcErrorKind, RpcErrorObject, ThreadId, ThreadStatus,
+    TurnId, WorkerAccess, WorkerBriefEvent, WorkerCancelParams, WorkerCancelReason,
+    WorkerCancelResult, WorkerDeliveryState, WorkerDispatchParams, WorkerDispatchResult,
+    WorkerListTargetsResult, WorkerRunId, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace,
+    WorkerStatusParams, WorkerStatusResult, WorkerStopAllParams, WorkerStopAllResult, WorkerTarget,
+    WorkerTaskTarget, WorkerWakeMode, WorkerWakeNowParams, WorkerWakeNowResult,
+    WorkerWorkspaceMode, WorkerWriteAccess,
 };
 use harn_store::{
     NewWorkerBatch, NewWorkerRun, ThreadRecord, WakeClaimMode, WorkerDispatch, WorkerThreadTarget,
@@ -193,35 +192,6 @@ impl DaemonRuntime {
             .await
     }
 
-    /// Sets eligibility for future assignments and publishes the committed catalog change.
-    pub(crate) async fn provider_set_worker_access(
-        self: &Arc<Self>,
-        params: ProviderSetWorkerAccessParams,
-    ) -> Result<ProviderSetWorkerAccessResult, RpcErrorObject> {
-        self.run_owned(move |runtime| async move {
-            let catalog = runtime.lock_catalog_mutation().await;
-            let updated_at_ms = now_unix_ms();
-            runtime
-                .store
-                .set_provider_worker_access(
-                    &params.provider_instance_id,
-                    params.access,
-                    updated_at_ms,
-                )
-                .await
-                .map_err(|e| map_store_error(&e))?;
-            catalog.publish_catalog_changed(
-                CatalogChangedNotification::ProviderWorkerAccessUpdated {
-                    instance_id: params.provider_instance_id,
-                    allow_as_worker: params.access == WorkerAccess::Enabled,
-                    updated_at_ms,
-                },
-            );
-            Ok(ProviderSetWorkerAccessResult { updated_at_ms })
-        })
-        .await
-    }
-
     /// Probes opted-in accounts concurrently and excludes unavailable or signed-out targets.
     pub(crate) async fn worker_list_targets(
         self: &Arc<Self>,
@@ -233,7 +203,7 @@ impl DaemonRuntime {
             .map_err(|e| map_store_error(&e))?;
         let probes = instances
             .into_iter()
-            .filter(|p| p.allow_as_worker)
+            .filter(|p| p.worker_access == WorkerAccess::Enabled)
             .map(|p| async move {
                 let ProviderHealthStatus::Healthy { auth, models, .. } = self
                     .probe_single_instance(&p, None, ProbeFreshness::CachedOrProbe)
@@ -245,11 +215,11 @@ impl DaemonRuntime {
                     return None;
                 }
                 Some(WorkerTarget {
-                    quota_availability: self.quotas.availability(&p.id),
+                    quota_state: self.quotas.availability(&p.id),
                     provider_instance_id: p.id,
                     driver_kind: p.driver_kind,
                     label: p.label,
-                    protection: policy::protection_notes(p.driver_kind),
+
                     models,
                 })
             });

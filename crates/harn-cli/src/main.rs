@@ -11,8 +11,8 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 use harn_client::{ClientHandle, ConnectionError, NotificationReceiver, ServerNotification};
 use harn_protocol::{
-    EventAppendedNotification, EventPayload, EventSeq, ProbeFreshness, ProjectAddParams,
-    ProjectListParams, ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
+    EventAppendedNotification, EventPayload, EventSeq, ProjectAddParams, ProjectListParams,
+    ProjectRemoveParams, ProviderAddInstanceParams, ProviderProbeHealthParams,
     ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, StreamDelta, StreamSnapshotItem,
     SystemSubscribeEventsParams, ThreadAnswerQuestionParams, ThreadCancelTurnParams,
     ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams, ThreadId, ThreadListParams,
@@ -257,44 +257,161 @@ async fn run_provider(
             let res = client.provider_list_instances().await?;
             print_line(&render_provider_list(format, &res)?)?;
         }
+        ProviderCommand::Discover => {
+            let rows = client.provider_discover_drivers().await?;
+            match format {
+                OutputFormat::Json => print_line(&render_json(&rows)?)?,
+                OutputFormat::Human => {
+                    for row in rows {
+                        let driver = harn_protocol::driver_descriptor(row.driver_kind);
+                        let status = match row.availability {
+                            harn_protocol::DriverAvailability::Available {
+                                executable_path,
+                                version,
+                            } => format!("{executable_path} {}", version.unwrap_or_default()),
+                            harn_protocol::DriverAvailability::NotInstalled => format!(
+                                "not installed. {} {}",
+                                driver.install.summary,
+                                driver.install.command.unwrap_or_default()
+                            ),
+                            harn_protocol::DriverAvailability::Error { message } => message,
+                            _ => "unknown".into(),
+                        };
+                        print_line(&format!("{}  {}", driver.display_name, status.trim_end()))?;
+                    }
+                }
+            }
+        }
         ProviderCommand::Add {
             driver_kind,
             label,
             isolation,
+            system_prompt,
+            worker_access,
         } => {
             let res = client
                 .provider_add_instance(&ProviderAddInstanceParams {
                     driver_kind,
-                    label,
                     isolation,
+                    settings: harn_protocol::ProviderSettings {
+                        label,
+                        system_prompt,
+                        worker_access,
+                    },
                 })
                 .await?;
             print_line(&render_provider_added(format, &res)?)?;
         }
-        ProviderCommand::Remove { instance_id } => {
+        ProviderCommand::Update {
+            instance_id,
+            revision,
+            label,
+            system_prompt,
+            worker_access,
+        } => {
+            let current = client
+                .provider_list_instances()
+                .await?
+                .into_iter()
+                .find(|p| p.id == instance_id)
+                .with_context(|| format!("provider account {instance_id} not found"))?;
+            let mut settings = current.settings;
+            if let Some(v) = label {
+                settings.label = v
+            }
+            if let Some(v) = system_prompt {
+                settings.system_prompt = v
+            }
+            if let Some(v) = worker_access {
+                settings.worker_access = v
+            }
             let res = client
-                .provider_remove_instance(&ProviderRemoveInstanceParams { instance_id })
+                .provider_update_instance(&harn_protocol::ProviderUpdateInstanceParams {
+                    instance_id,
+                    expected_revision: revision.unwrap_or(current.revision),
+                    settings,
+                })
+                .await?;
+            print_line(&render_provider_added(format, &res)?)?;
+        }
+        ProviderCommand::Remove {
+            instance_id,
+            revision,
+        } => {
+            let expected_revision = match revision {
+                Some(r) => r,
+                None => {
+                    client
+                        .provider_removal_impact(&harn_protocol::ProviderRemovalImpactParams {
+                            instance_id: instance_id.clone(),
+                        })
+                        .await?
+                        .revision
+                }
+            };
+            let res = client
+                .provider_remove_instance(&ProviderRemoveInstanceParams {
+                    instance_id,
+                    expected_revision,
+                })
                 .await?;
             print_line(&render_provider_removed(format, &res)?)?;
         }
-        ProviderCommand::Probe { instance_id } => {
-            let res = client
-                .provider_probe_health(&ProviderProbeHealthParams {
-                    instance_id,
-                    model_id: None,
-                    freshness: ProbeFreshness::ForceRefresh,
-                })
-                .await?;
-            print_line(&render_provider_probe(format, &res)?)?;
+        ProviderCommand::Probe {
+            instance_id,
+            model,
+            freshness,
+        } => {
+            let mut rows = vec![];
+            for id in provider_ids(client, instance_id.as_ref()).await? {
+                rows.push(
+                    client
+                        .provider_probe_health(&ProviderProbeHealthParams {
+                            instance_id: id,
+                            model_id: model.clone(),
+                            freshness,
+                        })
+                        .await?,
+                );
+            }
+            if instance_id.is_some() && format == OutputFormat::Json {
+                print_line(&render_json(&rows[0])?)?
+            } else {
+                print_line(&render_provider_probe(format, &rows)?)?
+            }
         }
         ProviderCommand::Quota { instance_id } => {
-            let res = client
-                .provider_refresh_quota(&ProviderRefreshQuotaParams { instance_id })
-                .await?;
-            print_line(&render_provider_quota(format, &res)?)?;
+            let mut rows = vec![];
+            for id in provider_ids(client, instance_id.as_ref()).await? {
+                rows.push(
+                    client
+                        .provider_refresh_quota(&ProviderRefreshQuotaParams { instance_id: id })
+                        .await?,
+                );
+            }
+            if instance_id.is_some() && format == OutputFormat::Json {
+                print_line(&render_json(&rows[0])?)?
+            } else {
+                print_line(&render_provider_quota(format, &rows)?)?
+            }
         }
     }
     Ok(())
+}
+
+async fn provider_ids(
+    client: &ClientHandle,
+    id: Option<&harn_protocol::ProviderInstanceId>,
+) -> Result<Vec<harn_protocol::ProviderInstanceId>> {
+    match id {
+        Some(id) => Ok(vec![id.clone()]),
+        None => Ok(client
+            .provider_list_instances()
+            .await?
+            .into_iter()
+            .map(|p| p.id)
+            .collect()),
+    }
 }
 
 fn load_worker_tasks(source: WorkerTasksSource) -> Result<Vec<WorkerTaskSpec>> {
@@ -791,6 +908,7 @@ mod tests {
 
         // Transient error continues streaming; all 3 terminal error shapes fail the follow command.
         let transient_err = sample_notif(EventPayload::Error(ErrorEvent {
+            auth_guidance: None,
             code: "transient_error".to_owned(),
             message: "reconnecting".to_owned(),
             transient: true,
@@ -825,6 +943,7 @@ mod tests {
             ),
         ] {
             let terminal_err = sample_notif(EventPayload::Error(ErrorEvent {
+                auth_guidance: None,
                 code: code.to_owned(),
                 message: message.to_owned(),
                 transient: false,

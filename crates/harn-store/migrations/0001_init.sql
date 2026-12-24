@@ -54,14 +54,24 @@ CREATE TABLE IF NOT EXISTS workspaces (
 CREATE TABLE IF NOT EXISTS provider_instances (
     id                    TEXT PRIMARY KEY,
     driver_kind           TEXT NOT NULL CHECK (driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
-    label                 TEXT NOT NULL,
-    allow_as_worker       INTEGER NOT NULL DEFAULT 1 CHECK (allow_as_worker IN (0, 1)),
-    isolated_home_dir     TEXT,                -- NULL 表示沿用宿主默认配置目录
-    system_prompt_append  TEXT,                -- NULL 表示保留驱动原生系统提示词
-    quota_snapshot_json   TEXT,                -- 最新配额/重置时间快照
-    quota_updated_at_ms   INTEGER,
+    isolation             TEXT NOT NULL CHECK (isolation IN ('host_default', 'managed')),
+    label                 TEXT NOT NULL CHECK (length(trim(label)) > 0),
+    system_prompt         TEXT,
+    worker_access         TEXT NOT NULL CHECK (worker_access IN ('enabled', 'disabled')),
+    revision              INTEGER NOT NULL CHECK (revision >= 1),
     created_at_ms         INTEGER NOT NULL,
     updated_at_ms         INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS provider_quotas (
+    instance_id        TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
+    snapshot_json      TEXT,
+    snapshot_at_ms     INTEGER,
+    limited_at_ms      INTEGER,
+    limit_reset_at_ms  INTEGER,
+    CHECK ((snapshot_json IS NULL) = (snapshot_at_ms IS NULL)),
+    CHECK (limited_at_ms IS NOT NULL OR limit_reset_at_ms IS NULL),
+    CHECK (snapshot_json IS NOT NULL OR limited_at_ms IS NOT NULL)
 ) STRICT;
 
 -- 5. 对话线程（1 Worktree : N Threads；预埋 parent_thread_id 与解耦的 provider_session_id）
@@ -117,7 +127,7 @@ CREATE TABLE IF NOT EXISTS worker_runs (
     workspace_mode        TEXT NOT NULL CHECK (workspace_mode IN ('inherit', 'isolated')),
     workspace_id          TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
     workspace_json        TEXT,            -- inherit 为 NULL；isolated 为 {"branch_or_change","base_ref"}
-    provider_instance_id  TEXT REFERENCES provider_instances(id) ON DELETE SET NULL,
+    provider_instance_id  TEXT NOT NULL,
     provider_driver_kind  TEXT NOT NULL CHECK (provider_driver_kind IN ('codex', 'agy', 'qwen', 'cursor')),
     provider_label        TEXT NOT NULL,
     brief                 TEXT NOT NULL,
@@ -227,7 +237,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
 -- 核心查询索引
 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_instances_host_default
     ON provider_instances(driver_kind)
-    WHERE isolated_home_dir IS NULL;
+    WHERE isolation = 'host_default';
+CREATE INDEX IF NOT EXISTS idx_threads_provider ON threads(provider_instance_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_instances_driver_label
     ON provider_instances(driver_kind, label COLLATE NOCASE);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_project_root

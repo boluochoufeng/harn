@@ -13,5 +13,5 @@ mod usage;
 pub use error::LedgerError;
 pub use isolation::{ACCOUNTS_DIR_NAME, AccountHomes};
 pub use pricing::{ModelPricing, PricingTable};
-pub use quota::{QuotaAvailability, QuotaTracker, TrackedQuota};
+pub use quota::{PersistedQuotaState, QuotaDisplayState, QuotaTracker, TrackedQuota};
 pub use usage::{AccountUsageSummary, ThreadUsageSummary, UsageLedger, UsageTotals};

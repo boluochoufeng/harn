@@ -21,8 +21,10 @@ import {
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
   METHOD_PROVIDER_REMOVE_INSTANCE,
-  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
-  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  DRIVER_DESCRIPTORS,
+  METHOD_PROVIDER_DISCOVER_DRIVERS,
+  METHOD_PROVIDER_REMOVAL_IMPACT,
+  METHOD_PROVIDER_UPDATE_INSTANCE,
   METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_PROVIDER_PROBE_HEALTH,
   METHOD_PROVIDER_REFRESH_QUOTA,
@@ -81,7 +83,7 @@ import {
   type ProviderHealthStatus,
   type ProviderInstance,
   type ProviderProbeHealthParams,
-  type ProviderRefreshQuotaResult,
+  type ProviderQuota,
   type QuotaSnapshot,
   type Thread,
   type ThreadCreateParams,
@@ -174,7 +176,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   private deferredAnnSendBatchGate: Promise<void> | null = null;
   private deferredRefreshQuotaGate: Promise<void> | null = null;
   private deferredThreadCreateGate: Promise<void> | null = null;
-  private nextRefreshQuotaResult: ProviderRefreshQuotaResult | null = null;
+  private nextRefreshQuotaResult: ProviderQuota | null = null;
   private diffByWsScope: Record<string, Partial<Record<DiffScope, WorkspaceDiffResult>>>;
   private diffErrorByWs: Record<string, HarnRpcError>;
   private annotations: DiffAnnotation[];
@@ -324,7 +326,7 @@ class FakeGate1LiveTransport implements RpcTransport {
     this.deferredAnnSendBatchGate = gate;
   }
 
-  deferNextRefreshQuota(gate: Promise<void>, result?: ProviderRefreshQuotaResult): void {
+  deferNextRefreshQuota(gate: Promise<void>, result?: ProviderQuota): void {
     this.deferredRefreshQuotaGate = gate;
     this.nextRefreshQuotaResult = result ?? null;
   }
@@ -392,25 +394,17 @@ class FakeGate1LiveTransport implements RpcTransport {
     } else if (change.kind === "provider_instance_removed") {
       this.instances = this.instances.filter((i) => i.id !== change.instance_id);
       delete this.healthOverrides[change.instance_id];
-    } else if (change.kind === "provider_system_prompt_updated") {
-      const inst = this.instances.find((i) => i.id === change.instance_id);
-      if (inst) {
-        inst.system_prompt_append = change.system_prompt_append;
-        inst.updated_at_ms = change.updated_at_ms;
-      }
+      delete this.quotasById[change.instance_id];
     }
     this.emit({ method: NOTIF_CATALOG_CHANGED, params: change });
   }
 
-  setInstanceQuota(
-    instanceId: string,
-    quota_snapshot: QuotaSnapshot | null,
-    quota_updated_at_ms: number | null,
-  ): void {
-    const inst = this.instances.find((i) => i.id === instanceId);
-    if (!inst) return;
-    inst.quota_snapshot = quota_snapshot;
-    inst.quota_updated_at_ms = quota_updated_at_ms;
+  private quotasById: Record<string, ProviderQuota> = {};
+
+  setInstanceQuota(instance_id: string, snapshot: QuotaSnapshot | null, snapshot_at_ms: number | null): void {
+    this.quotasById[instance_id] = snapshot && snapshot_at_ms != null
+      ? { instance_id, state: { state: "available" }, snapshot, snapshot_at_ms }
+      : { instance_id, state: { state: "unknown" } };
   }
 
   setWorkspaceDiff(workspaceId: string, scope: DiffScope, result: WorkspaceDiffResult): void {
@@ -437,26 +431,14 @@ class FakeGate1LiveTransport implements RpcTransport {
   }
 
   pushQuotaUpdated(
-    instanceId: string,
-    quota_snapshot: QuotaSnapshot,
-    updated_at_ms: number,
-    quota_availability: ProviderInstance["quota_availability"] = { state: "available" },
+    instance_id: string, snapshot: QuotaSnapshot, snapshot_at_ms: number,
+    state: ProviderQuota["state"] = { state: "available" },
   ): void {
-    const inst = this.instances.find((i) => i.id === instanceId);
-    if (!inst) return;
-    inst.quota_snapshot = quota_snapshot;
-    inst.quota_availability = quota_availability;
-    inst.quota_updated_at_ms = updated_at_ms;
-    this.emit({
-      method: NOTIF_QUOTA_UPDATED,
-      params: {
-        provider_instance_id: inst.id,
-        quota_availability: inst.quota_availability,
-        quota_snapshot,
-        updated_at_ms,
-      },
-    });
+    const quota = { instance_id, state, snapshot, snapshot_at_ms };
+    this.quotasById[instance_id] = quota;
+    this.emit({ method: NOTIF_QUOTA_UPDATED, params: quota });
   }
+
 
   pushThreadStatus(threadId: string, status: ThreadStatus): void {
     const thread = this.threads.find((t) => t.id === threadId);
@@ -557,6 +539,9 @@ class FakeGate1LiveTransport implements RpcTransport {
               provider_instances: this.instances.map((i) => ({ ...i })),
             },
           });
+          for (const params of Object.values(this.quotasById)) {
+            this.emit({ method: NOTIF_QUOTA_UPDATED, params });
+          }
           for (const notif of this.bootProjectionNotifications) {
             this.emit(notif);
           }
@@ -1159,7 +1144,26 @@ class FakeGate1LiveTransport implements RpcTransport {
         } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_LIST_INSTANCES:
-        return { instances: this.instances.map((i) => ({ ...i })) } as RpcMethodMap[M]["result"];
+        return [...this.instances] as RpcMethodMap[M]["result"];
+      case METHOD_PROVIDER_DISCOVER_DRIVERS:
+        return DRIVER_DESCRIPTORS.map(({ kind, executable }) => ({
+          driver_kind: kind,
+          availability: { state: "available", executable_path: "/test/" + executable },
+        })) as RpcMethodMap[M]["result"];
+      case METHOD_PROVIDER_REMOVAL_IMPACT: {
+        const { instance_id } = params as RpcMethodMap[typeof METHOD_PROVIDER_REMOVAL_IMPACT]["params"];
+        const inst = this.instances.find((i) => i.id === instance_id)!;
+        return {
+          instance_id, revision: inst.revision,
+          retained_home: inst.isolation.mode === "managed" ? inst.isolation.home_dir : undefined,
+          referencing_threads: this.threads.filter((t) => t.provider_instance_id === instance_id).map((t) => {
+            const ws = this.workspaces.find((w) => w.id === t.workspace_id)!;
+            const project = this.projects.find((pr) => pr.id === ws.project_id)!;
+            return { thread_id: t.id, title: t.title, role: t.role, status: t.status,
+              workspace_id: ws.id, workspace_name: ws.name, project_id: project.id, project_name: project.name };
+          }),
+        } as RpcMethodMap[M]["result"];
+      }
       case METHOD_PROVIDER_ADD_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
         this.providerAddParams.push(p);
@@ -1169,12 +1173,8 @@ class FakeGate1LiveTransport implements RpcTransport {
         const instance: ProviderInstance = {
           id,
           driver_kind: p.driver_kind,
-          label: p.label,
-          allow_as_worker: true,
-          isolated_home_dir: isolatedHome,
-          quota_availability: { state: "unknown" },
-          quota_snapshot: null,
-          quota_updated_at_ms: null,
+          settings: p.settings, revision: 1,
+          isolation: isolatedHome ? { mode: "managed", home_dir: isolatedHome } : { mode: "host_default" },
           created_at_ms: now,
           updated_at_ms: now,
         };
@@ -1183,7 +1183,9 @@ class FakeGate1LiveTransport implements RpcTransport {
           method: NOTIF_CATALOG_CHANGED,
           params: { kind: "provider_instance_upserted", instance: { ...instance } },
         });
-        return { instance: { ...instance } } as RpcMethodMap[M]["result"];
+        this.setInstanceQuota(id, null, null);
+        this.emit({ method: NOTIF_QUOTA_UPDATED, params: this.quotasById[id]! });
+        return instance as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_REMOVE_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_REMOVE_INSTANCE]["params"];
@@ -1200,42 +1202,20 @@ class FakeGate1LiveTransport implements RpcTransport {
             message: "cannot remove provider instance while threads still reference it",
           });
         }
-        this.instances.splice(idx, 1);
-        delete this.healthOverrides[p.instance_id];
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: { kind: "provider_instance_removed", instance_id: p.instance_id },
-        });
-        return { instance_id: p.instance_id } as RpcMethodMap[M]["result"];
+        const { isolation } = this.instances[idx]!;
+        this.pushCatalogChanged({ kind: "provider_instance_removed", instance_id: p.instance_id });
+        return { instance_id: p.instance_id, retained_home: isolation.mode === "managed" ? isolation.home_dir : undefined } as RpcMethodMap[M]["result"];
       }
-      case METHOD_PROVIDER_SET_WORKER_ACCESS:
-        return { updated_at_ms: now } as RpcMethodMap[M]["result"];
-      case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
-        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
-        const index = this.instances.findIndex((item) => item.id === p.instance_id);
-        const inst = this.instances[index];
-        if (!inst || inst.driver_kind !== "agy") {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: "provider instance does not support additional system instructions",
-          });
+      case METHOD_PROVIDER_UPDATE_INSTANCE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_UPDATE_INSTANCE]["params"];
+        const current = this.instances.find((i) => i.id === p.instance_id)!;
+        if (p.expected_revision !== current.revision) {
+          throw new HarnRpcError({ code: -32016, message: "Account changed", data: { kind: "provider_conflict", current } });
         }
-        const updated = {
-          ...inst,
-          system_prompt_append: p.system_prompt_append.trim() ? p.system_prompt_append : null,
-          updated_at_ms: Date.now(),
-        };
-        this.instances[index] = updated;
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: {
-            kind: "provider_system_prompt_updated",
-            instance_id: updated.id,
-            system_prompt_append: updated.system_prompt_append ?? null,
-            updated_at_ms: updated.updated_at_ms,
-          },
-        });
-        return updated as RpcMethodMap[M]["result"];
+        const instance = { ...current, settings: p.settings, revision: current.revision + 1, updated_at_ms: now };
+        await Promise.resolve();
+        this.pushCatalogChanged({ kind: "provider_instance_upserted", instance });
+        return instance as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_PROBE_HEALTH: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
@@ -1251,74 +1231,43 @@ class FakeGate1LiveTransport implements RpcTransport {
           this.deferredProbeGate = null;
           await gate;
         }
-        const targets = p.instance_id
-          ? this.instances.filter((i) => i.id === p.instance_id)
-          : this.instances;
-        for (const inst of targets) {
-          const probeQuota = this.quotaOnProbeById.get(inst.id);
-          if (probeQuota) {
-            this.quotaOnProbeById.delete(inst.id);
-            inst.quota_availability = { state: "available" };
-            inst.quota_snapshot = probeQuota.quota_snapshot;
-            inst.quota_updated_at_ms = probeQuota.updated_at_ms;
-            this.emit({
-              method: NOTIF_QUOTA_UPDATED,
-              params: {
-                provider_instance_id: inst.id,
-                quota_availability: inst.quota_availability,
-                quota_snapshot: probeQuota.quota_snapshot,
-                updated_at_ms: probeQuota.updated_at_ms,
-              },
-            });
-          }
+        const inst = this.instances.find((i) => i.id === p.instance_id)!;
+        const probeQuota = this.quotaOnProbeById.get(inst.id);
+        if (probeQuota) {
+          this.quotaOnProbeById.delete(inst.id);
+          this.pushQuotaUpdated(inst.id, probeQuota.quota_snapshot, probeQuota.updated_at_ms);
         }
+        const lookupKey = p.model_id ? inst.id + "/" + p.model_id : inst.id;
+        const onceError = this.probeErrorOnceByKey.get(lookupKey);
+        this.probeErrorOnceByKey.delete(lookupKey);
         return {
-          instances: targets.map((inst) => {
-            const lookupKey = p.model_id ? `${inst.id}/${p.model_id}` : inst.id;
-            const onceError = this.probeErrorOnceByKey.get(lookupKey);
-            if (onceError) {
-              this.probeErrorOnceByKey.delete(lookupKey);
-              return {
-                instance_id: inst.id,
-                driver_kind: inst.driver_kind,
-                label: inst.label,
-                health: onceError,
-              };
-            }
-            return {
-              instance_id: inst.id,
-              driver_kind: inst.driver_kind,
-              label: inst.label,
-              health: this.healthOverrides[`${inst.id}/${p.model_id}`] ?? this.healthOverrides[inst.id] ?? {
-                state: "healthy" as const,
-                quota_support: inst.driver_kind === "codex" ? "included_in_health_probe"
-                  : inst.driver_kind === "agy" ? "independent" : "none",
-                supports_system_prompt_append: inst.driver_kind === "agy" ? true : undefined,
-                cli_version: "0.118.0",
-                auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
-                models: [
-                  {
-                    id: "gpt-5.4",
-                    display_name: "gpt-5.4",
-                    is_default: true,
-                    context_window: 272_000,
-                    reasoning_efforts: { state: "supported", options: [{ id: "low" }, { id: "high" }] },
-                  },
-                ],
-                allowed_permission_modes: inst.driver_kind === "codex"
-                  ? [
-                      { id: "read-only", label: "Read-only", description: "Ask before shell" },
-                      { id: "workspace-write", label: "Workspace write" },
-                      { id: "auto", label: "Approve for me" },
-                    ]
-                  : [
-                      { id: "default", label: "Default" },
-                      { id: "auto", label: "Auto" },
-                    ],
-                default_permission_mode: "auto",
+          instance_id: inst.id,
+          health: onceError ?? this.healthOverrides[lookupKey] ?? this.healthOverrides[inst.id] ?? {
+            state: "healthy",
+            supports_system_prompt_append: inst.driver_kind === "agy" ? true : undefined,
+            cli_version: "0.118.0",
+            auth: { state: "authenticated" as const, auth_mode: "chatgpt", plan_type: "plus" },
+            models: [
+              {
+                id: "gpt-5.4",
+                display_name: "gpt-5.4",
+                is_default: true,
+                context_window: 272_000,
+                reasoning_efforts: { state: "supported", options: [{ id: "low" }, { id: "high" }] },
               },
-            };
-          }),
+            ],
+            allowed_permission_modes: inst.driver_kind === "codex"
+              ? [
+                  { id: "read-only", label: "Read-only", description: "Ask before shell" },
+                  { id: "workspace-write", label: "Workspace write" },
+                  { id: "auto", label: "Approve for me" },
+                ]
+              : [
+                  { id: "default", label: "Default" },
+                  { id: "auto", label: "Auto" },
+                ],
+            default_permission_mode: "auto",
+          },
         } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_REFRESH_QUOTA:
@@ -1331,28 +1280,11 @@ class FakeGate1LiveTransport implements RpcTransport {
         if (this.nextRefreshQuotaResult) {
           const result = this.nextRefreshQuotaResult;
           this.nextRefreshQuotaResult = null;
-          for (const q of result.quotas) {
-            if (q.quota_snapshot && q.updated_at_ms != null) {
-              const inst = this.instances.find((i) => i.id === q.instance_id);
-              if (inst) {
-                inst.quota_availability = q.quota_availability;
-                inst.quota_snapshot = q.quota_snapshot;
-                inst.quota_updated_at_ms = q.updated_at_ms;
-              }
-              this.emit({
-                method: NOTIF_QUOTA_UPDATED,
-                params: {
-                  provider_instance_id: q.instance_id,
-                  quota_availability: q.quota_availability,
-                  quota_snapshot: q.quota_snapshot,
-                  updated_at_ms: q.updated_at_ms,
-                },
-              });
-            }
-          }
+          this.emit({ method: NOTIF_QUOTA_UPDATED, params: result });
           return result as RpcMethodMap[M]["result"];
         }
-        return { quotas: [] } as RpcMethodMap[M]["result"];
+        const { instance_id } = params as RpcMethodMap[typeof METHOD_PROVIDER_REFRESH_QUOTA]["params"];
+        return (this.quotasById[instance_id] ?? { instance_id, state: { state: "unknown" } }) as RpcMethodMap[M]["result"];
       case METHOD_THREAD_LIST:
         return { threads: this.threads.map((t) => ({ ...t })) } as RpcMethodMap[M]["result"];
       case METHOD_THREAD_RESOLVE_APPROVAL:
@@ -1502,12 +1434,8 @@ function makeBaseSeed() {
   const instance: ProviderInstance = {
     id: "prv_1",
     driver_kind: "codex",
-    label: "Codex · Live",
-    allow_as_worker: true,
-    isolated_home_dir: "/tmp/harn-dev/accounts/prv_1",
-    quota_availability: { state: "unknown" },
-    quota_snapshot: null,
-    quota_updated_at_ms: null,
+    settings: { label: "Codex · Live", worker_access: "enabled" },
+    revision: 1, isolation: { mode: "managed", home_dir: "/tmp/harn-dev/accounts/prv_1" },
     created_at_ms: now,
     updated_at_ms: now,
   };
@@ -1601,11 +1529,11 @@ class ControllableWebSocket {
       return;
     }
     if (req.method === METHOD_PROVIDER_LIST_INSTANCES) {
-      this.respondOk(req.id, { instances: [] });
+      this.respondOk(req.id, []);
       return;
     }
     if (req.method === METHOD_PROVIDER_PROBE_HEALTH) {
-      this.respondOk(req.id, { instances: [] });
+      this.respondOk(req.id, { instance_id: "prv_1", health: { state: "healthy", models: [] } });
       return;
     }
     this.respondErr(req.id, -32601, `Method not found: ${req.method}`);
@@ -1797,22 +1725,22 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const controller = new WorkbenchController(transport);
     controller.connect(transport);
     await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
-    const update = controller.setProviderWorkerAccess(instance.id, "disabled");
+    const update = controller.updateProviderAccount(instance.id, 1, { ...instance.settings, worker_access: "disabled" });
     controller.disconnect();
     const changed = vi.fn();
     controller.subscribe(changed);
     await update;
     expect(changed).not.toHaveBeenCalled();
-    expect(controller.getSnapshot().providerInstances[0]?.allow_as_worker).toBe(true);
+    expect(controller.getSnapshot().providerInstances[0]?.settings.worker_access).toBe("enabled");
   });
 
-  it("shows provider-specific worker protection and applies access before a catalog echo", async () => {
+  it("shows provider-specific worker protection and applies access from a catalog echo", async () => {
     const { instance } = makeBaseSeed();
     const second: ProviderInstance = {
       ...instance,
       id: "prv_2",
-      label: "Codex · Secondary",
-      isolated_home_dir: "/tmp/harn-dev/accounts/prv_2",
+      settings: { label: "Codex · Secondary", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "managed", home_dir: "/tmp/harn-dev/accounts/prv_2" },
     };
     const transport = new FakeGate1LiveTransport({ instances: [instance, second] });
     const call = vi.spyOn(transport, "call");
@@ -1820,7 +1748,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
     expect(screen.queryByRole("switch", { name: /Allow as worker/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Workers" }));
-    const toggle = await screen.findByRole("switch", { name: `Allow as worker for ${instance.label}` });
+    const toggle = await screen.findByRole("switch", { name: `Allow as worker for ${instance.settings.label}` });
     // Driver-level protection notes appear once per driver group, not once per account.
     expect(screen.getAllByText("Read-only")).toHaveLength(1);
     expect(screen.getAllByText("Isolated write")).toHaveLength(1);
@@ -1831,12 +1759,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(toggle);
     await waitFor(() => expect(toggle).not.toBeChecked());
     expect(screen.getByText("1 of 2 enabled")).toBeVisible();
-    expect(call).toHaveBeenCalledWith(METHOD_PROVIDER_SET_WORKER_ACCESS, {
-      provider_instance_id: instance.id, access: "disabled",
+    expect(call).toHaveBeenCalledWith(METHOD_PROVIDER_UPDATE_INSTANCE, {
+      instance_id: instance.id, expected_revision: 1, settings: { ...instance.settings, worker_access: "disabled" },
     });
     act(() => transport.pushCatalogChanged({
-      kind: "provider_worker_access_updated", instance_id: instance.id,
-      allow_as_worker: true, updated_at_ms: Date.now(),
+      kind: "provider_instance_upserted", instance: { ...instance, revision: 3 },
     }));
     expect(toggle).toBeChecked();
   });
@@ -1920,11 +1847,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const { now, project, workspace, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
       projects: [project], workspaces: [workspace],
-      instances: [instance, { ...instance, id: "target", driver_kind: "cursor", label: "Target" }],
+      instances: [instance, { ...instance, id: "target", driver_kind: "cursor", settings: { label: "Target", worker_access: "enabled" } }],
       healthOverrides: {
         target: {
           state: "healthy", auth: { state: "unknown" }, models: [],
-          quota_support: "none",
           allowed_permission_modes: [{ id: "interactive", label: "" }],
           default_permission_mode: "interactive",
         },
@@ -1994,7 +1920,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const planner = { ...carbon, id: "planner", display_name: "Planner" };
     const health: ProviderHealthStatus = {
       state: "healthy",
-      quota_support: "independent",
       auth: { state: "unknown" },
       models: [neon, carbon, planner],
       allowed_permission_modes: [{ id: "default", label: "Default" }],
@@ -3128,11 +3053,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
   it("refreshes only accounts advertising independent quota on mount and after Refresh", async () => {
     const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
-      instances: [instance, { ...instance, id: "other", driver_kind: "qwen", label: "Other" }],
+      instances: [instance, { ...instance, id: "other", driver_kind: "agy", settings: { label: "Other", worker_access: "enabled" } }],
       healthOverrides: {
         other: {
           state: "healthy",
-          quota_support: "independent",
           auth: { state: "unknown" },
           models: [],
           allowed_permission_modes: [],
@@ -3149,14 +3073,91 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await waitFor(() => expect(queries()).toEqual([expected, expected]));
   });
 
+  it("keeps a removed account draft intact until the author chooses another account", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const other: ProviderInstance = {
+      ...instance, id: "prv_other", settings: { label: "Other", worker_access: "enabled" },
+    };
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace], instances: [instance, other],
+    });
+    render(<App transport={transport} />);
+    const composer = await screen.findByPlaceholderText(/Ask Codex · Live/);
+    fireEvent.change(composer, { target: { value: "Unsent work" } });
+    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+    act(() => transport.pushCatalogChanged({ kind: "provider_instance_removed", instance_id: instance.id }));
+    expect(await screen.findByText(/selected account was removed/i)).toBeVisible();
+    expect(screen.getByDisplayValue("Unsent work")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(transport.threadCreateParams).toEqual([]);
+  });
+
+  it("preserves attachments when a resync drops the selected draft account", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({
+      projects: [project], workspaces: [workspace], instances: [instance],
+    });
+    const controller = new WorkbenchController(transport);
+    controller.connect(transport);
+    try {
+      await waitFor(() => expect(controller.getSnapshot().booted).toBe(true));
+      controller.selectDraftAccount(instance.id);
+      controller.setComposerDraft("Review");
+      controller.addComposerChip({ kind: "dom", label: "Selection", payload: "body" });
+      transport.pushCatalogSnapshot({
+        projects: [project], workspaces: [workspace], threads: [],
+        provider_instances: [{ ...instance, id: "other" }],
+      });
+      expect(controller.getSnapshot()).toMatchObject({
+        draftAccount: { kind: "removed", id: instance.id },
+        composerDraft: "Review",
+        composerChips: [{ label: "Selection" }],
+      });
+      controller.selectDraftAccount("other");
+      expect(controller.getSnapshot().draftAccount).toEqual({ kind: "selected", id: "other" });
+    } finally {
+      controller.disconnect();
+    }
+  });
+
+  it("offers reload and explicit overwrite when another client edits the account", async () => {
+    const { instance } = makeBaseSeed();
+    const transport = new FakeGate1LiveTransport({ instances: [instance] });
+    const call = vi.spyOn(transport, "call");
+    render(<App transport={transport} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit provider Codex · Live" }));
+    const label = screen.getByLabelText("Account label");
+    for (const revision of [2, 3]) {
+      fireEvent.change(label, { target: { value: "My edit" } });
+      const settings = { ...instance.settings, label: "Remote " + revision };
+      act(() => transport.pushCatalogChanged({
+        kind: "provider_instance_upserted", instance: { ...instance, settings, revision },
+      }));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Your edits are still here");
+      expect(label).toHaveValue("My edit");
+      if (revision === 2) {
+        fireEvent.click(screen.getByRole("button", { name: "Reload latest" }));
+        expect(label).toHaveValue("Remote 2");
+      }
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Overwrite latest" }));
+    expect(await screen.findByRole("region", { name: "Provider My edit" })).toBeVisible();
+    expect(call).toHaveBeenLastCalledWith(METHOD_PROVIDER_PROBE_HEALTH, expect.objectContaining({ instance_id: instance.id }));
+    expect(call).toHaveBeenCalledWith(METHOD_PROVIDER_UPDATE_INSTANCE, {
+      instance_id: instance.id, expected_revision: 3, settings: { ...instance.settings, label: "My edit" },
+    });
+  });
+
   it("saves and clears Agy instructions and explains missing append support", async () => {
     const { instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
-      instances: [instance, { ...instance, id: "agy", driver_kind: "agy", label: "Agy" }],
+      instances: [instance, { ...instance, id: "agy", driver_kind: "agy", settings: { label: "Agy", worker_access: "enabled" } }],
       healthOverrides: {
         agy: {
           state: "healthy",
-          quota_support: "independent",
           auth: { state: "unknown" },
           models: [],
           allowed_permission_modes: [],
@@ -3166,20 +3167,23 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     render(<App transport={transport} />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit provider Agy" }));
     const input = await screen.findByLabelText("Additional system instructions");
-    const save = screen.getByRole("button", { name: "Save instructions" });
+    const save = screen.getByRole("button", { name: "Save changes" });
     expect(save).toBeDisabled();
     fireEvent.change(input, { target: { value: "Use short sentences." } });
     expect(await screen.findByRole("alert")).toHaveTextContent("won’t be applied");
     fireEvent.click(save);
-    await screen.findByText("System instructions saved");
+    await screen.findByText("Account saved");
     fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit provider Agy" }));
     const saved = await screen.findByLabelText("Additional system instructions");
     expect(saved).toHaveValue("Use short sentences.");
     fireEvent.change(saved, { target: { value: "   " } });
     fireEvent.click(screen.getByRole("button", { name: "Clear instructions" }));
     await waitFor(() => expect(saved).toHaveValue(""));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -3189,9 +3193,20 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       instances: [{
         ...instance,
         driver_kind: "agy",
-        label: "Agy",
-        quota_updated_at_ms: now,
-        quota_snapshot: {
+        settings: { label: "Agy", worker_access: "enabled" },
+
+      }],
+      healthOverrides: {
+        [instance.id]: {
+          state: "healthy",
+          auth: { state: "unknown" },
+          tier: { id: "test", name: "Test Plan" },
+          models: [],
+          allowed_permission_modes: [],
+        },
+      },
+    });
+    transport.setInstanceQuota(instance.id, {
           buckets: [],
           model_groups: [
             { name: "Gemini", pools: [
@@ -3202,19 +3217,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
               { id: "5h", name: "Five hours" },
             ] },
           ],
-        },
-      }],
-      healthOverrides: {
-        [instance.id]: {
-          state: "healthy",
-          quota_support: "independent",
-          auth: { state: "unknown" },
-          tier: { id: "test", name: "Test Plan" },
-          models: [],
-          allowed_permission_modes: [],
-        },
-      },
-    });
+    }, now);
     render(<App transport={transport} />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
     const card = await screen.findByRole("region", { name: "Provider Agy" });
@@ -3239,11 +3242,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         [instance.id]: {
           state: "healthy",
-          quota_support: "included_in_health_probe",
           cli_version: "0.173.0",
           auth: {
             state: "unauthenticated",
-            login_hint: "Run `codex login` or configure an OpenAI API key.",
+            guidance: { instructions: "Run `codex login` or configure an OpenAI API key.", action: { kind: "run_command", command: "env CODEX_HOME=/tmp/harn-dev/accounts/prv_1 codex -c 'cli_auth_credentials_store=\"file\"' login" } },
           },
           models: [],
           allowed_permission_modes: [],
@@ -3251,11 +3253,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         },
         prv_2: {
           state: "healthy",
-          quota_support: "none",
           cli_version: "0.4.0",
           auth: {
             state: "unauthenticated",
-            login_hint: "Run `qwen auth login` to authenticate.",
+            guidance: { instructions: "Run `qwen auth login` to authenticate.", action: { kind: "open_cli", command: "env HOME=/tmp/harn-dev/accounts/prv_2 XDG_CONFIG_HOME=/tmp/harn-dev/accounts/prv_2/.config XDG_DATA_HOME=/tmp/harn-dev/accounts/prv_2/.local/share XDG_CACHE_HOME=/tmp/harn-dev/accounts/prv_2/.cache XDG_STATE_HOME=/tmp/harn-dev/accounts/prv_2/.local/state qwen" } },
           },
           models: [],
           allowed_permission_modes: [],
@@ -3320,13 +3321,13 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
       // 2. Unauthenticated isolated Codex card renders exact CODEX_HOME login command & honest copy feedback
       const expectedCmd =
-        "CODEX_HOME=/tmp/harn-dev/accounts/prv_1 codex -c 'cli_auth_credentials_store=\"file\"' login";
-      expect(screen.getByText(expectedCmd)).toBeInTheDocument();
+        "env CODEX_HOME=/tmp/harn-dev/accounts/prv_1 codex -c 'cli_auth_credentials_store=\"file\"' login";
+      expect(within(settingsDialog).getByText(expectedCmd)).toBeInTheDocument();
 
       const copyBtn = screen.getByRole("button", { name: "Copy login command for Codex · Live" });
       fireEvent.click(copyBtn);
       await waitFor(() => {
-        expect(screen.getByText(/Failed to copy to clipboard/i)).toBeInTheDocument();
+        expect(screen.getByText(/Copy failed/i)).toBeInTheDocument();
       });
       expect(copyBtn).toHaveTextContent("Copy");
 
@@ -3388,17 +3389,17 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       });
       expect(transport.providerAddParams[0]).toStrictEqual({
         driver_kind: "qwen",
-        label: "Qwen Code",
+        settings: { label: "Qwen Code", worker_access: "enabled" },
         isolation: { mode: "managed" },
       });
 
       // Unauthenticated isolated ACP provider shows all 5 HOME/XDG isolation env vars and copies them
       const expectedAcpEnv =
-        "HOME=/tmp/harn-dev/accounts/prv_2 XDG_CONFIG_HOME=/tmp/harn-dev/accounts/prv_2/.config XDG_DATA_HOME=/tmp/harn-dev/accounts/prv_2/.local/share XDG_CACHE_HOME=/tmp/harn-dev/accounts/prv_2/.cache XDG_STATE_HOME=/tmp/harn-dev/accounts/prv_2/.local/state";
+        "env HOME=/tmp/harn-dev/accounts/prv_2 XDG_CONFIG_HOME=/tmp/harn-dev/accounts/prv_2/.config XDG_DATA_HOME=/tmp/harn-dev/accounts/prv_2/.local/share XDG_CACHE_HOME=/tmp/harn-dev/accounts/prv_2/.cache XDG_STATE_HOME=/tmp/harn-dev/accounts/prv_2/.local/state qwen";
       expect(screen.getByText("Run `qwen auth login` to authenticate.")).toBeInTheDocument();
-      expect(screen.getByText(expectedAcpEnv)).toBeInTheDocument();
+      expect(within(settingsDialog).getByText(expectedAcpEnv)).toBeInTheDocument();
       const copyAcpEnvBtn = screen.getByRole("button", {
-        name: "Copy isolated env for Qwen Code",
+        name: "Copy login command for Qwen Code",
       });
       fireEvent.click(copyAcpEnvBtn);
       await waitFor(() => {
@@ -3473,14 +3474,14 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const codexDefault: ProviderInstance = {
       ...instance,
       id: "prv_codex_default",
-      label: "Codex",
-      isolated_home_dir: null,
+      settings: { label: "Codex", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "host_default" },
     };
     const codexIsolated: ProviderInstance = {
       ...instance,
       id: "prv_codex_iso",
-      label: "Codex Work",
-      isolated_home_dir: "/tmp/harn-dev/accounts/prv_codex_iso",
+      settings: { label: "Codex Work", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "managed", home_dir: "/tmp/harn-dev/accounts/prv_codex_iso" },
     };
     const thread: Thread = {
       id: "thr_1",
@@ -3521,7 +3522,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     ]);
 
     // Referenced account cannot be removed.
-    expect(within(codexGroup).getByRole("button", { name: "Remove provider Codex" })).toBeDisabled();
+    fireEvent.click(within(codexGroup).getByRole("button", { name: "Remove provider Codex" }));
+    expect(await within(codexGroup).findByRole("button", { name: /Active · idle/ })).toBeVisible();
+    expect(within(codexGroup).queryByRole("button", { name: "Remove" })).toBeNull();
+    fireEvent.click(within(codexGroup).getByRole("button", { name: "Cancel" }));
 
     // Adding from the Codex group defaults to managed and disables host default login.
     fireEvent.click(within(codexGroup).getByRole("button", { name: "Add Codex account" }));
@@ -3544,9 +3548,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const groupAgain = await screen.findByRole("region", { name: "Codex" });
     fireEvent.click(within(groupAgain).getByRole("button", { name: "Remove provider Codex Work" }));
     expect(
-      within(groupAgain).getByText(/Its isolated account directory on disk will also be deleted/i),
+      await within(groupAgain).findByText(/Credentials will remain on disk/i),
     ).toBeInTheDocument();
-    fireEvent.click(within(groupAgain).getByRole("button", { name: "Confirm remove Codex Work" }));
+    fireEvent.click(within(groupAgain).getByRole("button", { name: "Remove" }));
     await waitFor(() => {
       expect(screen.queryByRole("region", { name: "Provider Codex Work" })).not.toBeInTheDocument();
     });
@@ -6365,7 +6369,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const acpInstance: ProviderInstance = {
       ...instance,
       driver_kind: "agy",
-      label: "Agy · Slow Probe",
+      settings: { label: "Agy · Slow Probe", worker_access: "enabled" },
     };
     let releaseProbe!: () => void;
     const transport = new FakeGate1LiveTransport({
@@ -6375,7 +6379,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       healthOverrides: {
         [acpInstance.id]: {
           state: "healthy",
-          quota_support: "independent",
           cli_version: "1.2.3",
           auth: { state: "unknown" },
           models: [{ id: "claude-sonnet", display_name: "Claude Sonnet", is_default: true, reasoning_efforts: { state: "unsupported" } }],
@@ -6655,17 +6658,13 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       ...instance,
       id: "prv_acp_early",
       driver_kind: "agy",
-      label: "Agy · Early",
+      settings: { label: "Agy · Early", worker_access: "enabled" },
     };
     const codexInstance: ProviderInstance = {
       id: "prv_codex_fast",
       driver_kind: "codex",
-      label: "Codex · Fast",
-      allow_as_worker: true,
-      isolated_home_dir: null,
-      quota_availability: { state: "unknown" },
-      quota_snapshot: null,
-      quota_updated_at_ms: null,
+      settings: { label: "Codex · Fast", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "host_default" },
       created_at_ms: now,
       updated_at_ms: now,
     };
@@ -6683,7 +6682,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     };
     const acpHealth: ProviderHealthStatus = {
       state: "healthy",
-      quota_support: "independent",
       cli_version: "1.5.30",
       auth: { state: "unknown" },
       models: [neon, carbon],
@@ -6695,7 +6693,6 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     };
     const codexHealth: ProviderHealthStatus = {
       state: "healthy",
-      quota_support: "included_in_health_probe",
       cli_version: "0.177.3",
       auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
       models: [{ id: "gpt-5.4-fast", display_name: "GPT-5.4 Fast", is_default: true, reasoning_efforts: { state: "unsupported" } }],
@@ -7014,10 +7011,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await waitFor(() =>
       expect(screen.getByRole("region", { name: "Provider Extra Account" })).toBeInTheDocument(),
     );
-    await act(async () => {
-      transport.pushQuotaUpdated(
-        instance.id,
-        {
+    const snapshot = {
           model_groups: [],
           plan_type: "pro",
           ordinary_usage_allowed: true,
@@ -7028,20 +7022,22 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
               primary: { used_percent: 88, window_duration_mins: 300, resets_at_ms: null },
             },
           ],
-        },
+        };
+    await act(async () => {
+      transport.pushQuotaUpdated(instance.id, snapshot,
         now + 50_000,
       );
     });
     expect(
-      within(screen.getByRole("region", { name: `Provider ${instance.label}` })).getByText(/88%/),
+      within(screen.getByRole("region", { name: `Provider ${instance.settings.label}` })).getByText(/88%/),
     ).toBeInTheDocument();
     await act(async () => {
       transport.emit({
         method: NOTIF_QUOTA_UPDATED,
-        params: { provider_instance_id: instance.id, quota_availability: { state: "rate_limited" } },
+        params: { instance_id: instance.id, state: { state: "rate_limited" }, snapshot, snapshot_at_ms: now + 50_000 },
       });
     });
-    const provider = within(screen.getByRole("region", { name: `Provider ${instance.label}` }));
+    const provider = within(screen.getByRole("region", { name: `Provider ${instance.settings.label}` }));
     expect(provider.getByText("Rate limited")).toBeInTheDocument();
     expect(provider.getByText(/88%/)).toBeInTheDocument();
     expect(listCalls()).toEqual([]);
@@ -7123,25 +7119,16 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const instance: ProviderInstance = {
       id: "prv_sync_codex",
       driver_kind: "codex",
-      label: "Codex Sync",
-      allow_as_worker: true,
-      isolated_home_dir: null,
-      quota_availability: { state: "available" },
-      quota_snapshot: makeQuota(25, true),
-      quota_updated_at_ms: sharedTs,
+      settings: { label: "Codex Sync", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "host_default" },
       created_at_ms: now,
       updated_at_ms: now,
     };
     const agyInstance: ProviderInstance = {
       id: "prv_sync_agy",
       driver_kind: "agy",
-      label: "Agy Sync",
-      allow_as_worker: true,
-      isolated_home_dir: null,
-      system_prompt_append: null,
-      quota_availability: { state: "available" },
-      quota_snapshot: makeQuota(10, true),
-      quota_updated_at_ms: sharedTs,
+      settings: { label: "Agy Sync", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "host_default" },
       created_at_ms: now,
       updated_at_ms: now,
     };
@@ -7151,6 +7138,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       instances: [instance, agyInstance],
       threads: [],
     });
+    transport.setInstanceQuota(instance.id, makeQuota(25, true), sharedTs);
+    transport.setInstanceQuota(agyInstance.id, makeQuota(10, true), sharedTs);
 
     const listRpcCalls = () =>
       transport.calls.filter(
@@ -7319,17 +7308,16 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     // 5. Agy `system_prompt_append` and `quota.updated` (including equal-ms ties) never clobber each other.
     await act(async () => {
-      await result.current.setProviderSystemPrompt(agyInstance.id, "Use short sentences.");
+      await result.current.updateProviderAccount(agyInstance.id, 1, { ...agyInstance.settings, system_prompt: "Use short sentences." });
     });
     act(() => {
       transport.pushQuotaUpdated(agyInstance.id, makeQuota(88, false), sharedTs, { state: "rate_limited" });
     });
     expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
-      system_prompt_append: "Use short sentences.",
-      quota_updated_at_ms: sharedTs,
+      settings: { system_prompt: "Use short sentences." },
     });
     expect(
-      result.current.providerInstances.find((p) => p.id === agyInstance.id)?.quota_snapshot
+      result.current.quotasById[agyInstance.id]?.snapshot
         ?.buckets[0]?.primary?.used_percent,
     ).toBe(88);
 
@@ -7339,24 +7327,22 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       await result.current.probeProviderHealth(agyInstance.id);
     });
     expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
-      system_prompt_append: "Use short sentences.",
-      quota_updated_at_ms: sharedTs,
+      settings: { system_prompt: "Use short sentences." },
     });
     expect(
-      result.current.providerInstances.find((p) => p.id === agyInstance.id)?.quota_snapshot
+      result.current.quotasById[agyInstance.id]?.snapshot
         ?.buckets[0]?.primary?.used_percent,
     ).toBe(42);
 
-    // Subsequent `provider.set_system_prompt` preserves the latest quota snapshot.
+    // Subsequent `provider.update_instance` preserves the latest quota snapshot.
     await act(async () => {
-      await result.current.setProviderSystemPrompt(agyInstance.id, "Stay terse.");
+      await result.current.updateProviderAccount(agyInstance.id, 2, { ...agyInstance.settings, system_prompt: "Stay terse." });
     });
     expect(result.current.providerInstances.find((p) => p.id === agyInstance.id)).toMatchObject({
-      system_prompt_append: "Stay terse.",
-      quota_updated_at_ms: sharedTs,
+      settings: { system_prompt: "Stay terse." },
     });
     expect(
-      result.current.providerInstances.find((p) => p.id === agyInstance.id)?.quota_snapshot
+      result.current.quotasById[agyInstance.id]?.snapshot
         ?.buckets[0]?.primary?.used_percent,
     ).toBe(42);
 
@@ -7548,10 +7534,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     const inst2: ProviderInstance = {
       id: "prv_live_2",
       driver_kind: "agy",
-      label: "Agy Live",
-      allow_as_worker: true,
-      isolated_home_dir: null,
-      quota_availability: { state: "unknown" },
+      settings: { label: "Agy Live", worker_access: "enabled" },
+      revision: 1, isolation: { mode: "host_default" },
       created_at_ms: now,
       updated_at_ms: now,
     };
@@ -7640,19 +7624,19 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       {
         method: NOTIF_QUOTA_UPDATED,
         params: {
-          provider_instance_id: inst1.id,
-          quota_availability: { state: "available" },
-          quota_snapshot: makeQuota(35),
-          updated_at_ms: now + 100,
+          instance_id: inst1.id,
+          state: { state: "available" },
+          snapshot: makeQuota(35),
+          snapshot_at_ms: now + 100,
         },
       },
       {
         method: NOTIF_QUOTA_UPDATED,
         params: {
-          provider_instance_id: inst2.id,
-          quota_availability: { state: "available" },
-          quota_snapshot: makeQuota(72),
-          updated_at_ms: now + 101,
+          instance_id: inst2.id,
+          state: { state: "available" },
+          snapshot: makeQuota(72),
+          snapshot_at_ms: now + 101,
         },
       },
     ];
@@ -7701,7 +7685,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(bootedSnap.focusCounts).toEqual({ needs_decision: 1, ready: 1, error: 0 });
     expect(
       bootedSnap.providerInstances.map(
-        (p) => p.quota_snapshot?.buckets[0]?.primary?.used_percent ?? null,
+        (p) => bootedSnap.quotasById[p.id]?.snapshot?.buckets[0]?.primary?.used_percent ?? null,
       ),
     ).toEqual([35, 72]);
 

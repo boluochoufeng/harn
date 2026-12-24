@@ -140,7 +140,7 @@ mod tests {
             serde_json::from_value(json!({
             "batch_id":"b","workspace_id":"w","parent_thread_id":"p","created_at_ms":1,"origin":{"kind":"explicit"},"wake_mode":mode,
             "runs":[{"run_id":"run","worker_thread_id":"worker","child_turn_id":"t","workspace":{"mode":"inherit"},"write_access":"read_only",
-            "provider":{"driver_kind":"codex","label":"Provider"},"brief":"task","status":status,"created_at_ms":1}]
+            "provider":{"instance_id":"account","driver_kind":"codex","label":"Provider"},"brief":"task","status":status,"created_at_ms":1}]
         })).unwrap()
         };
         let running = json!({"state":"running"});

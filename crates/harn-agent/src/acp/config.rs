@@ -52,11 +52,11 @@ pub(super) struct AcpVendorPreset {
     /// Selects how the session translates this vendor’s events.
     pub(super) dialect: AcpDialect,
     /// Names the agent CLI on PATH.
-    executable: &'static str,
+    executable: String,
     /// Enables ACP over stdio.
     args: &'static [&'static str],
     /// Identifies agents that omit implementation metadata during initialization.
-    pub(super) display_name: &'static str,
+    pub(super) display_name: String,
     /// Defines the scope of token counters reported by the agent.
     pub(super) prompt_accounting: PromptAccounting,
     /// Allows saved instructions to be applied if the CLI advertises support.
@@ -72,7 +72,8 @@ pub(super) struct AcpVendorPreset {
 
 impl AcpVendorPreset {
     /// Returns the fixed launch command and capabilities for an adapted agent.
-    pub(super) const fn for_agent(agent: AcpAgent) -> Self {
+    pub(super) fn for_agent(agent: AcpAgent) -> Self {
+        let descriptor = harn_protocol::driver_descriptor(agent.driver_kind());
         let standard = AcpDialect {
             usage_ends_model_step: false,
             classify_invoke_subagent: false,
@@ -87,34 +88,37 @@ impl AcpVendorPreset {
                     filter_forwarded_child_tools: true,
                     restart_runtime_after_interrupt: true,
                 },
-                executable: "agy",
+                executable: descriptor.executable,
                 args: &["acp", "--disable-telemetry"],
-                display_name: "Antigravity",
+                display_name: descriptor.display_name,
                 prompt_accounting: PromptAccounting::AgyTurn,
-                accepts_system_prompt_append: true,
-                quota_support: ProviderQuotaSupport::Independent,
+                accepts_system_prompt_append: descriptor.system_prompt
+                    == harn_protocol::SystemPromptSupport::RequiresAgentAdvertisement,
+                quota_support: descriptor.quota_support,
                 eager_per_model_effort_probe: true,
                 preferred_default_modes: &["auto", "accept-edits", "default"],
             },
             AcpAgent::Qwen => Self {
-                executable: "qwen",
+                executable: descriptor.executable,
                 args: &["--acp"],
-                display_name: "Qwen Code",
+                display_name: descriptor.display_name,
                 dialect: standard,
                 prompt_accounting: PromptAccounting::Session,
-                accepts_system_prompt_append: false,
-                quota_support: ProviderQuotaSupport::None,
+                accepts_system_prompt_append: descriptor.system_prompt
+                    == harn_protocol::SystemPromptSupport::RequiresAgentAdvertisement,
+                quota_support: descriptor.quota_support,
                 eager_per_model_effort_probe: false,
                 preferred_default_modes: &["auto", "acceptEdits", "default"],
             },
             AcpAgent::Cursor => Self {
-                executable: "cursor-agent",
+                executable: descriptor.executable,
                 args: &["acp"],
-                display_name: "Cursor Agent",
+                display_name: descriptor.display_name,
                 dialect: standard,
                 prompt_accounting: PromptAccounting::Session,
-                accepts_system_prompt_append: false,
-                quota_support: ProviderQuotaSupport::None,
+                accepts_system_prompt_append: descriptor.system_prompt
+                    == harn_protocol::SystemPromptSupport::RequiresAgentAdvertisement,
+                quota_support: descriptor.quota_support,
                 eager_per_model_effort_probe: false,
                 preferred_default_modes: &["agent"],
             },
@@ -192,9 +196,7 @@ pub(super) fn unavailable(driver: DriverKind, detail: String) -> DriverError {
     DriverError::CliNotInstalled {
         driver,
         detail,
-        install_hint: Some(
-            "Install the configured agent CLI and ensure its executable is on PATH.".to_owned(),
-        ),
+        install_hint: Some(harn_protocol::driver_descriptor(driver).install.summary),
     }
 }
 

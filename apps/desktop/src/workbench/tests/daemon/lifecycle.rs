@@ -950,7 +950,7 @@ fn thread_confirmation_reacts_to_queues_worker_runs_and_delivery(cx: &mut TestAp
                 "origin":{"kind":"explicit"},"wake_mode":"auto","runs":[{
                     "run_id":"run","worker_thread_id":"Review","child_turn_id":"turn",
                     "workspace":{"mode":"inherit"},"write_access":"read_only",
-                    "provider":{"driver_kind":"codex","label":"Codex"},"brief":"test",
+                    "provider":{"instance_id":"account","driver_kind":"codex","label":"Codex"},"brief":"test",
                     "status":status,"created_at_ms":1
                 }]
             }

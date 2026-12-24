@@ -6,6 +6,8 @@ use std::collections::HashMap;
 /// Identifies an account or a model-specific probe within one catalog projection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ProbeKey {
+    /// Separates results across account edits.
+    pub(crate) revision: u64,
     /// Identifies the configured account.
     pub(crate) provider: ProviderInstanceId,
     /// Narrows capability discovery to a single model.
@@ -95,6 +97,7 @@ mod tests {
     fn model_results_remain_scoped_to_the_requested_account_and_model() {
         let mut probes = Probes::default();
         let key = ProbeKey {
+            revision: 1,
             provider: "provider".parse().unwrap(),
             model: Some("model".into()),
         };
@@ -103,8 +106,7 @@ mod tests {
             .unwrap();
         let health = ProviderInstanceHealth {
             instance_id: key.provider.clone(),
-            driver_kind: harn_protocol::DriverKind::Agy,
-            label: "Agent".into(),
+
             health: harn_protocol::ProviderHealthStatus::Unavailable {
                 error: harn_protocol::RpcErrorObject::internal_error("missing driver"),
             },
@@ -120,6 +122,7 @@ mod tests {
     #[test]
     fn coalesces_per_key_and_rejects_late_replies_after_reset() {
         let key = ProbeKey {
+            revision: 1,
             provider: "provider".parse().unwrap(),
             model: None,
         };

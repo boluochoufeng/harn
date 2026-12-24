@@ -6,6 +6,12 @@ use harn_protocol::ProtocolError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    /// Reports a stale provider revision.
+    #[error("provider settings changed")]
+    ProviderConflict {
+        /// Supplies the authoritative configuration.
+        current: Box<crate::ProviderInstanceRecord>,
+    },
     /// Rejects a write based on stale annotation revisions.
     #[error("annotation revisions changed: {annotation_ids:?}")]
     AnnotationConflict {

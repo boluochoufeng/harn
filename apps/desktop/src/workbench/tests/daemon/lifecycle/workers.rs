@@ -27,7 +27,7 @@ pub(super) fn batch(id: &str, mode: &str, states: Vec<Value>) -> Value {
     let runs=states.into_iter().enumerate().map(|(i,status)|json!({
         "run_id":format!("{id}{i}"),"worker_thread_id":"Review","child_turn_id":"target",
         "workspace":{"mode":"isolated","workspace_id":"child","branch_or_change":"feature/worker","base_ref":"main"},
-        "write_access":"read_write","provider":{"driver_kind":"codex","label":"Local"},
+        "write_access":"read_write","provider":{"instance_id":"account","driver_kind":"codex","label":"Local"},
         "brief":"task","status":status,"created_at_ms":1
     })).collect::<Vec<_>>();
     json!({"batch_id":id,"workspace_id":"main","parent_thread_id":"Build","created_at_ms":1,

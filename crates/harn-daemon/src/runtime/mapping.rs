@@ -4,11 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use harn_agent::{DriverError, DriverEvent, EventStream, TurnFailure, TurnFailureKind};
-use harn_ledger::QuotaAvailability;
+
 use harn_protocol::{
     AgentActivityEvent, AssistantMessageEvent, ErrorEvent, EventPayload, PlanUpdatedEvent, Project,
-    ProviderInstance, QueuedMessage, QuotaSnapshot, ReasoningEvent, RpcErrorKind, RpcErrorObject,
-    StreamDelta, Thread, ThreadEvent, ToolCallEvent, ToolResultEvent, UserMessageEvent, Workspace,
+    ProviderInstance, QueuedMessage, ReasoningEvent, RpcErrorKind, RpcErrorObject, StreamDelta,
+    Thread, ThreadEvent, ToolCallEvent, ToolResultEvent, UserMessageEvent, Workspace,
 };
 use harn_store::{
     ProjectRecord, ProviderInstanceRecord, StoreError, StoredEvent, ThreadRecord, WorkspaceRecord,
@@ -44,9 +44,9 @@ pub fn map_driver_error(err: &DriverError) -> RpcErrorObject {
             },
             err.to_string(),
         ),
-        DriverError::Unauthenticated { login_hint, .. } => RpcErrorObject::from_kind(
-            RpcErrorKind::DriverUnavailable {
-                install_hint: login_hint.clone(),
+        DriverError::Unauthenticated { guidance, .. } => RpcErrorObject::from_kind(
+            RpcErrorKind::AuthenticationRequired {
+                guidance: guidance.clone(),
             },
             err.to_string(),
         ),
@@ -77,9 +77,8 @@ pub(crate) fn map_create_error(err: &StoreError, entity: &'static str) -> RpcErr
 
 pub(super) fn classify_driver_error_code(err: &DriverError) -> (&'static str, Option<i64>) {
     match err {
-        DriverError::CliNotInstalled { .. } | DriverError::Unauthenticated { .. } => {
-            ("driver_unavailable", None)
-        }
+        DriverError::Unauthenticated { .. } => ("authentication_required", None),
+        DriverError::CliNotInstalled { .. } => ("driver_unavailable", None),
         DriverError::RateLimited { reset_at_ms, .. } => ("rate_limited", *reset_at_ms),
         DriverError::ContextWindowExceeded { .. } => ("context_window_exceeded", None),
         DriverError::SessionClosed => ("driver_crashed", None),
@@ -90,7 +89,7 @@ pub(super) fn classify_driver_error_code(err: &DriverError) -> (&'static str, Op
 pub(super) fn classify_turn_failure(failure: &TurnFailure) -> (String, Option<i64>) {
     match &failure.kind {
         TurnFailureKind::RateLimited { reset_at_ms } => ("rate_limited".to_owned(), *reset_at_ms),
-        TurnFailureKind::Unauthorized { .. } => ("driver_unavailable".to_owned(), None),
+        TurnFailureKind::Unauthorized { .. } => ("authentication_required".to_owned(), None),
         TurnFailureKind::ContextWindowExceeded => ("context_window_exceeded".to_owned(), None),
         TurnFailureKind::ServerOverloaded => ("server_overloaded".to_owned(), None),
         TurnFailureKind::SandboxError => ("sandbox_error".to_owned(), None),
@@ -153,10 +152,6 @@ pub(crate) fn resolve_optional_label(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn parse_optional_quota(raw: Option<&str>) -> Option<QuotaSnapshot> {
-    raw.and_then(|json_str| serde_json::from_str::<QuotaSnapshot>(json_str).ok())
-}
-
 pub(crate) fn project_to_dto(record: ProjectRecord) -> Project {
     Project {
         id: record.id,
@@ -188,23 +183,61 @@ pub(crate) fn workspace_to_dto(record: WorkspaceRecord) -> Workspace {
     }
 }
 
+/// Resolves the private credential directory for managed accounts.
+pub(super) fn managed_home(
+    homes: &harn_ledger::AccountHomes,
+    record: &ProviderInstanceRecord,
+) -> Option<PathBuf> {
+    (record.isolation == harn_protocol::HomeIsolation::Managed).then(|| {
+        homes
+            .resolve_home_dir(&record.id)
+            .expect("daemon-generated account IDs are safe path segments")
+    })
+}
+
+/// Materializes account isolation using the current daemon data directory.
 pub(super) fn provider_to_dto(
     record: ProviderInstanceRecord,
-    quota_availability: QuotaAvailability,
+    homes: &harn_ledger::AccountHomes,
 ) -> ProviderInstance {
-    let quota_snapshot = parse_optional_quota(record.quota_snapshot_json.as_deref());
+    use harn_protocol::{ProviderIsolation, ProviderSettings};
+    let isolation = match managed_home(homes, &record) {
+        Some(home) => ProviderIsolation::Managed {
+            home_dir: home.display().to_string(),
+        },
+        None => ProviderIsolation::HostDefault,
+    };
     ProviderInstance {
-        allow_as_worker: record.allow_as_worker,
         id: record.id,
         driver_kind: record.driver_kind,
-        label: record.label,
-        isolated_home_dir: record.isolated_home_dir,
-        system_prompt_append: record.system_prompt_append,
-        quota_snapshot,
-        quota_availability,
-        quota_updated_at_ms: record.quota_updated_at_ms,
+        isolation,
+        settings: ProviderSettings {
+            label: record.label,
+            system_prompt: record.system_prompt,
+            worker_access: record.worker_access,
+        },
+        revision: record.revision,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
+    }
+}
+
+/// Includes the materialized account in revision conflicts and reports duplicate labels.
+pub(super) fn map_provider_error(
+    err: &StoreError,
+    homes: &harn_ledger::AccountHomes,
+) -> RpcErrorObject {
+    match err {
+        StoreError::ProviderConflict { current } => RpcErrorObject::from_kind(
+            RpcErrorKind::ProviderConflict {
+                current: Box::new(provider_to_dto((**current).clone(), homes)),
+            },
+            err.to_string(),
+        ),
+        StoreError::ConstraintViolation { .. } => RpcErrorObject::invalid_params(
+            "an account with that label already exists for this driver",
+        ),
+        _ => map_store_error(err),
     }
 }
 
@@ -352,6 +385,7 @@ pub(super) fn map_durable_content_driver_event(event: &DriverEvent) -> Option<Ev
             additional_details,
             ..
         } => Some(EventPayload::Error(ErrorEvent {
+            auth_guidance: None,
             code: "transient_error".to_owned(),
             message: message.clone(),
             transient: true,
@@ -500,6 +534,18 @@ mod tests {
             Some(&RpcErrorKind::DriverUnavailable {
                 install_hint: Some("npm i -g @openai/codex".to_owned()),
             })
+        );
+
+        let guidance = harn_agent::build_auth_guidance(DriverKind::Codex, None, None);
+        let login = map_driver_error(&DriverError::Unauthenticated {
+            driver: DriverKind::Codex,
+            detail: "sign in".into(),
+            guidance: guidance.clone(),
+        });
+        assert_eq!(login.code, harn_protocol::RPC_CODE_AUTHENTICATION_REQUIRED);
+        assert_eq!(
+            login.kind(),
+            Some(&RpcErrorKind::AuthenticationRequired { guidance })
         );
 
         let rate_limited = DriverError::RateLimited {

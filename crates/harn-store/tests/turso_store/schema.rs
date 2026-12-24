@@ -134,7 +134,7 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
 
     // ON DELETE RESTRICT: provider_instances referenced by threads cannot be deleted.
     let restrict_err = store
-        .delete_provider_instance(&seed.provider)
+        .delete_provider_instance(&seed.provider, 1)
         .await
         .unwrap_err();
     assert!(
@@ -152,7 +152,7 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
 
     // Once unreferenced, provider_instance can be deleted cleanly.
     store
-        .delete_provider_instance(&seed.provider)
+        .delete_provider_instance(&seed.provider, 1)
         .await
         .unwrap();
 
@@ -185,7 +185,7 @@ async fn foreign_key_restrict_set_null_cascade_and_not_found() {
         })
     ));
     assert!(matches!(
-        store.delete_provider_instance(&seed.provider).await,
+        store.delete_provider_instance(&seed.provider, 1).await,
         Err(StoreError::NotFound {
             entity: "provider_instance",
             ..
@@ -211,7 +211,9 @@ async fn provider_drivers_round_trip() {
                 id: ProviderInstanceId::try_new(format!("prv_{driver_kind}")).unwrap(),
                 driver_kind,
                 label: driver_kind.to_string(),
-                isolated_home_dir: Some(format!("/home/{driver_kind}")),
+                system_prompt: None,
+                worker_access: Default::default(),
+                isolation: harn_protocol::HomeIsolation::Managed,
                 created_at_ms: 1_200,
             })
             .await
@@ -240,7 +242,9 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
             id: codex_default.clone(),
             driver_kind: DriverKind::Codex,
             label: "Primary".to_owned(),
-            isolated_home_dir: None,
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::HostDefault,
             created_at_ms: 1_000,
         })
         .await
@@ -252,7 +256,9 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
             id: ProviderInstanceId::try_new("prv_codex_default_2").unwrap(),
             driver_kind: DriverKind::Codex,
             label: "Secondary".to_owned(),
-            isolated_home_dir: None,
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::HostDefault,
             created_at_ms: 1_100,
         })
         .await
@@ -268,7 +274,9 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
             id: ProviderInstanceId::try_new("prv_codex_iso_dup").unwrap(),
             driver_kind: DriverKind::Codex,
             label: "primary".to_owned(),
-            isolated_home_dir: Some("/home/harn/accounts/prv_codex_iso_dup".to_owned()),
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::Managed,
             created_at_ms: 1_200,
         })
         .await
@@ -282,7 +290,9 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
                 id: ProviderInstanceId::try_new(id).unwrap(),
                 driver_kind: DriverKind::Codex,
                 label: label.to_owned(),
-                isolated_home_dir: Some(format!("/home/harn/accounts/{id}")),
+                system_prompt: None,
+                worker_access: Default::default(),
+                isolation: harn_protocol::HomeIsolation::Managed,
                 created_at_ms: 1_300,
             })
             .await
@@ -295,7 +305,9 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
             id: ProviderInstanceId::try_new("prv_agy_default").unwrap(),
             driver_kind: DriverKind::Agy,
             label: "Primary".to_owned(),
-            isolated_home_dir: None,
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::HostDefault,
             created_at_ms: 1_400,
         })
         .await
@@ -303,7 +315,7 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
 
     // Deleting the host_default instance lets a new one be created.
     store
-        .delete_provider_instance(&codex_default)
+        .delete_provider_instance(&codex_default, 1)
         .await
         .unwrap();
     store
@@ -311,7 +323,9 @@ async fn provider_instances_enforce_unique_host_default_and_driver_label() {
             id: ProviderInstanceId::try_new("prv_codex_default_new").unwrap(),
             driver_kind: DriverKind::Codex,
             label: "Primary".to_owned(),
-            isolated_home_dir: None,
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::HostDefault,
             created_at_ms: 1_500,
         })
         .await

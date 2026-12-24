@@ -262,8 +262,7 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
                 .query_cached(
-                    "SELECT id, driver_kind, label, isolated_home_dir, \
-                            quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append, allow_as_worker \
+                    "SELECT id, driver_kind, isolation, label, system_prompt, worker_access, revision, created_at_ms, updated_at_ms \
                      FROM provider_instances \
                      WHERE id = ?1",
                     [Value::Text(instance_id)],
@@ -289,8 +288,7 @@ impl TursoStore {
             let guard = self.read_pool.acquire().await?;
             let mut rows = guard
                 .query_cached(
-                    "SELECT id, driver_kind, label, isolated_home_dir, \
-                            quota_snapshot_json, quota_updated_at_ms, created_at_ms, updated_at_ms, system_prompt_append, allow_as_worker \
+                    "SELECT id, driver_kind, isolation, label, system_prompt, worker_access, revision, created_at_ms, updated_at_ms \
                      FROM provider_instances \
                      ORDER BY created_at_ms ASC, id ASC",
                     (),
@@ -308,6 +306,74 @@ impl TursoStore {
         })
     }
 
+    /// Reads durable quota reports and runtime limits in account order.
+    pub(super) fn list_provider_quotas_read(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<crate::ProviderQuotaRecord>, StoreError>> {
+        use super::codec::{opt_i64, opt_text, req_text};
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let mut rows = guard.query_cached(
+                "SELECT instance_id, snapshot_json, snapshot_at_ms, limited_at_ms, limit_reset_at_ms
+                 FROM provider_quotas ORDER BY instance_id", (),
+            ).await.map_err(map_turso_error)?;
+            let mut records = Vec::new();
+            while let Some(row) = rows.next().await.map_err(map_turso_error)? {
+                records.push(crate::ProviderQuotaRecord {
+                    instance_id: ProviderInstanceId::try_new(req_text(
+                        &row,
+                        0,
+                        "provider_quotas.instance_id",
+                    )?)?,
+                    snapshot_json: opt_text(&row, 1, "provider_quotas.snapshot_json")?,
+                    snapshot_at_ms: opt_i64(&row, 2, "provider_quotas.snapshot_at_ms")?,
+                    limited_at_ms: opt_i64(&row, 3, "provider_quotas.limited_at_ms")?,
+                    limit_reset_at_ms: opt_i64(&row, 4, "provider_quotas.limit_reset_at_ms")?,
+                });
+            }
+            drop(rows);
+            guard.recycle();
+            Ok(records)
+        })
+    }
+    /// Resolves workspace and project names for threads blocking account removal.
+    pub(super) fn list_provider_referencing_threads_read(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> BoxFuture<'_, Result<Vec<harn_protocol::ProviderReferencingThread>, StoreError>> {
+        let id = instance_id.to_string();
+        use super::codec::{decode_role, decode_thread_status_at, req_text};
+        Box::pin(async move {
+            let guard = self.read_pool.acquire().await?;
+            let mut rows = guard.query_cached(
+                "SELECT t.id, w.id, w.name, p.id, p.name, t.title, t.status, t.active_turn_id,
+                        t.pending_approval_id, t.error_code, t.error_message, t.dispatch_depth
+                 FROM threads t
+                 JOIN workspaces w ON w.id = t.workspace_id
+                 JOIN projects p ON p.id = w.project_id
+                 WHERE t.provider_instance_id = ?1
+                 ORDER BY CASE WHEN t.status IN ('running', 'needs_decision', 'error') THEN 0 ELSE 1 END,
+                          t.updated_at_ms DESC, t.id ASC",
+                [id],
+            ).await.map_err(map_turso_error)?;
+            let mut records = Vec::new();
+            while let Some(row) = rows.next().await.map_err(map_turso_error)? {
+                records.push(harn_protocol::ProviderReferencingThread {
+                    thread_id: ThreadId::try_new(req_text(&row, 0, "threads.id")?)?,
+                    workspace_id: WorkspaceId::try_new(req_text(&row, 1, "workspaces.id")?)?,
+                    workspace_name: req_text(&row, 2, "workspaces.name")?,
+                    project_id: ProjectId::try_new(req_text(&row, 3, "projects.id")?)?,
+                    project_name: req_text(&row, 4, "projects.name")?,
+                    title: req_text(&row, 5, "threads.title")?,
+                    status: decode_thread_status_at(&row, 6)?,
+                    role: decode_role(&row, 11)?,
+                });
+            }
+            drop(rows);
+            guard.recycle();
+            Ok(records)
+        })
+    }
     pub(super) fn get_thread_read(
         &self,
         thread_id: &ThreadId,

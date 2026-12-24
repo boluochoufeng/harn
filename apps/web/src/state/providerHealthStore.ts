@@ -9,6 +9,7 @@ import {
 import type { RpcTransport } from "@/rpc";
 
 export interface ProviderHealthHost {
+  getProviders: () => readonly ProviderInstance[];
   getTransport: () => RpcTransport;
   notify: (message: string) => void;
   onStateChange: () => void;
@@ -16,116 +17,80 @@ export interface ProviderHealthHost {
 
 export class ProviderHealthStore {
   private providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth> = {};
-  private healthProbeSeq = 0;
-  private lastHealthUpdateSeqById: Record<ProviderInstanceId, number> = {};
-  private readonly modelProbes = new WeakMap<ModelInfo, Promise<void>>();
+  private seq = 0;
+  private readonly revisions = new Map<string, number>();
+  private readonly tickets = new Map<string, number>();
+  private readonly models = new Map<string, Promise<void>>();
 
   constructor(private readonly host: ProviderHealthHost) {}
 
-  getHealthById(): Record<ProviderInstanceId, ProviderInstanceHealth> {
+  getHealthById() {
     return this.providerHealthById;
   }
 
   reset(): void {
-    this.lastHealthUpdateSeqById = {};
-    if (Object.keys(this.providerHealthById).length === 0) return;
+    this.revisions.clear();
+    this.tickets.clear();
+    this.models.clear();
     this.providerHealthById = {};
     this.host.onStateChange();
   }
 
-  pruneToIds(survivingIds: ReadonlySet<ProviderInstanceId>): void {
-    this.applyHealthInstances([], this.healthProbeSeq, { pruneToIds: survivingIds });
+  syncCatalog(accounts: readonly ProviderInstance[]): ProviderInstance[] {
+    const revisions = new Map(accounts.map((p) => [p.id, p.revision]));
+    const changed = accounts.filter((p) => this.revisions.get(p.id) !== p.revision);
+    const invalid = new Set<ProviderInstanceId>();
+    for (const [id, revision] of this.revisions) {
+      if (revision !== revisions.get(id)) invalid.add(id);
+    }
+    this.removeInstances(invalid);
+    for (const p of changed) this.revisions.set(p.id, p.revision);
+    return changed;
   }
 
-  /** Drops removed accounts and fences out older in-flight probes for those IDs. */
-  removeInstances(removedIds: ReadonlySet<ProviderInstanceId>): void {
-    if (removedIds.size === 0) return;
-    const seq = ++this.healthProbeSeq;
-    let changed = false;
-    let next = this.providerHealthById;
-    for (const id of removedIds) {
-      this.lastHealthUpdateSeqById[id] = seq;
-      if (id in next) {
-        if (next === this.providerHealthById) next = { ...next };
-        delete next[id];
-        changed = true;
-      }
+  removeInstances(ids: ReadonlySet<string>): void {
+    if (!ids.size) return;
+    const next = { ...this.providerHealthById };
+    for (const id of ids) {
+      this.revisions.delete(id);
+      this.tickets.delete(id);
+      delete next[id];
     }
-    if (changed) {
-      this.providerHealthById = next;
-      this.host.onStateChange();
-    }
+    this.providerHealthById = next;
+    this.host.onStateChange();
   }
 
-  probeOnBoot(
-    bootProviders: readonly ProviderInstance[],
-    sessionTransport: RpcTransport,
-    isStillActive: () => boolean,
-  ): void {
-    if (bootProviders.length === 0) {
-      this.reset();
-      return;
-    }
-    const bootIds = new Set(bootProviders.map((inst) => inst.id));
-    const probeSeq = ++this.healthProbeSeq;
-    // Prune entries for removed providers immediately, then probe each account
-    // independently so a slow or offline provider never stalls fast healthy accounts.
-    this.applyHealthInstances([], probeSeq, { pruneToIds: bootIds });
-    for (const inst of bootProviders) {
-      void sessionTransport
-        .call(METHOD_PROVIDER_PROBE_HEALTH, {
-          instance_id: inst.id,
-          freshness: "cached_or_probe",
-        })
-        .then((healthRes) => {
-          if (!isStillActive()) return;
-          this.applyHealthInstances(healthRes.instances, probeSeq);
-        })
-        .catch(() => {
-          // Non-fatal background health probe failure; users can retry in Providers settings.
-        });
-    }
+  private async probe(p: ProviderInstance, freshness: ProbeFreshness, transport: RpcTransport, active = () => true) {
+    const ticket = ++this.seq;
+    this.tickets.set(p.id, ticket);
+    this.revisions.set(p.id, p.revision);
+    const result = await transport.call(METHOD_PROVIDER_PROBE_HEALTH, { instance_id: p.id, freshness });
+    if (
+      !active() ||
+      this.host.getTransport() !== transport ||
+      this.tickets.get(p.id) !== ticket ||
+      this.revisions.get(p.id) !== p.revision ||
+      result.instance_id !== p.id
+    ) return;
+    this.providerHealthById = { ...this.providerHealthById, [p.id]: result };
+    this.host.onStateChange();
+    return result;
   }
 
-  async probeAfterAddInstance(instance: ProviderInstance, callTransport: RpcTransport): Promise<void> {
-    try {
-      const probeSeq = ++this.healthProbeSeq;
-      const healthRes = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
-        instance_id: instance.id,
-        freshness: "force_refresh",
+  probeInBackground(accounts: readonly ProviderInstance[], transport: RpcTransport, active: () => boolean): void {
+    for (const p of accounts) {
+      void this.probe(p, "cached_or_probe", transport, active).catch((err) => {
+        if (active()) this.host.notify(String(err));
       });
-      if (this.host.getTransport() === callTransport) {
-        this.applyHealthInstances(healthRes.instances, probeSeq);
-      }
-    } catch (err) {
-      this.host.notify(
-        err instanceof Error
-          ? `Added ${instance.label}, but follow-up probe failed: ${err.message}`
-          : `Added ${instance.label}, but follow-up probe failed`,
-      );
-      return;
     }
-    this.host.notify(`Added account ${instance.label}`);
   }
 
-  readonly probeProviderHealth = async (
-    instanceId?: ProviderInstanceId,
-  ): Promise<ProviderInstanceHealth[]> => {
-    const callTransport = this.host.getTransport();
-    try {
-      const probeSeq = ++this.healthProbeSeq;
-      const healthRes = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
-        instance_id: instanceId ?? null,
-        freshness: "force_refresh",
-      });
-      if (this.host.getTransport() !== callTransport) return [];
-      this.applyHealthInstances(healthRes.instances, probeSeq);
-      this.host.notify("Provider health refreshed");
-      return healthRes.instances;
-    } catch (err) {
-      this.host.notify(err instanceof Error ? err.message : "Failed to probe provider health");
-      return [];
-    }
+  readonly probeProviderHealth = async (instanceId?: ProviderInstanceId): Promise<ProviderInstanceHealth[]> => {
+    const accounts = this.host.getProviders().filter((p) => !instanceId || p.id === instanceId);
+    const results = await Promise.allSettled(accounts.map((p) => this.probe(p, "force_refresh", this.host.getTransport())));
+    const failure = results.find((r) => r.status === "rejected");
+    this.host.notify(failure ? String(failure.reason) : "Provider health refreshed");
+    return results.flatMap((r) => r.status === "fulfilled" && r.value ? [r.value] : []);
   };
 
   readonly probeModel = (
@@ -134,16 +99,22 @@ export class ProviderHealthStore {
     opts?: { freshness?: ProbeFreshness },
   ): Promise<void> => {
     const freshness: ProbeFreshness = opts?.freshness ?? "cached_or_probe";
-    const pending = this.modelProbes.get(model);
+    const revision = this.revisions.get(instanceId);
+    const ticket = this.tickets.get(instanceId);
+    const key = JSON.stringify([instanceId, revision, model.id, ticket]);
+    const pending = this.models.get(key);
     if (pending && freshness !== "force_refresh") return pending;
     const callTransport = this.host.getTransport();
-    const probe = (async () => {
-      const { instances } = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
+    let probe!: Promise<void>;
+    probe = (async () => {
+      const response = await callTransport.call(METHOD_PROVIDER_PROBE_HEALTH, {
         instance_id: instanceId,
         model_id: model.id,
         freshness,
       });
-      const health = instances[0]?.health;
+      if (this.models.get(key) !== probe || this.tickets.get(instanceId) !== ticket ||
+          this.revisions.get(instanceId) !== revision || response.instance_id !== instanceId) return;
+      const health = response.health;
       if (health?.state === "unavailable") throw new Error(health.error.message);
       const selected = health?.models.find((entry) => entry.id === model.id);
       if (!selected) throw new Error("Provider did not return the selected model");
@@ -160,45 +131,12 @@ export class ProviderHealthStore {
       };
       this.host.onStateChange();
     })().finally(() => {
-      if (this.modelProbes.get(model) === probe) {
-        this.modelProbes.delete(model);
+      if (this.models.get(key) === probe) {
+        this.models.delete(key);
       }
     });
-    this.modelProbes.set(model, probe);
+    this.models.set(key, probe);
     return probe;
   };
 
-  private applyHealthInstances(
-    instances: readonly ProviderInstanceHealth[],
-    probeSeq: number,
-    opts?: { pruneToIds?: ReadonlySet<ProviderInstanceId> },
-  ): void {
-    const seqById = this.lastHealthUpdateSeqById;
-    const accepted: ProviderInstanceHealth[] = [];
-    for (const h of instances) {
-      if ((seqById[h.instance_id] ?? 0) > probeSeq) continue;
-      seqById[h.instance_id] = probeSeq;
-      accepted.push(h);
-    }
-    const next: Record<ProviderInstanceId, ProviderInstanceHealth> = {
-      ...this.providerHealthById,
-    };
-    let changed = accepted.length > 0;
-    if (opts?.pruneToIds) {
-      for (const id of Object.keys(next)) {
-        if (!opts.pruneToIds.has(id) && (seqById[id] ?? 0) <= probeSeq) {
-          delete next[id];
-          delete seqById[id];
-          changed = true;
-        }
-      }
-    }
-    for (const h of accepted) {
-      next[h.instance_id] = h;
-    }
-    if (changed) {
-      this.providerHealthById = next;
-      this.host.onStateChange();
-    }
-  }
 }

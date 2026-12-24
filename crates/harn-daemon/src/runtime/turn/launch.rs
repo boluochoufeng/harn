@@ -52,6 +52,7 @@ pub(in crate::runtime) struct ClaimedTurn {
 
 /// Captures the workspace, account and driver used to start a session.
 pub(in crate::runtime) struct SendContext {
+    isolated_home_dir: Option<PathBuf>,
     workspace: WorkspaceRecord,
     provider: ProviderInstanceRecord,
     driver: Arc<dyn harn_agent::AgentDriver>,
@@ -96,8 +97,8 @@ fn build_session_start_spec(
         workspace_path: PathBuf::from(&workspace.path),
         model_id: thread.model_id.clone(),
         permission_mode: thread.permission_mode.clone(),
-        isolated_home_dir: provider.isolated_home_dir.as_deref().map(PathBuf::from),
-        system_prompt_append: provider.system_prompt_append.clone(),
+        isolated_home_dir: context.isolated_home_dir.clone(),
+        system_prompt_append: provider.system_prompt.clone(),
         existing_session_id,
         shared_mcp_servers: shared_mcp_servers.clone(),
         worker_bridge: None,
@@ -591,6 +592,10 @@ impl DaemonRuntime {
 
         let shared_mcp_servers = self.load_project_mcp_servers(&workspace.project_id).await;
         Ok(SendContext {
+            isolated_home_dir: crate::runtime::mapping::managed_home(
+                &self.account_homes,
+                &provider,
+            ),
             workspace,
             provider,
             driver,
@@ -648,13 +653,21 @@ impl DaemonRuntime {
         context: &SendContext,
     ) -> Result<LaunchedSession, DriverError> {
         {
-            let guard = slot.read().await;
+            let mut guard = slot.write().await;
             if let Some(record) = guard.as_ref() {
                 let existing_sid = record
                     .session
                     .provider_session_id()
                     .map(str::to_owned)
                     .or_else(|| thread.provider_session_id.clone());
+                if record.applied_system_prompt != context.provider.system_prompt {
+                    let retired = guard.take().expect("occupied slot is exclusively locked");
+                    drop(guard);
+                    close_session_bounded(&thread.id, retired.session).await;
+                    return self
+                        .launch_session(slot, thread, context, existing_sid)
+                        .await;
+                }
                 return Ok(LaunchedSession {
                     reused_existing: true,
                     generation: record.generation,
@@ -724,7 +737,15 @@ impl DaemonRuntime {
         }
 
         self.threads
-            .install_session(&self.projections, slot, thread, generation, session, bridge)
+            .install_session(
+                &self.projections,
+                slot,
+                thread,
+                generation,
+                session,
+                bridge,
+                context.provider.system_prompt.clone(),
+            )
             .await;
         Ok(LaunchedSession {
             reused_existing: false,
@@ -919,15 +940,19 @@ impl DaemonRuntime {
             return error;
         }
         let (error_code, reset_at_ms) = classify_driver_error_code(driver_err);
-        if matches!(driver_err, DriverError::RateLimited { .. }) {
-            self.quotas
+        if matches!(driver_err, DriverError::RateLimited { .. })
+            && let Err(err) = self
+                .quotas
                 .mark_rate_limited(
+                    self.store(),
                     &self.projections,
                     &provider.id,
                     provider.driver_kind,
                     reset_at_ms,
                 )
-                .await;
+                .await
+        {
+            self.shutdown_on_store_error(err);
         }
         if matches!(
             driver_err,
@@ -937,12 +962,15 @@ impl DaemonRuntime {
         }
         let install_hint = match driver_err {
             DriverError::CliNotInstalled { install_hint, .. } => install_hint.clone(),
-            DriverError::Unauthenticated { login_hint, .. } => login_hint.clone(),
+
             _ => None,
         };
         let mut error = terminal_error(error_code, driver_err.to_string());
         error.reset_at_ms = reset_at_ms;
         error.install_hint = install_hint;
+        if let DriverError::Unauthenticated { guidance, .. } = driver_err {
+            error.auth_guidance = Some(guidance.clone());
+        }
         self.finish_turn_locked(
             &thread.id,
             &thread.workspace_id,

@@ -123,11 +123,14 @@ impl SecretRedactor {
             DriverError::Unauthenticated {
                 driver,
                 detail,
-                login_hint,
+                guidance,
             } => DriverError::Unauthenticated {
                 driver,
                 detail: self.redact_str(&detail),
-                login_hint: login_hint.map(|hint| self.redact_str(&hint)),
+                guidance: harn_protocol::AuthGuidance {
+                    instructions: self.redact_str(&guidance.instructions),
+                    ..guidance
+                },
             },
             DriverError::UnsupportedPermissionMode { mode, reason } => {
                 DriverError::UnsupportedPermissionMode {

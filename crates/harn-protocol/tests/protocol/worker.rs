@@ -48,7 +48,7 @@ fn worker_roles_and_targets_reject_invalid_states() {
 
 #[test]
 fn worker_events_and_settled_projection_preserve_child_turn() {
-    let provider = json!({"instance_id":null,"driver_kind":"codex","label":"account"});
+    let provider = json!({"instance_id":"prv_1","driver_kind":"codex","label":"account"});
     let run = json!({"run_id":"run","worker_thread_id":"child","child_turn_id":"turn",
         "workspace":{"mode":"inherit"},"write_access":"read_only","provider":provider,"brief_preview":"review"});
     for (kind, payload) in [

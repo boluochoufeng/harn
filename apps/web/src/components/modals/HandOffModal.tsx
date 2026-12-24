@@ -119,7 +119,7 @@ export function HandOffModal({
                     border: `1px solid ${selected ? "var(--harn-fg)" : "var(--harn-border)"}`,
                   }}
                 >
-                  <span>{inst.label}</span>
+                  <span>{inst.settings.label}</span>
                   {selected && <Check size={13} />}
                 </button>
               );

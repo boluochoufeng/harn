@@ -156,9 +156,20 @@ pub(super) fn diagnostic(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::msg(message)
 }
 
-fn format_rpc_error(method: Option<&str>, error: &RpcErrorObject) -> String {
+/// Formats a daemon rejection with recovery details for the current command.
+pub(crate) fn format_rpc_error(method: Option<&str>, error: &RpcErrorObject) -> String {
     let mut out = format!("harnd returned error ({}): {}", error.code, error.message);
     match error.kind() {
+        Some(RpcErrorKind::ProviderConflict { current }) => {
+            let _ = write!(
+                out,
+                "\n  {} is now at revision {}. Review `harn provider ls` before retrying.",
+                current.settings.label, current.revision
+            );
+        }
+        Some(RpcErrorKind::AuthenticationRequired { guidance }) => {
+            let _ = write!(out, "\n  {}", crate::format::format_guidance(guidance));
+        }
         Some(RpcErrorKind::DaemonBusy {
             active_turns,
             active_operations,

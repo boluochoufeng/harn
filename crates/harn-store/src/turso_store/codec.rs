@@ -33,13 +33,6 @@ pub(super) fn opt_str_value(value: Option<&str>) -> Value {
     }
 }
 
-pub(super) fn opt_string_value(value: Option<String>) -> Value {
-    match value {
-        Some(text) => Value::Text(text),
-        None => Value::Null,
-    }
-}
-
 pub(super) fn opt_i64_value(value: Option<i64>) -> Value {
     match value {
         Some(num) => Value::Integer(num),
@@ -269,20 +262,32 @@ pub(super) fn decode_provider_instance_row(
 ) -> Result<ProviderInstanceRecord, StoreError> {
     let driver_raw = req_text(row, 1, "provider_instances.driver_kind")?;
     Ok(ProviderInstanceRecord {
-        allow_as_worker: req_i64(row, 9, "provider_instances.allow_as_worker")? != 0,
         id: parse_id(
             req_text(row, 0, "provider_instances.id")?,
             "provider_instances.id",
             ProviderInstanceId::try_new,
         )?,
         driver_kind: decode_driver_kind(&driver_raw)?,
-        label: req_text(row, 2, "provider_instances.label")?,
-        isolated_home_dir: opt_text(row, 3, "provider_instances.isolated_home_dir")?,
-        quota_snapshot_json: opt_text(row, 4, "provider_instances.quota_snapshot_json")?,
-        quota_updated_at_ms: opt_i64(row, 5, "provider_instances.quota_updated_at_ms")?,
-        created_at_ms: req_i64(row, 6, "provider_instances.created_at_ms")?,
-        updated_at_ms: req_i64(row, 7, "provider_instances.updated_at_ms")?,
-        system_prompt_append: opt_text(row, 8, "provider_instances.system_prompt_append")?,
+        isolation: match req_text(row, 2, "provider_instances.isolation")?.as_str() {
+            "managed" => harn_protocol::HomeIsolation::Managed,
+            "host_default" => harn_protocol::HomeIsolation::HostDefault,
+            other => {
+                return Err(StoreError::CorruptedData {
+                    location: "provider_instances.isolation",
+                    detail: other.into(),
+                });
+            }
+        },
+        label: req_text(row, 3, "provider_instances.label")?,
+        system_prompt: opt_text(row, 4, "provider_instances.system_prompt")?,
+        worker_access: serde_json::from_value(serde_json::Value::String(req_text(
+            row,
+            5,
+            "provider_instances.worker_access",
+        )?))?,
+        revision: req_u64(row, 6, "provider_instances.revision")?,
+        created_at_ms: req_i64(row, 7, "provider_instances.created_at_ms")?,
+        updated_at_ms: req_i64(row, 8, "provider_instances.updated_at_ms")?,
     })
 }
 
@@ -319,18 +324,26 @@ fn optional_thread_setting(
     Ok(value)
 }
 
-pub(super) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
-    let depth = u8::try_from(req_i64(row, 17, "threads.dispatch_depth")?).map_err(|err| {
+/// Derives the thread role from the stored dispatch depth.
+pub(super) fn decode_role(
+    row: &Row,
+    index: usize,
+) -> Result<harn_protocol::ThreadRole, StoreError> {
+    let depth = u8::try_from(req_i64(row, index, "threads.dispatch_depth")?).map_err(|err| {
         StoreError::CorruptedData {
             location: "threads.dispatch_depth",
             detail: err.to_string(),
         }
     })?;
+    Ok(match std::num::NonZeroU8::new(depth) {
+        None => harn_protocol::ThreadRole::User,
+        Some(dispatch_depth) => harn_protocol::ThreadRole::Worker { dispatch_depth },
+    })
+}
+/// Reads a thread from the canonical column order.
+pub(super) fn decode_thread_row(row: &Row) -> Result<ThreadRecord, StoreError> {
     Ok(ThreadRecord {
-        role: match std::num::NonZeroU8::new(depth) {
-            None => harn_protocol::ThreadRole::User,
-            Some(dispatch_depth) => harn_protocol::ThreadRole::Worker { dispatch_depth },
-        },
+        role: decode_role(row, 17)?,
         hold_auto_wake: req_i64(row, 18, "threads.hold_auto_wake")? != 0,
         id: parse_id(
             req_text(row, 0, "threads.id")?,

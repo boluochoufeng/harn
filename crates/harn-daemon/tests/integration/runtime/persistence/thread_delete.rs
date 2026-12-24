@@ -34,10 +34,6 @@ async fn delete_serializes_with_settlement_and_publishes_detached_batch() {
         let gates = Arc::new(super::fault_store::ReadGates::default());
         let (server, store, mut client, parent) =
             start(&temp, driver.clone(), Fault::ReadGate(gates.clone())).await;
-        store
-            .set_provider_worker_access(&parent.provider_instance_id, WorkerAccess::Enabled, 1)
-            .await
-            .unwrap();
         let (entered, release) = driver.pause_next_start();
         let batch = dispatch(&mut client, &request(&parent, mode, &["wait_complete"])).await;
         entered.notified().await;
@@ -164,10 +160,6 @@ async fn delete_before_project_lock_prevents_worker_reuse() {
         Fault::ReadGate(gates.clone()),
     )
     .await;
-    store
-        .set_provider_worker_access(&parent.provider_instance_id, WorkerAccess::Enabled, 1)
-        .await
-        .unwrap();
     let batch = dispatch(
         &mut client,
         &request(&parent, WorkerWakeMode::Manual, &["review"]),

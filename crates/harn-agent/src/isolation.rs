@@ -58,8 +58,8 @@ impl IsolatedLaunchSpec {
     /// For Antigravity, Qwen Code and Cursor Agent, scopes `HOME` and XDG directories to the isolated account.
     #[must_use]
     pub fn for_driver(driver: DriverKind, home_dir: PathBuf) -> Self {
-        match driver {
-            DriverKind::Codex => {
+        match harn_protocol::driver_descriptor(driver).isolation {
+            harn_protocol::DriverIsolationKind::CodexHome => {
                 let codex_home = home_dir.as_os_str().to_os_string();
                 Self {
                     driver,
@@ -71,7 +71,7 @@ impl IsolatedLaunchSpec {
                     ],
                 }
             }
-            DriverKind::Agy | DriverKind::Qwen | DriverKind::Cursor => Self {
+            harn_protocol::DriverIsolationKind::HomeAndXdg => Self {
                 driver,
                 env_vars: vec![
                     LaunchEnvVar::new("HOME", home_dir.as_os_str()),
@@ -123,9 +123,94 @@ const _: () = {
     assert_send_sync::<LaunchEnvVar>();
 };
 
+/// Builds a shell-safe login action using the session credential environment.
+#[must_use]
+pub fn build_auth_guidance(
+    driver: DriverKind,
+    isolated_home: Option<&Path>,
+    provider_hint: Option<&str>,
+) -> harn_protocol::AuthGuidance {
+    use harn_protocol::{AuthAction, AuthGuidance, driver_descriptor};
+    let descriptor = driver_descriptor(driver);
+    let hint = provider_hint.map(str::trim).filter(|s| !s.is_empty());
+    let instructions = hint.map_or_else(
+        || format!("Sign in to {} and try again.", descriptor.display_name),
+        String::from,
+    );
+    let mut words = Vec::new();
+    if let Some(home) = isolated_home {
+        let spec = IsolatedLaunchSpec::for_driver(driver, home.into());
+        words.push("env".into());
+        words.extend(
+            spec.env_vars
+                .iter()
+                .map(|var| format!("{}={}", var.name(), var.value().to_string_lossy())),
+        );
+        words.push(descriptor.executable);
+        words.extend(spec.extra_args);
+    } else {
+        words.push(descriptor.executable)
+    }
+    let action = if driver == DriverKind::Codex {
+        words.push("login".into());
+        AuthAction::RunCommand {
+            command: shell_words::join(words),
+        }
+    } else if isolated_home.is_none() && hint.is_some() {
+        AuthAction::FollowProviderInstructions
+    } else {
+        AuthAction::OpenCli {
+            command: shell_words::join(words),
+        }
+    };
+    AuthGuidance {
+        instructions,
+        action,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_actions_round_trip_the_isolated_launch_environment() {
+        use harn_protocol::AuthAction;
+        assert_eq!(
+            build_auth_guidance(DriverKind::Codex, None, None).action,
+            AuthAction::RunCommand {
+                command: "codex login".into()
+            }
+        );
+        let home = Path::new("/tmp/owner's $account");
+        for descriptor in harn_protocol::driver_descriptors() {
+            let kind = descriptor.kind;
+            let guidance = build_auth_guidance(kind, Some(home), Some("Sign in."));
+            let command = match guidance.action {
+                AuthAction::RunCommand { command } | AuthAction::OpenCli { command } => command,
+                _ => panic!("managed accounts require the isolated CLI"),
+            };
+            let args = shell_words::split(&command).expect("shell_words joined valid arguments");
+            assert_eq!(args[0], "env");
+            let spec = IsolatedLaunchSpec::for_driver(kind, home.into());
+            for (index, var) in spec.env_vars().iter().enumerate() {
+                assert_eq!(
+                    args[index + 1],
+                    format!("{}={}", var.name(), var.value().to_string_lossy())
+                );
+            }
+            let executable = spec.env_vars().len() + 1;
+            assert_eq!(args[executable], descriptor.executable);
+            if kind == DriverKind::Codex {
+                assert_eq!(
+                    &args[executable + 1..],
+                    ["-c", CODEX_FILE_CREDENTIAL_STORE_OVERRIDE, "login"]
+                );
+            } else {
+                assert_eq!(args.len(), executable + 1);
+            }
+        }
+    }
 
     #[test]
     fn codex_scopes_file_credentials_to_its_home() {

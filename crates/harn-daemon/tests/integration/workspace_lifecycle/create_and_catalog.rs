@@ -8,10 +8,9 @@ use harn_protocol::{
     METHOD_PROJECT_ADD, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_CREATE, METHOD_WORKSPACE_CREATE,
     METHOD_WORKSPACE_REMOVE, NOTIF_FOCUS_COUNTS_CHANGED, ProjectAddParams, ProjectAddResult,
-    ProviderAddInstanceResult, RPC_CODE_BRANCH_IN_USE, RPC_CODE_INVALID_PARAMS, RemoveMode,
-    RequestId, RpcErrorKind, RpcFrame, RpcResponse, SystemSubscribeEventsResult, VcsKind,
-    WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
-    WorkspaceRemoveParams,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_INVALID_PARAMS, RemoveMode, RequestId, RpcErrorKind, RpcFrame,
+    RpcResponse, SystemSubscribeEventsResult, VcsKind, WorkspaceChildPolicy, WorkspaceCreateMode,
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceRemoveParams,
 };
 use serde_json::{Value, json};
 
@@ -212,19 +211,22 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         .catalog_mutation(
             &mut sibling,
             METHOD_PROVIDER_ADD_INSTANCE,
-            json!({"driver_kind": "agy", "label": "Agy"}),
+            json!({"driver_kind":"agy","settings":{"label":"Agy"}}),
             "provider_instance_upserted",
         )
         .await;
-    let account_id = &account["instance"]["id"];
+    let account_id = &account["id"];
     caller
         .catalog_mutation(
             &mut sibling,
-            harn_protocol::METHOD_PROVIDER_SET_SYSTEM_PROMPT,
-            json!({"instance_id": account_id, "system_prompt_append": "Use Rust."}),
-            "provider_system_prompt_updated",
-        )
-        .await;
+            harn_protocol::METHOD_PROVIDER_UPDATE_INSTANCE,
+            json!({"instance_id": account_id, "settings":{"label":"Agy","system_prompt":"Use Rust."},"expected_revision":1}),
+            "provider_instance_upserted",
+        ).await;
+    assert_eq!(
+        filtered.next_notification().await.method,
+        harn_protocol::NOTIF_QUOTA_UPDATED
+    );
     caller
         .catalog_mutation(
             &mut sibling,
@@ -274,10 +276,10 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
-    let account: ProviderAddInstanceResult = client
+    let account: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
-            Some(json!({"driver_kind": "agy", "label": "Agy"})),
+            Some(json!({"driver_kind":"agy","settings":{"label":"Agy"}})),
         )
         .await;
     client.subscribe_catalog().await;
@@ -287,10 +289,10 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
         client
             .send_request(
                 RequestId::Int(id),
-                harn_protocol::METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+                harn_protocol::METHOD_PROVIDER_UPDATE_INSTANCE,
                 Some(json!({
-                    "instance_id": account.instance.id,
-                    "system_prompt_append": id.to_string()
+                    "instance_id": account.id,
+                    "settings":{"label":"Agy","system_prompt":id.to_string()},"expected_revision":1
                 })),
             )
             .await;
@@ -301,10 +303,15 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
         match client.recv_frame().await {
             RpcFrame::Notification(change) => {
                 assert_eq!(change.method, harn_protocol::NOTIF_CATALOG_CHANGED);
-                prompts.push(change.params.unwrap()["system_prompt_append"].take());
+                prompts
+                    .push(change.params.unwrap()["instance"]["settings"]["system_prompt"].take());
             }
             RpcFrame::Response(RpcResponse::Ok { result, .. }) => {
-                assert!(prompts.contains(&result["system_prompt_append"]));
+                assert!(prompts.contains(&result["settings"]["system_prompt"]));
+                responses += 1;
+            }
+            RpcFrame::Response(RpcResponse::Err { error, .. }) => {
+                assert_eq!(error.code, harn_protocol::RPC_CODE_PROVIDER_CONFLICT);
                 responses += 1;
             }
             other => panic!("unexpected prompt update frame: {other:?}"),
@@ -313,10 +320,10 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let listed: Value = client
         .call(harn_protocol::METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
         .await;
-    assert_eq!(prompts.len(), usize::try_from(edits).unwrap());
+    assert_eq!(prompts.len(), 1);
     assert_eq!(
         prompts.last().unwrap(),
-        &listed["instances"][0]["system_prompt_append"]
+        &listed[0]["settings"]["system_prompt"]
     );
     server.shutdown().await.unwrap();
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use harn_agent::acp::{AcpAgent, AcpDriver, AcpDriverConfig, AcpLaunch};
 use harn_agent::{ModelInfo, ToolCallStatus};
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
-use harn_ledger::QuotaAvailability;
+use harn_ledger::QuotaDisplayState;
 use harn_protocol::{
     ApprovalDecision, ApprovalId, AssistantMessageEvent, DriverKind, EventAppendedNotification,
     EventKind, EventPayload, EventSeq, FocusCounts, HomeIsolation, METHOD_PROJECT_ADD,
@@ -18,9 +18,8 @@ use harn_protocol::{
     METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, NOTIF_EVENT_APPENDED,
     NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, PlanStepStatus, ProbeFreshness,
-    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    ProviderHealthStatus, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, RPC_CODE_INVALID_STATE_TRANSITION, StreamDelta, StreamSnapshotItem,
+    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderHealthStatus,
+    ProviderProbeHealthParams, RPC_CODE_INVALID_STATE_TRANSITION, StreamDelta, StreamSnapshotItem,
     SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
     ThreadEventsParams, ThreadEventsResult, ThreadMarkReadParams, ThreadMarkReadResult,
@@ -213,7 +212,7 @@ async fn assert_deny_approval_turn(
 #[tokio::test]
 async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
     use harn_protocol::{
-        METHOD_PROVIDER_SET_SYSTEM_PROMPT, ProviderInstance, ProviderSetSystemPromptParams,
+        METHOD_PROVIDER_UPDATE_INSTANCE, ProviderInstance, ProviderUpdateInstanceParams,
         RPC_CODE_INVALID_PARAMS,
     };
     let temp = ShortTempDir::new("instructions");
@@ -221,53 +220,65 @@ async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
     for driver_kind in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
-        let created: ProviderAddInstanceResult = client
+        let created: harn_protocol::ProviderInstance = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
                 Some(ProviderAddInstanceParams {
                     driver_kind,
                     isolation: HomeIsolation::Managed,
-                    label: driver_kind.to_string(),
+                    settings: harn_protocol::ProviderSettings {
+                        label: driver_kind.to_string(),
+                        system_prompt: None,
+                        worker_access: Default::default(),
+                    },
                 }),
             )
             .await;
-        let params = ProviderSetSystemPromptParams {
-            instance_id: created.instance.id,
-            system_prompt_append: "Keep answers brief.".into(),
+        let params = ProviderUpdateInstanceParams {
+            instance_id: created.id,
+            expected_revision: 1,
+            settings: harn_protocol::ProviderSettings {
+                system_prompt: Some("Keep answers brief.".into()),
+                ..created.settings
+            },
         };
         if driver_kind == DriverKind::Agy {
             let updated: ProviderInstance = client
-                .call(METHOD_PROVIDER_SET_SYSTEM_PROMPT, Some(params))
+                .call(METHOD_PROVIDER_UPDATE_INSTANCE, Some(params))
                 .await;
             assert_eq!(
-                updated.system_prompt_append.as_deref(),
+                updated.settings.system_prompt.as_deref(),
                 Some("Keep answers brief.")
             );
         } else {
             let error = client
-                .call_err(METHOD_PROVIDER_SET_SYSTEM_PROMPT, Some(params))
+                .call_err(METHOD_PROVIDER_UPDATE_INSTANCE, Some(params))
                 .await;
             assert_eq!(error.code, RPC_CODE_INVALID_PARAMS);
         }
     }
-    let list: ProviderListInstancesResult = client
+    let list: Vec<harn_protocol::ProviderInstance> = client
         .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
         .await;
     assert_eq!(
-        list.instances[0].system_prompt_append.as_deref(),
+        list[0].settings.system_prompt.as_deref(),
         Some("Keep answers brief.")
     );
-    assert!(list.instances[1].system_prompt_append.is_none());
+    assert!(list[1].settings.system_prompt.is_none());
     let cleared: ProviderInstance = client
         .call(
-            METHOD_PROVIDER_SET_SYSTEM_PROMPT,
-            Some(ProviderSetSystemPromptParams {
-                instance_id: list.instances[0].id.clone(),
-                system_prompt_append: "  \n".into(),
+            METHOD_PROVIDER_UPDATE_INSTANCE,
+            Some(ProviderUpdateInstanceParams {
+                instance_id: list[0].id.clone(),
+                expected_revision: 2,
+                settings: harn_protocol::ProviderSettings {
+                    system_prompt: Some("  \n".into()),
+                    ..list[0].settings.clone()
+                },
             }),
         )
         .await;
-    assert!(cleared.system_prompt_append.is_none());
+    assert!(cleared.settings.system_prompt.is_none());
     drop(client);
     server.shutdown().await.unwrap();
 }
@@ -313,22 +324,26 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
             }),
         )
         .await;
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Agy,
                 isolation: HomeIsolation::Managed,
-                label: "Mock ACP".into(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Mock ACP".into(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
             }),
         )
         .await;
-    assert_eq!(provider.instance.driver_kind, DriverKind::Agy);
-    let health: ProviderProbeHealthResult = client
+    assert_eq!(provider.driver_kind, DriverKind::Agy);
+    let health: harn_protocol::ProviderInstanceHealth = client
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(provider.instance.id.clone()),
+                instance_id: provider.id.clone(),
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
@@ -338,12 +353,9 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
         models,
         allowed_permission_modes,
         ..
-    } = &health.instances[0].health
+    } = &health.health
     else {
-        panic!(
-            "mock ACP health probe failed: {:?}",
-            health.instances[0].health
-        );
+        panic!("mock ACP health probe failed: {:?}", health.health);
     };
     assert_eq!(models.len(), 2);
     assert!(
@@ -355,7 +367,10 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
         serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(
         probe_record["env"]["HOME"],
-        provider.instance.isolated_home_dir.as_deref().unwrap()
+        match &provider.isolation {
+            harn_protocol::ProviderIsolation::Managed { home_dir } => home_dir.as_str(),
+            _ => panic!(),
+        }
     );
     let workspace_id = project.workspace.id;
     let thread: ThreadCreateResult = client
@@ -364,7 +379,7 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: workspace_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("model-b".into()),
                 permission_mode: Some("interactive".into()),
                 title: None,
@@ -552,8 +567,8 @@ async fn cancel_turn_and_rate_limit_error_retry_flow() {
         }
     );
     assert_eq!(
-        server.quota_availability(&prov.id),
-        QuotaAvailability::RateLimited {
+        server.quota_state(&prov.id),
+        QuotaDisplayState::RateLimited {
             earliest_reset_at_ms: Some(4_102_444_800_000),
         }
     );
@@ -1271,5 +1286,102 @@ async fn live_chunks_resume_from_snapshot_and_only_milestones_consume_event_sequ
         matches!(&history.events[3].payload, EventPayload::Reasoning(reasoning) if reasoning.duration_ms.is_some())
     );
     drop((client, sub));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_edit_retires_only_the_next_idle_session_and_preserves_conversation() {
+    use harn_protocol::{
+        METHOD_PROVIDER_UPDATE_INSTANCE, ProviderInstance, ProviderSettings,
+        ProviderUpdateInstanceParams,
+    };
+    let temp = ShortTempDir::new("prompt");
+    let mut driver = ScriptedFakeDriver::new();
+    driver.kind = DriverKind::Agy;
+    let telemetry = driver.telemetry();
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
+        DriverRegistry::empty().with_driver(Arc::new(driver)),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let project: ProjectAddResult = client
+        .call(
+            METHOD_PROJECT_ADD,
+            Some(ProjectAddParams {
+                root_path: temp.make_dir("repo").display().to_string(),
+                name: None,
+                default_base_ref: None,
+            }),
+        )
+        .await;
+    let ws = project.workspace.id;
+    let account: ProviderInstance = client
+        .call(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Agy,
+                isolation: HomeIsolation::HostDefault,
+                settings: ProviderSettings {
+                    label: "Test".into(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
+            }),
+        )
+        .await;
+    let thread = create_thread(&mut client, &ws, &account.id, None).await;
+    send_message(&mut client, &thread.id, "stream_chunks").await;
+    wait_for_thread_status(&mut client, &ws, &thread.id, |s| {
+        matches!(s, ThreadStatus::Running { .. })
+    })
+    .await;
+    time::timeout(Duration::from_secs(5), async {
+        while telemetry.sent_prompts.lock().unwrap().is_empty() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let _: ProviderInstance = client
+        .call(
+            METHOD_PROVIDER_UPDATE_INSTANCE,
+            Some(ProviderUpdateInstanceParams {
+                instance_id: account.id,
+                expected_revision: account.revision,
+                settings: ProviderSettings {
+                    system_prompt: Some("  Reply briefly.  ".into()),
+                    ..account.settings
+                },
+            }),
+        )
+        .await;
+    assert_eq!(telemetry.closed_sessions.load(Ordering::SeqCst), 0);
+    telemetry.finish.notify_one();
+    let done = wait_for_thread_status(&mut client, &ws, &thread.id, |s| {
+        matches!(s, ThreadStatus::Ready)
+    })
+    .await;
+    assert!(done.provider_session_id.is_some());
+    for message in ["next", "reuse"] {
+        send_message(&mut client, &thread.id, message).await;
+        wait_for_thread_status(&mut client, &ws, &thread.id, |s| {
+            matches!(s, ThreadStatus::Ready)
+        })
+        .await;
+    }
+    assert_eq!(telemetry.closed_sessions.load(Ordering::SeqCst), 1);
+    {
+        let launches = telemetry.start_specs.lock().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert!(launches[0].system_prompt_append.is_none());
+        assert_eq!(
+            launches[1].system_prompt_append.as_deref(),
+            Some("Reply briefly.")
+        );
+        assert_eq!(launches[1].existing_session_id, done.provider_session_id);
+    }
+    drop(client);
     server.shutdown().await.unwrap();
 }

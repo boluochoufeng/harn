@@ -56,7 +56,7 @@ impl AcpDriver {
         let result = timeout(self.config.handshake_timeout, async {
             let mut state = SessionState::default();
             let init = initialize(&mut connection, &mut state).await?;
-            let name = agent_name(&init, preset.display_name);
+            let name = agent_name(&init, &preset.display_name);
             let response = connection
                 .call(acp::NewSessionRequest::new(cwd), &mut state)
                 .await;
@@ -98,7 +98,11 @@ impl AcpDriver {
                     code: ACP_ERR_AUTH_REQUIRED,
                     ..
                 }) => AuthStatus::Unauthenticated {
-                    login_hint: Some(login_hint(&init, &name)),
+                    guidance: crate::build_auth_guidance(
+                        self.kind(),
+                        spec.isolated_home_dir.as_deref(),
+                        Some(&auth_instructions(&init, &name)),
+                    ),
                 },
                 Err(err) => return Err(err),
             };
@@ -160,11 +164,15 @@ impl AcpDriver {
                     code: ACP_ERR_AUTH_REQUIRED,
                     message,
                 }) => {
-                    let name = agent_name(&init, preset.display_name);
+                    let name = agent_name(&init, &preset.display_name);
                     return Err(DriverError::Unauthenticated {
                         driver: self.kind(),
                         detail: message,
-                        login_hint: Some(login_hint(&init, &name)),
+                        guidance: crate::build_auth_guidance(
+                            self.kind(),
+                            spec.isolated_home_dir.as_deref(),
+                            Some(&auth_instructions(&init, &name)),
+                        ),
                     });
                 }
                 result => result?,
@@ -201,12 +209,16 @@ impl AgentDriver for AcpDriver {
         self.agent.driver_kind()
     }
 
+    fn executable(&self) -> std::path::PathBuf {
+        self.config.resolve(self.agent).executable
+    }
     fn instance_profile(&self) -> DriverInstanceProfile {
         let preset = AcpVendorPreset::for_agent(self.agent);
         DriverInstanceProfile {
             accepts_system_prompt_append: preset.accepts_system_prompt_append,
             restart_session_after_interrupt: preset.dialect.restart_runtime_after_interrupt,
-            supports_model_scoped_probe: true,
+            supports_model_scoped_probe: harn_protocol::driver_descriptor(self.kind()).model_probe
+                == harn_protocol::ModelProbeSupport::PerModel,
             static_default_permission_mode: None,
         }
     }
@@ -281,7 +293,7 @@ fn agent_name(init: &acp::InitializeResponse, display_name: &str) -> String {
     )
 }
 
-fn login_hint(init: &acp::InitializeResponse, name: &str) -> String {
+fn auth_instructions(init: &acp::InitializeResponse, name: &str) -> String {
     let methods: Vec<_> = init
         .auth_methods
         .iter()

@@ -468,6 +468,7 @@ async fn event_seq_never_reuses_after_cascade_delete_and_reopen() {
             thread_id: missing_thread,
             turn_id: None,
             payload: EventPayload::Error(ErrorEvent {
+                auth_guidance: None,
                 code: "missing".to_owned(),
                 message: "thread not found".to_owned(),
                 transient: false,
@@ -1219,6 +1220,7 @@ async fn reconcile_interrupted_threads_on_boot_recovers_running_and_needs_decisi
         assert_eq!(
             events[0].payload,
             EventPayload::Error(ErrorEvent {
+                auth_guidance: None,
                 code: "daemon_restarted".to_owned(),
                 message: "daemon restarted mid-turn".to_owned(),
                 transient: false,

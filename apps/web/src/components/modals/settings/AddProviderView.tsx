@@ -1,20 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, ChevronDown, ChevronRight } from "lucide-react";
-import type { DriverKind, HomeIsolation, ProviderInstance } from "@/generated/protocol";
-import { driverDisplayName, normalizeProviderLabel } from "@/lib/driver";
+import {
+  DRIVER_DESCRIPTORS,
+  type DriverDescriptor,
+  type DriverDiscovery,
+  type DriverKind,
+  type HomeIsolation,
+  type ProviderInstance,
+} from "@/generated/protocol";
+import { normalizeProviderLabel } from "@/lib/driver";
 import { useWorkbench } from "@/state/workbenchStore";
-
-interface AgentPreset {
-  driverKind: DriverKind;
-  description: string;
-}
-
-const AGENT_PRESETS: readonly AgentPreset[] = [
-  { driverKind: "codex", description: "OpenAI Codex app-server with quota tracking" },
-  { driverKind: "agy", description: "Antigravity CLI with quota tracking" },
-  { driverKind: "qwen", description: "Qwen Code CLI" },
-  { driverKind: "cursor", description: "Cursor Agent CLI (cursor-agent)" },
-];
 
 type IsolationMode = HomeIsolation["mode"];
 
@@ -22,7 +17,7 @@ function hasHostDefaultForDriver(
   instances: readonly ProviderInstance[],
   driverKind: DriverKind,
 ): boolean {
-  return instances.some((inst) => inst.driver_kind === driverKind && !inst.isolated_home_dir);
+  return instances.some((inst) => inst.driver_kind === driverKind && inst.isolation.mode === "host_default");
 }
 
 function hasDuplicateLabelForDriver(
@@ -32,18 +27,18 @@ function hasDuplicateLabelForDriver(
 ): boolean {
   const normalized = normalizeProviderLabel(label);
   return instances.some(
-    (inst) => inst.driver_kind === driverKind && normalizeProviderLabel(inst.label) === normalized,
+    (inst) => inst.driver_kind === driverKind && normalizeProviderLabel(inst.settings.label) === normalized,
   );
 }
 
-function defaultLabelForPreset(instances: readonly ProviderInstance[], preset: AgentPreset): string {
-  const name = driverDisplayName(preset.driverKind);
-  if (!hasDuplicateLabelForDriver(instances, preset.driverKind, name)) {
+function defaultLabelForPreset(instances: readonly ProviderInstance[], preset: DriverDescriptor): string {
+  const name = preset.display_name;
+  if (!hasDuplicateLabelForDriver(instances, preset.kind, name)) {
     return name;
   }
   for (let suffix = 2; ; suffix += 1) {
     const candidate = `${name} #${suffix}`;
-    if (!hasDuplicateLabelForDriver(instances, preset.driverKind, candidate)) {
+    if (!hasDuplicateLabelForDriver(instances, preset.kind, candidate)) {
       return candidate;
     }
   }
@@ -51,9 +46,9 @@ function defaultLabelForPreset(instances: readonly ProviderInstance[], preset: A
 
 function defaultIsolationForPreset(
   instances: readonly ProviderInstance[],
-  preset: AgentPreset,
+  preset: DriverDescriptor,
 ): IsolationMode {
-  return hasHostDefaultForDriver(instances, preset.driverKind) ? "managed" : "host_default";
+  return hasHostDefaultForDriver(instances, preset.kind) ? "managed" : "host_default";
 }
 
 function isolationSummaryLabel(mode: IsolationMode): string {
@@ -70,8 +65,18 @@ export function AddProviderView({
   onAdded: (instance: ProviderInstance) => void;
 }) {
   const wb = useWorkbench();
+  const [discovery, setDiscovery] = useState<DriverDiscovery[]>([]);
+  const { discoverDrivers } = wb;
+  useEffect(() => {
+    let active = true;
+    void discoverDrivers().then(
+      (results) => { if (active) setDiscovery(results); },
+      (err) => { if (active) setError(String(err)); },
+    );
+    return () => { active = false; };
+  }, [discoverDrivers]);
   const initialPreset =
-    AGENT_PRESETS.find((preset) => preset.driverKind === initialDriverKind) ?? AGENT_PRESETS[0]!;
+    DRIVER_DESCRIPTORS.find((preset) => preset.kind === initialDriverKind) ?? DRIVER_DESCRIPTORS[0]!;
 
   const [selectedPreset, setSelectedPreset] = useState(initialPreset);
   const [label, setLabel] = useState(() =>
@@ -94,7 +99,7 @@ export function AddProviderView({
     };
   }, []);
 
-  const selectPreset = (preset: AgentPreset) => {
+  const selectPreset = (preset: DriverDescriptor) => {
     if (isSubmitting) return;
     setSelectedPreset(preset);
     if (!labelTouched) {
@@ -106,10 +111,10 @@ export function AddProviderView({
     setError(null);
   };
 
-  const hostDefaultTaken = hasHostDefaultForDriver(wb.providerInstances, selectedPreset.driverKind);
+  const hostDefaultTaken = hasHostDefaultForDriver(wb.providerInstances, selectedPreset.kind);
   const effectiveIsolationMode: IsolationMode =
     hostDefaultTaken && isolationMode === "host_default" ? "managed" : isolationMode;
-  const selectedDriverName = driverDisplayName(selectedPreset.driverKind);
+  const selectedDriverName = selectedPreset.display_name;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -121,7 +126,7 @@ export function AddProviderView({
       setError("Enter a display name for this provider.");
       return;
     }
-    if (hasDuplicateLabelForDriver(wb.providerInstances, selectedPreset.driverKind, trimmedLabel)) {
+    if (hasDuplicateLabelForDriver(wb.providerInstances, selectedPreset.kind, trimmedLabel)) {
       setError(`A ${selectedDriverName} account named "${trimmedLabel}" already exists.`);
       return;
     }
@@ -129,7 +134,7 @@ export function AddProviderView({
     setIsSubmitting(true);
     try {
       const created = await wb.addProviderAccount({
-        driverKind: selectedPreset.driverKind,
+        driverKind: selectedPreset.kind,
         label: trimmedLabel,
         isolation: { mode: effectiveIsolationMode },
       });
@@ -186,11 +191,12 @@ export function AddProviderView({
             Agent CLI
           </div>
           <div className="grid grid-cols-2 gap-2">
-            {AGENT_PRESETS.map((preset) => {
-              const active = preset.driverKind === selectedPreset.driverKind;
+            {DRIVER_DESCRIPTORS.map((preset) => {
+              const availability = discovery.find((d) => d.driver_kind === preset.kind)?.availability;
+              const active = preset.kind === selectedPreset.kind;
               return (
                 <button
-                  key={preset.driverKind}
+                  key={preset.kind}
                   type="button"
                   aria-pressed={active}
                   onClick={() => selectPreset(preset)}
@@ -206,7 +212,7 @@ export function AddProviderView({
                         className="text-[13px] font-medium"
                         style={{ color: "var(--harn-fg)" }}
                       >
-                        {driverDisplayName(preset.driverKind)}
+                        {preset.display_name}
                       </span>
                       <span
                         className="harn-mono rounded-[4px] px-1 py-0.5 text-[10px]"
@@ -215,7 +221,7 @@ export function AddProviderView({
                           color: "var(--harn-fg-muted)",
                         }}
                       >
-                        {preset.driverKind}
+                        {preset.kind}
                       </span>
                     </div>
                     <div
@@ -223,6 +229,11 @@ export function AddProviderView({
                       style={{ color: "var(--harn-fg-muted)" }}
                     >
                       {preset.description}
+                      {availability && <span className="mt-1 block text-[11px]">
+                        {availability.state === "available" ? `Installed · ${availability.version ?? availability.executable_path}` :
+                         availability.state === "error" ? availability.message :
+                         <>Not installed · {preset.install.summary} {preset.install.command && <code>{preset.install.command}</code>}</>}
+                      </span>}
                     </div>
                   </div>
                   {active && (

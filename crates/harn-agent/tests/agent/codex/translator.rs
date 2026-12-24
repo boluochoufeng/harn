@@ -553,7 +553,11 @@ fn codex_translator_buffers_terminal_errors_and_classifies_error_info_variants()
             "prov_t3",
             json!("unauthorized"),
             TurnFailureKind::Unauthorized {
-                http_status_code: None,
+                guidance: harn_agent::build_auth_guidance(
+                    harn_protocol::DriverKind::Codex,
+                    None,
+                    Some("failed"),
+                ),
             },
         ),
         (

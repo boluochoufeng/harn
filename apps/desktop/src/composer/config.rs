@@ -104,7 +104,9 @@ pub(crate) fn resolve_composer_config<'a>(
         permission,
         probe,
         effort,
-        direct_effort: if driver == DriverKind::Codex {
+        direct_effort: if harn_protocol::driver_descriptor(driver).effort_scope
+            == harn_protocol::ReasoningEffortScope::Turn
+        {
             effort
         } else {
             explicit

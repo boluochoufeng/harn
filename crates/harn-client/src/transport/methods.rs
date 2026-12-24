@@ -18,7 +18,7 @@ enum TimeoutTier {
 }
 
 macro_rules! rpc {
-    ($name:ident, $method:ident, $tier:ident, $result:ident $(, $params:ident)?) => {
+    ($name:ident, $method:ident, $tier:ident, $result:ident $(<$item:ident>)? $(, $params:ident)?) => {
         #[doc = concat!("Calls [`protocol::", stringify!($method), "`] with the ", stringify!($tier), " timeout budget.")]
         ///
         /// # Errors
@@ -29,13 +29,15 @@ macro_rules! rpc {
         ///
         /// Timeout or cancellation after dispatch does not prevent server-side execution.
         /// The client never retries automatically.
-        pub async fn $name(&self $(, params: &protocol::$params)?) -> Result<protocol::$result, ClientError> {
+        pub async fn $name(&self $(, params: &protocol::$params)?) -> Result<rpc!(@result $result $(<$item>)?), ClientError> {
             let method = protocol::$method;
             let params = rpc!(@params $(params $params)?);
             let value = self.request(method, TimeoutTier::$tier, params, Reply::Call).await?;
             serde_json::from_value(value).map_err(|source| ClientError::InvalidPayload { method, source })
         }
     };
+    (@result Vec<$item:ident>)=>{Vec<protocol::$item>};
+    (@result $result:ident)=>{protocol::$result};
     (@params) => { None::<&()> };
     (@params $arg:ident $ty:ident) => { Some($arg) };
 }
@@ -102,13 +104,13 @@ impl ClientHandle {
         provider_list_instances,
         METHOD_PROVIDER_LIST_INSTANCES,
         Standard,
-        ProviderListInstancesResult
+        Vec<ProviderInstance>
     );
     rpc!(
         provider_add_instance,
         METHOD_PROVIDER_ADD_INSTANCE,
         Standard,
-        ProviderAddInstanceResult,
+        ProviderInstance,
         ProviderAddInstanceParams
     );
     rpc!(
@@ -119,18 +121,24 @@ impl ClientHandle {
         ProviderRemoveInstanceParams
     );
     rpc!(
-        provider_set_system_prompt,
-        METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+        provider_discover_drivers,
+        METHOD_PROVIDER_DISCOVER_DRIVERS,
         Standard,
-        ProviderInstance,
-        ProviderSetSystemPromptParams
+        Vec<DriverDiscovery>
     );
     rpc!(
-        provider_set_worker_access,
-        METHOD_PROVIDER_SET_WORKER_ACCESS,
+        provider_update_instance,
+        METHOD_PROVIDER_UPDATE_INSTANCE,
         Standard,
-        ProviderSetWorkerAccessResult,
-        ProviderSetWorkerAccessParams
+        ProviderInstance,
+        ProviderUpdateInstanceParams
+    );
+    rpc!(
+        provider_removal_impact,
+        METHOD_PROVIDER_REMOVAL_IMPACT,
+        Standard,
+        ProviderRemovalImpact,
+        ProviderRemovalImpactParams
     );
     rpc!(
         worker_status,
@@ -256,14 +264,14 @@ impl ClientHandle {
         provider_probe_health,
         METHOD_PROVIDER_PROBE_HEALTH,
         Extended,
-        ProviderProbeHealthResult,
+        ProviderInstanceHealth,
         ProviderProbeHealthParams
     );
     rpc!(
         provider_refresh_quota,
         METHOD_PROVIDER_REFRESH_QUOTA,
         Extended,
-        ProviderRefreshQuotaResult,
+        ProviderQuota,
         ProviderRefreshQuotaParams
     );
     rpc!(

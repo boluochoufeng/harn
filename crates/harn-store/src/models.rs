@@ -194,44 +194,78 @@ pub struct WorkspaceRecord {
     pub updated_at_ms: i64,
 }
 
-/// Input specification for inserting a provider account instance (`provider_instances`).
+/// Registers a provider account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewProviderInstance {
-    /// Unique provider instance identifier.
+    /// Identifies the account.
     pub id: ProviderInstanceId,
-    /// Agent runtime driver backend.
+    /// Selects the runtime backend.
     pub driver_kind: DriverKind,
-    /// Human-readable account label.
+    /// Selects the credential environment.
+    pub isolation: harn_protocol::HomeIsolation,
+    /// Names the account within the driver.
     pub label: String,
-    /// Optional isolated credential home directory (`None` uses the host default).
-    pub isolated_home_dir: Option<String>,
-    /// Creation timestamp in Unix epoch milliseconds.
+    /// Supplies additional instructions to future sessions.
+    pub system_prompt: Option<String>,
+    /// Controls eligibility for dispatch.
+    pub worker_access: harn_protocol::WorkerAccess,
+    /// Records creation in Unix milliseconds.
     pub created_at_ms: i64,
 }
 
-/// Persisted provider account instance row (`provider_instances`).
+/// Stores account configuration independently of quota.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderInstanceRecord {
-    /// Indicates whether the account accepts worker assignments.
-    pub allow_as_worker: bool,
-    /// Unique provider instance identifier.
+    /// Identifies the account.
     pub id: ProviderInstanceId,
-    /// Agent runtime driver backend.
+    /// Selects the runtime backend.
     pub driver_kind: DriverKind,
-    /// Human-readable account label.
+    /// Selects the credential environment.
+    pub isolation: harn_protocol::HomeIsolation,
+    /// Names the account within the driver.
     pub label: String,
-    /// Optional isolated credential home directory.
-    pub isolated_home_dir: Option<String>,
-    /// Instructions appended when the next provider session connects.
-    pub system_prompt_append: Option<String>,
-    /// Latest serialized quota snapshot JSON, if fetched.
-    pub quota_snapshot_json: Option<String>,
-    /// Timestamp of the latest quota snapshot in Unix epoch milliseconds.
-    pub quota_updated_at_ms: Option<i64>,
-    /// Creation timestamp in Unix epoch milliseconds.
+    /// Supplies additional instructions to future sessions.
+    pub system_prompt: Option<String>,
+    /// Controls eligibility for dispatch.
+    pub worker_access: harn_protocol::WorkerAccess,
+    /// Records creation in Unix milliseconds.
     pub created_at_ms: i64,
-    /// Last modification timestamp in Unix epoch milliseconds.
+    /// Increases on each settings change.
+    pub revision: u64,
+    /// Records the last edit in Unix milliseconds.
     pub updated_at_ms: i64,
+}
+
+/// Replaces settings at a known revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateProviderInstance {
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
+    /// Guards against concurrent changes.
+    pub expected_revision: u64,
+    /// Names the account within the driver.
+    pub label: String,
+    /// Supplies additional instructions to future sessions.
+    pub system_prompt: Option<String>,
+    /// Controls eligibility for dispatch.
+    pub worker_access: harn_protocol::WorkerAccess,
+    /// Dates the edit in Unix milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Preserves the latest quota report and runtime limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderQuotaRecord {
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
+    /// Stores the serialized snapshot.
+    pub snapshot_json: Option<String>,
+    /// Dates the report in Unix milliseconds.
+    pub snapshot_at_ms: Option<i64>,
+    /// Dates the runtime limit in Unix milliseconds.
+    pub limited_at_ms: Option<i64>,
+    /// Dates its reset in Unix milliseconds.
+    pub limit_reset_at_ms: Option<i64>,
 }
 
 /// Input specification for inserting a new conversation thread (`threads`).

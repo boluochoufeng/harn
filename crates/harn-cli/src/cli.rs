@@ -124,16 +124,29 @@ pub(crate) enum WorkspaceCommand {
 /// Groups the parsed provider operations.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProviderCommand {
+    Discover,
+    Update {
+        instance_id: ProviderInstanceId,
+        revision: Option<u64>,
+        label: Option<String>,
+        system_prompt: Option<Option<String>>,
+        worker_access: Option<harn_protocol::WorkerAccess>,
+    },
     List,
     Add {
         driver_kind: DriverKind,
         label: String,
         isolation: HomeIsolation,
+        system_prompt: Option<String>,
+        worker_access: harn_protocol::WorkerAccess,
     },
     Remove {
+        revision: Option<u64>,
         instance_id: ProviderInstanceId,
     },
     Probe {
+        model: Option<String>,
+        freshness: harn_protocol::ProbeFreshness,
         instance_id: Option<ProviderInstanceId>,
     },
     Quota {
@@ -464,6 +477,10 @@ struct ProviderArgs {
 
 #[derive(Debug, Subcommand)]
 enum ProviderSubcommand {
+    /// Checks local driver installations.
+    Discover(OutputArgs),
+    /// Replaces selected settings, preserving omitted fields.
+    Update(ProviderUpdateArgs),
     #[command(visible_alias = "list", about = "List provider account instances")]
     Ls(OutputArgs),
     #[command(about = "Add a provider account instance")]
@@ -474,13 +491,48 @@ enum ProviderSubcommand {
     )]
     Rm(ProviderRemoveArgs),
     #[command(about = "Probe provider health, authentication, and model availability")]
-    Probe(ProviderTargetArgs),
+    Probe(ProviderProbeArgs),
     #[command(about = "Refresh provider quota snapshots")]
     Quota(ProviderTargetArgs),
 }
 
 #[derive(Debug, Args)]
+struct ProviderProbeArgs {
+    #[command(flatten)]
+    target: ProviderTargetArgs,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    fresh: bool,
+}
+#[derive(Debug, Args)]
+struct ProviderUpdateArgs {
+    instance_id: ProviderInstanceId,
+    #[arg(long)]
+    revision: Option<u64>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long, conflicts_with = "clear_system_prompt")]
+    system_prompt: Option<String>,
+    #[arg(long)]
+    clear_system_prompt: bool,
+    #[arg(long,value_parser=["enabled","disabled"])]
+    worker_access: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+#[derive(Debug, Args)]
 struct ProviderAddArgs {
+    #[arg(
+        long,
+        conflicts_with = "host_default",
+        help = "Allocate a private login directory (default)"
+    )]
+    managed: bool,
+    #[arg(long)]
+    system_prompt: Option<String>,
+    #[arg(long)]
+    disable_worker: bool,
     #[arg(value_name = "codex|agy|qwen|cursor", help = "Agent driver kind")]
     driver_kind: DriverKind,
 
@@ -501,6 +553,8 @@ struct ProviderAddArgs {
 
 #[derive(Debug, Args)]
 struct ProviderRemoveArgs {
+    #[arg(long)]
+    revision: Option<u64>,
     #[arg(
         value_name = "INSTANCE_ID",
         help = "Provider instance identifier to remove"
@@ -1096,10 +1150,37 @@ fn into_workspace_command(command: WorkspaceSubcommand) -> (OutputFormat, Worksp
 
 fn into_provider_command(command: ProviderSubcommand) -> (OutputFormat, ProviderCommand) {
     match command {
+        ProviderSubcommand::Discover(o) => (o.format(), ProviderCommand::Discover),
+        ProviderSubcommand::Update(a) => (
+            a.output.format(),
+            ProviderCommand::Update {
+                instance_id: a.instance_id,
+                revision: a.revision,
+                label: a.label,
+                system_prompt: if a.clear_system_prompt {
+                    Some(None)
+                } else {
+                    a.system_prompt.map(Some)
+                },
+                worker_access: a.worker_access.map(|s| {
+                    if s == "enabled" {
+                        harn_protocol::WorkerAccess::Enabled
+                    } else {
+                        harn_protocol::WorkerAccess::Disabled
+                    }
+                }),
+            },
+        ),
         ProviderSubcommand::Ls(output) => (output.format(), ProviderCommand::List),
         ProviderSubcommand::Add(args) => (
             args.output.format(),
             ProviderCommand::Add {
+                system_prompt: args.system_prompt,
+                worker_access: if args.disable_worker {
+                    harn_protocol::WorkerAccess::Disabled
+                } else {
+                    harn_protocol::WorkerAccess::Enabled
+                },
                 driver_kind: args.driver_kind,
                 label: args.label,
                 isolation: if args.host_default {
@@ -1112,13 +1193,20 @@ fn into_provider_command(command: ProviderSubcommand) -> (OutputFormat, Provider
         ProviderSubcommand::Rm(args) => (
             args.output.format(),
             ProviderCommand::Remove {
+                revision: args.revision,
                 instance_id: args.instance_id,
             },
         ),
         ProviderSubcommand::Probe(args) => (
-            args.output.format(),
+            args.target.output.format(),
             ProviderCommand::Probe {
-                instance_id: args.instance_id,
+                instance_id: args.target.instance_id,
+                model: args.model,
+                freshness: if args.fresh {
+                    harn_protocol::ProbeFreshness::ForceRefresh
+                } else {
+                    harn_protocol::ProbeFreshness::CachedOrProbe
+                },
             },
         ),
         ProviderSubcommand::Quota(args) => (
@@ -1684,6 +1772,8 @@ mod tests {
                 format: OutputFormat::Json,
                 socket: None,
                 action: Action::Provider(ProviderCommand::Add {
+                    system_prompt: None,
+                    worker_access: Default::default(),
                     driver_kind: DriverKind::Codex,
                     label: "Work".to_owned(),
                     isolation: HomeIsolation::HostDefault,
@@ -1705,6 +1795,8 @@ mod tests {
                     format: OutputFormat::Human,
                     socket: None,
                     action: Action::Provider(ProviderCommand::Add {
+                        system_prompt: None,
+                        worker_access: Default::default(),
                         driver_kind,
                         label: "Work".to_owned(),
                         isolation: HomeIsolation::Managed,
@@ -1718,7 +1810,11 @@ mod tests {
             Command::Run(RunCommand {
                 format: OutputFormat::Human,
                 socket: None,
-                action: Action::Provider(ProviderCommand::Probe { instance_id: None }),
+                action: Action::Provider(ProviderCommand::Probe {
+                    instance_id: None,
+                    model: None,
+                    freshness: Default::default()
+                }),
             })
         );
         assert_eq!(
@@ -2063,6 +2159,7 @@ mod tests {
                     format: OutputFormat::Json,
                     socket: None,
                     action: Action::Provider(ProviderCommand::Remove {
+                        revision: None,
                         instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
                     }),
                 })

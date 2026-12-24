@@ -5,9 +5,9 @@ use harn_daemon::{DaemonConfig, DaemonServer};
 use harn_protocol::{
     DriverKind, HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_THREAD_CREATE, METHOD_THREAD_SEND_MESSAGE, ProbeFreshness,
-    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    ProviderHealthStatus, ProviderProbeHealthParams, ProviderProbeHealthResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadSendMessageParams, ThreadStatus,
+    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderHealthStatus,
+    ProviderProbeHealthParams, ThreadCreateParams, ThreadCreateResult, ThreadSendMessageParams,
+    ThreadStatus,
 };
 
 use super::scripted_driver::wait_for_thread_status;
@@ -33,30 +33,34 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
             }),
         )
         .await;
-    let prov: ProviderAddInstanceResult = client
+    let prov: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Isolated Codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Isolated Codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
         .await;
 
     // Probing real Codex in a fresh managed isolated home must succeed and report Unauthenticated.
-    let probe: ProviderProbeHealthResult = client
+    let probe: harn_protocol::ProviderInstanceHealth = client
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(prov.instance.id.clone()),
+                instance_id: prov.id.clone(),
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
         )
         .await;
-    assert_eq!(probe.instances.len(), 1);
-    match &probe.instances[0].health {
+
+    match &probe.health {
         ProviderHealthStatus::Healthy {
             cli_version,
             auth,
@@ -83,7 +87,7 @@ async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: project.workspace.id.clone(),
-                provider_instance_id: prov.instance.id,
+                provider_instance_id: prov.id,
                 model_id: None,
                 permission_mode: Some("read-only".to_owned()),
                 title: Some("Smoke".to_owned()),

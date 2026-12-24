@@ -139,44 +139,12 @@ fn rejects_non_directory_and_symlink_account_targets() {
 }
 
 #[test]
-fn remove_home_dir_deletes_managed_dir_is_idempotent_and_rejects_symlinks() {
-    let sandbox = TempDir::new("remove-home");
+fn allocating_a_managed_account_never_claims_an_existing_directory() {
+    let sandbox = TempDir::new("allocate-home");
     let homes = AccountHomes::from_data_dir(sandbox.path());
-    let acct = instance_id("codex-remove");
-
-    // Removing before the accounts root or target exists is a no-op.
-    homes.remove_home_dir(&acct).unwrap();
-
-    let dir = homes.ensure_home_dir(&acct).unwrap();
-    fs::write(dir.join("auth.json"), "{}").unwrap();
-    homes.remove_home_dir(&acct).unwrap();
-    assert!(!dir.exists());
-    homes.remove_home_dir(&acct).unwrap();
-
-    let file_acct = instance_id("file-target");
-    let file_path = homes.accounts_root().join("file-target");
-    fs::write(&file_path, "keep").unwrap();
-    assert!(matches!(
-        homes.remove_home_dir(&file_acct).unwrap_err(),
-        LedgerError::UnsafePath { .. }
-    ));
-    assert!(file_path.exists());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-
-        let outside = sandbox.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        let sentinel = outside.join("keep.txt");
-        fs::write(&sentinel, "do not delete").unwrap();
-
-        let sym_acct = instance_id("sym-target");
-        symlink(&outside, homes.accounts_root().join("sym-target")).unwrap();
-        assert!(matches!(
-            homes.remove_home_dir(&sym_acct).unwrap_err(),
-            LedgerError::UnsafePath { .. }
-        ));
-        assert!(sentinel.exists());
-    }
+    let acct = instance_id("codex-work");
+    let dir = homes.create_home_dir(&acct).unwrap();
+    fs::write(dir.join("auth.json"), "keep").unwrap();
+    assert!(homes.create_home_dir(&acct).is_err());
+    assert_eq!(fs::read_to_string(dir.join("auth.json")).unwrap(), "keep");
 }

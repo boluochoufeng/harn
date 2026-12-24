@@ -17,11 +17,11 @@ use harn_protocol::{
     METHOD_ANNOTATION_SEND_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_THREAD_CREATE, METHOD_WORKSPACE_CREATE,
     METHOD_WORKSPACE_DIFF, METHOD_WORKSPACE_REMOVE, ProjectAddParams, ProjectAddResult,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, RPC_CODE_INTERNAL_ERROR,
-    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_NOT_FOUND, RemoveMode,
-    RpcErrorKind, ThreadCreateParams, ThreadCreateResult, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams,
-    WorkspaceDiffResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    ProviderAddInstanceParams, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
+    RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_NOT_FOUND, RemoveMode, RpcErrorKind,
+    ThreadCreateParams, ThreadCreateResult, WorkspaceChildPolicy, WorkspaceCreateMode,
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult,
+    WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use harn_vcs::{GitVcs, WorkspaceVcs};
 use tokio::sync::Notify;
@@ -846,12 +846,16 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
     let (server, mut client) =
         start_daemon(&dir, Arc::clone(&driver_state), Arc::new(GitVcs::new())).await;
 
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "rename-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "rename-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1077,7 +1081,7 @@ async fn old_side_against_base_scope_and_renamed_file_anchoring() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("rename-review".to_owned()),

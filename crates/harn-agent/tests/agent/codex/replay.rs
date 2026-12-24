@@ -670,7 +670,11 @@ fn replay_codex_auth_error_distinguishes_retries_and_deduplicates_terminal_failu
     assert_eq!(
         failures[0].1.kind,
         TurnFailureKind::Unauthorized {
-            http_status_code: Some(401),
+            guidance: harn_agent::build_auth_guidance(
+                harn_protocol::DriverKind::Codex,
+                None,
+                Some(&failures[0].1.message)
+            ),
         }
     );
     assert!(failures[0].1.message.contains("401 Unauthorized"));

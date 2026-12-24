@@ -75,6 +75,7 @@ enum TurnEnd {
 
 fn terminal_error(code: &str, message: String) -> ErrorEvent {
     ErrorEvent {
+        auth_guidance: None,
         code: code.to_owned(),
         message,
         transient: false,

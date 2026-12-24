@@ -2,6 +2,7 @@
 
 mod history;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
@@ -49,13 +50,27 @@ impl TestClient {
         }
     }
 
-    async fn send_frame(&mut self, frame: &RpcFrame) {
+    async fn write_frame(&mut self, frame: &RpcFrame) -> io::Result<()> {
         let encoded = encode_ndjson_line(frame).expect("test frame should encode");
-        self.writer
-            .write_all(encoded.as_bytes())
+        self.writer.write_all(encoded.as_bytes()).await?;
+        self.writer.flush().await
+    }
+
+    async fn send_frame(&mut self, frame: &RpcFrame) {
+        self.write_frame(frame)
             .await
             .expect("test frame write should succeed");
-        self.writer.flush().await.expect("flush should succeed");
+    }
+
+    async fn try_send_frame(&mut self, frame: &RpcFrame) {
+        if let Err(err) = self.write_frame(frame).await
+            && !matches!(
+                err.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            )
+        {
+            panic!("unexpected shutdown write failure: {err}");
+        }
     }
 
     async fn send_raw(&mut self, bytes: &[u8]) {
@@ -66,15 +81,35 @@ impl TestClient {
         self.writer.flush().await.expect("flush should succeed");
     }
 
-    async fn recv_frame(&mut self) -> Option<RpcFrame> {
+    async fn read_frame(&mut self) -> Result<Option<RpcFrame>, FramingError> {
         let line = time::timeout(
             Duration::from_secs(5),
             read_ndjson_line_bounded(&mut self.reader, MAX_FRAME_BYTES),
         )
         .await
-        .expect("reading response should not time out")
-        .expect("response line should be valid bounded utf-8")?;
-        Some(decode_frame(&line).expect("server response should be valid json-rpc"))
+        .expect("reading response should not time out")?;
+        Ok(line.map(|line| decode_frame(&line).expect("server response should be valid json-rpc")))
+    }
+
+    async fn recv_frame(&mut self) -> Option<RpcFrame> {
+        self.read_frame()
+            .await
+            .expect("response line should be valid bounded utf-8")
+    }
+
+    async fn recv_frame_or_closed(&mut self) -> Option<RpcFrame> {
+        match self.read_frame().await {
+            Ok(frame) => frame,
+            Err(FramingError::Io(err))
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                None
+            }
+            Err(err) => panic!("unexpected shutdown read failure: {err}"),
+        }
     }
 
     async fn assert_closed(&mut self) {
@@ -195,7 +230,9 @@ async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, ProviderInstance
             id: provider_id.clone(),
             driver_kind: DriverKind::Codex,
             label: "Codex".to_owned(),
-            isolated_home_dir: None,
+            isolation: harn_protocol::HomeIsolation::HostDefault,
+            worker_access: Default::default(),
+            system_prompt: None,
             created_at_ms: 1_200,
         })
         .await
@@ -1273,17 +1310,18 @@ async fn only_one_unix_shutdown_succeeds_and_invalid_params_leave_admission_open
     );
     let task = tokio::spawn(server.run_until(std::future::pending()));
     let frame = shutdown_frame(3);
-    tokio::join!(first.send_frame(&frame), second.send_frame(&frame));
+    // Linux can reset the losing socket when shutdown closes it with an unread request.
+    tokio::join!(first.try_send_frame(&frame), second.try_send_frame(&frame));
     let mut accepted = 0;
     for client in [&mut first, &mut second] {
-        match client.recv_frame().await {
+        match client.recv_frame_or_closed().await {
             Some(RpcFrame::Response(RpcResponse::Ok { result, .. })) => {
                 assert_eq!(
                     result,
                     json!({"instance_id": hello.daemon.instance_id, "pid":hello.daemon.pid})
                 );
                 accepted += 1;
-                client.assert_closed().await;
+                client.assert_closed_or_reset().await;
             }
             Some(RpcFrame::Response(RpcResponse::Err { error, .. })) => assert_eq!(
                 error.kind(),

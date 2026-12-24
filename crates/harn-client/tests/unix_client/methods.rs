@@ -69,8 +69,8 @@ async fn all_post_handshake_methods() {
     let slow = stalled.handle();
 
     macro_rules! rpc {
-        ($secs:literal, $name:ident, $method:literal, $result:ident, $value:expr) => {{
-            check::<p::$result>(
+        ($secs:literal, $name:ident, $method:literal, $result:ty, $value:expr) => {{
+            check::<$result>(
                 &mut peer,
                 $method,
                 None,
@@ -96,8 +96,7 @@ async fn all_post_handshake_methods() {
         }};
     }
 
-    let account = json!({"id":"a","label":"local","driver_kind":"codex","allow_as_worker":true,
-        "quota_availability":{"state":"unknown"},"created_at_ms":1,"updated_at_ms":2});
+    let account = json!({"id":"a","settings":{"label":"local","worker_access":"enabled"},"driver_kind":"codex","revision":1,"isolation":{"mode":"managed","home_dir":"/a"},"created_at_ms":1,"updated_at_ms":2});
     let workspace = json!({"id":"w","project_id":"p","name":"main","vcs_kind":"project_folder",
         "path":"/repo","branch_or_change":"main","base_ref":"main","sort_order":0,"created_at_ms":1,"updated_at_ms":2});
     let project = json!({"id":"p","environment_id":"e","name":"test","root_path":"/repo",
@@ -105,7 +104,7 @@ async fn all_post_handshake_methods() {
     let annotation = json!({"id":"n","revision":1,"workspace_id":"w","file_path":"file","side":"new","scope":"working_tree",
         "start_line":1,"end_line":2,"hunk_fingerprint":"h","body_md":"check","status":"open","created_at_ms":1,"updated_at_ms":2});
     let run = json!({"run_id":"r","child_turn_id":"c","workspace":{"mode":"inherit"},"write_access":"read_only",
-        "provider":{"driver_kind":"codex","label":"test"},"brief":"task","status":{"state":"running"},"created_at_ms":1});
+        "provider":{"instance_id":"a","driver_kind":"codex","label":"test"},"brief":"task","status":{"state":"running"},"created_at_ms":1});
     let batch = json!({"batch_id":"b","parent_thread_id":"t","workspace_id":"w","origin":{"kind":"explicit"},"wake_mode":"auto","runs":[run],"created_at_ms":1});
     let thread = json!({"role":{"kind":"user"},"hold_auto_wake":false,"id":"t","workspace_id":"w","provider_instance_id":"a",
         "title":"test","status":{"state":"idle"},"total_input_tokens":0,"total_output_tokens":0,"created_at_ms":1,"updated_at_ms":2});
@@ -114,7 +113,7 @@ async fn all_post_handshake_methods() {
         10,
         shutdown,
         "system.shutdown",
-        SystemShutdownResult,
+        p::SystemShutdownResult,
         json!({"instance_id": "dmon_test", "pid":123})
     );
     rpc!(
@@ -152,16 +151,16 @@ async fn all_post_handshake_methods() {
         10,
         provider_list_instances,
         "provider.list_instances",
-        ProviderListInstancesResult,
-        json!({"instances":[account]})
+        Vec<p::ProviderInstance>,
+        json!([account])
     );
     rpc!(
         10,
         provider_add_instance,
         "provider.add_instance",
-        ProviderAddInstanceResult,
-        json!({"instance":account}),
-        json!({"label":"test","driver_kind":"codex"})
+        ProviderInstance,
+        account.clone(),
+        json!({"settings":{"label":"test"},"driver_kind":"codex"})
     );
     rpc!(
         10,
@@ -169,23 +168,30 @@ async fn all_post_handshake_methods() {
         "provider.remove_instance",
         ProviderRemoveInstanceResult,
         json!({"instance_id":"a"}),
+        json!({"instance_id":"a","expected_revision":1})
+    );
+    rpc!(
+        10,
+        provider_update_instance,
+        "provider.update_instance",
+        ProviderInstance,
+        account.clone(),
+        json!({"instance_id":"a","expected_revision":1,"settings":{"label":"local"}})
+    );
+    rpc!(
+        10,
+        provider_removal_impact,
+        "provider.removal_impact",
+        ProviderRemovalImpact,
+        json!({"instance_id":"a","revision":1,"referencing_threads":[]}),
         json!({"instance_id":"a"})
     );
     rpc!(
         10,
-        provider_set_system_prompt,
-        "provider.set_system_prompt",
-        ProviderInstance,
-        account.clone(),
-        json!({"instance_id":"a","system_prompt_append":"review"})
-    );
-    rpc!(
-        10,
-        provider_set_worker_access,
-        "provider.set_worker_access",
-        ProviderSetWorkerAccessResult,
-        json!({"updated_at_ms":2}),
-        json!({"provider_instance_id":"a","access":"enabled"})
+        provider_discover_drivers,
+        "provider.discover_drivers",
+        Vec<p::DriverDiscovery>,
+        json!([])
     );
     rpc!(
         10,
@@ -336,23 +342,23 @@ async fn all_post_handshake_methods() {
         60,
         provider_probe_health,
         "provider.probe_health",
-        ProviderProbeHealthResult,
-        json!({"instances":[]}),
+        ProviderInstanceHealth,
+        json!({"instance_id":"a","health":{"state":"healthy","auth":{"state":"unknown"}}}),
         json!({"instance_id":"a"})
     );
     rpc!(
         60,
         provider_refresh_quota,
         "provider.refresh_quota",
-        ProviderRefreshQuotaResult,
-        json!({"quotas":[]}),
+        ProviderQuota,
+        json!({"instance_id":"a","state":{"state":"unknown"}}),
         json!({"instance_id":"a"})
     );
     rpc!(
         60,
         worker_list_targets,
         "worker.list_targets",
-        WorkerListTargetsResult,
+        p::WorkerListTargetsResult,
         json!({"targets":[]})
     );
     rpc!(

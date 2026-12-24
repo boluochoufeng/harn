@@ -51,6 +51,8 @@ pub(super) enum PromptAccounting {
 }
 
 pub(super) struct Connection {
+    driver: DriverKind,
+    isolated_home: Option<std::path::PathBuf>,
     /// Interprets prompt usage independently of context occupancy updates.
     pub(super) accounting: PromptAccounting,
     /// Shares the diagnostic budget across handshake, turns and close.
@@ -109,6 +111,8 @@ impl Connection {
             .take_stderr()
             .expect("ACP process spawned with piped stderr");
         Ok(Self {
+            driver,
+            isolated_home: isolated_home.map(Path::to_owned),
             accounting: PromptAccounting::Session,
             drift: DriftRecorder::new(driver),
             child,
@@ -290,7 +294,23 @@ impl Connection {
     }
 
     pub fn prompt_response(&self, response: Response<Value>) -> Result<PromptOutcome, DriverError> {
-        let prompt: acp::PromptResponse = self.response(response, "session/prompt")?;
+        let prompt: acp::PromptResponse =
+            self.response(response, "session/prompt")
+                .map_err(|error| match error {
+                    DriverError::ProviderRpc {
+                        code: ACP_ERR_AUTH_REQUIRED,
+                        message,
+                    } => DriverError::Unauthenticated {
+                        driver: self.driver,
+                        guidance: crate::build_auth_guidance(
+                            self.driver,
+                            self.isolated_home.as_deref(),
+                            Some(&message),
+                        ),
+                        detail: message,
+                    },
+                    other => other,
+                })?;
         let usage = prompt.usage.map(|usage| {
             let (scope, input_tokens) = match self.accounting {
                 PromptAccounting::Session => (UsageScope::Cumulative, usage.input_tokens),

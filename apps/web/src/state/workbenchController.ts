@@ -6,7 +6,7 @@ import {
   METHOD_PROVIDER_ADD_INSTANCE,
   METHOD_PROVIDER_REMOVE_INSTANCE,
   METHOD_PROVIDER_REFRESH_QUOTA,
-  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_UPDATE_INSTANCE,
   METHOD_SYSTEM_HELLO,
   METHOD_SYSTEM_STATUS,
   METHOD_SYSTEM_SUBSCRIBE_EVENTS,
@@ -18,7 +18,8 @@ import {
   RPC_CODE_NOT_FOUND,
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
-  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_PROVIDER_DISCOVER_DRIVERS,
+  METHOD_PROVIDER_REMOVAL_IMPACT,
   METHOD_WORKER_STATUS,
   METHOD_WORKER_CANCEL,
   METHOD_WORKER_WAKE_NOW,
@@ -70,7 +71,7 @@ import {
   type ThreadId,
   type ThreadQueue,
   type TurnId,
-  type WorkerAccess,
+  type ProviderSettings, type ProviderQuota,
   type WorkerBatchId,
   type WorkerBatchSummary,
   type WorkerRunId,
@@ -178,6 +179,8 @@ export interface WorkbenchSnapshot {
   projects: Project[];
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
+  quotasById: Record<ProviderInstanceId, ProviderQuota>;
+  draftAccount: import("./types").DraftAccount;
   workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth>;
@@ -292,7 +295,7 @@ export class WorkbenchController {
       notify: this.notify,
       onStateChange: () => this.scheduleEmit(),
     };
-    this.healthStore = new ProviderHealthStore(storeHost);
+    this.healthStore = new ProviderHealthStore({ ...storeHost, getProviders: () => this.catalog.providerInstances });
     const threadHost = {
       ...storeHost,
       getActiveWorkspaceId: () => this.activeWorkspaceId,
@@ -1033,15 +1036,15 @@ export class WorkbenchController {
     const callTransport = this.transport;
     const res = await callTransport.call(METHOD_PROVIDER_ADD_INSTANCE, {
       driver_kind: params.driverKind,
-      label: params.label.trim(),
+      settings: { label: params.label.trim(), worker_access: "enabled" },
       isolation: params.isolation,
     });
-    await this.healthStore.probeAfterAddInstance(res.instance, callTransport);
-    return res.instance;
+    if (this.transport === callTransport) this.notify("Added account " + res.settings.label);
+    return res;
   };
 
   readonly removeProviderAccount = async (
-    instanceId: ProviderInstanceId,
+    instanceId: ProviderInstanceId, revision: number,
   ): Promise<ProviderRemoveInstanceResult> => {
     const key = `prv:${instanceId}`;
     if (this.inFlightRemovals.has(key)) {
@@ -1052,9 +1055,10 @@ export class WorkbenchController {
     this.scheduleEmit();
     try {
       const res = await this.transport.call(METHOD_PROVIDER_REMOVE_INSTANCE, {
+        expected_revision: revision,
         instance_id: instanceId,
       });
-      this.notify(`Removed provider ${target?.label ?? instanceId}`);
+      this.notify(`Removed provider ${target?.settings.label ?? instanceId}`);
       return res;
     } finally {
       this.inFlightRemovals.delete(key);
@@ -1122,41 +1126,20 @@ export class WorkbenchController {
   readonly cancelWorkerRun = (parentThreadId: ThreadId, runId: WorkerRunId) =>
     this.workerAction(this.transport.call(METHOD_WORKER_CANCEL, { parent_thread_id: parentThreadId, run_id: runId }));
 
-  readonly setProviderWorkerAccess = async (
-    instanceId: ProviderInstanceId,
-    access: WorkerAccess,
-  ): Promise<void> => {
-    const generation = this.sessionGen;
-    const { updated_at_ms } = await this.transport.call(METHOD_PROVIDER_SET_WORKER_ACCESS, {
-      provider_instance_id: instanceId,
-      access,
-    }).catch((err) => {
-      if (generation === this.sessionGen) {
-        this.notify(err instanceof Error ? err.message : "Failed to update worker access");
-      }
-      throw err;
-    });
-    if (generation !== this.sessionGen) return;
-    this.catalog = applyCatalogChanged(this.catalog, {
-      kind: "provider_worker_access_updated",
-      instance_id: instanceId,
-      allow_as_worker: access === "enabled",
-      updated_at_ms,
-    }).state;
-    this.scheduleEmit();
-  };
+  readonly discoverDrivers = () => this.transport.call(METHOD_PROVIDER_DISCOVER_DRIVERS, {});
 
-  readonly setProviderSystemPrompt = async (
-    instanceId: ProviderInstanceId,
-    append: string,
-  ): Promise<void> => {
-    const updated = await this.transport.call(METHOD_PROVIDER_SET_SYSTEM_PROMPT, {
-      instance_id: instanceId,
-      system_prompt_append: append,
-    });
-    this.notify(
-      updated.system_prompt_append ? "System instructions saved" : "System instructions cleared",
-    );
+  readonly providerRemovalImpact = (instance_id: ProviderInstanceId) =>
+    this.transport.call(METHOD_PROVIDER_REMOVAL_IMPACT, { instance_id });
+
+  readonly updateProviderAccount = (instance_id: ProviderInstanceId, expected_revision: number, settings: ProviderSettings) =>
+    this.transport.call(METHOD_PROVIDER_UPDATE_INSTANCE, { instance_id, expected_revision, settings });
+
+  private readonly draftAccounts = new Map<string, import("./types").DraftAccount>();
+
+  readonly selectDraftAccount = (id: ProviderInstanceId): void => {
+    if (!this.activeWorkspaceId) return;
+    this.draftAccounts.set(this.activeWorkspaceId, { kind: "selected", id });
+    this.scheduleEmit();
   };
 
   readonly probeProviderHealth: ProviderHealthStore["probeProviderHealth"] = (instanceId) =>
@@ -1164,10 +1147,18 @@ export class WorkbenchController {
 
   readonly refreshQuotas = async (instanceId?: ProviderInstanceId): Promise<string | null> => {
     try {
-      const res = await this.transport.call(METHOD_PROVIDER_REFRESH_QUOTA, {
-        instance_id: instanceId,
-      });
-      const error = res.quotas.find((q) => q.refresh_error)?.refresh_error ?? null;
+      const transport = this.transport;
+      const targets = this.catalog.providerInstances.filter((p) => !instanceId || p.id === instanceId);
+      const results = await Promise.allSettled(targets.map(async (p) => {
+        const previous = this.catalog.quotasById[p.id];
+        const quota = await transport.call(METHOD_PROVIDER_REFRESH_QUOTA, { instance_id: p.id });
+        if (this.transport === transport && this.catalog.quotasById[p.id] === previous) {
+          this.catalog = applyQuotaUpdated(this.catalog, quota);
+          this.scheduleEmit();
+        }
+      }));
+      const failure = results.find((r) => r.status === "rejected");
+      const error = failure ? String(failure.reason?.message ?? failure.reason) : null;
       if (!instanceId) this.notify(error ?? "Quota snapshots refreshed");
       return error;
     } catch (err) {
@@ -1387,7 +1378,7 @@ export class WorkbenchController {
 
         this.restoreUnverifiedPendingSends(sessionTransport);
 
-        this.healthStore.probeOnBoot(
+        this.healthStore.probeInBackground(
           this.catalog.providerInstances,
           sessionTransport,
           () => this.sessionGen === myGen && this.transport === sessionTransport,
@@ -1435,7 +1426,7 @@ export class WorkbenchController {
     notif: RpcNotificationEvent,
     sessionTransport: RpcTransport,
   ): void {
-    if (this.booted && notif.method === NOTIF_CATALOG_SNAPSHOT) {
+    if (notif.method === NOTIF_CATALOG_SNAPSHOT) {
       this.pendingResync = { snapshot: applyCatalogSnapshot(this.catalog, notif.params), frames: [] };
       return;
     }
@@ -1446,7 +1437,8 @@ export class WorkbenchController {
       this.batch(() => {
         this.installCatalogSnapshot(pending.snapshot);
         for (const frame of pending.frames) this.applyNotification(frame, sessionTransport);
-        this.healthStore.pruneToIds(new Set(this.catalog.providerInstances.map((i) => i.id)));
+        this.syncProviderHealth(sessionTransport);
+        if (!this.booted) return;
         this.syncSelectionAndSideEffects();
         this.restoreUnverifiedPendingSends(sessionTransport);
         this.scheduleEmit();
@@ -1459,6 +1451,15 @@ export class WorkbenchController {
     }
 
     this.applyNotification(notif, sessionTransport);
+  }
+
+  private syncProviderHealth(transport: RpcTransport): void {
+    const changed = this.healthStore.syncCatalog(this.catalog.providerInstances);
+    if (!this.booted) return;
+    const generation = this.sessionGen;
+    this.healthStore.probeInBackground(
+      changed, transport, () => this.sessionGen === generation && this.transport === transport,
+    );
   }
 
   private installCatalogSnapshot(snapshot: CatalogTransition): void {
@@ -1484,6 +1485,9 @@ export class WorkbenchController {
           this.batch(() => {
             const transition = applyCatalogChanged(this.catalog, notif.params);
             this.catalog = transition.state;
+            if (notif.params.kind === "provider_instance_upserted") {
+              this.syncProviderHealth(sessionTransport);
+            }
             for (const id of transition.removed.threadIds) this.deletedThreadIdsSinceSnapshot.add(id);
             if (transition.removed.providerInstanceIds.size > 0) {
               this.healthStore.removeInstances(transition.removed.providerInstanceIds);
@@ -1647,6 +1651,12 @@ export class WorkbenchController {
   }
 
   private cleanupRemovedSelection(removed: CatalogRemovals): void {
+    for (const [ws, account] of this.draftAccounts) {
+      if (removed.workspaceIds.has(ws)) this.draftAccounts.delete(ws);
+      else if (account.kind === "selected" && removed.providerInstanceIds.has(account.id)) {
+        this.draftAccounts.set(ws, { kind: "removed", id: account.id });
+      }
+    }
     const { projectIds, workspaceIds, threadIds, preferredProjectId } = removed;
     if (projectIds.size === 0 && workspaceIds.size === 0 && threadIds.size === 0) return;
 
@@ -1873,6 +1883,8 @@ export class WorkbenchController {
       projects: this.catalog.projects,
       workspaces: this.catalog.workspaces,
       providerInstances: this.catalog.providerInstances,
+      quotasById: this.catalog.quotasById,
+      draftAccount: this.draftAccounts.get(this.activeWorkspaceId ?? "") ?? { kind: "unselected" },
       workerBatches: this.catalog.workerBatches,
       sessionModels: this.catalog.sessionModels,
       providerHealthById: this.healthStore.getHealthById(),

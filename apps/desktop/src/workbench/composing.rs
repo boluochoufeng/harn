@@ -505,11 +505,12 @@ impl WorkbenchView {
                         .catalog
                         .iter()
                         .flat_map(|c| &c.provider_instances)
-                        .map(|p| p.id.clone())
+                        .map(|p| (p.id.clone(), p.revision))
                         .collect::<Vec<_>>();
-                    for provider in accounts {
+                    for (provider, revision) in accounts {
                         self.daemon.probe(
                             ProbeKey {
+                                revision,
                                 provider,
                                 model: None,
                             },

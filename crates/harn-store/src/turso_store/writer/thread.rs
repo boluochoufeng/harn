@@ -823,6 +823,7 @@ async fn reconcile_interrupted_threads_in_tx(
     }
 
     let payload = EventPayload::Error(ErrorEvent {
+        auth_guidance: None,
         code: error_code.to_owned(),
         message: error_message.to_owned(),
         transient: false,

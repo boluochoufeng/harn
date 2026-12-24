@@ -11,15 +11,14 @@ use harn_agent::{
     TurnFailureKind, TurnRequest,
 };
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
-use harn_ledger::QuotaAvailability;
+use harn_ledger::QuotaDisplayState;
 use harn_protocol::{
     ApprovalDecision, ApprovalId, DriverKind, HomeIsolation, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
     METHOD_THREAD_CREATE, METHOD_THREAD_LIST, METHOD_THREAD_SEND_MESSAGE, ProbeFreshness,
-    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderAddInstanceResult,
-    ProviderHealthStatus, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
-    QuotaWindow, ThreadCreateParams, ThreadCreateResult, ThreadListParams, ThreadListResult,
+    ProjectAddParams, ProjectAddResult, ProviderAddInstanceParams, ProviderHealthStatus,
+    ProviderProbeHealthParams, ProviderRefreshQuotaParams, QuotaBucket, QuotaSnapshot, QuotaWindow,
+    ThreadCreateParams, ThreadCreateResult, ThreadListParams, ThreadListResult,
     ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId,
 };
 use tokio::sync::{Notify, mpsc};
@@ -320,12 +319,16 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 }),
             )
             .await;
-        let provider: ProviderAddInstanceResult = client
+        let provider: harn_protocol::ProviderInstance = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
                 Some(ProviderAddInstanceParams {
                     driver_kind: DriverKind::Codex,
-                    label: "Codex".to_owned(),
+                    settings: harn_protocol::ProviderSettings {
+                        label: "Codex".to_owned(),
+                        system_prompt: None,
+                        worker_access: Default::default(),
+                    },
                     isolation: HomeIsolation::HostDefault,
                 }),
             )
@@ -336,7 +339,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 Some(ThreadCreateParams {
                     client_request_id: None,
                     workspace_id: project.workspace.id,
-                    provider_instance_id: provider.instance.id,
+                    provider_instance_id: provider.id,
                     model_id: None,
                     permission_mode: Some("auto".to_owned()),
                     title: None,
@@ -442,12 +445,16 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 }),
             )
             .await;
-        let provider: ProviderAddInstanceResult = client
+        let provider: harn_protocol::ProviderInstance = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
                 Some(ProviderAddInstanceParams {
                     driver_kind: DriverKind::Codex,
-                    label: "Codex".to_owned(),
+                    settings: harn_protocol::ProviderSettings {
+                        label: "Codex".to_owned(),
+                        system_prompt: None,
+                        worker_access: Default::default(),
+                    },
                     isolation: HomeIsolation::HostDefault,
                 }),
             )
@@ -458,7 +465,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
                 Some(ThreadCreateParams {
                     client_request_id: None,
                     workspace_id: project.workspace.id,
-                    provider_instance_id: provider.instance.id,
+                    provider_instance_id: provider.id,
                     model_id: None,
                     permission_mode: Some("auto".to_owned()),
                     title: None,
@@ -550,16 +557,19 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         )
         .await;
     let provider = client
-        .call::<_, ProviderAddInstanceResult>(
+        .call::<_, harn_protocol::ProviderInstance>(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::HostDefault,
             }),
         )
-        .await
-        .instance;
+        .await;
     let thread = client
         .call::<_, ThreadCreateResult>(
             METHOD_THREAD_CREATE,
@@ -583,11 +593,9 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
     let pid = provider.id.clone();
     let slow_refresh = tokio::spawn(async move {
         let mut c = RpcClient::connect(&sock).await;
-        c.call::<_, ProviderRefreshQuotaResult>(
+        c.call::<_, harn_protocol::ProviderQuota>(
             METHOD_PROVIDER_REFRESH_QUOTA,
-            Some(ProviderRefreshQuotaParams {
-                instance_id: Some(pid),
-            }),
+            Some(ProviderRefreshQuotaParams { instance_id: pid }),
         )
         .await
     });
@@ -625,8 +633,8 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
     let deadline = time::Instant::now() + Duration::from_secs(2);
     loop {
         if matches!(
-            server.quota_availability(&provider.id),
-            QuotaAvailability::RateLimited { .. }
+            server.quota_state(&provider.id),
+            QuotaDisplayState::RateLimited { .. }
         ) {
             break;
         }
@@ -639,24 +647,24 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
     refresh_gate.notify_waiters();
     let refresh_res = slow_refresh.await.unwrap();
     assert!(
-        refresh_res.quotas[0].quota_snapshot.is_none(),
+        refresh_res.snapshot.is_none(),
         "rejected refresh with no prior snapshot must not fabricate fresh quota"
     );
     assert!(
         matches!(
-            server.quota_availability(&provider.id),
-            QuotaAvailability::RateLimited { .. }
+            server.quota_state(&provider.id),
+            QuotaDisplayState::RateLimited { .. }
         ),
         "older quota refresh must not clear newer rate-limit mark"
     );
 
     // 4. Terminal `TurnFailureKind::Unauthorized` invalidates cached health so the next
     //    `CachedOrProbe` re-probes instead of serving stale cached health for 5 minutes.
-    let h1: ProviderProbeHealthResult = client
+    let h1: harn_protocol::ProviderInstanceHealth = client
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(provider.id.clone()),
+                instance_id: provider.id.clone(),
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
@@ -664,7 +672,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         .await;
     assert_eq!(driver.probe_calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        &h1.instances[0].health,
+        &h1.health,
         ProviderHealthStatus::Healthy { cli_version, .. } if cli_version.as_deref() == Some("v1")
     ));
 
@@ -672,7 +680,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
     driver.send_calls.store(0, Ordering::SeqCst);
     *driver.first_turn_failure.lock().unwrap() = Some(TurnFailure {
         kind: TurnFailureKind::Unauthorized {
-            http_status_code: Some(401),
+            guidance: harn_agent::build_auth_guidance(harn_protocol::DriverKind::Codex, None, None),
         },
         message: "token expired".to_owned(),
         additional_details: None,
@@ -720,11 +728,11 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         time::sleep(Duration::from_millis(10)).await;
     }
 
-    let h2: ProviderProbeHealthResult = client
+    let h2: harn_protocol::ProviderInstanceHealth = client
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(provider.id),
+                instance_id: provider.id,
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
@@ -736,7 +744,7 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
         "terminal Unauthorized turn failure must invalidate cached health"
     );
     assert!(matches!(
-        &h2.instances[0].health,
+        &h2.health,
         ProviderHealthStatus::Healthy { cli_version, .. } if cli_version.as_deref() == Some("v2-after-unauth")
     ));
 

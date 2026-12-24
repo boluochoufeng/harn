@@ -2,9 +2,9 @@
 
 use harn_protocol::{
     AutoWakeHold, CatalogChangedNotification, CatalogSnapshotNotification,
-    EventAppendedNotification, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
-    ThreadId, ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
-    ThreadStatus, ThreadStatusChangedNotification, ThreadStreamSnapshotNotification,
+    EventAppendedNotification, ProjectionSnapshotEndNotification, ProviderQuota, ThreadId,
+    ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification, ThreadStatus,
+    ThreadStatusChangedNotification, ThreadStreamSnapshotNotification,
     WorkerBatchChangedNotification, WorkerBatchSummary, WorkspaceId,
 };
 use harn_store::{Store, StoreError};
@@ -151,6 +151,7 @@ impl ProjectionHub {
         store: &dyn Store,
         runtime: &ThreadRuntime,
         quotas: &Quotas,
+        homes: &harn_ledger::AccountHomes,
         streams: &StreamHub,
         workspace_filter: Option<&WorkspaceId>,
     ) -> Result<
@@ -209,10 +210,7 @@ impl ProjectionHub {
                     threads: threads.into_iter().map(thread_to_dto).collect(),
                     provider_instances: instances
                         .into_iter()
-                        .map(|record| {
-                            let availability = quotas.availability(&record.id);
-                            provider_to_dto(record, availability)
-                        })
+                        .map(|record| provider_to_dto(record, homes))
                         .collect(),
                 }),
             );
@@ -334,7 +332,7 @@ impl<Order> Publication<'_, Order> {
     }
 
     /// Publishes the current account availability and any cached snapshot.
-    pub(super) fn publish_quota_updated(&self, quota: QuotaUpdatedNotification) {
+    pub(super) fn publish_quota_updated(&self, quota: ProviderQuota) {
         self.hub.event_bus.publish_quota_updated(quota);
     }
 

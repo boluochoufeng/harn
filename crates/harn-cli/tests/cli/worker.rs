@@ -42,11 +42,22 @@ async fn setup(temp: &ShortTempDir, access: WorkerAccess) -> (DaemonServer, Thre
         ],
     )
     .await;
-    server
-        .store()
-        .set_provider_worker_access(&parent.thread.provider_instance_id, access, 1)
-        .await
-        .expect("parent provider exists in the fixture store");
+    let _: harn_protocol::ProviderInstance = run_harn_json(
+        sock,
+        &[
+            "provider",
+            "update",
+            &provider,
+            "--worker-access",
+            if access == WorkerAccess::Enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            "--json",
+        ],
+    )
+    .await;
     (server, parent.thread)
 }
 
@@ -109,11 +120,18 @@ async fn lists_only_enabled_worker_targets() {
         "No worker targets enabled."
     );
 
-    server
-        .store()
-        .set_provider_worker_access(&parent.provider_instance_id, WorkerAccess::Enabled, 2)
-        .await
-        .unwrap();
+    let _: harn_protocol::ProviderInstance = run_harn_json(
+        sock,
+        &[
+            "provider",
+            "update",
+            parent.provider_instance_id.as_str(),
+            "--worker-access",
+            "enabled",
+            "--json",
+        ],
+    )
+    .await;
     let after: WorkerListTargetsResult = run_harn_json(sock, &args).await;
     assert_eq!(after.targets.len(), 1);
     let target = &after.targets[0];
@@ -123,8 +141,20 @@ async fn lists_only_enabled_worker_targets() {
         output.contains("Fake Codex") && output.contains("models=1"),
         "{output}"
     );
-    assert!(output.contains(&target.protection.read_only));
-    assert!(output.contains(&target.protection.read_write));
+    assert!(
+        output.contains(
+            &harn_protocol::driver_descriptor(target.driver_kind)
+                .worker_protection
+                .read_only
+        )
+    );
+    assert!(
+        output.contains(
+            &harn_protocol::driver_descriptor(target.driver_kind)
+                .worker_protection
+                .read_write
+        )
+    );
     server.shutdown().await.unwrap();
 }
 

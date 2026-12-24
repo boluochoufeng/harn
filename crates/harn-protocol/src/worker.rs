@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    DriverKind, ModelInfo, ProviderInstanceId, QuotaAvailability, ThreadId, TurnId, WorkerBatchId,
+    DriverKind, ModelInfo, ProviderInstanceId, QuotaDisplayState, ThreadId, TurnId, WorkerBatchId,
     WorkerRunId, WorkspaceId,
 };
 
@@ -208,8 +208,8 @@ pub enum DispatchOrigin {
 /// Keeps the account's display information after deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkerProviderSnapshot {
-    /// Links to the account while it exists.
-    pub instance_id: Option<ProviderInstanceId>,
+    /// Preserves the original account identifier.
+    pub instance_id: ProviderInstanceId,
     /// Identifies the driver at dispatch.
     pub driver_kind: DriverKind,
     /// Preserves the original display name.
@@ -319,11 +319,12 @@ pub enum WorkerWakeMode {
 }
 
 /// Controls whether an account accepts dispatches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum WorkerAccess {
     /// Allows new assignments.
+    #[default]
     Enabled,
     /// Rejects new assignments.
     Disabled,
@@ -367,9 +368,6 @@ pub enum WorkerOutcomeKind {
     /// Reports cancellation.
     Cancelled,
 }
-
-/// Names the `provider.set_worker_access` RPC.
-pub const METHOD_PROVIDER_SET_WORKER_ACCESS: &str = "provider.set_worker_access";
 
 /// Names the `worker.list_targets` RPC.
 pub const METHOD_WORKER_LIST_TARGETS: &str = "worker.list_targets";
@@ -517,22 +515,6 @@ pub struct WorkerWakeEvent {
     pub runs: Vec<WorkerWakeItem>,
 }
 
-/// Changes an account's dispatch eligibility.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderSetWorkerAccessParams {
-    /// Identifies the account.
-    pub provider_instance_id: ProviderInstanceId,
-    /// Selects the new policy.
-    pub access: WorkerAccess,
-}
-
-/// Reports the committed access change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderSetWorkerAccessResult {
-    /// Records the change in Unix milliseconds.
-    pub updated_at_ms: i64,
-}
-
 /// Requests eligible accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkerListTargetsParams {}
@@ -546,12 +528,10 @@ pub struct WorkerTarget {
     pub driver_kind: DriverKind,
     /// Displays the account name.
     pub label: String,
-    /// Explains the driver's actual permission guarantees.
-    pub protection: WorkerProtectionNotes,
     /// Lists available models and reasoning efforts.
     pub models: Vec<ModelInfo>,
     /// Reports current quota availability.
-    pub quota_availability: QuotaAvailability,
+    pub quota_state: QuotaDisplayState,
 }
 
 /// Lists dispatch destinations.

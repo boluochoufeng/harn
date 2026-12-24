@@ -133,6 +133,8 @@ pub struct CodexTranslator {
     approvals_reviewer: Option<String>,
     hydrated_turn_count: usize,
     thread_status: CodexThreadStatus,
+    /// Scopes login commands to the credentials used by this session.
+    pub(super) isolated_home: Option<std::path::PathBuf>,
     auth_status: Option<AuthStatus>,
     quota_snapshot: Option<QuotaSnapshot>,
     pending_client_requests: HashMap<CodexWireId, PendingClientRequest>,
@@ -483,7 +485,7 @@ impl CodexTranslator {
                             err,
                         )
                     })?;
-                self.auth_status = Some(parsed.to_auth_status());
+                self.auth_status = Some(parsed.to_auth_status(self.isolated_home.as_deref()));
                 Ok(Vec::new())
             }
             PendingClientRequest::RateLimitsRead => {
@@ -722,7 +724,9 @@ impl CodexTranslator {
             .quota_snapshot
             .as_ref()
             .and_then(QuotaSnapshot::earliest_reset_at_ms);
-        let failure = parsed.error.into_turn_failure(cached_reset);
+        let failure = parsed
+            .error
+            .into_turn_failure(cached_reset, self.isolated_home.as_deref());
         if let Some(provider_turn_id) = parsed.turn_id {
             self.turn
                 .pending_terminal_errors
@@ -781,7 +785,7 @@ impl CodexTranslator {
                 let failure = parsed
                     .turn
                     .error
-                    .map(|raw| raw.into_turn_failure(cached_reset))
+                    .map(|raw| raw.into_turn_failure(cached_reset, self.isolated_home.as_deref()))
                     .or(buffered_failure)
                     .unwrap_or_else(|| TurnFailure {
                         kind: TurnFailureKind::Other { raw_code: None },

@@ -91,13 +91,9 @@ function makeProvider(
   return {
     id,
     driver_kind: "agy",
-    label: id,
-    allow_as_worker: true,
-    isolated_home_dir: null,
-    system_prompt_append: null,
-    quota_availability: { state: "unknown" },
-    quota_snapshot: null,
-    quota_updated_at_ms: null,
+    settings: { label: id, worker_access: "enabled" },
+    isolation: { mode: "host_default" },
+    revision: 1,
     created_at_ms: NOW,
     updated_at_ms: NOW,
     ...overrides,
@@ -272,14 +268,14 @@ describe("catalogReducer", () => {
     expect(state.threads.find((t) => t.id === "thr_3")?.title).toBe("Updated Title");
 
     // 4. provider_instance_upserted (insert + update in place)
-    const prov2 = makeProvider("prv_2", { label: "Codex" });
+    const prov2 = makeProvider("prv_2", { settings: { label: "Codex", worker_access: "enabled" } });
     state = applyCatalogChanged(state, { kind: "provider_instance_upserted", instance: prov2 }).state;
     expect(state.providerInstances.map((i) => i.id)).toEqual(["prv_1", "prv_2"]);
     state = applyCatalogChanged(state, {
       kind: "provider_instance_upserted",
-      instance: { ...prov2, label: "Codex Renamed" },
+      instance: { ...prov2, settings: { ...prov2.settings, label: "Codex Renamed" } },
     }).state;
-    expect(state.providerInstances.find((i) => i.id === "prv_2")?.label).toBe("Codex Renamed");
+    expect(state.providerInstances.find((i) => i.id === "prv_2")?.settings.label).toBe("Codex Renamed");
 
     const providerRemoval = applyCatalogChanged(state, {
       kind: "provider_instance_removed",
@@ -289,25 +285,12 @@ describe("catalogReducer", () => {
     expect(providerRemoval.removed.providerInstanceIds).toEqual(new Set(["prv_2"]));
     expect(state.providerInstances.map((i) => i.id)).toEqual(["prv_1"]);
 
-    // 5. provider_system_prompt_updated
+    const settings = { label: "Personal", system_prompt: "Be concise.", worker_access: "disabled" } as const;
     state = applyCatalogChanged(state, {
-      kind: "provider_system_prompt_updated",
-      instance_id: "prv_1",
-      system_prompt_append: "Be concise.",
-      updated_at_ms: NOW + 100,
+      kind: "provider_instance_upserted",
+      instance: makeProvider("prv_1", { revision: 2, settings }),
     }).state;
-    expect(state.providerInstances.find((i) => i.id === "prv_1")).toMatchObject({
-      system_prompt_append: "Be concise.",
-      updated_at_ms: NOW + 100,
-    });
-
-    state = applyCatalogChanged(state, {
-      kind: "provider_worker_access_updated", instance_id: "prv_1", allow_as_worker: false,
-      updated_at_ms: NOW + 101,
-    }).state;
-    expect(state.providerInstances[0]).toMatchObject({
-      allow_as_worker: false, updated_at_ms: NOW + 101, system_prompt_append: "Be concise.",
-    });
+    expect(state.providerInstances[0]).toMatchObject({ settings, revision: 2 });
     state = applyCatalogChanged(state, {
       kind: "thread_hold_auto_wake_updated", workspace_id: "ws_1", thread_id: "thr_1",
       hold_auto_wake: true, updated_at_ms: NOW + 102,
@@ -365,7 +348,7 @@ describe("catalogReducer", () => {
     expect(threadRemoval.removed.threadIds).toEqual(new Set(["thr_2"]));
   });
 
-  it("keeps provider_system_prompt_updated and quota.updated strictly disjoint in both orders", () => {
+  it("keeps account settings and quota.updated strictly disjoint in both orders", () => {
     const prov = makeProvider("prv_agy");
     let state = applyCatalogSnapshot(createInitialCatalogState(), {
       projects: [],
@@ -374,44 +357,23 @@ describe("catalogReducer", () => {
       provider_instances: [prov],
     }).state;
 
-    // Order A: prompt update -> quota update -> prompt clear
+    const settings = { ...prov.settings, system_prompt: "Always cite files." };
     state = applyCatalogChanged(state, {
-      kind: "provider_system_prompt_updated",
-      instance_id: prov.id,
-      system_prompt_append: "Always cite files.",
-      updated_at_ms: NOW + 10,
+      kind: "provider_instance_upserted", instance: { ...prov, revision: 2, settings },
     }).state;
-    state = applyQuotaUpdated(state, {
-      provider_instance_id: prov.id,
-      quota_availability: { state: "available" },
-      quota_snapshot: makeQuota(40),
-      updated_at_ms: NOW + 20,
-    });
-    expect(state.providerInstances[0]).toMatchObject({
-      system_prompt_append: "Always cite files.",
-      quota_updated_at_ms: NOW + 20,
-    });
-    expect(state.providerInstances[0]?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(40);
-
-    // Order B: equal-ms quota update followed by prompt update keeps both fields intact
-    state = applyQuotaUpdated(state, {
-      provider_instance_id: prov.id,
-      quota_availability: { state: "available" },
-      quota_snapshot: makeQuota(95),
-      updated_at_ms: NOW + 20,
-    });
+    for (const percent of [40, 95]) {
+      state = applyQuotaUpdated(state, {
+        instance_id: prov.id, state: { state: "available" },
+        snapshot: makeQuota(percent), snapshot_at_ms: NOW + 20,
+      });
+      expect(state.providerInstances[0]?.settings).toEqual(settings);
+      expect(state.quotasById[prov.id]?.snapshot).toEqual(makeQuota(percent));
+    }
     state = applyCatalogChanged(state, {
-      kind: "provider_system_prompt_updated",
-      instance_id: prov.id,
-      system_prompt_append: null,
-      updated_at_ms: NOW + 30,
+      kind: "provider_instance_upserted", instance: { ...prov, revision: 3 },
     }).state;
-    expect(state.providerInstances[0]).toMatchObject({
-      system_prompt_append: null,
-      updated_at_ms: NOW + 30,
-      quota_updated_at_ms: NOW + 20,
-    });
-    expect(state.providerInstances[0]?.quota_snapshot?.buckets[0]?.primary?.used_percent).toBe(95);
+    expect(state.providerInstances[0]?.settings.system_prompt).toBeUndefined();
+    expect(state.quotasById[prov.id]?.snapshot).toEqual(makeQuota(95));
   });
 
   it("applies status, focus counts, model, queue revision guards, and local thread config", () => {

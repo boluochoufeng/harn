@@ -6,13 +6,12 @@ use anyhow::{Context as _, Result};
 use harn_protocol::{
     AgentActivity, ApprovalAction, ApprovalDecision, ApprovalResolution, AuthStatus,
     ContextCompactionPhase, DaemonIdentity, DispatchOrigin, EventPayload, EventSeq, Project,
-    ProjectAddResult, ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult,
-    ProviderHealthStatus, ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
-    ProviderRefreshQuotaResult, ProviderRemoveInstanceResult, QuestionConstraint, QuestionItem,
-    QuotaAvailability, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
-    ThreadCreateResult, ThreadDeleteResult, ThreadEventsResult, ThreadListResult,
-    ThreadSendMessageResult, ThreadStatus, ToolCallEvent, ToolCallInput, ToolCallStatus,
-    ToolResultEvent, WorkerBatchSummary, WorkerCancelReason, WorkerCancelResult,
+    ProjectAddResult, ProjectListResult, ProjectRemoveResult, ProviderHealthStatus,
+    ProviderInstance, ProviderInstanceHealth, ProviderQuota, ProviderRemoveInstanceResult,
+    QuestionConstraint, QuestionItem, QuotaDisplayState, SubAgentActivityKind, SystemHelloResult,
+    SystemStatusResult, Thread, ThreadCreateResult, ThreadDeleteResult, ThreadEventsResult,
+    ThreadListResult, ThreadSendMessageResult, ThreadStatus, ToolCallEvent, ToolCallInput,
+    ToolCallStatus, ToolResultEvent, WorkerBatchSummary, WorkerCancelReason, WorkerCancelResult,
     WorkerChangeReport, WorkerDeliveryState, WorkerDispatchResult, WorkerListTargetsResult,
     WorkerResultSummary, WorkerRunOutcome, WorkerRunStatus, WorkerRunSummary, WorkerRunWorkspace,
     WorkerStatusResult, WorkerWakeMode, WorkerWriteAccess, Workspace, WorkspaceCreateResult,
@@ -26,7 +25,8 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
-pub(crate) fn render_json<T: Serialize>(value: &T) -> Result<String> {
+/// Serializes a command result for machine consumption.
+pub(crate) fn render_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     serde_json::to_string_pretty(value).context("failed to format output as json")
 }
 
@@ -233,39 +233,26 @@ fn format_workspace_line(ws: &Workspace) -> String {
 
 pub(crate) fn render_provider_list(
     format: OutputFormat,
-    res: &ProviderListInstancesResult,
+    res: &[ProviderInstance],
 ) -> Result<String> {
     match format {
         OutputFormat::Json => render_json(res),
-        OutputFormat::Human => {
-            if res.instances.is_empty() {
-                return Ok("No provider instances configured.".to_owned());
-            }
-            let mut out = String::new();
-            let _ = writeln!(out, "{:<28} {:<8} {:<18} HOME", "ID", "DRIVER", "LABEL");
-            for inst in &res.instances {
-                let home = inst
-                    .isolated_home_dir
-                    .as_deref()
-                    .unwrap_or("<host-default>");
-                let _ = writeln!(
-                    out,
-                    "{:<28} {:<8} {:<18} {}",
-                    inst.id, inst.driver_kind, inst.label, home
-                );
-            }
-            Ok(out.trim_end().to_owned())
-        }
+        OutputFormat::Human if res.is_empty() => Ok("No provider instances configured.".into()),
+        OutputFormat::Human => Ok(res
+            .iter()
+            .map(format_provider_line)
+            .collect::<Vec<_>>()
+            .join("\n")),
     }
 }
 
 pub(crate) fn render_provider_added(
     format: OutputFormat,
-    res: &ProviderAddInstanceResult,
+    res: &ProviderInstance,
 ) -> Result<String> {
     match format {
         OutputFormat::Json => render_json(res),
-        OutputFormat::Human => Ok(format_provider_line(&res.instance)),
+        OutputFormat::Human => Ok(format_provider_line(res)),
     }
 }
 
@@ -275,100 +262,118 @@ pub(crate) fn render_provider_removed(
 ) -> Result<String> {
     match format {
         OutputFormat::Json => render_json(res),
-        OutputFormat::Human => Ok(format!("provider removed: {}", res.instance_id)),
+        OutputFormat::Human => Ok(format!(
+            "provider removed: {}{}",
+            res.instance_id,
+            res.retained_home
+                .as_ref()
+                .map(|p| format!("\nCredentials retained at {p}"))
+                .unwrap_or_default()
+        )),
     }
 }
 
-fn format_provider_line(inst: &ProviderInstance) -> String {
-    let home = inst
-        .isolated_home_dir
-        .as_deref()
-        .unwrap_or("<host-default>");
+fn format_provider_line(p: &ProviderInstance) -> String {
+    let isolation = match &p.isolation {
+        harn_protocol::ProviderIsolation::Managed { home_dir } => format!("managed ({home_dir})"),
+        harn_protocol::ProviderIsolation::HostDefault => "host_default".into(),
+        _ => "unknown".into(),
+    };
     format!(
-        "provider {} ({}) driver={} home={}",
-        inst.id, inst.label, inst.driver_kind, home
+        "{}  {}  {}  revision={} isolation={} worker_access={} system_prompt={:?}",
+        p.id,
+        p.driver_kind,
+        p.settings.label,
+        p.revision,
+        isolation,
+        if p.settings.worker_access == harn_protocol::WorkerAccess::Enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        p.settings.system_prompt.as_deref().unwrap_or("")
     )
+}
+
+/// Includes the sign-in command when the agent provides one.
+pub(crate) fn format_guidance(g: &harn_protocol::AuthGuidance) -> String {
+    match &g.action {
+        harn_protocol::AuthAction::RunCommand { command }
+        | harn_protocol::AuthAction::OpenCli { command } => {
+            format!("{}\n  {command}", g.instructions)
+        }
+        _ => g.instructions.clone(),
+    }
 }
 
 pub(crate) fn render_provider_probe(
     format: OutputFormat,
-    res: &ProviderProbeHealthResult,
+    res: &[ProviderInstanceHealth],
 ) -> Result<String> {
-    match format {
-        OutputFormat::Json => render_json(res),
-        OutputFormat::Human => {
-            if res.instances.is_empty() {
-                return Ok("No provider instances to probe.".to_owned());
+    if format == OutputFormat::Json {
+        return render_json(res);
+    }
+    let mut out = String::new();
+    for entry in res {
+        let detail = match &entry.health {
+            ProviderHealthStatus::Healthy {
+                cli_version,
+                auth,
+                models,
+                allowed_permission_modes,
+                ..
+            } => format!(
+                "healthy version={} auth={} models={} modes={}",
+                cli_version.as_deref().unwrap_or("unknown"),
+                format_auth_status(auth),
+                models.len(),
+                allowed_permission_modes
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            ProviderHealthStatus::Unavailable { error } => {
+                crate::daemon::format_rpc_error(None, error)
             }
-            let mut out = String::new();
-            for entry in &res.instances {
-                match &entry.health {
-                    ProviderHealthStatus::Healthy {
-                        cli_version,
-                        auth,
-                        models,
-                        allowed_permission_modes,
-                        ..
-                    } => {
-                        let ver = cli_version.as_deref().unwrap_or("unknown");
-                        let auth_str = format_auth_status(auth);
-                        let modes: Vec<&str> = allowed_permission_modes
-                            .iter()
-                            .map(|m| m.id.as_str())
-                            .collect();
-                        let _ = writeln!(
-                            out,
-                            "{} ({}, {}): healthy version={} auth={} models={} modes=[{}]",
-                            entry.instance_id,
-                            entry.label,
-                            entry.driver_kind,
-                            ver,
-                            auth_str,
-                            models.len(),
-                            modes.join(",")
-                        );
-                    }
-                    ProviderHealthStatus::Unavailable { error } => {
-                        let _ = writeln!(
-                            out,
-                            "{} ({}, {}): unavailable ({}) {}",
-                            entry.instance_id,
-                            entry.label,
-                            entry.driver_kind,
-                            error.code,
-                            error.message
-                        );
-                    }
-                    _ => {
-                        let _ = writeln!(
-                            out,
-                            "{} ({}, {}): unknown health status",
-                            entry.instance_id, entry.label, entry.driver_kind
-                        );
-                    }
-                }
-            }
-            Ok(out.trim_end().to_owned())
-        }
+            _ => "unknown".into(),
+        };
+        let _ = writeln!(out, "{} {detail}", entry.instance_id);
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn format_quota_state(state: QuotaDisplayState) -> String {
+    match state {
+        QuotaDisplayState::Unsupported => "unsupported".into(),
+        QuotaDisplayState::Available => "available".into(),
+        QuotaDisplayState::RateLimited {
+            earliest_reset_at_ms: Some(ms),
+        } => format!("rate_limited(reset={ms})"),
+        QuotaDisplayState::RateLimited {
+            earliest_reset_at_ms: None,
+        } => "rate_limited".into(),
+        _ => "unknown".into(),
     }
 }
 
-pub(crate) fn render_provider_quota(
-    format: OutputFormat,
-    res: &ProviderRefreshQuotaResult,
-) -> Result<String> {
+/// Renders quota states and reported windows for the requested accounts.
+pub(crate) fn render_provider_quota(format: OutputFormat, res: &[ProviderQuota]) -> Result<String> {
     match format {
         OutputFormat::Json => render_json(res),
         OutputFormat::Human => {
-            if res.quotas.is_empty() {
-                return Ok("No provider instances configured.".to_owned());
+            if res.is_empty() {
+                return Ok("No provider instances configured.".into());
             }
             let mut out = String::new();
-            for entry in &res.quotas {
-                if let Some(error) = &entry.refresh_error {
-                    let _ = writeln!(out, "{}: quota refresh failed ({error})", entry.instance_id);
-                }
-                if let Some(snap) = &entry.quota_snapshot {
+            for entry in res {
+                let _ = writeln!(
+                    out,
+                    "{} {}",
+                    entry.instance_id,
+                    format_quota_state(entry.state)
+                );
+                if let Some(snap) = &entry.snapshot {
                     if !snap.model_groups.is_empty() {
                         for group in &snap.model_groups {
                             let pools = group
@@ -384,9 +389,8 @@ pub(crate) fn render_provider_quota(
                                 .collect::<Vec<_>>();
                             let _ = writeln!(
                                 out,
-                                "{} ({}): {} remaining [{}]",
+                                "{}: {} remaining [{}]",
                                 entry.instance_id,
-                                entry.driver_kind,
                                 group.name,
                                 pools.join(", ")
                             );
@@ -409,17 +413,10 @@ pub(crate) fn render_provider_quota(
                         .collect();
                     let _ = writeln!(
                         out,
-                        "{} ({}): plan={} buckets=[{}]",
+                        "{}: plan={} buckets=[{}]",
                         entry.instance_id,
-                        entry.driver_kind,
                         plan,
                         bucket_summary.join(", ")
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{} ({}): quota unavailable",
-                        entry.instance_id, entry.driver_kind
                     );
                 }
             }
@@ -441,16 +438,9 @@ pub(crate) fn render_worker_targets(
             }
             let mut out = String::new();
             for target in &res.targets {
-                let quota = match target.quota_availability {
-                    QuotaAvailability::Available => "available".into(),
-                    QuotaAvailability::RateLimited {
-                        earliest_reset_at_ms: Some(ms),
-                    } => format!("rate_limited(reset={ms})"),
-                    QuotaAvailability::RateLimited {
-                        earliest_reset_at_ms: None,
-                    } => "rate_limited".into(),
-                    _ => "unknown".into(),
-                };
+                let protection =
+                    harn_protocol::driver_descriptor(target.driver_kind).worker_protection;
+                let quota = format_quota_state(target.quota_state);
                 let _ = writeln!(
                     out,
                     "{} ({}) driver={} models={} quota={quota}\n  read_only={}\n  read_write={}",
@@ -458,8 +448,8 @@ pub(crate) fn render_worker_targets(
                     target.label,
                     target.driver_kind,
                     target.models.len(),
-                    target.protection.read_only,
-                    target.protection.read_write
+                    protection.read_only,
+                    protection.read_write
                 );
             }
             Ok(out.trim_end().to_owned())
@@ -825,7 +815,15 @@ pub(crate) fn format_event_detail(payload: &EventPayload) -> String {
                 ev.delta_input_tokens, ev.delta_output_tokens
             )
         }
-        EventPayload::Error(ev) => format!("{}: {}", ev.code, ev.message),
+        EventPayload::Error(ev) => format!(
+            "{}: {}{}",
+            ev.code,
+            ev.message,
+            ev.auth_guidance
+                .as_ref()
+                .map(|g| format!("\n{}", format_guidance(g)))
+                .unwrap_or_default()
+        ),
         _ => format!("{payload:?}"),
     }
 }
@@ -1069,7 +1067,9 @@ fn format_auth_status(auth: &AuthStatus) -> String {
             Some(plan) => format!("authenticated({auth_mode}/{plan})"),
             None => format!("authenticated({auth_mode})"),
         },
-        AuthStatus::Unauthenticated { .. } => "unauthenticated".to_owned(),
+        AuthStatus::Unauthenticated { guidance } => {
+            format!("unauthenticated. {}", format_guidance(guidance))
+        }
         _ => "unknown".to_owned(),
     }
 }
@@ -1138,8 +1138,7 @@ fn format_rss(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use harn_protocol::{
-        DriverKind, EventSeq, FocusCounts, WorkerDiffSummary, WorkerProtectionNotes,
-        WorkerProviderSnapshot, WorkerTarget,
+        DriverKind, EventSeq, FocusCounts, WorkerDiffSummary, WorkerProviderSnapshot, WorkerTarget,
     };
 
     use super::*;
@@ -1155,34 +1154,36 @@ mod tests {
             provider_instance_id: "a".parse().unwrap(),
             driver_kind: DriverKind::Codex,
             label: "Account".into(),
-            protection: WorkerProtectionNotes {
-                read_only: "review".into(),
-                read_write: "edit".into(),
-            },
             models: vec![],
-            quota_availability: QuotaAvailability::Unknown,
+            quota_state: QuotaDisplayState::Unknown,
         });
         for (quota, expected) in [
-            (QuotaAvailability::Unknown, "unknown"),
-            (QuotaAvailability::Available, "available"),
+            (QuotaDisplayState::Unknown, "unknown"),
+            (QuotaDisplayState::Available, "available"),
             (
-                QuotaAvailability::RateLimited {
+                QuotaDisplayState::RateLimited {
                     earliest_reset_at_ms: None,
                 },
                 "rate_limited",
             ),
             (
-                QuotaAvailability::RateLimited {
+                QuotaDisplayState::RateLimited {
                     earliest_reset_at_ms: Some(123),
                 },
                 "rate_limited(reset=123)",
             ),
         ] {
-            res.targets[0].quota_availability = quota;
+            res.targets[0].quota_state = quota;
             assert_eq!(
                 render_worker_targets(OutputFormat::Human, &res).unwrap(),
                 format!(
-                    "a (Account) driver=codex models=0 quota={expected}\n  read_only=review\n  read_write=edit"
+                    "a (Account) driver=codex models=0 quota={expected}\n  read_only={}\n  read_write={}",
+                    harn_protocol::driver_descriptor(DriverKind::Codex)
+                        .worker_protection
+                        .read_only,
+                    harn_protocol::driver_descriptor(DriverKind::Codex)
+                        .worker_protection
+                        .read_write
                 )
             );
         }
@@ -1204,7 +1205,7 @@ mod tests {
             },
             write_access: WorkerWriteAccess::ReadWrite,
             provider: WorkerProviderSnapshot {
-                instance_id: None,
+                instance_id: "a".parse().unwrap(),
                 driver_kind: DriverKind::Codex,
                 label: "Account".into(),
             },

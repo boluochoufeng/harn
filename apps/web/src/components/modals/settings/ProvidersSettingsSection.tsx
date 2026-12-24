@@ -1,3 +1,5 @@
+import { HarnRpcError } from "@/rpc";
+import { AuthInstructions, authGuidanceFromError } from "@/components/ui/AuthInstructions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -12,15 +14,15 @@ import {
 } from "lucide-react";
 import type {
   DriverKind,
-  ProviderHealthStatus,
+  ProviderRemovalImpact,
   ProviderInstance,
   ProviderInstanceId,
 } from "@/generated/protocol";
 import {
   driverDisplayName,
   groupProvidersByDriver,
-  isQuotaAvailabilityRateLimited,
-  usesXdgIsolation,
+  isRateLimited,
+  driverDescriptor,
 } from "@/lib/driver";
 import { formatCountdown } from "@/lib/format";
 import { useWorkbench } from "@/state/workbenchStore";
@@ -41,100 +43,116 @@ function extractInstallHint(data: unknown): string | null {
   return null;
 }
 
-function formatShellArg(raw: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(raw)) {
-    return raw;
-  }
-  return `'${raw.replace(/'/g, "'\\''")}'`;
-}
-
-/**
- * Builds an exact runnable `codex login` command matching `crates/harn-ledger/src/isolation.rs`
- * so isolated accounts authenticate into their own `CODEX_HOME` instead of host `~/.codex`.
- */
-function buildCodexLoginCommand(isolatedHomeDir?: string | null): string {
-  if (isolatedHomeDir) {
-    return `CODEX_HOME=${formatShellArg(isolatedHomeDir)} codex -c 'cli_auth_credentials_store="file"' login`;
-  }
-  return "codex login";
-}
-
-/** Matches the HOME and XDG paths set by IsolatedLaunchSpec::for_driver. */
-function buildXdgIsolatedEnvPrefix(isolatedHomeDir: string): string {
-  const base = isolatedHomeDir.endsWith("/") ? isolatedHomeDir.slice(0, -1) : isolatedHomeDir;
-  return [
-    `HOME=${formatShellArg(isolatedHomeDir)}`,
-    `XDG_CONFIG_HOME=${formatShellArg(`${base}/.config`)}`,
-    `XDG_DATA_HOME=${formatShellArg(`${base}/.local/share`)}`,
-    `XDG_CACHE_HOME=${formatShellArg(`${base}/.cache`)}`,
-    `XDG_STATE_HOME=${formatShellArg(`${base}/.local/state`)}`,
-  ].join(" ");
-}
-
-function hasIndependentQuota(health: ProviderHealthStatus | undefined) {
-  return health?.state === "healthy" && health.quota_support === "independent";
-}
-
-function ProviderInstructions({ instance }: { instance: ProviderInstance }) {
-  const { providerHealthById, setProviderSystemPrompt } = useWorkbench();
-  const health = providerHealthById[instance.id]?.health;
-  const unsupported = health?.state === "healthy" && health.supports_system_prompt_append === false;
-  const saved = instance.system_prompt_append ?? "";
-  const [draft, setDraft] = useState<string | null>(null);
+function AccountEditor({ instance, close }: { instance: ProviderInstance; close: () => void }) {
+  const wb = useWorkbench();
+  const [base, setBase] = useState(instance);
+  const [draft, setDraft] = useState(instance.settings);
+  const [conflict, setConflict] = useState<ProviderInstance | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const value = draft ?? saved;
-
-  const save = async () => {
+  const [error, setError] = useState("");
+  const health = wb.providerHealthById[instance.id]?.health;
+  const supportsPrompt = driverDescriptor(instance.driver_kind).system_prompt !== "unsupported";
+  const changed = draft.label.trim() !== base.settings.label ||
+    (draft.system_prompt?.trim() || undefined) !== base.settings.system_prompt ||
+    draft.worker_access !== base.settings.worker_access;
+  const save = async (revision: number) => {
     setSaving(true);
-    setError(null);
+    setError("");
     try {
-      await setProviderSystemPrompt(instance.id, value);
-      setDraft(null);
+      await wb.updateProviderAccount(instance.id, revision, draft);
+      wb.notify("Account saved");
+      close();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save system instructions");
+      const kind = err instanceof HarnRpcError ? err.structuredKind : null;
+      if (kind?.kind === "provider_conflict") setConflict(kind.current);
+      else setError(err instanceof Error ? err.message : "Failed to save account");
     } finally {
       setSaving(false);
     }
   };
-
   return (
-    <div className="flex flex-col gap-1.5 text-[12px]">
-      <div className="flex items-center justify-between gap-2">
-        <label htmlFor={`instructions-${instance.id}`} className="font-medium">
-          Additional system instructions
+    <form className="flex flex-col gap-3 rounded-lg bg-[var(--harn-elevated-2)] p-3 text-[12px]"
+      onSubmit={(e) => { e.preventDefault(); if (changed && !saving && !conflict) void save(base.revision); }}>
+      <label className="flex flex-col gap-1">Account label
+        <input required className="rounded border border-[var(--harn-border)] px-2 py-1.5" value={draft.label}
+          onChange={(e) => setDraft({ ...draft, label: e.target.value })} />
+      </label>
+      {supportsPrompt && <>
+        <label className="flex flex-col gap-1">Additional system instructions
+          <textarea className="rounded border border-[var(--harn-border)] p-2" rows={4}
+            value={draft.system_prompt ?? ""} onChange={(e) => setDraft({ ...draft, system_prompt: e.target.value })} />
         </label>
-        <button
-          type="button"
-          disabled={saving || value === saved || (!saved && !value.trim())}
-          onClick={() => void save()}
-          className="cursor-pointer rounded-[6px] px-2 py-1 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-50"
-          style={{ background: "var(--harn-ink-bg)", color: "var(--harn-ink-fg)" }}
-        >
-          {saving ? "Saving…" : saved && !value.trim() ? "Clear instructions" : "Save instructions"}
-        </button>
+        <div className="flex items-center justify-between gap-2">
+          <span>Changes apply on the next turn.</span>
+          <button type="button" onClick={() => setDraft({ ...draft, system_prompt: "" })}>Clear instructions</button>
+        </div>
+        {draft.system_prompt?.trim() && health?.state === "healthy" && health.supports_system_prompt_append === false &&
+          <p role="alert">This provider version does not support additional instructions. They won’t be applied.</p>}
+      </>}
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={draft.worker_access === "enabled"}
+          onChange={(e) => setDraft({ ...draft, worker_access: e.target.checked ? "enabled" : "disabled" })} />
+        Allow as worker
+      </label>
+      {conflict && <div role="alert" className="rounded-md bg-[var(--harn-decision-bg)] p-2 text-[var(--harn-decision-fg)]">
+        <p>Account changed to “{conflict.settings.label}” at revision {conflict.revision}. Your edits are still here.</p>
+        <div className="mt-2 flex gap-4 font-medium">
+          <button type="button" disabled={saving} onClick={() => { setBase(conflict); setDraft(conflict.settings); setConflict(null); }}>Reload latest</button>
+          <button type="button" disabled={saving || !draft.label.trim()} onClick={() => void save(conflict.revision)}>Overwrite latest</button>
+        </div>
+      </div>}
+      {error && <p role="alert">{error}</p>}
+      <div className="flex justify-end gap-3">
+        <button type="button" disabled={saving} onClick={close}>Cancel</button>
+        <button type="submit" disabled={!changed || saving || !!conflict || !draft.label.trim()}
+          className="rounded-md bg-[var(--harn-ink-bg)] px-3 py-1.5 text-[var(--harn-ink-fg)] disabled:opacity-50">Save changes</button>
       </div>
-      <textarea
-        id={`instructions-${instance.id}`}
-        rows={3}
-        value={value}
-        disabled={saving}
-        onChange={(event) => setDraft(event.target.value)}
-        placeholder="Optional instructions for this provider account"
-        className="w-full resize-y rounded-[6px] px-2.5 py-2 leading-5"
-        style={{ background: "var(--harn-canvas)", border: "1px solid var(--harn-border)" }}
-      />
-      <p className="text-[11.5px]" style={{ color: "var(--harn-fg-muted)" }}>
-        Applies when a session starts or reconnects. Active sessions keep their current instructions.
-      </p>
-      {unsupported && (saved || value.trim()) && (
-        <p role="alert" style={{ color: "var(--harn-decision-fg)" }}>
-          This provider version does not support additional instructions. They won’t be applied.
-        </p>
-      )}
-      {error && <p role="alert" style={{ color: "var(--harn-error)" }}>{error}</p>}
-    </div>
+    </form>
   );
+}
+
+function RemoveAccount({ instance, close }: { instance: ProviderInstance; close: () => void }) {
+  const { providerRemovalImpact, removeProviderAccount, selectThread, setActiveModal } = useWorkbench();
+  const [impact, setImpact] = useState<ProviderRemovalImpact | null>(null);
+  const [error, setError] = useState("");
+  const [removing, setRemoving] = useState(false);
+  useEffect(() => {
+    let active = true;
+    providerRemovalImpact(instance.id).then(
+      (res) => { if (active) setImpact(res); },
+      (err) => { if (active) setError(String(err)); },
+    );
+    return () => { active = false; };
+  }, [instance.id, providerRemovalImpact]);
+  const remove = async () => {
+    if (!impact || impact.referencing_threads.length || removing) return;
+    setRemoving(true);
+    try {
+      await removeProviderAccount(instance.id, impact.revision);
+      close();
+    } catch (err) {
+      setError(err instanceof HarnRpcError && err.structuredKind?.kind === "provider_conflict"
+        ? "This account changed. Cancel and review removal again." : String(err));
+      setRemoving(false);
+    }
+  };
+  return <div className="flex flex-col gap-2 rounded-md bg-[var(--harn-error-bg)] p-3 text-[12px] text-[var(--harn-error-fg)]">
+    {error ? <p role="alert">{error}</p> : !impact ? "Checking for threads…" : impact.referencing_threads.length ? <>
+      <p>These threads still use this account. Open each thread to review it before removal.</p>
+      {impact.referencing_threads.map((t) =>
+        <button key={t.thread_id} className="cursor-pointer text-left underline" onClick={() => {
+          setActiveModal(null);
+          selectThread(t.workspace_id, t.thread_id);
+        }}>{t.project_name} / {t.workspace_name} / {t.title} · {t.status.state}</button>)}
+    </> : <p>Remove “{instance.settings.label}”? {impact.retained_home
+      ? <>Credentials will remain on disk at <code className="break-all">{impact.retained_home}</code>.</>
+      : "Your host CLI login files will not be touched."}</p>}
+    <div className="flex justify-end gap-4 font-medium">
+      <button type="button" disabled={removing} onClick={close}>Cancel</button>
+      {!error && impact && !impact.referencing_threads.length &&
+        <button type="button" disabled={removing} onClick={() => void remove()}>Remove</button>}
+    </div>
+  </div>;
 }
 
 export function ProvidersSettingsSection({
@@ -151,8 +169,7 @@ export function ProvidersSettingsSection({
   const [recentAddedId, setRecentAddedId] = useState<ProviderInstanceId | null>(null);
   const [addDriverKind, setAddDriverKind] = useState<DriverKind | undefined>(undefined);
   const [confirmRemoveId, setConfirmRemoveId] = useState<ProviderInstanceId | null>(null);
-  const [removingId, setRemovingId] = useState<ProviderInstanceId | null>(null);
-  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [editId, setEditId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -192,14 +209,15 @@ export function ProvidersSettingsSection({
     if (refreshingAll) return;
     for (const inst of wb.providerInstances) {
       if (
-        hasIndependentQuota(wb.providerHealthById[inst.id]?.health) &&
-        !inst.quota_snapshot &&
+        driverDescriptor(inst.driver_kind).quota_support === "independent" &&
+        wb.providerHealthById[inst.id]?.health.state === "healthy" &&
+        !wb.quotasById[inst.id]?.snapshot &&
         !requested.current.has(inst.id)
       ) {
         void refreshQuota(inst.id);
       }
     }
-  }, [wb.providerInstances, wb.providerHealthById, refreshQuota, refreshingAll]);
+  }, [wb.providerInstances, wb.providerHealthById, wb.quotasById, refreshQuota, refreshingAll]);
 
   const handleRefreshAll = async () => {
     if (isProbeBusy) return;
@@ -209,7 +227,11 @@ export function ProvidersSettingsSection({
       await Promise.all(
         results
           .filter(({ health, instance_id }) =>
-            hasIndependentQuota(health) && quotaStatus[instance_id] !== "loading",
+            health.state === "healthy" &&
+            quotaStatus[instance_id] !== "loading" &&
+            wb.providerInstances.some((p) =>
+              p.id === instance_id && driverDescriptor(p.driver_kind).quota_support === "independent",
+            ),
           )
           .map(({ instance_id }) => refreshQuota(instance_id)),
       );
@@ -233,20 +255,6 @@ export function ProvidersSettingsSection({
     onSetAdding(true);
   };
 
-  const handleConfirmRemove = async (inst: ProviderInstance) => {
-    if (removingId !== null) return;
-    setRemovingId(inst.id);
-    setRemoveError(null);
-    try {
-      await wb.removeProviderAccount(inst.id);
-      setConfirmRemoveId((current) => (current === inst.id ? null : current));
-    } catch (err) {
-      setRemoveError(err instanceof Error ? err.message : "Failed to remove provider");
-    } finally {
-      setRemovingId(null);
-    }
-  };
-
   if (adding) {
     return (
       <AddProviderView
@@ -265,14 +273,6 @@ export function ProvidersSettingsSection({
   }
 
   const providerGroups = groupProvidersByDriver(wb.providerInstances);
-  const threadCountsByProvider = new Map<ProviderInstanceId, number>();
-  for (const thread of wb.threads) {
-    threadCountsByProvider.set(
-      thread.provider_instance_id,
-      (threadCountsByProvider.get(thread.provider_instance_id) ?? 0) + 1,
-    );
-  }
-
   return (
     <div className="flex flex-col gap-5">
       {/* Section Header */}
@@ -409,10 +409,10 @@ export function ProvidersSettingsSection({
                 <div className="flex flex-col">
                   {instances.map((inst, index) => {
             const health = wb.providerHealthById[inst.id]?.health;
-            const bucketsWithWindows = (inst.quota_snapshot?.buckets ?? []).filter(
+            const bucketsWithWindows = (wb.quotasById[inst.id]?.snapshot?.buckets ?? []).filter(
               (b) => Boolean(b.primary || b.secondary),
             );
-            const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
+            const isLimited = isRateLimited(wb.quotasById[inst.id]?.state);
             const isUnavailable = health?.state === "unavailable";
             const isUnauth =
               health?.state === "healthy" && health.auth.state === "unauthenticated";
@@ -455,36 +455,23 @@ export function ProvidersSettingsSection({
                         fg: "var(--harn-fg-muted)",
                       };
 
-            const loginHint =
-              isUnauth && health.state === "healthy" && health.auth.state === "unauthenticated"
-                ? (health.auth.login_hint ?? "Sign in via your host terminal and re-probe.")
-                : null;
-            const codexLoginCmd =
-              isUnauth && inst.driver_kind === "codex"
-                ? buildCodexLoginCommand(inst.isolated_home_dir)
-                : null;
-            const xdgIsolatedEnv =
-              isUnauth && usesXdgIsolation(inst.driver_kind) && inst.isolated_home_dir
-                ? buildXdgIsolatedEnvPrefix(inst.isolated_home_dir)
-                : null;
+            const home = inst.isolation.mode === "managed" ? inst.isolation.home_dir : undefined;
+            const accountQuota = wb.quotasById[inst.id];
+            const authGuidance = authGuidanceFromError(health?.state === "unavailable" ? health.error : null);
             const installHint =
               isUnavailable && health.state === "unavailable"
                 ? extractInstallHint(health.error.data)
                 : null;
             const tier = health?.state === "healthy" ? health.tier : null;
-            const plan = tier?.name ?? inst.quota_snapshot?.plan_type;
+            const plan = tier?.name ?? wb.quotasById[inst.id]?.snapshot?.plan_type;
             const quota = quotaStatus[inst.id];
             const refreshing = quota === "loading";
             const cliVersion = health?.state === "healthy" ? health.cli_version : null;
 
-            const threadCount = threadCountsByProvider.get(inst.id) ?? 0;
-            const isConfirmingRemove = confirmRemoveId === inst.id;
-            const isRemoving = removingId === inst.id;
-
             return (
               <section
                 key={inst.id}
-                aria-label={`Provider ${inst.label}`}
+                aria-label={`Provider ${inst.settings.label}`}
                 className="flex flex-col gap-3 px-4 py-3.5"
                 style={{
                   borderTop: index > 0 ? "1px solid var(--harn-border)" : undefined,
@@ -499,7 +486,7 @@ export function ProvidersSettingsSection({
                         className="truncate text-[13px] font-semibold"
                         style={{ color: "var(--harn-fg)" }}
                       >
-                        {inst.label}
+                        {inst.settings.label}
                       </span>
                       <span
                         className="rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium"
@@ -509,7 +496,7 @@ export function ProvidersSettingsSection({
                           color: "var(--harn-fg-muted)",
                         }}
                       >
-                        {inst.isolated_home_dir ? "Isolated" : "Default login"}
+                        {home ? "Isolated" : "Default login"}
                       </span>
                       {plan && (
                         <span
@@ -540,9 +527,9 @@ export function ProvidersSettingsSection({
 
                     <button
                       type="button"
-                      disabled={isProbeBusy || isRemoving}
+                      disabled={isProbeBusy}
                       onClick={() => void handleProbeOne(inst.id)}
-                      aria-label={`Probe health for ${inst.label}`}
+                      aria-label={`Probe health for ${inst.settings.label}`}
                       title="Re-probe health & models"
                       className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] hover:bg-[var(--harn-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                       style={{ color: "var(--harn-fg-2)" }}
@@ -550,173 +537,21 @@ export function ProvidersSettingsSection({
                       <RefreshCw size={12} className={isProbing ? "animate-spin" : ""} />
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={threadCount > 0 || isRemoving}
-                      onClick={() => {
-                        setRemoveError(null);
-                        setConfirmRemoveId((current) => (current === inst.id ? null : inst.id));
-                      }}
-                      aria-label={`Remove provider ${inst.label}`}
-                      title={
-                        threadCount > 0
-                          ? `Delete ${threadCount} thread(s) using this account first`
-                          : `Remove ${inst.label}`
-                      }
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] hover:bg-[var(--harn-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-                      style={{ color: "var(--harn-fg-muted)" }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    <button type="button" aria-label={`Edit provider ${inst.settings.label}`}
+                      className="rounded-md px-2 py-1 text-[12px] hover:bg-[var(--harn-hover)]"
+                      onClick={() => {setConfirmRemoveId(null); setEditId(inst.id);}}>Edit</button>
+                    <button type="button" aria-label={`Remove provider ${inst.settings.label}`}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--harn-hover)]"
+                      onClick={() => {setEditId(null); setConfirmRemoveId(inst.id);}}><Trash2 size={12} /></button>
                   </div>
                 </div>
-
-                {isConfirmingRemove && (
-                  <div
-                    className="flex flex-col gap-2 rounded-[8px] px-3 py-2.5 text-[12px]"
-                    style={{
-                      background: "var(--harn-error-bg)",
-                      border: "1px solid var(--harn-error-bd)",
-                      color: "var(--harn-error-fg)",
-                    }}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        {inst.isolated_home_dir
-                          ? `Remove "${inst.label}"? Its isolated account directory on disk will also be deleted.`
-                          : `Remove "${inst.label}"? Your host CLI login files will not be touched.`}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={isRemoving}
-                          onClick={() => {
-                            setConfirmRemoveId(null);
-                            setRemoveError(null);
-                          }}
-                          className="h-6 cursor-pointer rounded-[5px] px-2 text-[11.5px] font-medium hover:bg-[var(--harn-hover)] disabled:opacity-50"
-                          style={{
-                            background: "var(--harn-canvas)",
-                            border: "1px solid var(--harn-border-strong)",
-                            color: "var(--harn-fg)",
-                          }}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isRemoving || threadCount > 0}
-                          onClick={() => void handleConfirmRemove(inst)}
-                          aria-label={`Confirm remove ${inst.label}`}
-                          className="h-6 cursor-pointer rounded-[5px] px-2 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
-                          style={{
-                            background: "var(--harn-error)",
-                            color: "#fff",
-                          }}
-                        >
-                          {isRemoving ? "Removing..." : "Remove"}
-                        </button>
-                      </div>
-                    </div>
-                    {removeError && (
-                      <div role="alert" className="text-[11.5px]">
-                        {removeError}
-                      </div>
-                    )}
+                {editId === inst.id && <AccountEditor instance={inst} close={() => setEditId(null)} />}
+                {confirmRemoveId === inst.id && <RemoveAccount instance={inst} close={() => setConfirmRemoveId(null)} />}
+                {health?.state === "healthy" && health.auth.state === "unauthenticated" && (
+                  <div className="rounded-lg bg-[var(--harn-decision-bg)] p-3 text-[var(--harn-decision-fg)]">
+                    <AuthInstructions guidance={health.auth.guidance} label={inst.settings.label} />
                   </div>
                 )}
-
-                {/* Actionable Auth / Unavailable Callout */}
-                {isUnauth && (
-                  <div
-                    className="flex flex-col gap-2 rounded-[8px] px-3 py-2.5 text-[12px]"
-                    style={{
-                      background: "var(--harn-decision-bg)",
-                      border: "1px solid var(--harn-decision-bd)",
-                      color: "var(--harn-decision-fg)",
-                    }}
-                  >
-                    {codexLoginCmd ? (
-                      <>
-                        <div className="text-[12px]">
-                          {inst.isolated_home_dir
-                            ? "Authenticate this isolated Codex account in your terminal, then click Re-probe:"
-                            : "Sign in to Codex in your terminal, then click Re-probe:"}
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <code
-                            className="harn-mono min-w-0 flex-1 break-all rounded-[5px] px-2 py-1 text-[11.5px]"
-                            style={{
-                              background: "var(--harn-canvas)",
-                              color: "var(--harn-fg)",
-                            }}
-                          >
-                            {codexLoginCmd}
-                          </code>
-                          <button
-                            type="button"
-                            onClick={() => void copyText(`login:${inst.id}`, codexLoginCmd)}
-                            aria-label={`Copy login command for ${inst.label}`}
-                            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium"
-                            style={{
-                              background: "var(--harn-canvas)",
-                              border: "1px solid var(--harn-border-strong)",
-                              color: "var(--harn-fg)",
-                            }}
-                          >
-                            {copiedKey === `login:${inst.id}` ? (
-                              <Check size={11} />
-                            ) : (
-                              <Copy size={11} />
-                            )}
-                            <span>{copiedKey === `login:${inst.id}` ? "Copied" : "Copy"}</span>
-                          </button>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div>{loginHint}</div>
-                        {xdgIsolatedEnv && (
-                          <div className="flex flex-col gap-1.5">
-                            <div className="text-[11.5px] opacity-90">
-                              Prefix your login command with the same environment that harnd uses.
-                            </div>
-                            <div className="flex items-center justify-between gap-2">
-                              <code
-                                className="harn-mono min-w-0 flex-1 break-all rounded-[5px] px-2 py-1 text-[11px]"
-                                style={{
-                                  background: "var(--harn-canvas)",
-                                  color: "var(--harn-fg)",
-                                }}
-                              >
-                                {xdgIsolatedEnv}
-                              </code>
-                              <button
-                                type="button"
-                                onClick={() => void copyText(`xdg-env:${inst.id}`, xdgIsolatedEnv)}
-                                aria-label={`Copy isolated env for ${inst.label}`}
-                                className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium"
-                                style={{
-                                  background: "var(--harn-canvas)",
-                                  border: "1px solid var(--harn-border-strong)",
-                                  color: "var(--harn-fg)",
-                                }}
-                              >
-                                {copiedKey === `xdg-env:${inst.id}` ? (
-                                  <Check size={11} />
-                                ) : (
-                                  <Copy size={11} />
-                                )}
-                                <span>{copiedKey === `xdg-env:${inst.id}` ? "Copied" : "Copy"}</span>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-
                 {isUnavailable && health.state === "unavailable" && (
                   <div
                     className="flex flex-col gap-1 rounded-[8px] px-3 py-2 text-[12px]"
@@ -730,6 +565,7 @@ export function ProvidersSettingsSection({
                       <AlertTriangle size={12} />
                       <span>{health.error.message}</span>
                     </div>
+                    {authGuidance && <AuthInstructions guidance={authGuidance} label={inst.settings.label} />}
                     {installHint && (
                       <div className="text-[11.5px]" style={{ color: "var(--harn-fg-2)" }}>
                         {installHint}
@@ -738,19 +574,19 @@ export function ProvidersSettingsSection({
                   </div>
                 )}
 
-                {hasIndependentQuota(health) && (
+                {driverDescriptor(inst.driver_kind).quota_support === "independent" && (
                   <div className="flex flex-col gap-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                       <span style={{ color: "var(--harn-fg-muted)" }}>
-                        {inst.quota_updated_at_ms
-                          ? `Updated ${new Date(inst.quota_updated_at_ms).toLocaleString()}`
+                        {accountQuota?.snapshot_at_ms
+                          ? `Updated ${new Date(accountQuota?.snapshot_at_ms).toLocaleString()}`
                           : "Model quotas"}
                       </span>
                       <button
                         type="button"
                         disabled={refreshing || refreshingAll}
                         onClick={() => void refreshQuota(inst.id)}
-                        aria-label={`Refresh quota for ${inst.label}`}
+                        aria-label={`Refresh quota for ${inst.settings.label}`}
                         className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 hover:bg-[var(--harn-hover)] disabled:opacity-60"
                       >
                         <RefreshCw size={11} className={refreshing ? "animate-spin" : ""} />
@@ -764,13 +600,8 @@ export function ProvidersSettingsSection({
                     )}
                   </div>
                 )}
-                {!!inst.quota_snapshot?.model_groups?.length && (
-                  <ModelQuotaGroups groups={inst.quota_snapshot.model_groups} />
-                )}
-
-                {((health?.state === "healthy" && health.supports_system_prompt_append != null) ||
-                  Boolean(inst.system_prompt_append)) && (
-                  <ProviderInstructions instance={inst} />
+                {!!accountQuota?.snapshot?.model_groups?.length && (
+                  <ModelQuotaGroups groups={accountQuota.snapshot.model_groups} />
                 )}
 
                 {/* Quota Windows (all reported buckets) */}
@@ -864,18 +695,18 @@ export function ProvidersSettingsSection({
                   </span>
 
                   <div className="flex min-w-0 items-center gap-1.5">
-                    {inst.isolated_home_dir ? (
+                    {home ? (
                       <>
                         <span
                           className="harn-mono max-w-[260px] truncate"
-                          title={inst.isolated_home_dir}
+                          title={home}
                         >
-                          {inst.isolated_home_dir}
+                          {home}
                         </span>
                         <button
                           type="button"
-                          onClick={() => void copyText(`home:${inst.id}`, inst.isolated_home_dir!)}
-                          aria-label={`Copy home path for ${inst.label}`}
+                          onClick={() => void copyText(`home:${inst.id}`, home!)}
+                          aria-label={`Copy home path for ${inst.settings.label}`}
                           className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)]"
                           style={{ color: "var(--harn-fg-muted)" }}
                         >

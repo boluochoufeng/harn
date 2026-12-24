@@ -1,56 +1,79 @@
 //! Provider instance management, health probing, and quota refresh orchestration.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use futures_util::future::join_all;
-use harn_agent::{DriverInstanceProfile, DriverProbeSpec};
-use harn_protocol::{
-    CatalogChangedNotification, HomeIsolation, ProbeFreshness, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
-    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
-    ProviderSetSystemPromptParams, QuotaSnapshot, RpcErrorKind, RpcErrorObject,
-};
-use harn_store::{NewProviderInstance, ProviderInstanceRecord, StoreError};
-
 use super::DaemonRuntime;
 use super::health_cache::{ProbeCacheKey, ProbeFlightToken};
 use super::mapping::{
-    map_create_error, map_driver_error, map_store_error, parse_optional_quota, path_to_utf8,
-    provider_to_dto, resolve_optional_label,
+    managed_home, map_create_error, map_driver_error, map_provider_error, map_store_error,
+    path_to_utf8, provider_to_dto, resolve_optional_label,
 };
 use super::quotas::QuotaCommitOrder;
 use crate::ids::{next_provider_instance_id, now_unix_ms};
+use harn_agent::{DriverInstanceProfile, DriverProbeSpec};
+use harn_protocol::{
+    CatalogChangedNotification, DriverKind, HomeIsolation, ModelProbeSupport, ProbeFreshness,
+    ProviderAddInstanceParams, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
+    ProviderInstanceId, ProviderProbeHealthParams, ProviderQuota, ProviderRefreshQuotaParams,
+    ProviderRemovalImpact, ProviderRemovalImpactParams, ProviderRemoveInstanceParams,
+    ProviderRemoveInstanceResult, ProviderSettings, ProviderUpdateInstanceParams, QuotaSnapshot,
+    RpcErrorKind, RpcErrorObject, SystemPromptSupport, driver_descriptor,
+};
+use harn_store::{NewProviderInstance, ProviderInstanceRecord, StoreError, UpdateProviderInstance};
+use std::sync::Arc;
+
+fn normalize(
+    kind: DriverKind,
+    settings: ProviderSettings,
+) -> Result<ProviderSettings, RpcErrorObject> {
+    let label = resolve_optional_label(Some(&settings.label)).ok_or_else(|| {
+        RpcErrorObject::invalid_params("provider instance label must not be empty")
+    })?;
+    let system_prompt = resolve_optional_label(settings.system_prompt.as_deref());
+    if system_prompt.is_some()
+        && driver_descriptor(kind).system_prompt == SystemPromptSupport::Unsupported
+    {
+        return Err(RpcErrorObject::invalid_params(
+            "provider instance does not support additional system instructions",
+        ));
+    }
+    Ok(ProviderSettings {
+        label,
+        system_prompt,
+        worker_access: settings.worker_access,
+    })
+}
 
 impl DaemonRuntime {
+    /// Checks registered executables independently of configured accounts.
+    pub(crate) async fn provider_discover_drivers(
+        &self,
+    ) -> Result<Vec<harn_protocol::DriverDiscovery>, RpcErrorObject> {
+        Ok(harn_agent::discover_drivers(|kind| self.drivers.get(kind)).await)
+    }
+
+    /// Lists accounts with their resolved credential locations.
     pub(crate) async fn provider_list_instances(
         &self,
-    ) -> Result<ProviderListInstancesResult, RpcErrorObject> {
-        let records = self
+    ) -> Result<Vec<ProviderInstance>, RpcErrorObject> {
+        Ok(self
             .store
             .list_provider_instances()
             .await
-            .map_err(|err| map_store_error(&err))?;
-        Ok(ProviderListInstancesResult {
-            instances: records
-                .into_iter()
-                .map(|record| {
-                    let availability = self.quotas.availability(&record.id);
-                    provider_to_dto(record, availability)
-                })
-                .collect(),
-        })
+            .map_err(|e| map_store_error(&e))?
+            .into_iter()
+            .map(|r| provider_to_dto(r, &self.account_homes))
+            .collect())
     }
 
+    /// Allocates credentials and publishes configuration and initial quota together.
     pub(crate) async fn provider_add_instance(
         self: &Arc<Self>,
         params: ProviderAddInstanceParams,
-    ) -> Result<ProviderAddInstanceResult, RpcErrorObject> {
-        let label = resolve_optional_label(Some(&params.label)).ok_or_else(|| {
-            RpcErrorObject::invalid_params("provider instance label must not be empty")
-        })?;
+    ) -> Result<ProviderInstance, RpcErrorObject> {
+        let ProviderSettings {
+            label,
+            system_prompt,
+            worker_access,
+        } = normalize(params.driver_kind, params.settings)?;
         let driver_kind = params.driver_kind;
         let isolation = params.isolation;
 
@@ -62,9 +85,9 @@ impl DaemonRuntime {
                 .await
                 .map_err(|err| map_store_error(&err))?;
             if isolation == HomeIsolation::HostDefault
-                && existing
-                    .iter()
-                    .any(|inst| inst.driver_kind == driver_kind && inst.isolated_home_dir.is_none())
+                && existing.iter().any(|inst| {
+                    inst.driver_kind == driver_kind && inst.isolation == HomeIsolation::HostDefault
+                })
             {
                 return Err(RpcErrorObject::invalid_params(format!(
                     "a host default login for `{driver_kind}` already exists"
@@ -79,33 +102,38 @@ impl DaemonRuntime {
             }
 
             let instance_id = next_provider_instance_id();
-            let isolated_home_dir = runtime
-                .account_homes
-                .prepare_isolation(&isolation, &instance_id)
-                .map_err(|err| match &isolation {
-                    HomeIsolation::Managed => RpcErrorObject::internal_error(format!(
-                        "failed to allocate isolated account home: {err}"
-                    )),
-                    _ => RpcErrorObject::invalid_params(err.to_string()),
-                })?
-                .map(|dir| path_to_utf8(&dir, "isolated_home_dir"))
-                .transpose()?;
-
+            let allocated = if isolation == HomeIsolation::Managed {
+                let path = runtime
+                    .account_homes
+                    .resolve_home_dir(&instance_id)
+                    .map_err(|e| RpcErrorObject::internal_error(e.to_string()))?;
+                path_to_utf8(&path, "managed account home")?;
+                Some(
+                    runtime
+                        .account_homes
+                        .create_home_dir(&instance_id)
+                        .map_err(|e| RpcErrorObject::internal_error(e.to_string()))?,
+                )
+            } else {
+                None
+            };
             let record = match runtime
                 .store
                 .create_provider_instance(NewProviderInstance {
                     id: instance_id.clone(),
                     driver_kind,
                     label,
-                    isolated_home_dir: isolated_home_dir.clone(),
+                    isolation,
+                    system_prompt,
+                    worker_access,
                     created_at_ms: now_unix_ms(),
                 })
                 .await
             {
                 Ok(record) => record,
                 Err(err) => {
-                    if isolated_home_dir.is_some()
-                        && let Err(clean_err) = runtime.account_homes.remove_home_dir(&instance_id)
+                    if let Some(path) = allocated
+                        && let Err(clean_err) = std::fs::remove_dir(path)
                     {
                         tracing::warn!(
                             instance_id = %instance_id,
@@ -119,34 +147,43 @@ impl DaemonRuntime {
 
             runtime.quotas.register(instance_id, driver_kind);
 
-            let availability = runtime.quotas.availability(&record.id);
-            let instance = provider_to_dto(record, availability);
+            let instance = provider_to_dto(record, &runtime.account_homes);
             catalog.publish_catalog_changed(CatalogChangedNotification::ProviderInstanceUpserted {
                 instance: instance.clone(),
             });
-            Ok(ProviderAddInstanceResult { instance })
+            catalog.publish_quota_updated(
+                runtime
+                    .quotas
+                    .current(&instance.id)
+                    .expect("newly registered account has a quota projection"),
+            );
+            Ok(instance)
         })
         .await
     }
 
+    /// Deletes an unreferenced account while retaining its credentials.
     pub(crate) async fn provider_remove_instance(
         self: &Arc<Self>,
         params: ProviderRemoveInstanceParams,
     ) -> Result<ProviderRemoveInstanceResult, RpcErrorObject> {
         let instance_id = params.instance_id;
         self.run_owned(move |runtime| async move {
+            let mut tickets = runtime.quotas.lock_updates().await;
             let catalog = runtime.lock_catalog_mutation().await;
             let record = runtime.provider_record(&instance_id).await?;
+            let retained_home = managed_home(&runtime.account_homes, &record)
+                .map(|path| path.display().to_string());
             runtime
                 .store
-                .delete_provider_instance(&instance_id)
+                .delete_provider_instance(&instance_id, params.expected_revision)
                 .await
                 .map_err(|err| match err {
                     StoreError::ConstraintViolation { .. } => RpcErrorObject::from_kind(
                         RpcErrorKind::InvalidStateTransition,
                         "cannot remove provider instance while threads still reference it; delete those threads first",
                     ),
-                    other => map_store_error(&other),
+                    other => map_provider_error(&other, &runtime.account_homes),
                 })?;
             runtime.health_cache.invalidate_instance(&instance_id);
             runtime.quotas.unregister(&instance_id);
@@ -154,25 +191,9 @@ impl DaemonRuntime {
                 instance_id: instance_id.clone(),
             });
             drop(catalog);
-            runtime.quotas.forget_ticket(&instance_id).await;
+            tickets.remove(&instance_id);
 
-            if let Some(ref home_dir) = record.isolated_home_dir
-                && runtime
-                    .account_homes
-                    .resolve_home_dir(&instance_id)
-                    .ok()
-                    .is_some_and(|expected| expected.to_str() == Some(home_dir.as_str()))
-                && let Err(err) = runtime.account_homes.remove_home_dir(&instance_id)
-            {
-                tracing::warn!(
-                    instance_id = %instance_id,
-                    home_dir,
-                    error = %err,
-                    "failed to remove managed isolated account home after deleting provider instance"
-                );
-            }
-
-            Ok(ProviderRemoveInstanceResult { instance_id })
+            Ok(ProviderRemoveInstanceResult { instance_id, retained_home })
         })
         .await
     }
@@ -193,81 +214,82 @@ impl DaemonRuntime {
         Ok(driver.instance_profile())
     }
 
-    pub(crate) async fn provider_set_system_prompt(
+    /// Lists blocking threads and the directory retained on removal.
+    pub(crate) async fn provider_removal_impact(
+        &self,
+        params: ProviderRemovalImpactParams,
+    ) -> Result<ProviderRemovalImpact, RpcErrorObject> {
+        let instance_id = params.instance_id;
+        let record = self.provider_record(&instance_id).await?;
+        let referencing_threads = self
+            .store
+            .list_provider_referencing_threads(&instance_id)
+            .await
+            .map_err(|e| map_store_error(&e))?;
+        Ok(ProviderRemovalImpact {
+            instance_id,
+            revision: record.revision,
+            retained_home: managed_home(&self.account_homes, &record)
+                .map(|p| p.display().to_string()),
+            referencing_threads,
+        })
+    }
+
+    /// Publishes a revision only when normalized settings change.
+    pub(crate) async fn provider_update_instance(
         self: &Arc<Self>,
-        params: ProviderSetSystemPromptParams,
+        params: ProviderUpdateInstanceParams,
     ) -> Result<ProviderInstance, RpcErrorObject> {
-        let mut instance = self.provider_record(&params.instance_id).await?;
-        if !self
-            .instance_profile(&instance)?
-            .accepts_system_prompt_append
-        {
-            return Err(RpcErrorObject::invalid_params(
-                "provider instance does not support additional system instructions",
-            ));
-        }
-        instance.system_prompt_append =
-            Some(params.system_prompt_append).filter(|s| !s.trim().is_empty());
         self.run_owned(move |runtime| async move {
             let catalog = runtime.lock_catalog_mutation().await;
-            instance.updated_at_ms = now_unix_ms();
-            runtime
+            let account = runtime.provider_record(&params.instance_id).await?;
+            let settings = normalize(account.driver_kind, params.settings)?;
+            let record = runtime
                 .store
-                .set_provider_system_prompt(
-                    &instance.id,
-                    instance.system_prompt_append.clone(),
-                    instance.updated_at_ms,
-                )
+                .update_provider_instance(UpdateProviderInstance {
+                    instance_id: params.instance_id,
+                    expected_revision: params.expected_revision,
+                    label: settings.label,
+                    system_prompt: settings.system_prompt,
+                    worker_access: settings.worker_access,
+                    updated_at_ms: now_unix_ms(),
+                })
                 .await
-                .map_err(|err| map_store_error(&err))?;
-            catalog.publish_catalog_changed(
-                CatalogChangedNotification::ProviderSystemPromptUpdated {
-                    instance_id: instance.id.clone(),
-                    system_prompt_append: instance.system_prompt_append.clone(),
-                    updated_at_ms: instance.updated_at_ms,
-                },
-            );
-            let availability = runtime.quotas.availability(&instance.id);
-            Ok(provider_to_dto(instance, availability))
+                .map_err(|e| map_provider_error(&e, &runtime.account_homes))?;
+            let instance = provider_to_dto(record, &runtime.account_homes);
+            if instance.revision != params.expected_revision {
+                runtime.health_cache.invalidate_instance(&instance.id);
+                catalog.publish_catalog_changed(
+                    CatalogChangedNotification::ProviderInstanceUpserted {
+                        instance: instance.clone(),
+                    },
+                );
+            }
+            Ok(instance)
         })
         .await
     }
 
+    /// Probes a single revision and optional model.
     pub(crate) async fn provider_probe_health(
         self: &Arc<Self>,
         params: ProviderProbeHealthParams,
-    ) -> Result<ProviderProbeHealthResult, RpcErrorObject> {
-        let targets = self
-            .load_target_instances(params.instance_id.as_ref())
-            .await?;
+    ) -> Result<ProviderInstanceHealth, RpcErrorObject> {
+        let inst = self.provider_record(&params.instance_id).await?;
         if params.model_id.is_some()
-            && (params.instance_id.is_none()
-                || !self
-                    .instance_profile(&targets[0])?
-                    .supports_model_scoped_probe)
+            && driver_descriptor(inst.driver_kind).model_probe != ModelProbeSupport::PerModel
         {
             return Err(RpcErrorObject::invalid_params(
-                "model_id requires a single provider that supports model-scoped probes",
+                "model_id requires a provider that supports model-scoped probes",
             ));
         }
-
-        let freshness = params.freshness;
-        let model_id = params.model_id;
-        let instances = join_all(targets.into_iter().map(|inst| {
-            let model_id = model_id.clone();
-            async move {
-                let health = self.probe_single_instance(&inst, model_id, freshness).await;
-                ProviderInstanceHealth {
-                    instance_id: inst.id,
-                    driver_kind: inst.driver_kind,
-                    label: inst.label,
-                    health,
-                }
-            }
-        }))
-        .await;
-
-        Ok(ProviderProbeHealthResult { instances })
+        let health = self
+            .probe_single_instance(&inst, params.model_id, params.freshness)
+            .await;
+        Ok(ProviderInstanceHealth {
+            instance_id: inst.id,
+            health,
+        })
     }
 
     /// Coalesces expendable health probes and admits only the resulting quota write.
@@ -278,6 +300,7 @@ impl DaemonRuntime {
         freshness: ProbeFreshness,
     ) -> ProviderHealthStatus {
         let key = ProbeCacheKey {
+            revision: inst.revision,
             instance_id: inst.id.clone(),
             model_id: model_id.clone(),
         };
@@ -307,12 +330,12 @@ impl DaemonRuntime {
         snapshot: QuotaSnapshot,
         ticket: u64,
         flight: Option<&ProbeFlightToken>,
-    ) -> Result<Option<(QuotaSnapshot, i64)>, RpcErrorObject> {
+    ) -> Result<(), RpcErrorObject> {
         let id = instance.id.clone();
         let kind = instance.driver_kind;
         let flight = flight.cloned();
         self.run_owned(move |runtime| async move {
-            Ok(runtime
+            runtime
                 .quotas
                 .record(
                     runtime.store(),
@@ -325,7 +348,12 @@ impl DaemonRuntime {
                         flight: flight.as_ref(),
                     },
                 )
-                .await)
+                .await
+                .map_err(|e| {
+                    let error = map_store_error(&e);
+                    runtime.shutdown_on_store_error(e);
+                    error
+                })
         })
         .await
     }
@@ -351,7 +379,7 @@ impl DaemonRuntime {
         };
 
         let spec = DriverProbeSpec {
-            isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
+            isolated_home_dir: managed_home(&self.account_homes, inst),
             model_id,
         };
         match driver.probe_health(spec).await {
@@ -359,7 +387,6 @@ impl DaemonRuntime {
                 ProviderHealthStatus::Healthy {
                     cli_version: probe.cli_version,
                     supports_system_prompt_append: probe.supports_system_prompt_append,
-                    quota_support: probe.quota_support,
                     tier: probe.tier,
                     auth: probe.auth,
                     models: probe.models,
@@ -377,97 +404,40 @@ impl DaemonRuntime {
         }
     }
 
+    /// Fetches a fresh report and returns the latest accepted projection.
     pub(crate) async fn provider_refresh_quota(
         self: &Arc<Self>,
         params: ProviderRefreshQuotaParams,
-    ) -> Result<ProviderRefreshQuotaResult, RpcErrorObject> {
-        let explicit_target = params.instance_id.is_some();
-        let targets = self
-            .load_target_instances(params.instance_id.as_ref())
-            .await?;
-        let quotas = join_all(targets.into_iter().map(|inst| async move {
-            let Some(driver) = self.drivers.get(inst.driver_kind) else {
-                if explicit_target {
-                    return Err(RpcErrorObject::from_kind(
-                        RpcErrorKind::DriverUnavailable { install_hint: None },
-                        format!(
-                            "agent driver `{}` is not registered in harnd",
-                            inst.driver_kind
-                        ),
-                    ));
-                }
-                return Ok(ProviderQuotaEntry {
-                    quota_availability: self.quotas.availability(&inst.id),
-                    refresh_error: Some(format!("Driver {} is unavailable", inst.driver_kind)),
-                    instance_id: inst.id,
-                    driver_kind: inst.driver_kind,
-                    quota_snapshot: parse_optional_quota(inst.quota_snapshot_json.as_deref()),
-                    updated_at_ms: inst.quota_updated_at_ms,
-                });
-            };
-
-            let quota_ticket = self.quotas.allocate_ticket();
-            let spec = DriverProbeSpec {
-                isolated_home_dir: inst.isolated_home_dir.as_deref().map(PathBuf::from),
-                model_id: None,
-            };
-            let quota = match driver.refresh_quota(spec).await {
-                Ok(quota) => quota,
-                Err(err) if explicit_target => return Err(map_driver_error(&err)),
-                Err(err) => {
-                    tracing::warn!(
-                        instance_id = %inst.id,
-                        driver_kind = %inst.driver_kind,
-                        error = %err,
-                        "failed to refresh quota for provider instance; falling back to cached snapshot"
-                    );
-                    return Ok(ProviderQuotaEntry {
-                        quota_availability: self.quotas.availability(&inst.id),
-                        refresh_error: Some(err.to_string()),
-                        instance_id: inst.id,
-                        driver_kind: inst.driver_kind,
-                        quota_snapshot: parse_optional_quota(inst.quota_snapshot_json.as_deref()),
-                        updated_at_ms: inst.quota_updated_at_ms,
-                    });
-                }
-            };
-
-            let (quota_snapshot, updated_at_ms) = if let Some(snapshot) = quota {
-                match self
-                    .record_requested_quota(&inst, snapshot, quota_ticket, None)
-                    .await?
-                {
-                    Some((effective_snapshot, recorded_at)) => {
-                        (Some(effective_snapshot), Some(recorded_at))
-                    }
-                    None => (
-                        parse_optional_quota(inst.quota_snapshot_json.as_deref()),
-                        inst.quota_updated_at_ms,
-                    ),
-                }
-            } else {
-                (
-                    parse_optional_quota(inst.quota_snapshot_json.as_deref()),
-                    inst.quota_updated_at_ms,
-                )
-            };
-
-            Ok(ProviderQuotaEntry {
-                quota_availability: self.quotas.availability(&inst.id),
-                refresh_error: None,
-                instance_id: inst.id,
-                driver_kind: inst.driver_kind,
-                quota_snapshot,
-                updated_at_ms,
-            })
-        }))
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(ProviderRefreshQuotaResult { quotas })
+    ) -> Result<ProviderQuota, RpcErrorObject> {
+        let inst = self.provider_record(&params.instance_id).await?;
+        let driver = self.drivers.get(inst.driver_kind).ok_or_else(|| {
+            RpcErrorObject::from_kind(
+                RpcErrorKind::DriverUnavailable { install_hint: None },
+                format!(
+                    "agent driver `{}` is not registered in harnd",
+                    inst.driver_kind
+                ),
+            )
+        })?;
+        let ticket = self.quotas.allocate_ticket();
+        let spec = DriverProbeSpec {
+            isolated_home_dir: managed_home(&self.account_homes, &inst),
+            model_id: None,
+        };
+        if let Some(snapshot) = driver
+            .refresh_quota(spec)
+            .await
+            .map_err(|e| map_driver_error(&e))?
+        {
+            self.record_requested_quota(&inst, snapshot, ticket, None)
+                .await?;
+        }
+        self.quotas.current(&inst.id).ok_or_else(|| {
+            RpcErrorObject::from_kind(RpcErrorKind::NotFound, "provider account was removed")
+        })
     }
 
+    /// Loads an account or reports a missing provider to the caller.
     pub(super) async fn provider_record(
         &self,
         id: &ProviderInstanceId,
@@ -482,20 +452,5 @@ impl DaemonRuntime {
                     format!("provider_instance not found: {id}"),
                 )
             })
-    }
-
-    async fn load_target_instances(
-        &self,
-        instance_id: Option<&ProviderInstanceId>,
-    ) -> Result<Vec<ProviderInstanceRecord>, RpcErrorObject> {
-        if let Some(id) = instance_id {
-            let record = self.provider_record(id).await?;
-            Ok(vec![record])
-        } else {
-            self.store
-                .list_provider_instances()
-                .await
-                .map_err(|err| map_store_error(&err))
-        }
     }
 }

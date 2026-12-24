@@ -3,11 +3,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::agent::{AssistantMessagePhase, ModelInfo, QuotaSnapshot};
+use crate::agent::{AssistantMessagePhase, ModelInfo};
 use crate::domain::{EventKind, ThreadStatus};
 use crate::event::EventPayload;
 use crate::ids::{EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
-use crate::provider::QuotaAvailability;
+
 use crate::{Project, ProviderInstance, Thread, Workspace};
 
 /// Replaces the global catalog on subscription or lag recovery.
@@ -34,15 +34,6 @@ pub struct CatalogSnapshotNotification {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CatalogChangedNotification {
-    /// Updates dispatch eligibility for one account.
-    ProviderWorkerAccessUpdated {
-        /// Identifies the affected account.
-        instance_id: ProviderInstanceId,
-        /// Reports whether new assignments are allowed.
-        allow_as_worker: bool,
-        /// Records the change in Unix milliseconds.
-        updated_at_ms: i64,
-    },
     /// Updates automatic result delivery for one parent.
     ThreadHoldAutoWakeUpdated {
         /// Identifies the affected parent.
@@ -101,15 +92,6 @@ pub enum CatalogChangedNotification {
     ProviderInstanceRemoved {
         /// Identifier of the deleted provider account.
         instance_id: ProviderInstanceId,
-    },
-    /// Changes system instructions independently of live quota updates.
-    ProviderSystemPromptUpdated {
-        /// Identifies the affected provider account.
-        instance_id: ProviderInstanceId,
-        /// Replaces the appended instructions or clears them when null.
-        system_prompt_append: Option<String>,
-        /// Records the change time in Unix epoch milliseconds.
-        updated_at_ms: i64,
     },
 }
 
@@ -283,22 +265,6 @@ pub struct ThreadStatusChangedNotification {
     pub workspace_id: WorkspaceId,
     /// New deterministic lifecycle state.
     pub status: ThreadStatus,
-}
-
-/// Payload for [`NOTIF_QUOTA_UPDATED`] (`quota.updated`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct QuotaUpdatedNotification {
-    /// Provider account instance whose quota state changed.
-    pub provider_instance_id: ProviderInstanceId,
-    /// Reports account availability evaluated by the daemon.
-    #[serde(default)]
-    pub quota_availability: QuotaAvailability,
-    /// Latest merged quota snapshot, if observed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_snapshot: Option<QuotaSnapshot>,
-    /// Snapshot timestamp in Unix epoch milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at_ms: Option<i64>,
 }
 
 /// Publishes a full queue snapshot on mutation and subscription.

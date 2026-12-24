@@ -21,6 +21,8 @@ const UNHEALTHY_PROBE_CACHE_TTL: Duration = Duration::from_secs(15);
 /// Cache key scoping a provider health probe by account instance and optional ACP model lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ProbeCacheKey {
+    /// Separates results across configuration changes.
+    pub(crate) revision: u64,
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) model_id: Option<String>,
 }
@@ -287,7 +289,7 @@ mod tests {
         ProviderHealthStatus::Healthy {
             cli_version: Some(version.to_owned()),
             supports_system_prompt_append: None,
-            quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
+
             tier: None,
             auth: AuthStatus::Authenticated {
                 auth_mode: "chatgpt".to_owned(),
@@ -303,6 +305,7 @@ mod tests {
     async fn singleflight_coalesces_concurrent_misses_and_force_refresh_bypasses_cache() {
         let cache = Arc::new(HealthProbeCache::new());
         let key = ProbeCacheKey {
+            revision: 1,
             instance_id: ProviderInstanceId::try_new("prv_sf_1").unwrap(),
             model_id: None,
         };
@@ -391,6 +394,7 @@ mod tests {
         let cache = Arc::new(HealthProbeCache::new());
         let inst = ProviderInstanceId::try_new("prv_inv_1").unwrap();
         let key = ProbeCacheKey {
+            revision: 1,
             instance_id: inst.clone(),
             model_id: None,
         };

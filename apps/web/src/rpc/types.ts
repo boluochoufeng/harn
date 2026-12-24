@@ -33,7 +33,7 @@ import type {
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
   METHOD_PROVIDER_REMOVE_INSTANCE,
-  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_UPDATE_INSTANCE,
   METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_PROVIDER_PROBE_HEALTH,
   METHOD_PROVIDER_REFRESH_QUOTA,
@@ -52,7 +52,8 @@ import type {
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
   METHOD_THREAD_SEND_MESSAGE,
-  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_PROVIDER_DISCOVER_DRIVERS,
+  METHOD_PROVIDER_REMOVAL_IMPACT,
   METHOD_WORKER_LIST_TARGETS,
   METHOD_WORKER_DISPATCH,
   METHOD_WORKER_STATUS,
@@ -83,12 +84,11 @@ import type {
   ProjectRemoveParams,
   ProjectRemoveResult,
   ProviderAddInstanceParams,
-  ProviderAddInstanceResult,
+
   ProviderRemoveInstanceParams,
   ProviderRemoveInstanceResult,
   ProviderInstance,
-  ProviderSetWorkerAccessParams,
-  ProviderSetWorkerAccessResult,
+  DriverDiscovery, ProviderRemovalImpactParams, ProviderRemovalImpact, ProviderDiscoverDriversParams,
   WorkerListTargetsParams,
   WorkerListTargetsResult,
   WorkerDispatchParams,
@@ -101,14 +101,14 @@ import type {
   WorkerWakeNowResult,
   WorkerStopAllParams,
   WorkerStopAllResult,
-  ProviderSetSystemPromptParams,
+  ProviderUpdateInstanceParams,
   ProviderInstanceId,
-  ProviderListInstancesResult,
+
   ProviderProbeHealthParams,
-  ProviderProbeHealthResult,
+  ProviderInstanceHealth,
   ProviderRefreshQuotaParams,
-  ProviderRefreshQuotaResult,
-  QuotaUpdatedNotification,
+
+  ProviderQuota,
   RpcErrorKind,
   RpcErrorObject,
   SystemHelloParams,
@@ -190,20 +190,18 @@ export interface RpcMethodMap {
   };
   [METHOD_PROVIDER_LIST_INSTANCES]: {
     params: Record<string, never>;
-    result: ProviderListInstancesResult;
+    result: ProviderInstance[];
   };
   [METHOD_PROVIDER_ADD_INSTANCE]: {
     params: ProviderAddInstanceParams;
-    result: ProviderAddInstanceResult;
+    result: ProviderInstance;
   };
   [METHOD_PROVIDER_REMOVE_INSTANCE]: {
     params: ProviderRemoveInstanceParams;
     result: ProviderRemoveInstanceResult;
   };
-  [METHOD_PROVIDER_SET_WORKER_ACCESS]: {
-    params: ProviderSetWorkerAccessParams;
-    result: ProviderSetWorkerAccessResult;
-  };
+  [METHOD_PROVIDER_DISCOVER_DRIVERS]: { params: ProviderDiscoverDriversParams; result: DriverDiscovery[] };
+  [METHOD_PROVIDER_REMOVAL_IMPACT]: { params: ProviderRemovalImpactParams; result: ProviderRemovalImpact };
   [METHOD_WORKER_LIST_TARGETS]: {
     params: WorkerListTargetsParams;
     result: WorkerListTargetsResult;
@@ -228,17 +226,17 @@ export interface RpcMethodMap {
     params: WorkerStopAllParams;
     result: WorkerStopAllResult;
   };
-  [METHOD_PROVIDER_SET_SYSTEM_PROMPT]: {
-    params: ProviderSetSystemPromptParams;
+  [METHOD_PROVIDER_UPDATE_INSTANCE]: {
+    params: ProviderUpdateInstanceParams;
     result: ProviderInstance;
   };
   [METHOD_PROVIDER_PROBE_HEALTH]: {
     params: ProviderProbeHealthParams;
-    result: ProviderProbeHealthResult;
+    result: ProviderInstanceHealth;
   };
   [METHOD_PROVIDER_REFRESH_QUOTA]: {
     params: ProviderRefreshQuotaParams;
-    result: ProviderRefreshQuotaResult;
+    result: ProviderQuota;
   };
   [METHOD_THREAD_LIST]: { params: ThreadListParams; result: ThreadListResult };
   [METHOD_THREAD_CREATE]: { params: ThreadCreateParams; result: ThreadCreateResult };
@@ -279,7 +277,7 @@ export type RpcNotificationEvent =
   | { method: typeof NOTIF_THREAD_STREAM_SNAPSHOT; params: ThreadStreamSnapshotNotification }
   | { method: typeof NOTIF_THREAD_STATUS_CHANGED; params: ThreadStatusChangedNotification }
   | { method: typeof NOTIF_FOCUS_COUNTS_CHANGED; params: FocusCounts }
-  | { method: typeof NOTIF_QUOTA_UPDATED; params: QuotaUpdatedNotification };
+  | { method: typeof NOTIF_QUOTA_UPDATED; params: ProviderQuota };
 
 export class HarnRpcError extends Error {
   readonly code: number;

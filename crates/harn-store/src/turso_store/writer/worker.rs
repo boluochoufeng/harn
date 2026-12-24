@@ -4,10 +4,9 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
 use harn_protocol::{
-    AutoWakeHold, EventPayload, EventSeq, ProviderInstanceId, ThreadId, ThreadRole, ThreadStatus,
-    TurnId, WorkerAccess, WorkerBatchId, WorkerBatchSummary, WorkerBriefEvent, WorkerCancelReason,
-    WorkerDispatchedEvent, WorkerDispatchedRun, WorkerRunOutcome, WorkerRunWorkspace,
-    WorkerWakeMode, WorkerWriteAccess,
+    AutoWakeHold, EventPayload, EventSeq, ThreadId, ThreadRole, ThreadStatus, TurnId,
+    WorkerBatchId, WorkerBatchSummary, WorkerBriefEvent, WorkerCancelReason, WorkerDispatchedEvent,
+    WorkerDispatchedRun, WorkerRunOutcome, WorkerRunWorkspace, WorkerWakeMode, WorkerWriteAccess,
 };
 use tokio::sync::oneshot;
 use turso::Connection;
@@ -29,12 +28,6 @@ pub(in crate::turso_store) enum DeliveryUpdate {
 }
 
 pub(in crate::turso_store) enum WorkerWrite {
-    Access {
-        instance_id: ProviderInstanceId,
-        access: WorkerAccess,
-        updated_at_ms: i64,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
     Hold {
         thread_id: ThreadId,
         hold: AutoWakeHold,
@@ -61,28 +54,6 @@ pub(in crate::turso_store) enum WorkerWrite {
 
 pub(super) async fn dispatch_worker(conn: &mut Connection, command: WorkerWrite) {
     match command {
-        WorkerWrite::Access {
-            instance_id,
-            access,
-            updated_at_ms,
-            reply,
-        } => {
-            let result = conn
-                .execute(
-                    "UPDATE provider_instances SET allow_as_worker = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    (i64::from(access == WorkerAccess::Enabled), updated_at_ms, instance_id.as_str()),
-                )
-                .await
-                .map_err(map_turso_error)
-                .and_then(|count| match count {
-                    0 => Err(StoreError::NotFound {
-                        entity: "provider_instance",
-                        id: instance_id.to_string(),
-                    }),
-                    _ => Ok(()),
-                });
-            let _ = reply.send(result);
-        }
         WorkerWrite::Hold {
             thread_id,
             hold,
@@ -355,7 +326,7 @@ async fn reserve_batch(
               write_access, workspace_mode, workspace_id, workspace_json) \
              SELECT ?1, ?2, ?3, t.id, ?4, p.id, p.driver_kind, p.label, ?5, 'running', ?6, ?8, ?9, ?10, ?11 \
              FROM threads t JOIN provider_instances p ON p.id = t.provider_instance_id \
-             WHERE t.id = ?7 AND p.allow_as_worker = 1",
+             WHERE t.id = ?7 AND p.worker_access = 'enabled'",
                 (
                     run.run_id.as_str(),
                     batch.batch_id.as_str(),

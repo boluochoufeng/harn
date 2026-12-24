@@ -10,7 +10,7 @@ use harn_protocol::{
     METHOD_ANNOTATION_SETTLE_BATCH, METHOD_ANNOTATION_UPDATE, METHOD_FS_LIST_DIR,
     METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROJECT_REMOVE, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_PROVIDER_REMOVE_INSTANCE, METHOD_PROVIDER_SET_SYSTEM_PROMPT, METHOD_SYSTEM_HELLO,
+    METHOD_PROVIDER_REMOVE_INSTANCE, METHOD_PROVIDER_UPDATE_INSTANCE, METHOD_SYSTEM_HELLO,
     METHOD_SYSTEM_SHUTDOWN, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
     METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
@@ -19,7 +19,7 @@ use harn_protocol::{
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE, METHOD_WORKSPACE_REMOVE,
     PROTOCOL_VERSION, ProjectAddParams, ProjectListParams, ProjectRemoveParams,
     ProviderAddInstanceParams, ProviderProbeHealthParams, ProviderRefreshQuotaParams,
-    ProviderRemoveInstanceParams, ProviderSetSystemPromptParams, RpcErrorData, RpcErrorObject,
+    ProviderRemoveInstanceParams, ProviderUpdateInstanceParams, RpcErrorData, RpcErrorObject,
     RpcFrame, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult,
     SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadAnswerQuestionParams,
     ThreadCancelTurnParams, ThreadCreateParams, ThreadDeleteParams, ThreadEventsParams,
@@ -393,15 +393,6 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
         | METHOD_ANNOTATION_RECONCILE_BATCH
         | METHOD_ANNOTATION_SETTLE_BATCH
         | METHOD_ANNOTATION_SEND_BATCH => handle_annotation_request(req, runtime).await,
-        harn_protocol::METHOD_PROVIDER_SET_WORKER_ACCESS => {
-            dispatch_required_params(
-                req,
-                |params: harn_protocol::ProviderSetWorkerAccessParams| {
-                    runtime.provider_set_worker_access(params)
-                },
-            )
-            .await
-        }
         METHOD_WORKER_DISPATCH => {
             dispatch_required_params(req, |params: harn_protocol::WorkerDispatchParams| {
                 runtime.worker_dispatch(params)
@@ -446,20 +437,32 @@ pub(super) async fn execute_request(req: RpcRequest, runtime: &Arc<DaemonRuntime
             })
             .await
         }
-        METHOD_PROVIDER_SET_SYSTEM_PROMPT => {
-            dispatch_required_params(req, |params: ProviderSetSystemPromptParams| {
-                runtime.provider_set_system_prompt(params)
+        METHOD_PROVIDER_UPDATE_INSTANCE => {
+            dispatch_required_params(req, |params: ProviderUpdateInstanceParams| {
+                runtime.provider_update_instance(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_PROVIDER_REMOVAL_IMPACT => {
+            dispatch_required_params(req, |params: harn_protocol::ProviderRemovalImpactParams| {
+                runtime.provider_removal_impact(params)
+            })
+            .await
+        }
+        harn_protocol::METHOD_PROVIDER_DISCOVER_DRIVERS => {
+            dispatch_optional_params(req, |_: harn_protocol::ProviderDiscoverDriversParams| {
+                runtime.provider_discover_drivers()
             })
             .await
         }
         METHOD_PROVIDER_PROBE_HEALTH => {
-            dispatch_optional_params(req, |params: ProviderProbeHealthParams| {
+            dispatch_required_params(req, |params: ProviderProbeHealthParams| {
                 runtime.provider_probe_health(params)
             })
             .await
         }
         METHOD_PROVIDER_REFRESH_QUOTA => {
-            dispatch_optional_params(req, |params: ProviderRefreshQuotaParams| {
+            dispatch_required_params(req, |params: ProviderRefreshQuotaParams| {
                 runtime.provider_refresh_quota(params)
             })
             .await

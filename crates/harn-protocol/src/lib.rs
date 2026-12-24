@@ -4,6 +4,11 @@ mod agent;
 mod annotation;
 mod diff;
 mod domain;
+mod driver;
+pub use driver::{
+    DriverDescriptor, DriverInstallGuidance, DriverIsolationKind, ModelProbeSupport,
+    ReasoningEffortScope, SystemPromptSupport, driver_descriptor, driver_descriptors,
+};
 mod error;
 mod event;
 #[cfg(feature = "framing")]
@@ -22,12 +27,13 @@ mod workspace;
 
 pub use agent::{
     AgentActivity, ApprovalAction, ApprovalOption, ApprovalOptionKind, AssistantMessagePhase,
-    AuthStatus, CommandAction, ContextCompactionPhase, EnvVar, FileChangeEntry, FileChangeKind,
-    FiniteF64, HttpHeader, McpServerSpec, ModelInfo, ModelQuotaGroup, ModelQuotaPool,
-    NonFiniteF64Error, PermissionModeOption, PlanStep, PlanStepStatus, QuestionConstraint,
-    QuestionItem, QuestionOption, QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow,
-    ReasoningEffortCatalog, ReasoningEffortOption, SubAgentActivityKind, ToolAutoReview,
-    ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport, UsageScope,
+    AuthAction, AuthGuidance, AuthStatus, CommandAction, ContextCompactionPhase, EnvVar,
+    FileChangeEntry, FileChangeKind, FiniteF64, HttpHeader, McpServerSpec, ModelInfo,
+    ModelQuotaGroup, ModelQuotaPool, NonFiniteF64Error, PermissionModeOption, PlanStep,
+    PlanStepStatus, QuestionConstraint, QuestionItem, QuestionOption, QuotaBucket, QuotaCredits,
+    QuotaSnapshot, QuotaWindow, ReasoningEffortCatalog, ReasoningEffortOption,
+    SubAgentActivityKind, ToolAutoReview, ToolCallInput, ToolCallKind, ToolCallStatus, UsageReport,
+    UsageScope,
 };
 pub use annotation::{
     AnnotationAnchorChange, AnnotationAnchorSnapshot, AnnotationBatchItem, AnnotationBatchReceipt,
@@ -52,12 +58,12 @@ pub use domain::{
 };
 pub use error::{
     InvalidIdReason, ParseKindError, ProtocolError, RPC_CODE_ANCHOR_MISMATCH,
-    RPC_CODE_ANNOTATION_CONFLICT, RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_BRANCH_IN_USE,
-    RPC_CODE_CGROUP_OOM, RPC_CODE_DAEMON_BUSY, RPC_CODE_DIRTY_WORKSPACE,
+    RPC_CODE_ANNOTATION_CONFLICT, RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_AUTHENTICATION_REQUIRED,
+    RPC_CODE_BRANCH_IN_USE, RPC_CODE_CGROUP_OOM, RPC_CODE_DAEMON_BUSY, RPC_CODE_DIRTY_WORKSPACE,
     RPC_CODE_DRIVER_UNAVAILABLE, RPC_CODE_INTERNAL_ERROR, RPC_CODE_INVALID_PARAMS,
     RPC_CODE_INVALID_REQUEST, RPC_CODE_INVALID_STATE_TRANSITION, RPC_CODE_METHOD_NOT_FOUND,
-    RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_RATE_LIMITED, RPC_CODE_SSH_BOOTSTRAP_FAILED,
-    RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
+    RPC_CODE_NOT_FOUND, RPC_CODE_PARSE_ERROR, RPC_CODE_PROVIDER_CONFLICT, RPC_CODE_RATE_LIMITED,
+    RPC_CODE_SSH_BOOTSTRAP_FAILED, RPC_CODE_WORKSPACES_CHANGED, RpcErrorKind,
 };
 pub use event::{
     AgentActivityEvent, ApprovalRequestedEvent, ApprovalResolution, ApprovalResolvedEvent,
@@ -79,7 +85,7 @@ pub use notifications::{
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_QUOTA_UPDATED,
     NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
     NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, NOTIF_WORKER_BATCH_CHANGED,
-    ProjectionSnapshotEndNotification, QuotaUpdatedNotification, StreamDelta, StreamSnapshotItem,
+    ProjectionSnapshotEndNotification, StreamDelta, StreamSnapshotItem,
     ThreadModelChangedNotification, ThreadQueueChangedNotification,
     ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
     ThreadStreamSnapshotNotification, WorkerBatchChangedNotification,
@@ -90,14 +96,15 @@ pub use project::{
     ProjectRemoveResult,
 };
 pub use provider::{
-    HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
-    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_REMOVE_INSTANCE,
-    METHOD_PROVIDER_SET_SYSTEM_PROMPT, ProbeFreshness, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderQuotaEntry, ProviderQuotaSupport, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
-    ProviderSetSystemPromptParams, QuotaAvailability, SubscriptionTier,
+    DriverAvailability, DriverDiscovery, HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE,
+    METHOD_PROVIDER_DISCOVER_DRIVERS, METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH,
+    METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_REMOVAL_IMPACT, METHOD_PROVIDER_REMOVE_INSTANCE,
+    METHOD_PROVIDER_UPDATE_INSTANCE, ProbeFreshness, ProviderAddInstanceParams,
+    ProviderDiscoverDriversParams, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
+    ProviderIsolation, ProviderProbeHealthParams, ProviderQuota, ProviderQuotaSupport,
+    ProviderReferencingThread, ProviderRefreshQuotaParams, ProviderRemovalImpact,
+    ProviderRemovalImpactParams, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
+    ProviderSettings, ProviderUpdateInstanceParams, QuotaDisplayState, SubscriptionTier,
 };
 pub use rpc::{
     JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,
@@ -126,10 +133,9 @@ pub use thread::{
 };
 pub use ts_export::render_typescript;
 pub use worker::{
-    AutoWakeHold, DispatchOrigin, METHOD_PROVIDER_SET_WORKER_ACCESS, METHOD_WORKER_CANCEL,
-    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
-    METHOD_WORKER_STOP_ALL, METHOD_WORKER_WAKE_NOW, ProviderSetWorkerAccessParams,
-    ProviderSetWorkerAccessResult, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
+    AutoWakeHold, DispatchOrigin, METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH,
+    METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS, METHOD_WORKER_STOP_ALL,
+    METHOD_WORKER_WAKE_NOW, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
     WorkerCancelParams, WorkerCancelReason, WorkerCancelResult, WorkerChangeReport,
     WorkerChangedFile, WorkerDeliveryState, WorkerDiffSummary, WorkerDispatchParams,
     WorkerDispatchResult, WorkerDispatchedEvent, WorkerDispatchedRun, WorkerListTargetsParams,

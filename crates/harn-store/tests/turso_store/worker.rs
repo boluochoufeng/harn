@@ -650,29 +650,46 @@ async fn teardown_preserves_history_after_child_and_account_deletion() {
             id: seed.provider.clone(),
             driver_kind: DriverKind::Qwen,
             label: "reviewer".into(),
-            isolated_home_dir: None,
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::HostDefault,
             created_at_ms: 1000,
         })
         .await
         .unwrap();
-    assert!(provider.allow_as_worker);
+    assert!(provider.worker_access == WorkerAccess::Enabled);
     store
-        .set_provider_worker_access(&seed.provider, WorkerAccess::Disabled, 1500)
+        .update_provider_instance(harn_store::UpdateProviderInstance {
+            instance_id: seed.provider.clone(),
+            expected_revision: 1,
+            label: provider.label.clone(),
+            system_prompt: None,
+            worker_access: WorkerAccess::Disabled,
+            updated_at_ms: 1500,
+        })
         .await
         .unwrap();
     assert!(
-        !store
+        store
             .get_provider_instance(&seed.provider)
             .await
             .unwrap()
             .unwrap()
-            .allow_as_worker
+            .worker_access
+            == WorkerAccess::Disabled
     );
     let mut req = request(&seed, "remove", &["a", "b"]);
     req.wake_mode = WorkerWakeMode::Manual;
     assert!(store.dispatch_worker_batch(req.clone()).await.is_err());
     store
-        .set_provider_worker_access(&seed.provider, WorkerAccess::Enabled, 1800)
+        .update_provider_instance(harn_store::UpdateProviderInstance {
+            instance_id: seed.provider.clone(),
+            expected_revision: 2,
+            label: provider.label.clone(),
+            system_prompt: None,
+            worker_access: WorkerAccess::Enabled,
+            updated_at_ms: 1800,
+        })
         .await
         .unwrap();
     let batch = dispatch(&store, req).await;
@@ -745,7 +762,7 @@ async fn teardown_preserves_history_after_child_and_account_deletion() {
             .unwrap();
     }
     store
-        .delete_provider_instance(&seed.provider)
+        .delete_provider_instance(&seed.provider, 3)
         .await
         .unwrap();
     let history = store
@@ -758,7 +775,7 @@ async fn teardown_preserves_history_after_child_and_account_deletion() {
         WorkerCancelReason::ParentRemoved,
     ]) {
         assert!(run.worker_thread_id.is_none());
-        assert!(run.provider.instance_id.is_none());
+        assert!(run.provider.instance_id == seed.provider);
         assert_eq!(run.provider.driver_kind, DriverKind::Qwen);
         assert_eq!(run.provider.label, "reviewer");
         assert!(matches!(
@@ -912,9 +929,9 @@ async fn schema_enforces_strict_rows_both_partial_keys_and_one_active_child() {
         assert!(matches!(err, turso::Error::Constraint(_)), "{err}");
     }
     let insert_run = "INSERT INTO worker_runs
-        (id,batch_id,ordinal,worker_thread_id,child_turn_id,provider_driver_kind,
+        (id,batch_id,ordinal,worker_thread_id,child_turn_id,provider_instance_id,provider_driver_kind,
          provider_label,brief,state,created_at_ms,write_access,workspace_mode)
-        VALUES ('other','first',0,'child','new-turn','codex','label','task','running',0,'read_only','inherit')";
+        VALUES ('other','first',0,'child','new-turn','account','codex','label','task','running',0,'read_only','inherit')";
     assert!(matches!(
         conn.execute(insert_run, ()).await,
         Err(turso::Error::Constraint(_))
@@ -937,7 +954,7 @@ async fn schema_enforces_strict_rows_both_partial_keys_and_one_active_child() {
         "UPDATE worker_runs SET delivery_state='claimed', delivered_to_turn_id='attempt'",
         "UPDATE threads SET dispatch_depth=-1",
         "UPDATE threads SET hold_auto_wake=2",
-        "UPDATE provider_instances SET allow_as_worker=2",
+        "UPDATE provider_instances SET worker_access='bad'",
     ] {
         assert!(conn.execute(sql, ()).await.is_err(), "accepted {sql}");
     }

@@ -555,7 +555,7 @@ export const Composer = memo(function Composer({
                         ? "Add another instruction…"
                         : isRunning
                           ? "Draft your next message while agent runs..."
-                          : `Ask ${effectiveProvider?.label ?? "agent"} in ${wb.activeWorkspace?.branch_or_change ?? "workspace"}...`
+                          : `Ask ${effectiveProvider?.settings.label ?? "agent"} in ${wb.activeWorkspace?.branch_or_change ?? "workspace"}...`
           }
           className="harn-scroll min-h-[42px] w-full resize-none overflow-y-auto bg-transparent text-[14px] leading-[21px] outline-none disabled:opacity-55"
           style={{ color: "var(--harn-fg)" }}
@@ -584,7 +584,7 @@ export const Composer = memo(function Composer({
                 <span>
                   {effectiveModelInfo?.display_name ??
                     (effectiveModelId ||
-                      (configLocked ? "Default model" : effectiveProvider?.label) ||
+                      (configLocked ? "Default model" : effectiveProvider?.settings.label) ||
                       "Model")}
                 </span>
                 {!configLocked && <ChevronDown size={12} style={{ opacity: 0.7 }} />}
@@ -643,7 +643,7 @@ export const Composer = memo(function Composer({
                           className="flex items-center justify-between px-2 py-1 text-[11px] font-medium"
                           style={{ color: "var(--harn-fg-muted)" }}
                         >
-                          <span>{inst.label}</span>
+                          <span>{inst.settings.label}</span>
                           {unavailable ? (
                             <span style={{ color: "var(--harn-error-fg)" }}>Unavailable</span>
                           ) : unauth ? (

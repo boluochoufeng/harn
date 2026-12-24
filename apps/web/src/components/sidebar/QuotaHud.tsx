@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { ChevronUp, RefreshCw, Settings } from "lucide-react";
 import { ModelQuotaGroups } from "@/components/ui/ModelQuotaGroups";
 import { formatCountdown } from "@/lib/format";
-import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
+import { isRateLimited } from "@/lib/driver";
 import { useWorkbench } from "@/state/workbenchStore";
 
 export function QuotaHud() {
@@ -31,23 +31,23 @@ export function QuotaHud() {
     (i) => i.id === wb.activeThread?.provider_instance_id,
   );
   const hudInstance =
-    (activeThreadInst?.quota_snapshot ? activeThreadInst : null) ??
-    wb.providerInstances.find((i) => i.quota_snapshot) ??
+    (activeThreadInst && wb.quotasById[activeThreadInst.id]?.snapshot ? activeThreadInst : null) ??
+    wb.providerInstances.find((i) => wb.quotasById[i.id]?.snapshot) ??
     activeThreadInst ??
     wb.providerInstances[0];
-  const primaryWindow = hudInstance?.quota_snapshot?.buckets[0]?.primary;
+  const primaryWindow = hudInstance && wb.quotasById[hudInstance.id]?.snapshot?.buckets[0]?.primary;
   const anyAttention = wb.providerInstances.some((inst) => {
     const h = wb.providerHealthById[inst.id]?.health;
-    const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
+    const isLimited = isRateLimited(wb.quotasById[inst.id]?.state);
     const isUnavailable = h?.state === "unavailable";
     const isUnauth = h?.state === "healthy" && h.auth.state === "unauthenticated";
     return isLimited || isUnavailable || isUnauth;
   });
 
   const quotaInstances = wb.providerInstances.filter((inst) =>
-    isQuotaAvailabilityRateLimited(inst.quota_availability) ||
-    inst.quota_snapshot?.model_groups?.length ||
-    (inst.quota_snapshot?.buckets ?? []).some((b) => Boolean(b.primary || b.secondary)),
+    isRateLimited(wb.quotasById[inst.id]?.state) ||
+    wb.quotasById[inst.id]?.snapshot?.model_groups?.length ||
+    (wb.quotasById[inst.id]?.snapshot?.buckets ?? []).some((b) => Boolean(b.primary || b.secondary)),
   );
 
   return (
@@ -73,7 +73,7 @@ export function QuotaHud() {
               className="inline-flex min-w-0 items-center gap-1.5 font-medium"
               style={{ color: "var(--harn-fg)" }}
             >
-              <span className="truncate">{hudInstance?.label ?? "Providers"}</span>
+              <span className="truncate">{hudInstance?.settings.label ?? "Providers"}</span>
               {anyAttention && (
                 <span
                   className="h-1.5 w-1.5 shrink-0 rounded-full"
@@ -173,10 +173,10 @@ export function QuotaHud() {
               </div>
             ) : (
               quotaInstances.map((inst) => {
-                const bucket = inst.quota_snapshot?.buckets.find((b) =>
+                const bucket = wb.quotasById[inst.id]?.snapshot?.buckets.find((b) =>
                   Boolean(b.primary || b.secondary),
                 );
-                const isLimited = isQuotaAvailabilityRateLimited(inst.quota_availability);
+                const isLimited = isRateLimited(wb.quotasById[inst.id]?.state);
 
                 return (
                   <div
@@ -189,7 +189,7 @@ export function QuotaHud() {
                   >
                     <div className="flex items-center justify-between gap-2 text-[12px]">
                       <span className="truncate font-medium" style={{ color: "var(--harn-fg)" }}>
-                        {inst.label}
+                        {inst.settings.label}
                       </span>
                       <span
                         className="h-1.5 w-1.5 shrink-0 rounded-full"
@@ -199,7 +199,7 @@ export function QuotaHud() {
                       />
                     </div>
 
-                    <ModelQuotaGroups groups={inst.quota_snapshot?.model_groups} />
+                    <ModelQuotaGroups groups={wb.quotasById[inst.id]?.snapshot?.model_groups} />
                     {bucket?.primary && (
                       <div
                         className="flex items-center justify-between gap-2 text-[11px]"

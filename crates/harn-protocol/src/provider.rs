@@ -7,6 +7,7 @@ use crate::agent::{AuthStatus, ModelInfo, PermissionModeOption, QuotaSnapshot};
 use crate::domain::DriverKind;
 use crate::ids::ProviderInstanceId;
 use crate::rpc::RpcErrorObject;
+use crate::{ProjectId, ThreadId, ThreadRole, ThreadStatus, WorkerAccess, WorkspaceId};
 
 /// JSON-RPC method name for listing configured provider account instances.
 pub const METHOD_PROVIDER_LIST_INSTANCES: &str = "provider.list_instances";
@@ -17,9 +18,12 @@ pub const METHOD_PROVIDER_ADD_INSTANCE: &str = "provider.add_instance";
 /// JSON-RPC method name for removing an unused provider account instance.
 pub const METHOD_PROVIDER_REMOVE_INSTANCE: &str = "provider.remove_instance";
 
-/// Replaces the optional system instructions for future provider sessions.
-pub const METHOD_PROVIDER_SET_SYSTEM_PROMPT: &str = "provider.set_system_prompt";
-
+/// Routes `provider.update_instance` requests.
+pub const METHOD_PROVIDER_UPDATE_INSTANCE: &str = "provider.update_instance";
+/// Routes `provider.removal_impact` requests.
+pub const METHOD_PROVIDER_REMOVAL_IMPACT: &str = "provider.removal_impact";
+/// Routes `provider.discover_drivers` requests.
+pub const METHOD_PROVIDER_DISCOVER_DRIVERS: &str = "provider.discover_drivers";
 /// JSON-RPC method name for probing provider CLI health, auth, models, and permission modes.
 pub const METHOD_PROVIDER_PROBE_HEALTH: &str = "provider.probe_health";
 
@@ -42,7 +46,9 @@ pub enum HomeIsolation {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum QuotaAvailability {
+pub enum QuotaDisplayState {
+    /// The driver lacks a quota API.
+    Unsupported,
     /// No quota snapshot or rate-limit signal has been observed for this account yet.
     #[default]
     Unknown,
@@ -58,7 +64,7 @@ pub enum QuotaAvailability {
     },
 }
 
-impl QuotaAvailability {
+impl QuotaDisplayState {
     /// Returns `true` when this status represents an actively rate-limited account.
     #[must_use]
     pub const fn is_rate_limited(&self) -> bool {
@@ -66,85 +72,137 @@ impl QuotaAvailability {
     }
 }
 
-/// Persisted provider account instance metadata returned over RPC.
+/// Reports the effective credential location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProviderIsolation {
+    /// Uses the signed-in host account.
+    HostDefault,
+    /// Uses private credentials.
+    Managed {
+        /// Locates the private credential root.
+        home_dir: String,
+    },
+}
+
+/// Groups settings replaced together on each edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderSettings {
+    /// Names the account within its driver.
+    pub label: String,
+    /// Supplies additional instructions for future sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub system_prompt: Option<String>,
+    /// Controls eligibility for new worker assignments.
+    #[serde(default)]
+    pub worker_access: WorkerAccess,
+}
+
+/// Describes one configured provider account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderInstance {
-    /// Indicates whether the account accepts worker assignments.
-    pub allow_as_worker: bool,
-    /// Unique provider instance identifier.
+    /// Identifies the account.
     pub id: ProviderInstanceId,
-    /// Agent runtime driver backend kind.
+    /// Selects the runtime backend.
     pub driver_kind: DriverKind,
-    /// Human-readable account display label.
-    pub label: String,
-    /// Optional isolated credential home directory (`None` inherits the host default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isolated_home_dir: Option<String>,
-    /// Supplies additional instructions when opening a supported session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt_append: Option<String>,
-    /// Reports account availability evaluated by the daemon.
-    #[serde(default)]
-    pub quota_availability: QuotaAvailability,
-    /// Latest persisted quota snapshot, if available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_snapshot: Option<QuotaSnapshot>,
-    /// Timestamp of `quota_snapshot` in Unix epoch milliseconds, if available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_updated_at_ms: Option<i64>,
-    /// Creation timestamp in Unix epoch milliseconds.
+    /// Reports the effective login location.
+    pub isolation: ProviderIsolation,
+    /// Contains the current editable configuration.
+    pub settings: ProviderSettings,
+    /// Increases on each configuration change.
+    pub revision: u64,
+    /// Records creation in Unix milliseconds.
     pub created_at_ms: i64,
-    /// Last modification timestamp in Unix epoch milliseconds.
+    /// Records the last edit in Unix milliseconds.
     pub updated_at_ms: i64,
 }
 
-/// Result returned by `provider.list_instances`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderListInstancesResult {
-    /// Configured provider account instances in deterministic order.
-    pub instances: Vec<ProviderInstance>,
-}
-
-/// Parameters for `provider.add_instance`.
+/// Registers a new account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderAddInstanceParams {
-    /// Agent runtime driver backend kind.
+    /// Selects the runtime backend.
     pub driver_kind: DriverKind,
-    /// Human-readable account label.
-    pub label: String,
-    /// Credential home directory isolation policy (defaults to [`HomeIsolation::Managed`]).
+    /// Defaults to private credentials.
     #[serde(default)]
     pub isolation: HomeIsolation,
+    /// Supplies the initial configuration.
+    pub settings: ProviderSettings,
 }
 
-/// Result returned by `provider.add_instance`.
+/// Replaces settings at a known revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderAddInstanceResult {
-    /// Newly created provider account instance.
-    pub instance: ProviderInstance,
+pub struct ProviderUpdateInstanceParams {
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
+    /// Guards against concurrent edits.
+    pub expected_revision: u64,
+    /// Supplies all editable fields.
+    pub settings: ProviderSettings,
 }
 
-/// Parameters for `provider.remove_instance`.
+/// Requests a removal preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRemovalImpactParams {
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
+}
+
+/// Reports removal blockers and retained credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRemovalImpact {
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
+    /// Records the observed configuration revision.
+    pub revision: u64,
+    /// Locates managed credentials preserved on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub retained_home: Option<String>,
+    /// Lists threads blocking deletion.
+    pub referencing_threads: Vec<ProviderReferencingThread>,
+}
+
+/// Locates a thread blocking account removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderReferencingThread {
+    /// Identifies the referencing thread.
+    pub thread_id: ThreadId,
+    /// Selects its workspace.
+    pub workspace_id: WorkspaceId,
+    /// Names its workspace.
+    pub workspace_name: String,
+    /// Selects its project.
+    pub project_id: ProjectId,
+    /// Names its project.
+    pub project_name: String,
+    /// Names the thread.
+    pub title: String,
+    /// Reports its current activity.
+    pub status: ThreadStatus,
+    /// Distinguishes root and worker conversations.
+    pub role: ThreadRole,
+}
+
+/// Removes an unused account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderRemoveInstanceParams {
-    /// Identifier of the provider account instance to remove.
+    /// Identifies the account.
     pub instance_id: ProviderInstanceId,
+    /// Guards against concurrent edits.
+    pub expected_revision: u64,
 }
 
-/// Result returned by `provider.remove_instance`.
+/// Reports the removed account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderRemoveInstanceResult {
-    /// Identifier of the removed provider account instance.
+    /// Identifies the account.
     pub instance_id: ProviderInstanceId,
-}
-
-/// Parameters for `provider.set_system_prompt`, returning the updated [`ProviderInstance`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderSetSystemPromptParams {
-    /// Identifies the provider account whose instructions change.
-    pub instance_id: ProviderInstanceId,
-    /// Replaces the appended instructions. Empty or whitespace-only text clears them.
-    pub system_prompt_append: String,
+    /// Locates managed credentials preserved on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub retained_home: Option<String>,
 }
 
 /// Freshness policy controlling whether `provider.probe_health` may serve cached results.
@@ -159,14 +217,14 @@ pub enum ProbeFreshness {
     ForceRefresh,
 }
 
-/// Parameters for `provider.probe_health`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Probes one account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderProbeHealthParams {
-    /// Optional target provider instance (`None` probes all registered instances).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance_id: Option<ProviderInstanceId>,
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
     /// Selects a model in a temporary session to discover its reasoning options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub model_id: Option<String>,
     /// Cache freshness policy (defaults to [`ProbeFreshness::CachedOrProbe`]).
     #[serde(default)]
@@ -209,9 +267,6 @@ pub enum ProviderHealthStatus {
         /// Reports CLI support for appended instructions when applicable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supports_system_prompt_append: Option<bool>,
-        /// Identifies how to refresh quota for this account.
-        #[serde(default)]
-        quota_support: ProviderQuotaSupport,
         /// Subscription reported by the session handshake, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tier: Option<SubscriptionTier>,
@@ -239,53 +294,73 @@ pub enum ProviderHealthStatus {
 pub struct ProviderInstanceHealth {
     /// Probed provider instance identifier.
     pub instance_id: ProviderInstanceId,
-    /// Driver backend kind.
-    pub driver_kind: DriverKind,
-    /// Account display label.
-    pub label: String,
     /// Structured health outcome.
     pub health: ProviderHealthStatus,
 }
 
-/// Result returned by `provider.probe_health`.
+/// Refreshes one account from its driver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderProbeHealthResult {
-    /// Health probe reports in deterministic instance order.
-    pub instances: Vec<ProviderInstanceHealth>,
-}
-
-/// Parameters for `provider.refresh_quota`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderRefreshQuotaParams {
-    /// Optional target provider instance (`None` refreshes all registered instances).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance_id: Option<ProviderInstanceId>,
-}
-
-/// Refreshed quota snapshot entry returned by `provider.refresh_quota`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderQuotaEntry {
-    /// Explains why a bulk refresh returned cached data for this instance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refresh_error: Option<String>,
-    /// Provider instance identifier.
+    /// Identifies the account.
     pub instance_id: ProviderInstanceId,
-    /// Driver backend kind.
-    pub driver_kind: DriverKind,
-    /// Reports account availability evaluated by the daemon.
-    #[serde(default)]
-    pub quota_availability: QuotaAvailability,
-    /// Latest quota snapshot, if the driver reported quota data.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_snapshot: Option<QuotaSnapshot>,
-    /// Timestamp of `quota_snapshot` in Unix epoch milliseconds, if present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at_ms: Option<i64>,
 }
 
-/// Result returned by `provider.refresh_quota`.
+/// Projects current quota independently of configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ProviderRefreshQuotaResult {
-    /// Refreshed quota entries in deterministic instance order.
-    pub quotas: Vec<ProviderQuotaEntry>,
+pub struct ProviderQuota {
+    /// Identifies the account.
+    pub instance_id: ProviderInstanceId,
+    /// Reports availability evaluated by the daemon.
+    pub state: QuotaDisplayState,
+    /// Contains the most recent merged driver report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot: Option<QuotaSnapshot>,
+    /// Dates the report in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot_at_ms: Option<i64>,
+    /// Dates a runtime rate limit in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limited_at_ms: Option<i64>,
+    /// Dates its known reset in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit_reset_at_ms: Option<i64>,
+}
+
+/// Requests local CLI discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct ProviderDiscoverDriversParams {}
+/// Reports one local CLI check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DriverDiscovery {
+    /// Identifies the checked driver.
+    pub driver_kind: DriverKind,
+    /// Reports executable discovery and version.
+    pub availability: DriverAvailability,
+}
+
+/// Describes local executable availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DriverAvailability {
+    /// Found a runnable file.
+    Available {
+        /// Identifies the resolved executable.
+        executable_path: String,
+        /// Reports the first version line if the command succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        version: Option<String>,
+    },
+    /// Found no executable on the search path.
+    NotInstalled,
+    /// Could not complete discovery.
+    Error {
+        /// Explains the discovery failure.
+        message: String,
+    },
 }

@@ -1,3 +1,4 @@
+import { AuthInstructions } from "@/components/ui/AuthInstructions";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -511,13 +512,14 @@ const TurnArticle = memo(function TurnArticle({
                         : isOom
                           ? `Workspace memory limit exceeded (${item.limitMb ?? 4096} MiB)`
                           : isDriverUnavail
-                            ? "Agent CLI unavailable or unauthenticated"
-                            : `Error (${item.code})`}
+                            ? "Agent CLI unavailable"
+                            : item.authGuidance ? "Sign-in required" : `Error (${item.code})`}
                     </span>
                   </div>
 
                   <div className="text-[13px]" style={{ color: "var(--harn-fg)" }}>
                     {item.message}
+                    {item.authGuidance && <AuthInstructions guidance={item.authGuidance} />}
                     {isRateLimit && item.resetAtMs && (
                       <>
                         {" "}
@@ -537,7 +539,7 @@ const TurnArticle = memo(function TurnArticle({
                           onSwitchAccount(
                             activeThreadId,
                             alternateSameDriver.id,
-                            alternateSameDriver.label,
+                            alternateSameDriver.settings.label,
                           )
                         }
                         className="h-7 cursor-pointer rounded-[6px] px-3 text-[12.5px] font-medium"
@@ -546,7 +548,7 @@ const TurnArticle = memo(function TurnArticle({
                           color: "var(--harn-ink-fg)",
                         }}
                       >
-                        Switch to {alternateSameDriver.label}
+                        Switch to {alternateSameDriver.settings.label}
                       </button>
                     )}
 

@@ -12,7 +12,8 @@ import {
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_LIST,
   METHOD_PROJECT_REMOVE,
-  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_PROVIDER_UPDATE_INSTANCE,
+  METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_WORKER_CANCEL,
   METHOD_WORKER_LIST_TARGETS,
   METHOD_WORKER_DISPATCH,
@@ -60,7 +61,7 @@ import {
 import { brief, dispatched, wake, workerBatch } from "./workerFixtures";
 import { orderWorkspaceThreads, summarizeAutoWorkers } from "@/lib/workerThreads";
 import { orderProjectWorkspaces } from "@/lib/workspaceTree";
-import { isQuotaAvailabilityRateLimited } from "@/lib/driver";
+import { driverWorkerProtectionNotes, isRateLimited } from "@/lib/driver";
 import { applyQuotaUpdated, createInitialCatalogState } from "@/state/catalogReducer";
 import { HarnRpcError, MockTransport, type RpcNotificationEvent } from "@/rpc";
 import { truncateCodePoints } from "@/lib/format";
@@ -180,8 +181,8 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     const transport = new MockTransport();
     const parent = { parent_thread_id: "thr_main" };
     const { targets } = await transport.call(METHOD_WORKER_LIST_TARGETS, {});
-    const { provider_instance_id, protection } = targets[0]!;
-    expect(protection.read_write).toBeTruthy();
+    const { provider_instance_id, driver_kind } = targets[0]!;
+    expect(driverWorkerProtectionNotes(driver_kind).read_write).toBeTruthy();
     const { batch } = await transport.call(METHOD_WORKER_DISPATCH, {
       ...parent, wake_mode: "manual",
       tasks: [{
@@ -223,10 +224,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
     transport.onNotification((event) => pushed.push(event));
     const { targets } = await transport.call(METHOD_WORKER_LIST_TARGETS, {});
     const { provider_instance_id } = targets[0]!;
-    await transport.call(METHOD_PROVIDER_SET_WORKER_ACCESS, { provider_instance_id, access: "disabled" });
+    const provider = (await transport.call(METHOD_PROVIDER_LIST_INSTANCES, {})).find((p) => p.id === provider_instance_id)!;
+    await transport.call(METHOD_PROVIDER_UPDATE_INSTANCE, {
+      instance_id: provider.id, expected_revision: provider.revision,
+      settings: { ...provider.settings, worker_access: "disabled" },
+    });
     expect(pushed.at(-1)).toMatchObject({
       method: NOTIF_CATALOG_CHANGED,
-      params: { kind: "provider_worker_access_updated", instance_id: provider_instance_id, allow_as_worker: false },
+      params: { kind: "provider_instance_upserted", instance: { id: provider.id, settings: { worker_access: "disabled" } } },
     });
     expect((await transport.call(METHOD_WORKER_LIST_TARGETS, {})).targets)
       .toEqual(targets.filter((t) => t.provider_instance_id !== provider_instance_id));
@@ -1030,29 +1035,30 @@ describe("orderProjectWorkspaces multi-level tree traversal", () => {
 });
 
 describe("daemon quota availability", () => {
-  it("expires known resets at the boundary and keeps limits without a reset", () => {
+  it("trusts server state even past the advertised reset", () => {
     const limited = { state: "rate_limited" as const, earliest_reset_at_ms: 100 };
-    expect(isQuotaAvailabilityRateLimited(limited, 99)).toBe(true);
-    expect(isQuotaAvailabilityRateLimited(limited, 100)).toBe(false);
-    expect(isQuotaAvailabilityRateLimited({ state: "rate_limited" })).toBe(true);
-    expect(isQuotaAvailabilityRateLimited({ state: "available" })).toBe(false);
-    expect(isQuotaAvailabilityRateLimited({ state: "unknown" })).toBe(false);
+    expect(isRateLimited(limited)).toBe(true);
+    expect(isRateLimited({ state: "rate_limited" })).toBe(true);
+    expect(isRateLimited({ state: "available" })).toBe(false);
+    expect(isRateLimited({ state: "unknown" })).toBe(false);
   });
 
   it("applies runtime limits without replacing the last quota snapshot or timestamp", () => {
     const state = createInitialCatalogState();
     const provider = {
-      allow_as_worker: true,
-      id: "p", label: "Work", driver_kind: "codex" as const,
+      id: "p", driver_kind: "codex" as const, revision: 1,
+      settings: { label: "Work", worker_access: "enabled" as const },
+      isolation: { mode: "host_default" as const },
       created_at_ms: 1, updated_at_ms: 2,
-      quota_availability: { state: "available" as const },
-      quota_snapshot: { buckets: [], ordinary_usage_allowed: true },
-      quota_updated_at_ms: 2,
     };
     state.providerInstances.push(provider);
-    const quota_availability = { state: "rate_limited" as const };
-    const updated = applyQuotaUpdated(state, { provider_instance_id: provider.id, quota_availability });
-    expect(updated.providerInstances).toEqual([{ ...provider, quota_availability }]);
+    const quota = {
+      instance_id: provider.id, state: { state: "rate_limited" as const },
+      snapshot: { buckets: [], ordinary_usage_allowed: true }, snapshot_at_ms: 2,
+    };
+    const updated = applyQuotaUpdated(state, quota);
+    expect(updated.quotasById.p).toEqual(quota);
+    expect(updated.providerInstances).toEqual([provider]);
   });
 });
 

@@ -270,7 +270,7 @@ fn codex_health_response_parsers_decode_auth_models_profiles_and_requirements() 
     }))
     .unwrap();
     assert_eq!(
-        authed.to_auth_status(),
+        authed.to_auth_status(None),
         AuthStatus::Authenticated {
             auth_mode: "chatgpt".to_owned(),
             plan_type: Some("pro".to_owned()),

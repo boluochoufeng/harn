@@ -114,7 +114,7 @@ impl WorkbenchView {
                             selected: nav.active_thread() == Some(&t.id),
                             provider: if mixed_providers {
                                 c.provider(&t.provider_instance_id)
-                                    .map(|p| p.label.clone())
+                                    .map(|p| p.settings.label.clone())
                                     .unwrap_or_default()
                             } else {
                                 String::new()

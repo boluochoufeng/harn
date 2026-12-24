@@ -128,7 +128,10 @@ impl WorkbenchView {
             .catalog
             .as_ref()
             .map_or(&[][..], |c| c.provider_instances.as_slice());
-        let workers = providers.iter().filter(|i| i.allow_as_worker).count();
+        let workers = providers
+            .iter()
+            .filter(|i| i.settings.worker_access == harn_protocol::WorkerAccess::Enabled)
+            .count();
         let (version, dot) = match status.connection() {
             DaemonConnectionState::Connected { snapshot, .. } => {
                 (format!("harnd v{}", snapshot.hello.daemon.version), p.ready)
@@ -254,9 +257,16 @@ impl WorkbenchView {
                     .children(
                         providers
                             .iter()
-                            .filter(|i| !worker || i.allow_as_worker)
+                            .filter(|i| {
+                                !worker
+                                    || i.settings.worker_access
+                                        == harn_protocol::WorkerAccess::Enabled
+                            })
                             .map(|i| {
-                                let isolation = if i.isolated_home_dir.is_some() {
+                                let isolation = if matches!(
+                                    i.isolation,
+                                    harn_protocol::ProviderIsolation::Managed { .. }
+                                ) {
                                     "Isolated home"
                                 } else {
                                     "Host default"
@@ -279,12 +289,13 @@ impl WorkbenchView {
                                             .min_w_0()
                                             .flex_1()
                                             .font_medium()
-                                            .child(i.label.clone()),
+                                            .child(i.settings.label.clone()),
                                     )
                                     .child(
-                                        div()
-                                            .font_family(self.fonts.mono.clone())
-                                            .child(i.driver_kind.to_string()),
+                                        div().font_family(self.fonts.mono.clone()).child(
+                                            harn_protocol::driver_descriptor(i.driver_kind)
+                                                .display_name,
+                                        ),
                                     )
                                     .child(div().text_color(p.fg_muted).child(isolation))
                             }),

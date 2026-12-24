@@ -18,7 +18,7 @@ import {
   type EventAppendedNotification,
   type FocusCounts,
   type JsonValue,
-  type QuotaUpdatedNotification,
+  type ProviderQuota,
   type RpcFrame,
   type RpcRequest,
   type ThreadModelChangedNotification,
@@ -308,7 +308,7 @@ export class WebSocketRpcTransport implements RpcTransport {
     } else if (method === NOTIF_FOCUS_COUNTS_CHANGED) {
       event = { method, params: params as FocusCounts };
     } else if (method === NOTIF_QUOTA_UPDATED) {
-      event = { method, params: params as QuotaUpdatedNotification };
+      event = { method, params: params as ProviderQuota };
     }
     if (!event) return;
     for (const listener of this.listeners) {

@@ -47,7 +47,11 @@ pub const RPC_CODE_ANNOTATION_CONFLICT: i32 = -32014;
 /// Reports a mismatch between captured code and client evidence.
 pub const RPC_CODE_ANCHOR_MISMATCH: i32 = -32015;
 
-/// Harn §4.4 error code: required agent CLI is missing or not authenticated.
+/// Reports a stale provider configuration revision.
+pub const RPC_CODE_PROVIDER_CONFLICT: i32 = -32016;
+/// Requests sign-in to the selected provider account.
+pub const RPC_CODE_AUTHENTICATION_REQUIRED: i32 = -32023;
+/// Reports a missing driver CLI.
 pub const RPC_CODE_DRIVER_UNAVAILABLE: i32 = -32020;
 
 /// Harn §4.4 error code: agent provider triggered rate limiting.
@@ -197,9 +201,19 @@ pub enum RpcErrorKind {
     },
     /// Indicates that a selection no longer matches the captured code.
     AnchorMismatch,
-    /// Required driver CLI is not installed or not authenticated (`-32020`).
+    /// Reports a concurrent provider edit.
+    ProviderConflict {
+        /// Supplies the authoritative configuration.
+        current: Box<crate::ProviderInstance>,
+    },
+    /// Requires login before continuing.
+    AuthenticationRequired {
+        /// Guides login for this account.
+        guidance: crate::AuthGuidance,
+    },
+    /// Required driver CLI is not installed (`-32020`).
     DriverUnavailable {
-        /// Optional user-facing installation or login hint.
+        /// Optional user-facing installation hint.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         install_hint: Option<String>,
     },
@@ -238,6 +252,8 @@ impl RpcErrorKind {
             Self::AnnotationConflict { .. } => RPC_CODE_ANNOTATION_CONFLICT,
             Self::AnchorMismatch => RPC_CODE_ANCHOR_MISMATCH,
             Self::AnnotationDetached { .. } => RPC_CODE_ANNOTATION_DETACHED,
+            Self::ProviderConflict { .. } => RPC_CODE_PROVIDER_CONFLICT,
+            Self::AuthenticationRequired { .. } => RPC_CODE_AUTHENTICATION_REQUIRED,
             Self::DriverUnavailable { .. } => RPC_CODE_DRIVER_UNAVAILABLE,
             Self::RateLimited { .. } => RPC_CODE_RATE_LIMITED,
             Self::CgroupOom { .. } => RPC_CODE_CGROUP_OOM,

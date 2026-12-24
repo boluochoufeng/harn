@@ -39,8 +39,8 @@ pub enum TurnFailureKind {
     },
     /// Provider rejected credentials or account is unauthenticated (`unauthorized` / HTTP 401).
     Unauthorized {
-        /// Optional HTTP status code reported by the provider.
-        http_status_code: Option<u16>,
+        /// Guides login to the selected account.
+        guidance: harn_protocol::AuthGuidance,
     },
     /// Conversation or prompt exceeded the model's context window (`contextWindowExceeded`).
     ContextWindowExceeded,

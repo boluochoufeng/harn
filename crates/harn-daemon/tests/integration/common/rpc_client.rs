@@ -82,10 +82,13 @@ impl RpcClient {
             self.next_notification().await.method,
             NOTIF_FOCUS_COUNTS_CHANGED
         );
-        assert_eq!(
-            self.next_notification().await.method,
-            harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
-        );
+        loop {
+            let method = self.next_notification().await.method;
+            if method == harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END {
+                break;
+            }
+            assert_eq!(method, harn_protocol::NOTIF_QUOTA_UPDATED);
+        }
     }
 
     pub(crate) async fn catalog_mutation(
@@ -96,12 +99,8 @@ impl RpcClient {
         kind: &str,
     ) -> Value {
         let result: Value = self.call(method, Some(params)).await;
-        let mut expected = if method == harn_protocol::METHOD_PROVIDER_SET_SYSTEM_PROMPT {
-            json!({
-                "instance_id": result["id"],
-                "system_prompt_append": result["system_prompt_append"],
-                "updated_at_ms": result["updated_at_ms"],
-            })
+        let mut expected = if kind == "provider_instance_upserted" {
+            json!({"instance":result})
         } else {
             result.clone()
         };
@@ -118,6 +117,11 @@ impl RpcClient {
         );
         self.buffered_notifications.remove(0);
         assert_eq!(sibling.next_notification().await, change, "{method}");
+        if method == harn_protocol::METHOD_PROVIDER_ADD_INSTANCE {
+            let initial = self.buffered_notifications.remove(0);
+            assert_eq!(initial.method, harn_protocol::NOTIF_QUOTA_UPDATED);
+            assert_eq!(sibling.next_notification().await, initial);
+        }
         if method == harn_protocol::METHOD_PROJECT_ADD {
             let root = RpcNotification::new(
                 harn_protocol::NOTIF_CATALOG_CHANGED,

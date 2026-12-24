@@ -6,7 +6,7 @@ use harn_protocol::{
     METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_WORKSPACE_REMOVE, NOTIF_CATALOG_CHANGED,
     NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_WORKER_BATCH_CHANGED, ProjectRemoveParams, RemoveMode,
     SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadId, ThreadStatus, TurnId,
-    VcsKind, WorkerAccess, WorkerBatchChangedNotification, WorkerBatchId, WorkerCancelReason,
+    VcsKind, WorkerBatchChangedNotification, WorkerBatchId, WorkerCancelReason,
     WorkerDeliveryState, WorkerRunId, WorkerRunOutcome, WorkerRunStatus, WorkerWakeMode,
     WorkspaceChildPolicy, WorkspaceId, WorkspaceRemoveParams,
 };
@@ -43,10 +43,6 @@ async fn failed_disk_removal_publishes_settlements_and_wakes_only_outside_parent
                 sort_order: 1,
                 created_at_ms: 1,
             })
-            .await
-            .unwrap();
-        store
-            .set_provider_worker_access(&parent.provider_instance_id, WorkerAccess::Enabled, 1)
             .await
             .unwrap();
         let batch_id = WorkerBatchId::try_new("wbt_removal").unwrap();

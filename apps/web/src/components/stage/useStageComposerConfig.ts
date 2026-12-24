@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ModelInfo, PermissionModeOption, ProbeFreshness, ReasoningEffortOption } from "@/generated/protocol";
-import { driverDisplayName, isQuotaAvailabilityRateLimited, usesSessionScopedEffort } from "@/lib/driver";
+import { driverDescriptor, driverDisplayName, isRateLimited, usesSessionScopedEffort } from "@/lib/driver";
 import type { WorkbenchContextValue } from "@/state/types";
 
 const EMPTY_MODES: PermissionModeOption[] = [];
@@ -14,32 +14,20 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
   const activeThread = isComposingNew ? null : wb.activeThread;
   const activeThreadId = activeThread?.id ?? null;
   const [effortChoice, setEffortChoice] = useState<{ value: string } | null>(null);
-  const [newDraftProviderId, setNewDraftProviderId] = useState("");
-  const [newDraftModelId, setNewDraftModelId] = useState("");
+  const { draftAccount, selectDraftAccount: setNewDraftProviderId } = wb;
+  const newDraftProviderId = draftAccount.kind === "selected" ? draftAccount.id : "";
+  const [modelChoice, setModelChoice] = useState<{ providerId: string; modelId: string } | null>(null);
+  const newDraftModelId = modelChoice?.providerId === newDraftProviderId ? modelChoice.modelId : "";
   const [draftModeOverride, setDraftModeOverride] = useState<{
     providerId: string;
     modeId: string;
   } | null>(null);
 
   useEffect(() => {
-    if (wb.providerInstances.length === 0) {
-      if (newDraftProviderId) setNewDraftProviderId("");
-      return;
-    }
-    const existing = wb.providerInstances.find((p) => p.id === newDraftProviderId);
-    const chosen = existing ?? wb.providerInstances[0];
-    if (!chosen) return;
-    if (chosen.id !== newDraftProviderId) {
-      setNewDraftProviderId(chosen.id);
-    }
-    const h = wb.providerHealthById[chosen.id]?.health;
-    if (h?.state === "healthy") {
-      const initialModel = h.models.find((m) => m.is_default) ?? h.models[0];
-      if (!newDraftModelId && initialModel?.id) {
-        setNewDraftModelId(initialModel.id);
-      }
-    }
-  }, [newDraftProviderId, newDraftModelId, wb.providerInstances, wb.providerHealthById]);
+    if (!isComposingNew || draftAccount.kind === "removed") return;
+    const first = wb.providerInstances[0];
+    if (draftAccount.kind === "unselected" && first) setNewDraftProviderId(first.id);
+  }, [isComposingNew, draftAccount, setNewDraftProviderId, wb.providerInstances]);
 
   const effectiveProviderId = isComposingNew
     ? newDraftProviderId
@@ -60,7 +48,11 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
     (isComposingNew || !activeThread?.model_id ? defaultModel : undefined);
   const sessionModel = activeThreadId ? wb.sessionModels[activeThreadId] : null;
   const effectiveModelInfo = sessionModel ?? catalogModel;
-  const needsProbe = !sessionModel && catalogModel?.reasoning_efforts.state === "requires_model_probe";
+  const needsProbe =
+    effectiveProvider != null &&
+    driverDescriptor(effectiveProvider.driver_kind).model_probe === "per_model" &&
+    !sessionModel &&
+    catalogModel?.reasoning_efforts.state === "requires_model_probe";
   const [probeFailure, setProbeFailure] = useState<{ model: ModelInfo; message: string } | null>(null);
   const [retryProbeModel, setRetryProbeModel] = useState<ModelInfo | null>(null);
   const probeError = needsProbe && probeFailure?.model === catalogModel ? probeFailure.message : null;
@@ -137,7 +129,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
       effectiveProvider &&
       inst.driver_kind === effectiveProvider.driver_kind &&
       inst.id !== effectiveProvider.id &&
-      !isQuotaAvailabilityRateLimited(inst.quota_availability),
+      !isRateLimited(wb.quotasById[inst.id]?.state),
   );
 
   const configLocked = !wb.hasExtensions && !isComposingNew && Boolean(activeThread);
@@ -148,7 +140,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
 
       if (isComposingNew) {
         setNewDraftProviderId(providerId);
-        setNewDraftModelId(modelId);
+        setModelChoice({ providerId, modelId });
         setDraftModeOverride((current) =>
           current && current.providerId === providerId ? current : null,
         );

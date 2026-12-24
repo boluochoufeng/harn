@@ -2,9 +2,9 @@
 
 use harn_protocol::{
     CatalogChangedNotification as Change, CatalogSnapshotNotification, FocusCounts, ModelInfo,
-    Project, ProjectId, ProviderInstance, ProviderInstanceId, QuotaUpdatedNotification, Thread,
-    ThreadId, ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
-    ThreadStatus, ThreadStatusChangedNotification, WorkerBatchChangedNotification, WorkerBatchId,
+    Project, ProjectId, ProviderInstance, ProviderInstanceId, ProviderQuota, Thread, ThreadId,
+    ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification, ThreadStatus,
+    ThreadStatusChangedNotification, WorkerBatchChangedNotification, WorkerBatchId,
     WorkerBatchSummary, WorkerRunWorkspace, Workspace, WorkspaceId,
 };
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,8 @@ pub(crate) struct CatalogState {
     pub(crate) threads: Vec<Thread>,
     /// Resolves account labels for thread metadata.
     pub(crate) provider_instances: Vec<ProviderInstance>,
+    /// Tracks server-evaluated quota independently of configuration.
+    pub(crate) quotas: std::collections::BTreeMap<ProviderInstanceId, ProviderQuota>,
     session_models: HashMap<ThreadId, ModelInfo>,
     focus_counts: FocusCounts,
     pub(super) queues: HashMap<ThreadId, ThreadQueue>,
@@ -51,7 +53,7 @@ pub(crate) enum Update {
     /// Updates aggregate attention counters.
     Focus(FocusCounts),
     /// Updates provider availability.
-    Quota(QuotaUpdatedNotification),
+    Quota(ProviderQuota),
 }
 
 #[derive(Default, Debug)]
@@ -297,14 +299,8 @@ impl CatalogState {
                 }
             }
             Update::Quota(n) => {
-                if let Some(p) = self
-                    .provider_instances
-                    .iter_mut()
-                    .find(|p| p.id == n.provider_instance_id)
-                {
-                    p.quota_availability = n.quota_availability;
-                    p.quota_snapshot = n.quota_snapshot;
-                    p.quota_updated_at_ms = n.updated_at_ms;
+                if self.provider(&n.instance_id).is_some() {
+                    self.quotas.insert(n.instance_id.clone(), n);
                 }
             }
             Update::Queue(n) => self.merge_queue(n.thread_id, n.queue),
@@ -334,35 +330,8 @@ impl CatalogState {
                 upsert(&mut self.provider_instances, instance, |a, b| a.id == b.id)
             }
             Change::ProviderInstanceRemoved { instance_id } => {
+                self.quotas.remove(&instance_id);
                 self.provider_instances.retain(|p| p.id != instance_id)
-            }
-            Change::ProviderWorkerAccessUpdated {
-                instance_id,
-                allow_as_worker,
-                updated_at_ms,
-            } => {
-                if let Some(p) = self
-                    .provider_instances
-                    .iter_mut()
-                    .find(|p| p.id == instance_id)
-                {
-                    p.allow_as_worker = allow_as_worker;
-                    p.updated_at_ms = updated_at_ms;
-                }
-            }
-            Change::ProviderSystemPromptUpdated {
-                instance_id,
-                system_prompt_append,
-                updated_at_ms,
-            } => {
-                if let Some(p) = self
-                    .provider_instances
-                    .iter_mut()
-                    .find(|p| p.id == instance_id)
-                {
-                    p.system_prompt_append = system_prompt_append;
-                    p.updated_at_ms = updated_at_ms;
-                }
             }
             Change::ThreadHoldAutoWakeUpdated {
                 thread_id,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_protocol::{
     AssistantMessageEvent, DriverKind, EventAppendedNotification, EventKind, EventPayload,
-    ProjectAddResult, ProviderAddInstanceResult, ThreadCancelTurnResult, ThreadCreateResult,
+    ProjectAddResult, ProviderInstance, ThreadCancelTurnResult, ThreadCreateResult,
     ThreadEventsResult, ThreadListResult, ThreadMarkReadResult, ThreadResolveApprovalResult,
     ThreadSendMessageResult, ThreadStatus,
 };
@@ -213,7 +213,7 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
     assert_eq!(added.workspace.id, added.project.root_workspace_id);
     assert_eq!(PathBuf::from(&added.workspace.path), canonical_repo);
 
-    let prov: ProviderAddInstanceResult = run_harn_json(
+    let prov: ProviderInstance = run_harn_json(
         &sock,
         &["provider", "add", "codex", "--label", "Fake", "--json"],
     )
@@ -226,7 +226,7 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
             "--workspace",
             added.workspace.id.as_str(),
             "--provider",
-            prov.instance.id.as_str(),
+            prov.id.as_str(),
             "--json",
         ],
     )
@@ -323,7 +323,7 @@ async fn harn_cli_rejects_empty_path_and_removed_provider_home() {
     assert!(!prov_out.status.success(), "removed --home flag must fail");
 
     for driver in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
-        let added: ProviderAddInstanceResult = run_harn_json(
+        let added: ProviderInstance = run_harn_json(
             &sock,
             &[
                 "provider",
@@ -335,11 +335,11 @@ async fn harn_cli_rejects_empty_path_and_removed_provider_home() {
             ],
         )
         .await;
-        assert_eq!(added.instance.driver_kind, driver);
+        assert_eq!(added.driver_kind, driver);
     }
 
     // Duplicate label (case-insensitive) and duplicate host-default fail; `provider rm` cleans up.
-    let default_codex: ProviderAddInstanceResult = run_harn_json(
+    let default_codex: ProviderInstance = run_harn_json(
         &sock,
         &[
             "provider",
@@ -380,7 +380,7 @@ async fn harn_cli_rejects_empty_path_and_removed_provider_home() {
     let rm_out = run_harn_in_dir(
         &sock,
         &work_dir,
-        &["provider", "rm", default_codex.instance.id.as_str()],
+        &["provider", "rm", default_codex.id.as_str()],
     )
     .await;
     assert!(
@@ -389,12 +389,12 @@ async fn harn_cli_rejects_empty_path_and_removed_provider_home() {
         String::from_utf8_lossy(&rm_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&rm_out.stdout);
-    assert!(stdout.contains(&format!("provider removed: {}", default_codex.instance.id)));
+    assert!(stdout.contains(&format!("provider removed: {}", default_codex.id)));
 
     let rm_missing = run_harn_in_dir(
         &sock,
         &work_dir,
-        &["provider", "remove", default_codex.instance.id.as_str()],
+        &["provider", "remove", default_codex.id.as_str()],
     )
     .await;
     assert!(

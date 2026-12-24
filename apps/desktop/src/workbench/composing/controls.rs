@@ -282,9 +282,15 @@ impl WorkbenchView {
                 .text_color(p.decision_fg)
                 .child(div().flex_1().min_w_0().child(warning.clone()));
             if let Some(provider) = cfg.account.clone()
+                && let Some(revision) = state
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.provider(&provider))
+                    .map(|p| p.revision)
                 && state.synced
                 && !matches!(
                     self.daemon.probe_state(&ProbeKey {
+                        revision,
                         provider: provider.clone(),
                         model: None
                     }),
@@ -295,6 +301,7 @@ impl WorkbenchView {
                     move |this, _, _, cx| {
                         this.daemon.probe(
                             ProbeKey {
+                                revision,
                                 provider: provider.clone(),
                                 model: None,
                             },

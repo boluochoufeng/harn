@@ -192,7 +192,7 @@ fn history_recall_handoff_and_attachment_editing(cx: &mut TestAppContext) {
 }
 
 pub(super) fn health(models: Value) -> Value {
-    json!({"instances":[{"instance_id":"account","driver_kind":"codex","label":"Codex","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":models,"allowed_permission_modes":[{"id":"dangerous","label":"Allow all"}]}}]})
+    json!({"instance_id":"account","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":models,"allowed_permission_modes":[{"id":"dangerous","label":"Allow all"}]}})
 }
 
 #[gpui_kit::test]
@@ -358,14 +358,14 @@ fn stale_discovery_is_ignored_and_native_effort_is_consumed_by_revision(cx: &mut
     let stale = d.request("provider.probe_health");
     let mut snapshot = live_snapshot();
     snapshot["provider_instances"][0]["driver_kind"] = json!("qwen");
-    snapshot["provider_instances"][0]["label"] = json!("Local");
+    snapshot["provider_instances"][0]["settings"]["label"] = json!("Local");
     d.push("catalog.snapshot", snapshot);
     d.push("projection.snapshot_end", json!({}));
     let latest = d.request("provider.probe_health");
-    let mut current = health(
+    let current = health(
         json!([{"id":"q","display_name":"Current","is_default":true,"reasoning_efforts":{"state":"supported","options":[{"id":"low"},{"id":"high"}],"default":"low"}}]),
     );
-    current["instances"][0]["driver_kind"] = json!("qwen");
+
     d.ok(latest, current);
     d.contains("composer-model", "Current");
     d.ok(
@@ -400,14 +400,13 @@ fn provider_guidance_and_narrow_editor_stay_actionable(cx: &mut TestAppContext) 
     let mut d = Desktop::open_with_queries(cx, false, true);
     let req = d.request("provider.probe_health");
     let mut response = health(json!([]));
-    response["instances"][0]["health"] = json!({"state":"unavailable","error":RpcErrorObject::from_kind(RpcErrorKind::DriverUnavailable{install_hint:Some("install test driver".into())},"missing")});
+    response["health"] = json!({"state":"unavailable","error":RpcErrorObject::from_kind(RpcErrorKind::DriverUnavailable{install_hint:Some("install test driver".into())},"missing")});
     d.ok(req, response);
     d.contains("provider-guidance", "install test driver");
     d.click("provider-retry");
     let req = d.request("provider.probe_health");
     let mut response = health(json!([]));
-    response["instances"][0]["health"]["auth"] =
-        json!({"state":"unauthenticated","login_hint":"sign in here"});
+    response["health"]["auth"] = json!({"state":"unauthenticated","guidance":{"instructions":"sign in here","action":{"kind":"follow_provider_instructions"}}});
     d.ok(req, response);
     d.contains("provider-guidance", "sign in here");
     d.primary("n");

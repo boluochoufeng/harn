@@ -59,7 +59,7 @@ use crate::notifications::{
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_QUOTA_UPDATED,
     NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
     NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, NOTIF_WORKER_BATCH_CHANGED,
-    ProjectionSnapshotEndNotification, QuotaUpdatedNotification, StreamDelta, StreamSnapshotItem,
+    ProjectionSnapshotEndNotification, StreamDelta, StreamSnapshotItem,
     ThreadModelChangedNotification, ThreadQueueChangedNotification,
     ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
     ThreadStreamSnapshotNotification, WorkerBatchChangedNotification,
@@ -72,12 +72,10 @@ use crate::project::{
 use crate::provider::{
     HomeIsolation, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
     METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_PROVIDER_REMOVE_INSTANCE,
-    METHOD_PROVIDER_SET_SYSTEM_PROMPT, ProbeFreshness, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderQuotaEntry, ProviderQuotaSupport, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
-    ProviderSetSystemPromptParams, QuotaAvailability, SubscriptionTier,
+    ProbeFreshness, ProviderAddInstanceParams, ProviderHealthStatus, ProviderInstance,
+    ProviderInstanceHealth, ProviderProbeHealthParams, ProviderQuotaSupport,
+    ProviderRefreshQuotaParams, ProviderRemoveInstanceParams, ProviderRemoveInstanceResult,
+    QuotaDisplayState, SubscriptionTier,
 };
 use crate::rpc::{
     JSONRPC_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestId, RpcErrorData, RpcErrorObject,
@@ -104,10 +102,9 @@ use crate::thread::{
     ThreadSendMessageResult,
 };
 use crate::worker::{
-    AutoWakeHold, DispatchOrigin, METHOD_PROVIDER_SET_WORKER_ACCESS, METHOD_WORKER_CANCEL,
-    METHOD_WORKER_DISPATCH, METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS,
-    METHOD_WORKER_STOP_ALL, METHOD_WORKER_WAKE_NOW, ProviderSetWorkerAccessParams,
-    ProviderSetWorkerAccessResult, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
+    AutoWakeHold, DispatchOrigin, METHOD_WORKER_CANCEL, METHOD_WORKER_DISPATCH,
+    METHOD_WORKER_LIST_TARGETS, METHOD_WORKER_STATUS, METHOD_WORKER_STOP_ALL,
+    METHOD_WORKER_WAKE_NOW, ThreadRole, WorkerAccess, WorkerBatchSummary, WorkerBriefEvent,
     WorkerCancelParams, WorkerCancelReason, WorkerCancelResult, WorkerChangeReport,
     WorkerChangedFile, WorkerDeliveryState, WorkerDiffSummary, WorkerDispatchParams,
     WorkerDispatchResult, WorkerDispatchedEvent, WorkerDispatchedRun, WorkerListTargetsParams,
@@ -125,6 +122,15 @@ use crate::workspace::{
     WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceDiffParams,
     WorkspaceDiffResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
     WorkspaceRemoveResult,
+};
+use crate::{
+    AuthAction, AuthGuidance, DriverAvailability, DriverDescriptor, DriverDiscovery,
+    DriverInstallGuidance, DriverIsolationKind, METHOD_PROVIDER_DISCOVER_DRIVERS,
+    METHOD_PROVIDER_REMOVAL_IMPACT, METHOD_PROVIDER_UPDATE_INSTANCE, ModelProbeSupport,
+    ProviderDiscoverDriversParams, ProviderIsolation, ProviderQuota, ProviderReferencingThread,
+    ProviderRemovalImpact, ProviderRemovalImpactParams, ProviderSettings,
+    ProviderUpdateInstanceParams, RPC_CODE_AUTHENTICATION_REQUIRED, RPC_CODE_PROVIDER_CONFLICT,
+    ReasoningEffortScope, SystemPromptSupport,
 };
 
 struct DeclCollector<'a> {
@@ -212,14 +218,22 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
         "METHOD_PROVIDER_LIST_INSTANCES",
         METHOD_PROVIDER_LIST_INSTANCES,
     ),
+    (
+        "METHOD_PROVIDER_UPDATE_INSTANCE",
+        METHOD_PROVIDER_UPDATE_INSTANCE,
+    ),
+    (
+        "METHOD_PROVIDER_REMOVAL_IMPACT",
+        METHOD_PROVIDER_REMOVAL_IMPACT,
+    ),
+    (
+        "METHOD_PROVIDER_DISCOVER_DRIVERS",
+        METHOD_PROVIDER_DISCOVER_DRIVERS,
+    ),
     ("METHOD_PROVIDER_ADD_INSTANCE", METHOD_PROVIDER_ADD_INSTANCE),
     (
         "METHOD_PROVIDER_REMOVE_INSTANCE",
         METHOD_PROVIDER_REMOVE_INSTANCE,
-    ),
-    (
-        "METHOD_PROVIDER_SET_SYSTEM_PROMPT",
-        METHOD_PROVIDER_SET_SYSTEM_PROMPT,
     ),
     ("METHOD_PROVIDER_PROBE_HEALTH", METHOD_PROVIDER_PROBE_HEALTH),
     (
@@ -246,10 +260,6 @@ const STRING_CONSTANTS: &[(&str, &str)] = &[
         METHOD_THREAD_ANSWER_QUESTION,
     ),
     ("METHOD_THREAD_EVENTS", METHOD_THREAD_EVENTS),
-    (
-        "METHOD_PROVIDER_SET_WORKER_ACCESS",
-        METHOD_PROVIDER_SET_WORKER_ACCESS,
-    ),
     ("METHOD_WORKER_LIST_TARGETS", METHOD_WORKER_LIST_TARGETS),
     ("METHOD_WORKER_DISPATCH", METHOD_WORKER_DISPATCH),
     ("METHOD_WORKER_STATUS", METHOD_WORKER_STATUS),
@@ -291,6 +301,11 @@ const RPC_CODE_CONSTANTS: &[(&str, i32)] = &[
     ("RPC_CODE_ANNOTATION_CONFLICT", RPC_CODE_ANNOTATION_CONFLICT),
     ("RPC_CODE_ANCHOR_MISMATCH", RPC_CODE_ANCHOR_MISMATCH),
     ("RPC_CODE_ANNOTATION_DETACHED", RPC_CODE_ANNOTATION_DETACHED),
+    ("RPC_CODE_PROVIDER_CONFLICT", RPC_CODE_PROVIDER_CONFLICT),
+    (
+        "RPC_CODE_AUTHENTICATION_REQUIRED",
+        RPC_CODE_AUTHENTICATION_REQUIRED,
+    ),
     ("RPC_CODE_DRIVER_UNAVAILABLE", RPC_CODE_DRIVER_UNAVAILABLE),
     ("RPC_CODE_RATE_LIMITED", RPC_CODE_RATE_LIMITED),
     ("RPC_CODE_CGROUP_OOM", RPC_CODE_CGROUP_OOM),
@@ -385,8 +400,26 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ApprovalAction>();
     collector.collect::<ReasoningEffortCatalog>();
     collector.collect::<ReasoningEffortOption>();
-    collector.collect::<QuotaAvailability>();
+    collector.collect::<QuotaDisplayState>();
     collector.collect::<ModelInfo>();
+    collector.collect::<AuthAction>();
+    collector.collect::<AuthGuidance>();
+    collector.collect::<DriverDescriptor>();
+    collector.collect::<DriverInstallGuidance>();
+    collector.collect::<DriverIsolationKind>();
+    collector.collect::<SystemPromptSupport>();
+    collector.collect::<ReasoningEffortScope>();
+    collector.collect::<ModelProbeSupport>();
+    collector.collect::<ProviderIsolation>();
+    collector.collect::<ProviderSettings>();
+    collector.collect::<ProviderUpdateInstanceParams>();
+    collector.collect::<ProviderRemovalImpactParams>();
+    collector.collect::<ProviderRemovalImpact>();
+    collector.collect::<ProviderReferencingThread>();
+    collector.collect::<ProviderQuota>();
+    collector.collect::<DriverDiscovery>();
+    collector.collect::<DriverAvailability>();
+    collector.collect::<ProviderDiscoverDriversParams>();
     collector.collect::<AuthStatus>();
     collector.collect::<QuestionConstraint>();
     collector.collect::<QuestionOption>();
@@ -495,10 +528,7 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     // provider.* RPC DTOs
     collector.collect::<HomeIsolation>();
     collector.collect::<ProviderInstance>();
-    collector.collect::<ProviderListInstancesResult>();
-    collector.collect::<ProviderSetSystemPromptParams>();
     collector.collect::<ProviderAddInstanceParams>();
-    collector.collect::<ProviderAddInstanceResult>();
     collector.collect::<ProviderRemoveInstanceParams>();
     collector.collect::<ProviderRemoveInstanceResult>();
     collector.collect::<ProbeFreshness>();
@@ -506,10 +536,7 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ProviderQuotaSupport>();
     collector.collect::<ProviderHealthStatus>();
     collector.collect::<ProviderInstanceHealth>();
-    collector.collect::<ProviderProbeHealthResult>();
     collector.collect::<ProviderRefreshQuotaParams>();
-    collector.collect::<ProviderQuotaEntry>();
-    collector.collect::<ProviderRefreshQuotaResult>();
 
     // thread.* RPC DTOs
     collector.collect::<Thread>();
@@ -573,8 +600,6 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<WorkerBriefEvent>();
     collector.collect::<WorkerWakeItem>();
     collector.collect::<WorkerWakeEvent>();
-    collector.collect::<ProviderSetWorkerAccessParams>();
-    collector.collect::<ProviderSetWorkerAccessResult>();
     collector.collect::<WorkerListTargetsParams>();
     collector.collect::<WorkerTarget>();
     collector.collect::<WorkerListTargetsResult>();
@@ -600,7 +625,6 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ThreadStreamDeltaNotification>();
     collector.collect::<ThreadStreamSnapshotNotification>();
     collector.collect::<ThreadStatusChangedNotification>();
-    collector.collect::<QuotaUpdatedNotification>();
 }
 
 /// Renders the deterministic single-file TypeScript contract matching Rust `harn-protocol` types.
@@ -629,5 +653,11 @@ pub fn render_typescript() -> String {
         }
     }
 
+    out.push_str("\nexport const DRIVER_DESCRIPTORS: readonly DriverDescriptor[] = ");
+    out.push_str(
+        &serde_json::to_string_pretty(&crate::driver_descriptors())
+            .expect("driver descriptors contain only JSON values"),
+    );
+    out.push_str(";\n");
     out
 }

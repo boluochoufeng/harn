@@ -23,8 +23,8 @@ pub enum DriverError {
         driver: DriverKind,
         /// Diagnostic message reported by the provider.
         detail: String,
-        /// Optional user-facing login hint.
-        login_hint: Option<String>,
+        /// Guides login to the selected account.
+        guidance: harn_protocol::AuthGuidance,
     },
     /// Upstream provider rate limit or usage quota was exceeded.
     #[error("agent provider rate limit exceeded: {message}")]

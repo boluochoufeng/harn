@@ -554,6 +554,32 @@ pub struct ModelInfo {
     pub reasoning_efforts: ReasoningEffortCatalog,
 }
 
+/// Specifies how to sign in to the selected account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AuthAction {
+    /// Runs a dedicated login command.
+    RunCommand {
+        /// Includes the account environment.
+        command: String,
+    },
+    /// Opens an interactive CLI for sign-in.
+    OpenCli {
+        /// Includes the account environment.
+        command: String,
+    },
+    /// Uses instructions supplied by the provider.
+    FollowProviderInstructions,
+}
+/// Guides authentication in the correct credential environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AuthGuidance {
+    /// Explains how to authenticate.
+    pub instructions: String,
+    /// Supplies an action for this account.
+    pub action: AuthAction,
+}
 /// Authentication state observed for a provider instance during health probing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -569,9 +595,8 @@ pub enum AuthStatus {
     },
     /// Provider instance requires login before turns can run.
     Unauthenticated {
-        /// Optional user-facing hint explaining how to authenticate.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        login_hint: Option<String>,
+        /// Guides login for this account.
+        guidance: AuthGuidance,
     },
     /// Provider does not expose an explicit authentication probe (for example, local CLI auth).
     Unknown,

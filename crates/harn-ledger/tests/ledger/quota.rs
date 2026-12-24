@@ -1,6 +1,6 @@
 //! Quota sparse merge, reset clearing, stale-snapshot handling, and failover ranking tests.
 
-use harn_ledger::{QuotaAvailability, QuotaTracker};
+use harn_ledger::{QuotaDisplayState, QuotaTracker};
 use harn_protocol::{DriverKind, QuotaBucket, QuotaSnapshot, QuotaWindow};
 
 use crate::common::*;
@@ -23,8 +23,8 @@ fn exhausted_model_pool_does_not_limit_the_account() {
     };
     tracker.replace_snapshot(account.clone(), DriverKind::Agy, snapshot, 100);
     assert_eq!(
-        tracker.availability(&account, 101),
-        QuotaAvailability::Available
+        tracker.display_state(&account, 101),
+        QuotaDisplayState::Available
     );
 }
 
@@ -41,8 +41,8 @@ fn quota_tracker_sparse_merges_and_clears_after_primary_window_reset() {
     });
     tracker.merge_snapshot(acct_a.clone(), DriverKind::Codex, initial, 1_000);
     assert_eq!(
-        tracker.availability(&acct_a, 1_500),
-        QuotaAvailability::Available
+        tracker.display_state(&acct_a, 1_500),
+        QuotaDisplayState::Available
     );
     assert_eq!(tracker.earliest_reset_at_ms(&acct_a), Some(10_000));
 
@@ -85,14 +85,14 @@ fn quota_tracker_sparse_merges_and_clears_after_primary_window_reset() {
     // Rate-limited until primary window resets at 10_000; secondary at 20% does not keep it blocked.
     assert!(tracker.is_rate_limited(&acct_a, 5_000));
     assert_eq!(
-        tracker.availability(&acct_a, 5_000),
-        QuotaAvailability::RateLimited {
+        tracker.display_state(&acct_a, 5_000),
+        QuotaDisplayState::RateLimited {
             earliest_reset_at_ms: Some(10_000),
         }
     );
     assert_eq!(
-        tracker.availability(&acct_a, 10_000),
-        QuotaAvailability::Available
+        tracker.display_state(&acct_a, 10_000),
+        QuotaDisplayState::Available
     );
 }
 
@@ -138,8 +138,8 @@ fn quota_tracker_ranks_same_driver_healthy_failover_candidates() {
     // Runtime rate-limit mark excludes acct_c until reset_at_ms elapses.
     tracker.mark_rate_limited(acct_c.clone(), DriverKind::Codex, Some(8_000), 5_000);
     assert_eq!(
-        tracker.availability(&acct_c, 6_000),
-        QuotaAvailability::RateLimited {
+        tracker.display_state(&acct_c, 6_000),
+        QuotaDisplayState::RateLimited {
             earliest_reset_at_ms: Some(8_000),
         }
     );
@@ -160,8 +160,8 @@ fn quota_tracker_ranks_same_driver_healthy_failover_candidates() {
         11_000,
     );
     assert_eq!(
-        tracker.availability(&acct_a, 11_000),
-        QuotaAvailability::Available
+        tracker.display_state(&acct_a, 11_000),
+        QuotaDisplayState::Available
     );
     assert!(tracker.remove_account(&acct_agy));
     assert_eq!(tracker.len(), 4);
@@ -205,8 +205,8 @@ fn quota_tracker_ignores_stale_snapshots_and_reports_only_active_future_resets()
     });
     tracker.replace_snapshot(acct.clone(), DriverKind::Codex, unknown_sec, 3_000);
     assert_eq!(
-        tracker.availability(&acct, 12_000),
-        QuotaAvailability::RateLimited {
+        tracker.display_state(&acct, 12_000),
+        QuotaDisplayState::RateLimited {
             earliest_reset_at_ms: None,
         }
     );
@@ -221,14 +221,14 @@ fn quota_tracker_ignores_stale_snapshots_and_reports_only_active_future_resets()
     });
     tracker.replace_snapshot(acct.clone(), DriverKind::Codex, ord_blocked, 4_000);
     assert_eq!(
-        tracker.availability(&acct, 12_000),
-        QuotaAvailability::RateLimited {
+        tracker.display_state(&acct, 12_000),
+        QuotaDisplayState::RateLimited {
             earliest_reset_at_ms: Some(50_000),
         }
     );
     assert_eq!(
-        tracker.availability(&acct, 50_000),
-        QuotaAvailability::Available
+        tracker.display_state(&acct, 50_000),
+        QuotaDisplayState::Available
     );
 
     // Spend-control cap is independent of healthy sliding rate windows and must report None reset.
@@ -236,9 +236,54 @@ fn quota_tracker_ignores_stale_snapshots_and_reports_only_active_future_resets()
     spend_cap.buckets[0].spend_control_reached = Some(true);
     tracker.replace_snapshot(acct.clone(), DriverKind::Codex, spend_cap, 5_000);
     assert_eq!(
-        tracker.availability(&acct, 6_000),
-        QuotaAvailability::RateLimited {
+        tracker.display_state(&acct, 6_000),
+        QuotaDisplayState::RateLimited {
             earliest_reset_at_ms: None,
         }
+    );
+}
+
+#[test]
+fn hydrated_limits_recheck_only_active_boundaries_and_drop_empty_rows() {
+    use harn_ledger::PersistedQuotaState;
+    let mut tracker = QuotaTracker::new();
+    let codex = instance_id("codex");
+    let cursor = instance_id("cursor");
+    let persisted = PersistedQuotaState {
+        snapshot: Some(single_bucket_snapshot(100, Some(300), None)),
+        snapshot_at_ms: Some(50),
+        limited_at_ms: Some(100),
+        limit_reset_at_ms: Some(200),
+    };
+    tracker.hydrate_account(codex.clone(), DriverKind::Codex, persisted.clone());
+    tracker.hydrate_account(
+        cursor.clone(),
+        DriverKind::Cursor,
+        PersistedQuotaState {
+            limited_at_ms: Some(110),
+            limit_reset_at_ms: Some(150),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tracker.get(&codex).unwrap().to_persisted_state(),
+        Some(persisted)
+    );
+    assert_eq!(tracker.next_recheck_at_ms(110), Some(150));
+    assert_eq!(
+        tracker.display_state(&cursor, 150),
+        QuotaDisplayState::Unsupported
+    );
+    assert_eq!(tracker.next_recheck_at_ms(150), Some(200));
+    for account in tracker.iter_mut() {
+        assert!(account.prune_expired_runtime_mark(200));
+        assert!(!account.prune_expired_runtime_mark(200));
+    }
+    assert!(tracker.get(&cursor).unwrap().to_persisted_state().is_none());
+    assert_eq!(tracker.next_recheck_at_ms(200), Some(300));
+    assert_eq!(tracker.next_recheck_at_ms(300), None);
+    assert_eq!(
+        tracker.display_state(&codex, 300),
+        QuotaDisplayState::Available
     );
 }

@@ -9,22 +9,20 @@ use harn_protocol::{
     MarkReadMode, MarkReadOutcome, ModelInfo, PermissionModeOption, ProbeFreshness, Project,
     ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
     ProjectRemoveParams, ProjectRemoveResult, PromptAttachment, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
-    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
-    ProviderRefreshQuotaResult, QuestionAskedEvent, QuestionItem, QuestionOption,
-    QuotaAvailability, QuotaUpdatedNotification, ReasoningEffortCatalog, ReasoningEffortOption,
-    RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
-    ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventCursor, ThreadEventsParams,
-    ThreadEventsResult, ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams,
-    ThreadMarkReadResult, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
-    ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus,
-    ThreadStatusChangedNotification, TurnId, VcsKind, Workspace, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreatePreflightParams,
-    WorkspaceCreatePreflightResult, WorkspaceCreateResult, WorkspaceId, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth, ProviderInstanceId,
+    ProviderProbeHealthParams, ProviderRefreshQuotaParams, QuestionAskedEvent, QuestionItem,
+    QuestionOption, QuotaDisplayState, ReasoningEffortCatalog, ReasoningEffortOption, RemoveMode,
+    RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams, SystemSubscribeEventsResult, Thread,
+    ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCancelTurnParams,
+    ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
+    ThreadDeleteResult, ThreadEvent, ThreadEventCursor, ThreadEventsParams, ThreadEventsResult,
+    ThreadId, ThreadListParams, ThreadListResult, ThreadMarkReadParams, ThreadMarkReadResult,
+    ThreadResolveApprovalParams, ThreadResolveApprovalResult, ThreadSendMessageParams,
+    ThreadSendMessageResult, ThreadStatus, ThreadStatusChangedNotification, TurnId, VcsKind,
+    Workspace, WorkspaceChildPolicy, WorkspaceCreateMode, WorkspaceCreateParams,
+    WorkspaceCreatePreflightParams, WorkspaceCreatePreflightResult, WorkspaceCreateResult,
+    WorkspaceId, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    WorkspaceRemoveResult,
 };
 use serde_json::json;
 
@@ -120,114 +118,99 @@ fn provider_dtos_round_trip() {
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
     let quota = sample_quota_snapshot();
     let instance = ProviderInstance {
-        allow_as_worker: true,
-        system_prompt_append: None,
         id: instance_id.clone(),
         driver_kind: DriverKind::Codex,
-        label: "Work Account".to_owned(),
-        isolated_home_dir: Some("/home/u/.harn/accounts/prv_1".to_owned()),
-        quota_availability: QuotaAvailability::Available,
-        quota_snapshot: Some(quota.clone()),
-        quota_updated_at_ms: Some(1_200),
+        revision: 1,
+        settings: harn_protocol::ProviderSettings {
+            label: "Work Account".into(),
+            worker_access: Default::default(),
+            system_prompt: None,
+        },
+        isolation: harn_protocol::ProviderIsolation::Managed {
+            home_dir: "/tmp/example".into(),
+        },
         created_at_ms: 1_200,
         updated_at_ms: 1_200,
     };
     assert_json_round_trip(&HomeIsolation::Managed);
     assert_json_round_trip(&HomeIsolation::HostDefault);
-    assert_json_round_trip(&ProviderListInstancesResult {
-        instances: vec![instance.clone()],
-    });
-    for driver_kind in [
-        DriverKind::Codex,
-        DriverKind::Agy,
-        DriverKind::Qwen,
-        DriverKind::Cursor,
-    ] {
+    assert_json_round_trip(
+        &harn_protocol::CatalogChangedNotification::ProviderInstanceUpserted {
+            instance: instance.clone(),
+        },
+    );
+    for descriptor in harn_protocol::driver_descriptors() {
+        assert_json_round_trip(&descriptor);
         assert_json_round_trip(&ProviderAddInstanceParams {
-            driver_kind,
-            label: "Work Account".to_owned(),
+            driver_kind: descriptor.kind,
             isolation: HomeIsolation::Managed,
-        });
-        assert_json_round_trip(&ProviderAddInstanceResult {
-            instance: ProviderInstance {
-                driver_kind,
-                ..instance.clone()
-            },
+            settings: instance.settings.clone(),
         });
     }
     assert_json_round_trip(&ProviderProbeHealthParams {
-        instance_id: Some(instance_id.clone()),
+        instance_id: instance_id.clone(),
         model_id: Some("model-a".into()),
         freshness: ProbeFreshness::ForceRefresh,
     });
-    let default_probe: ProviderProbeHealthParams = serde_json::from_value(json!({})).unwrap();
+    let default_probe: ProviderProbeHealthParams =
+        serde_json::from_value(json!({"instance_id":"prv_1"})).unwrap();
     assert_eq!(default_probe.freshness, ProbeFreshness::CachedOrProbe);
-    assert_json_round_trip(&ProviderProbeHealthResult {
-        instances: vec![
-            ProviderInstanceHealth {
-                instance_id: instance_id.clone(),
-                driver_kind: DriverKind::Codex,
-                label: "Work Account".to_owned(),
-                health: ProviderHealthStatus::Healthy {
-                    supports_system_prompt_append: None,
-                    quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
-                    tier: None,
-                    cli_version: Some("0.174.0".to_owned()),
-                    auth: AuthStatus::Authenticated {
-                        auth_mode: "chatgpt".to_owned(),
-                        plan_type: Some("pro".to_owned()),
+    assert_json_round_trip(&vec![
+        ProviderInstanceHealth {
+            instance_id: instance_id.clone(),
+            health: ProviderHealthStatus::Healthy {
+                supports_system_prompt_append: None,
+                tier: None,
+                cli_version: Some("0.174.0".to_owned()),
+                auth: AuthStatus::Authenticated {
+                    auth_mode: "chatgpt".to_owned(),
+                    plan_type: Some("pro".to_owned()),
+                },
+                models: vec![ModelInfo {
+                    id: "gpt-5-codex".to_owned(),
+                    display_name: "GPT-5 Codex".to_owned(),
+                    is_default: true,
+                    reasoning_efforts: ReasoningEffortCatalog::Supported {
+                        options: vec![ReasoningEffortOption {
+                            id: "high".to_owned(),
+                            label: None,
+                        }],
+                        default: Some("high".to_owned()),
                     },
-                    models: vec![ModelInfo {
-                        id: "gpt-5-codex".to_owned(),
-                        display_name: "GPT-5 Codex".to_owned(),
-                        is_default: true,
-                        reasoning_efforts: ReasoningEffortCatalog::Supported {
-                            options: vec![ReasoningEffortOption {
-                                id: "high".to_owned(),
-                                label: None,
-                            }],
-                            default: Some("high".to_owned()),
-                        },
-                    }],
-                    allowed_permission_modes: vec![PermissionModeOption {
-                        id: "auto".to_owned(),
-                        label: "Approve for me".to_owned(),
-                        description: None,
-                        is_read_only_hint: Some(false),
-                    }],
-                    default_permission_mode: Some("auto".to_owned()),
-                },
+                }],
+                allowed_permission_modes: vec![PermissionModeOption {
+                    id: "auto".to_owned(),
+                    label: "Approve for me".to_owned(),
+                    description: None,
+                    is_read_only_hint: Some(false),
+                }],
+                default_permission_mode: Some("auto".to_owned()),
             },
-            ProviderInstanceHealth {
-                instance_id: ProviderInstanceId::try_new("prv_2").unwrap(),
-                driver_kind: DriverKind::Agy,
-                label: "Missing".to_owned(),
-                health: ProviderHealthStatus::Unavailable {
-                    error: RpcErrorObject::from_kind(
-                        RpcErrorKind::DriverUnavailable {
-                            install_hint: Some("install cli".to_owned()),
-                        },
-                        "missing cli",
-                    ),
-                },
+        },
+        ProviderInstanceHealth {
+            instance_id: ProviderInstanceId::try_new("prv_2").unwrap(),
+            health: ProviderHealthStatus::Unavailable {
+                error: RpcErrorObject::from_kind(
+                    RpcErrorKind::DriverUnavailable {
+                        install_hint: Some("install cli".to_owned()),
+                    },
+                    "missing cli",
+                ),
             },
-        ],
-    });
+        },
+    ]);
     assert_json_round_trip(&ProviderRefreshQuotaParams {
-        instance_id: Some(instance_id.clone()),
+        instance_id: instance_id.clone(),
     });
-    assert_json_round_trip(&ProviderRefreshQuotaResult {
-        quotas: vec![ProviderQuotaEntry {
-            refresh_error: None,
-            instance_id,
-            driver_kind: DriverKind::Codex,
-            quota_availability: QuotaAvailability::Available,
-            quota_snapshot: Some(quota),
-            updated_at_ms: Some(1_250),
-        }],
+    assert_json_round_trip(&harn_protocol::ProviderQuota {
+        instance_id,
+        state: QuotaDisplayState::Available,
+        snapshot: Some(quota),
+        snapshot_at_ms: Some(1250),
+        limited_at_ms: None,
+        limit_reset_at_ms: None,
     });
 }
-
 #[test]
 fn prompt_attachments_require_variant_specific_fields() {
     for invalid in [
@@ -413,20 +396,6 @@ fn catalog_notifications_preserve_empty_collections_and_explicit_prompt_reset() 
         })
     );
 
-    let change = CatalogChangedNotification::ProviderSystemPromptUpdated {
-        instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
-        system_prompt_append: None,
-        updated_at_ms: 42,
-    };
-    assert_json_round_trip(&change);
-    assert_eq!(
-        serde_json::to_value(change).unwrap(),
-        json!({
-            "kind": "provider_system_prompt_updated", "instance_id": "prv_1",
-            "system_prompt_append": null, "updated_at_ms": 42
-        })
-    );
-
     let removed = CatalogChangedNotification::ProviderInstanceRemoved {
         instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
     };
@@ -440,9 +409,11 @@ fn catalog_notifications_preserve_empty_collections_and_explicit_prompt_reset() 
         "provider.remove_instance"
     );
     assert_json_round_trip(&harn_protocol::ProviderRemoveInstanceParams {
+        expected_revision: 1,
         instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
     });
     assert_json_round_trip(&harn_protocol::ProviderRemoveInstanceResult {
+        retained_home: None,
         instance_id: ProviderInstanceId::try_new("prv_1").unwrap(),
     });
 }
@@ -536,11 +507,13 @@ fn notification_dtos_round_trip() {
         error: 3,
     };
     assert_json_round_trip(&focus);
-    assert_json_round_trip(&QuotaUpdatedNotification {
-        provider_instance_id: instance_id,
-        quota_availability: QuotaAvailability::Available,
-        quota_snapshot: Some(quota),
-        updated_at_ms: Some(1_500),
+    assert_json_round_trip(&harn_protocol::ProviderQuota {
+        instance_id,
+        state: QuotaDisplayState::Available,
+        snapshot: Some(quota),
+        snapshot_at_ms: Some(1500),
+        limited_at_ms: None,
+        limit_reset_at_ms: None,
     });
 }
 

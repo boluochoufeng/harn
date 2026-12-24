@@ -1,4 +1,4 @@
-//! Prepares and removes private managed account home directories.
+//! Prepares private managed account home directories.
 
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
@@ -109,6 +109,26 @@ impl AccountHomes {
         Ok(self.accounts_root.join(segment))
     }
 
+    /// Allocates a new private home, rejecting pre-existing credentials.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsafe paths and reports directory creation errors.
+    pub fn create_home_dir(&self, id: &ProviderInstanceId) -> Result<PathBuf, LedgerError> {
+        let path = self.resolve_home_dir(id)?;
+        ensure_private_directory(&self.accounts_root, true, "accounts root")?;
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .map_err(|err| LedgerError::io("allocate account home", path.clone(), err))?;
+        Ok(path)
+    }
+
     /// Ensures the isolated home directory for `instance_id` exists, is not a symlink, stays
     /// within `accounts_root`, and has mode `0o700` on Unix.
     ///
@@ -150,68 +170,6 @@ impl AccountHomes {
         Ok(target_dir)
     }
 
-    /// Removes the managed isolated home directory for `instance_id` if present.
-    ///
-    /// Rejects symlinks, non-directories, and paths escaping `accounts_root` before deleting.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LedgerError::InvalidInstanceId`] for unsafe IDs, [`LedgerError::UnsafePath`] if
-    /// the root or target path is a symlink, non-directory, or escapes the canonical root, or
-    /// [`LedgerError::Io`] on filesystem errors.
-    pub fn remove_home_dir(&self, instance_id: &ProviderInstanceId) -> Result<(), LedgerError> {
-        let target_dir = self.resolve_home_dir(instance_id)?;
-        let Some(root_meta) = read_symlink_metadata_if_exists(&self.accounts_root)? else {
-            return Ok(());
-        };
-        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-            return Err(LedgerError::UnsafePath {
-                path: self.accounts_root.clone(),
-                reason: "accounts root must be a real directory".to_owned(),
-            });
-        }
-        let Some(target_meta) = read_symlink_metadata_if_exists(&target_dir)? else {
-            return Ok(());
-        };
-        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
-            return Err(LedgerError::UnsafePath {
-                path: target_dir,
-                reason: "isolated account home must be a real directory".to_owned(),
-            });
-        }
-
-        let canon_root = fs::canonicalize(&self.accounts_root).map_err(|err| {
-            LedgerError::io(
-                "canonicalize accounts root",
-                self.accounts_root.clone(),
-                err,
-            )
-        })?;
-        let canon_target = fs::canonicalize(&target_dir).map_err(|err| {
-            LedgerError::io(
-                "canonicalize isolated account home",
-                target_dir.clone(),
-                err,
-            )
-        })?;
-        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
-            return Err(LedgerError::UnsafePath {
-                path: target_dir,
-                reason: "resolved isolated account directory escapes accounts root".to_owned(),
-            });
-        }
-
-        match fs::remove_dir_all(&target_dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(LedgerError::io(
-                "remove isolated account home",
-                target_dir,
-                err,
-            )),
-        }
-    }
-
     /// Prepares the requested account home, leaving host defaults untouched.
     ///
     /// # Errors
@@ -231,18 +189,6 @@ impl AccountHomes {
                 reason: "unsupported home isolation mode".to_owned(),
             }),
         }
-    }
-}
-
-fn read_symlink_metadata_if_exists(path: &Path) -> Result<Option<fs::Metadata>, LedgerError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(LedgerError::io(
-            "inspect isolated directory",
-            path.to_path_buf(),
-            err,
-        )),
     }
 }
 

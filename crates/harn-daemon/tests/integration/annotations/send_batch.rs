@@ -15,10 +15,10 @@ use harn_protocol::{
     METHOD_ANNOTATION_UPDATE, METHOD_PROJECT_ADD, METHOD_PROVIDER_ADD_INSTANCE,
     METHOD_THREAD_CREATE, METHOD_THREAD_EVENTS, METHOD_THREAD_SEND_MESSAGE,
     METHOD_WORKSPACE_CREATE, ProjectAddParams, ProjectAddResult, PromptAttachment, PromptContext,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, RPC_CODE_ANNOTATION_DETACHED,
-    RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_STATE_TRANSITION, RpcErrorKind, ThreadCreateParams,
-    ThreadCreateResult, ThreadEventsParams, ThreadEventsResult, ThreadSendMessageParams,
-    ThreadSendMessageResult, WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
+    ProviderAddInstanceParams, RPC_CODE_ANNOTATION_DETACHED, RPC_CODE_INVALID_PARAMS,
+    RPC_CODE_INVALID_STATE_TRANSITION, RpcErrorKind, ThreadCreateParams, ThreadCreateResult,
+    ThreadEventsParams, ThreadEventsResult, ThreadSendMessageParams, ThreadSendMessageResult,
+    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult,
 };
 use harn_vcs::GitVcs;
 use tokio::time;
@@ -36,12 +36,16 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
     let (server, mut client) =
         start_daemon(&dir, Arc::clone(&driver_state), Arc::new(GitVcs::new())).await;
 
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "test-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "test-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -95,7 +99,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id.clone(),
+                provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("busy".to_owned()),
@@ -108,7 +112,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id.clone(),
+                provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("reviewer".to_owned()),
@@ -121,7 +125,7 @@ async fn annotation_send_batch_assembles_markdown_fences_and_enforces_guards() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: other_ws.workspace.id,
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("foreign".to_owned()),
@@ -437,12 +441,16 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
     let mut client2 = RpcClient::connect(server.socket_path()).await;
     let mut client3 = RpcClient::connect(server.socket_path()).await;
 
-    let provider: ProviderAddInstanceResult = client1
+    let provider: harn_protocol::ProviderInstance = client1
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "conc-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "conc-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -479,7 +487,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id.clone(),
+                provider_instance_id: provider.id.clone(),
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("thread-a".to_owned()),
@@ -492,7 +500,7 @@ async fn concurrent_send_batch_and_update_are_serialized_per_workspace() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("thread-b".to_owned()),
@@ -639,12 +647,16 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
     let driver_state = Arc::new(CapturingDriverState::default());
     let (server, mut client) = start_daemon(&dir, Arc::clone(&driver_state), vcs).await;
 
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "unv-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "unv-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -681,7 +693,7 @@ async fn send_batch_rejects_unverified_oversized_or_truncated_anchors_and_batch_
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("unv-thread".to_owned()),
@@ -829,12 +841,16 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
     let (server, mut client) =
         start_daemon(&dir, Arc::clone(&driver_state), Arc::new(GitVcs::new())).await;
 
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "p3a-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "p3a-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -879,7 +895,7 @@ async fn send_batch_persists_sent_turn_backlink_and_structured_diff_note_context
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("thread-b".to_owned()),
@@ -1178,12 +1194,16 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
     let (server, mut client) =
         start_daemon(&dir, Arc::clone(&driver_state), Arc::new(GitVcs::new())).await;
 
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "ambig-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "ambig-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1220,7 +1240,7 @@ async fn send_batch_detaches_ambiguous_shifted_duplicate_with_32012() {
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("ambig-thread".to_owned()),
@@ -1302,12 +1322,16 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
     let (server, mut client) =
         start_daemon(&dir, Arc::clone(&driver_state), Arc::new(GitVcs::new())).await;
 
-    let provider: ProviderAddInstanceResult = client
+    let provider: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "stale-codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "stale-codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
@@ -1344,7 +1368,7 @@ async fn send_batch_rejects_rewritten_new_side_copied_elsewhere_and_tied_old_sid
             Some(ThreadCreateParams {
                 client_request_id: None,
                 workspace_id: ws_id.clone(),
-                provider_instance_id: provider.instance.id,
+                provider_instance_id: provider.id,
                 model_id: Some("gpt-5.4".to_owned()),
                 permission_mode: None,
                 title: Some("stale-thread".to_owned()),

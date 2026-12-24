@@ -64,7 +64,7 @@ impl<V: 'static> DaemonController<V> {
             return;
         };
         let params = ProviderProbeHealthParams {
-            instance_id: Some(key.provider.clone()),
+            instance_id: key.provider.clone(),
             model_id: key.model.clone(),
             freshness,
         };
@@ -77,11 +77,7 @@ impl<V: 'static> DaemonController<V> {
         };
         cx.spawn(async move |this, cx| {
             let result = match rx.await {
-                Ok(Ok(res)) => res
-                    .instances
-                    .into_iter()
-                    .find(|i| i.instance_id == key.provider)
-                    .ok_or_else(|| "Account missing from health response".to_owned()),
+                Ok(Ok(res)) => Ok(res),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("Probe interrupted".into()),
             };
@@ -89,6 +85,11 @@ impl<V: 'static> DaemonController<V> {
                 let c = project(v);
                 if c.scope() == scope
                     && c.status.synced
+                    && c.status
+                        .catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.provider(&key.provider))
+                        .is_some_and(|p| p.revision == key.revision)
                     && c.discovery.probes.finish(&key, ticket, result)
                 {
                     cx.notify();

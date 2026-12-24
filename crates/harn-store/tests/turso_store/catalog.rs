@@ -33,7 +33,7 @@ async fn point_lookups_and_provider_quota_persist() {
         .unwrap()
         .unwrap();
     assert_eq!(provider.label, "Codex Primary");
-    assert!(provider.quota_snapshot_json.is_none());
+    assert!(store.list_provider_quotas().await.unwrap().is_empty());
     let missing_provider = ProviderInstanceId::try_new("prv_missing").unwrap();
     assert!(
         store
@@ -43,33 +43,43 @@ async fn point_lookups_and_provider_quota_persist() {
             .is_none()
     );
 
-    let bad_json = store
-        .update_provider_quota(&seed.provider, "{not json".to_owned(), 2_000)
-        .await;
-    assert!(matches!(bad_json, Err(StoreError::Json(_))));
-    let missing_upd = store
-        .update_provider_quota(&missing_provider, r#"{"buckets":[]}"#.to_owned(), 2_000)
-        .await;
-    assert!(matches!(missing_upd, Err(StoreError::NotFound { .. })));
-
-    store
-        .update_provider_quota(
-            &seed.provider,
-            r#"{"plan_type":"pro","buckets":[]}"#.to_owned(),
-            2_500,
-        )
-        .await
-        .unwrap();
-    let updated = store
-        .get_provider_instance(&seed.provider)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = harn_store::ProviderQuotaRecord {
+        instance_id: seed.provider.clone(),
+        snapshot_json: Some(r#"{"plan_type":"pro","buckets":[]}"#.into()),
+        snapshot_at_ms: Some(2500),
+        limited_at_ms: Some(2600),
+        limit_reset_at_ms: Some(3000),
+    };
+    assert!(matches!(
+        store
+            .upsert_provider_quota(harn_store::ProviderQuotaRecord {
+                snapshot_json: Some("{bad".into()),
+                ..row.clone()
+            })
+            .await,
+        Err(StoreError::Json(_))
+    ));
+    assert!(matches!(
+        store
+            .upsert_provider_quota(harn_store::ProviderQuotaRecord {
+                instance_id: missing_provider,
+                ..row.clone()
+            })
+            .await,
+        Err(StoreError::ConstraintViolation { .. })
+    ));
+    store.upsert_provider_quota(row.clone()).await.unwrap();
+    assert_eq!(store.list_provider_quotas().await.unwrap(), vec![row]);
     assert_eq!(
-        updated.quota_snapshot_json.as_deref(),
-        Some(r#"{"plan_type":"pro","buckets":[]}"#)
+        store
+            .get_provider_instance(&seed.provider)
+            .await
+            .unwrap()
+            .unwrap(),
+        provider
     );
-    assert_eq!(updated.quota_updated_at_ms, Some(2_500));
+    store.delete_provider_quota(&seed.provider).await.unwrap();
+    assert!(store.list_provider_quotas().await.unwrap().is_empty());
     store.close().await.unwrap();
 }
 

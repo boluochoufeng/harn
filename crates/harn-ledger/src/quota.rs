@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use harn_protocol::{DriverKind, ProviderInstanceId, QuotaBucket, QuotaSnapshot};
 
-pub use harn_protocol::QuotaAvailability;
+pub use harn_protocol::QuotaDisplayState;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum RuntimeRateLimitMark {
@@ -14,6 +14,19 @@ enum RuntimeRateLimitMark {
         reset_at_ms: Option<i64>,
         observed_at_ms: i64,
     },
+}
+
+/// Stores the independent snapshot and runtime signal.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PersistedQuotaState {
+    /// Contains the latest merged report.
+    pub snapshot: Option<QuotaSnapshot>,
+    /// Dates the report in Unix milliseconds.
+    pub snapshot_at_ms: Option<i64>,
+    /// Dates the last runtime limit in Unix milliseconds.
+    pub limited_at_ms: Option<i64>,
+    /// Dates its reset in Unix milliseconds.
+    pub limit_reset_at_ms: Option<i64>,
 }
 
 /// Cached quota and rate-limit state for a single [`ProviderInstanceId`].
@@ -56,7 +69,7 @@ impl TrackedQuota {
     /// exhausted or already expired).
     ///
     /// For the actively limiting future reset timestamp at a specific `now_ms`, inspect
-    /// [`Self::availability`].
+    /// [`Self::display_state`].
     #[must_use]
     pub fn earliest_reset_at_ms(&self) -> Option<i64> {
         let snapshot_reset = self
@@ -77,18 +90,14 @@ impl TrackedQuota {
 
     /// Evaluates whether this account is available or rate-limited at `now_ms`.
     #[must_use]
-    pub fn availability(&self, now_ms: i64) -> QuotaAvailability {
+    pub fn display_state(&self, now_ms: i64) -> QuotaDisplayState {
         let mut limited = false;
         let mut limiting_resets = Vec::new();
 
-        if let RuntimeRateLimitMark::Active { reset_at_ms, .. } = self.runtime_mark {
-            let still_active = reset_at_ms.is_none_or(|reset| now_ms < reset);
-            if still_active {
-                limited = true;
-                if let Some(reset) = reset_at_ms {
-                    limiting_resets.push(reset);
-                }
-            }
+        let (limited_at_ms, reset_at_ms) = self.active_mark_times(now_ms);
+        if limited_at_ms.is_some() {
+            limited = true;
+            limiting_resets.extend(reset_at_ms);
         }
 
         if let Some(snapshot) = &self.snapshot {
@@ -102,16 +111,91 @@ impl TrackedQuota {
         }
 
         if limited {
-            return QuotaAvailability::RateLimited {
+            return QuotaDisplayState::RateLimited {
                 earliest_reset_at_ms: limiting_resets.into_iter().min(),
             };
         }
 
         if self.snapshot.is_some() {
-            QuotaAvailability::Available
+            QuotaDisplayState::Available
+        } else if harn_protocol::driver_descriptor(self.driver).quota_support
+            == harn_protocol::ProviderQuotaSupport::None
+        {
+            QuotaDisplayState::Unsupported
         } else {
-            QuotaAvailability::Unknown
+            QuotaDisplayState::Unknown
         }
+    }
+
+    /// Returns the next future boundary among currently limiting signals.
+    #[must_use]
+    pub fn next_recheck_at_ms(&self, now_ms: i64) -> Option<i64> {
+        match self.display_state(now_ms) {
+            QuotaDisplayState::RateLimited {
+                earliest_reset_at_ms,
+            } => earliest_reset_at_ms,
+            _ => None,
+        }
+    }
+
+    /// Reports whether a stored limit needs cleanup even if the display state is unchanged.
+    #[must_use]
+    pub fn has_expired_runtime_mark(&self, now_ms: i64) -> bool {
+        matches!(self.runtime_mark, RuntimeRateLimitMark::Active { reset_at_ms: Some(at), .. } if at <= now_ms)
+    }
+
+    /// Clears an elapsed runtime limit, reporting whether persistence must change.
+    pub fn prune_expired_runtime_mark(&mut self, now_ms: i64) -> bool {
+        if self.has_expired_runtime_mark(now_ms) {
+            self.runtime_mark = RuntimeRateLimitMark::Clear;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_times(&self) -> (Option<i64>, Option<i64>) {
+        match self.runtime_mark {
+            RuntimeRateLimitMark::Clear => (None, None),
+            RuntimeRateLimitMark::Active {
+                observed_at_ms,
+                reset_at_ms,
+            } => (Some(observed_at_ms), reset_at_ms),
+        }
+    }
+
+    fn active_mark_times(&self, now_ms: i64) -> (Option<i64>, Option<i64>) {
+        if self.has_expired_runtime_mark(now_ms) {
+            (None, None)
+        } else {
+            self.mark_times()
+        }
+    }
+
+    /// Projects the current display state and only unexpired runtime limits.
+    #[must_use]
+    pub fn to_provider_quota(&self, now_ms: i64) -> harn_protocol::ProviderQuota {
+        let (limited_at_ms, limit_reset_at_ms) = self.active_mark_times(now_ms);
+        harn_protocol::ProviderQuota {
+            instance_id: self.instance_id.clone(),
+            state: self.display_state(now_ms),
+            snapshot: self.snapshot.clone(),
+            snapshot_at_ms: self.updated_at_ms,
+            limited_at_ms,
+            limit_reset_at_ms,
+        }
+    }
+
+    /// Returns no row when the account has neither a snapshot nor a runtime limit.
+    #[must_use]
+    pub fn to_persisted_state(&self) -> Option<PersistedQuotaState> {
+        let (limited_at_ms, limit_reset_at_ms) = self.mark_times();
+        (self.snapshot.is_some() || limited_at_ms.is_some()).then(|| PersistedQuotaState {
+            snapshot: self.snapshot.clone(),
+            snapshot_at_ms: self.updated_at_ms,
+            limited_at_ms,
+            limit_reset_at_ms,
+        })
     }
 
     fn max_used_percent(&self) -> Option<u32> {
@@ -275,6 +359,45 @@ impl QuotaTracker {
             });
     }
 
+    /// Restores a durable snapshot and limit without treating either as a fresh observation.
+    pub fn hydrate_account(
+        &mut self,
+        instance_id: ProviderInstanceId,
+        driver: DriverKind,
+        state: PersistedQuotaState,
+    ) {
+        let runtime_mark = match state.limited_at_ms {
+            Some(observed_at_ms) => RuntimeRateLimitMark::Active {
+                observed_at_ms,
+                reset_at_ms: state.limit_reset_at_ms,
+            },
+            None => RuntimeRateLimitMark::Clear,
+        };
+        self.accounts.insert(
+            instance_id.clone(),
+            TrackedQuota {
+                instance_id,
+                driver,
+                snapshot: state.snapshot,
+                updated_at_ms: state.snapshot_at_ms,
+                runtime_mark,
+            },
+        );
+    }
+
+    /// Returns the first future display transition across all accounts.
+    #[must_use]
+    pub fn next_recheck_at_ms(&self, now_ms: i64) -> Option<i64> {
+        self.iter()
+            .filter_map(|q| q.next_recheck_at_ms(now_ms))
+            .min()
+    }
+
+    /// Visits registered accounts for expiry maintenance.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut TrackedQuota> {
+        self.accounts.values_mut()
+    }
+
     /// Removes `instance_id` from quota tracking, returning `true` if it was present.
     pub fn remove_account(&mut self, instance_id: &ProviderInstanceId) -> bool {
         self.accounts.remove(instance_id).is_some()
@@ -417,20 +540,24 @@ impl QuotaTracker {
         self.accounts.values()
     }
 
-    /// Evaluates [`QuotaAvailability`] for `instance_id` at `now_ms`.
+    /// Evaluates [`QuotaDisplayState`] for `instance_id` at `now_ms`.
     #[must_use]
-    pub fn availability(&self, instance_id: &ProviderInstanceId, now_ms: i64) -> QuotaAvailability {
+    pub fn display_state(
+        &self,
+        instance_id: &ProviderInstanceId,
+        now_ms: i64,
+    ) -> QuotaDisplayState {
         self.accounts
             .get(instance_id)
-            .map_or(QuotaAvailability::Unknown, |entry| {
-                entry.availability(now_ms)
+            .map_or(QuotaDisplayState::Unknown, |entry| {
+                entry.display_state(now_ms)
             })
     }
 
     /// Returns `true` if `instance_id` is currently rate-limited at `now_ms`.
     #[must_use]
     pub fn is_rate_limited(&self, instance_id: &ProviderInstanceId, now_ms: i64) -> bool {
-        self.availability(instance_id, now_ms).is_rate_limited()
+        self.display_state(instance_id, now_ms).is_rate_limited()
     }
 
     /// Returns the raw earliest known quota reset timestamp in milliseconds for `instance_id`.
@@ -459,7 +586,7 @@ impl QuotaTracker {
             .values()
             .filter(|entry| entry.driver == driver)
             .filter(|entry| exclude.is_none_or(|excluded| excluded != &entry.instance_id))
-            .filter(|entry| !entry.availability(now_ms).is_rate_limited())
+            .filter(|entry| !entry.display_state(now_ms).is_rate_limited())
             .map(|entry| match entry.max_used_percent() {
                 Some(used) => (false, used, &entry.instance_id),
                 None => (true, u32::MAX, &entry.instance_id),
@@ -489,5 +616,31 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<QuotaTracker>();
     assert_send_sync::<TrackedQuota>();
-    assert_send_sync::<QuotaAvailability>();
+    assert_send_sync::<QuotaDisplayState>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_hides_expired_runtime_mark_before_persistent_cleanup() {
+        let mut tracker = QuotaTracker::new();
+        let id = ProviderInstanceId::try_new("account").unwrap();
+        let stored = PersistedQuotaState {
+            limited_at_ms: Some(100),
+            limit_reset_at_ms: Some(200),
+            ..Default::default()
+        };
+        tracker.hydrate_account(id.clone(), DriverKind::Qwen, stored.clone());
+        let entry = tracker.get(&id).unwrap();
+        let active = entry.to_provider_quota(199);
+        assert_eq!(active.limited_at_ms, Some(100));
+        assert_eq!(active.limit_reset_at_ms, Some(200));
+        let expired = entry.to_provider_quota(200);
+        assert_eq!(expired.state, QuotaDisplayState::Unsupported);
+        assert_eq!(expired.limited_at_ms, None);
+        assert_eq!(expired.limit_reset_at_ms, None);
+        assert_eq!(entry.to_persisted_state(), Some(stored));
+    }
+}

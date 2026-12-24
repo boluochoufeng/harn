@@ -7,8 +7,8 @@ use harn_protocol::{
     FocusCounts, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT, NOTIF_EVENT_APPENDED,
     NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_QUOTA_UPDATED,
     NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
-    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
-    RpcNotification, ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, ProviderQuota, RpcNotification,
+    ThreadModelChangedNotification, ThreadQueueChangedNotification,
     ThreadStatusChangedNotification, WorkerBatchChangedNotification, WorkspaceId,
 };
 use tokio::sync::broadcast;
@@ -36,7 +36,7 @@ pub(crate) enum BroadcastMessage {
     ThreadQueueChanged(ThreadQueueChangedNotification),
     ThreadStatusChanged(ThreadStatusChangedNotification),
     FocusCountsChanged(FocusCounts),
-    QuotaUpdated(QuotaUpdatedNotification),
+    QuotaUpdated(ProviderQuota),
     /// Routes one assignment group by its parent workspace.
     WorkerBatchChanged(WorkerBatchChangedNotification),
     /// Ends the entire projection burst, including live streams.
@@ -175,7 +175,8 @@ impl EventBus {
         self.publish(BroadcastMessage::FocusCountsChanged(counts));
     }
 
-    pub(super) fn publish_quota_updated(&self, notification: QuotaUpdatedNotification) {
+    /// Broadcasts the entire quota projection for one account.
+    pub(super) fn publish_quota_updated(&self, notification: ProviderQuota) {
         self.publish(BroadcastMessage::QuotaUpdated(notification));
     }
 }

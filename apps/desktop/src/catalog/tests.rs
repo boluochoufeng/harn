@@ -130,7 +130,7 @@ fn batch(parent: &str, status: Run) -> Update {
             },
             write_access: WorkerWriteAccess::ReadOnly,
             provider: WorkerProviderSnapshot {
-                instance_id: None,
+                instance_id: "account".parse().unwrap(),
                 driver_kind: DriverKind::Codex,
                 label: "provider".into(),
             },
@@ -683,4 +683,60 @@ fn batch_generation_fences_late_lookups_and_wrong_parents() {
     );
     c.threads.retain(|t| t.id != *id);
     assert!(!c.merge_worker_batch(id, old.batch.clone(), c.batch_gen(id, key)));
+}
+
+#[test]
+fn quota_projection_commits_with_its_catalog_and_survives_settings_edits() {
+    use harn_protocol::{
+        ProviderInstance, ProviderIsolation, ProviderQuota, ProviderSettings, QuotaDisplayState,
+    };
+    let mut projection = Projection::default();
+    let mut snapshot = snapshot();
+    let mut account = ProviderInstance {
+        id: "account".parse().unwrap(),
+        driver_kind: DriverKind::Codex,
+        settings: ProviderSettings {
+            label: "Work".into(),
+            system_prompt: None,
+            worker_access: Default::default(),
+        },
+        isolation: ProviderIsolation::HostDefault,
+        revision: 1,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    snapshot.provider_instances.push(account.clone());
+    let quota = ProviderQuota {
+        instance_id: account.id.clone(),
+        state: QuotaDisplayState::RateLimited {
+            earliest_reset_at_ms: Some(50),
+        },
+        snapshot: None,
+        snapshot_at_ms: None,
+        limited_at_ms: Some(10),
+        limit_reset_at_ms: Some(50),
+    };
+    projection.start(snapshot).unwrap();
+    assert!(projection.acknowledge().is_none());
+    assert!(
+        projection
+            .update(Update::Quota(quota.clone()))
+            .unwrap()
+            .is_none()
+    );
+    let mut live = projection.end().unwrap().unwrap();
+    account.revision += 1;
+    account.settings.label = "Renamed".into();
+    live.apply(Update::Catalog(Box::new(
+        Change::ProviderInstanceUpserted {
+            instance: account.clone(),
+        },
+    )));
+    assert_eq!(live.provider(&account.id), Some(&account));
+    assert_eq!(live.quotas.get(&account.id), Some(&quota));
+    live.apply(Update::Catalog(Box::new(Change::ProviderInstanceRemoved {
+        instance_id: account.id,
+    })));
+    live.apply(Update::Quota(quota));
+    assert!(live.quotas.is_empty());
 }

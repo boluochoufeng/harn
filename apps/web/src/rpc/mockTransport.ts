@@ -12,7 +12,7 @@ import {
   METHOD_PROJECT_REMOVE,
   METHOD_PROVIDER_ADD_INSTANCE,
   METHOD_PROVIDER_REMOVE_INSTANCE,
-  METHOD_PROVIDER_SET_SYSTEM_PROMPT,
+  METHOD_PROVIDER_UPDATE_INSTANCE,
   METHOD_PROVIDER_LIST_INSTANCES,
   METHOD_PROVIDER_PROBE_HEALTH,
   METHOD_PROVIDER_REFRESH_QUOTA,
@@ -30,7 +30,8 @@ import {
   METHOD_THREAD_QUEUE,
   METHOD_THREAD_RESOLVE_APPROVAL,
   METHOD_THREAD_SEND_MESSAGE,
-  METHOD_PROVIDER_SET_WORKER_ACCESS,
+  METHOD_PROVIDER_DISCOVER_DRIVERS,
+  METHOD_PROVIDER_REMOVAL_IMPACT,
   METHOD_WORKER_LIST_TARGETS,
   METHOD_WORKER_DISPATCH,
   METHOD_WORKER_STATUS,
@@ -84,8 +85,9 @@ import {
   type ProjectAddResult,
   type ProviderHealthStatus,
   type PromptContext,
+  type ProviderSettings,
   type ProviderInstance,
-  type ProviderInstanceHealth,
+  type ProviderQuota, DRIVER_DESCRIPTORS, RPC_CODE_PROVIDER_CONFLICT,
   type ProviderInstanceId,
   type StreamDelta,
   type Thread,
@@ -107,7 +109,7 @@ import {
 import { isDenial } from "@/lib/approval";
 import {
   driverDisplayName,
-  driverWorkerProtectionNotes,
+  driverDescriptor,
   normalizeProviderLabel,
 } from "@/lib/driver";
 import { extractAnchorSnapshotFromDiff, formatDiffNoteLabel } from "@/lib/promptAttachments";
@@ -253,6 +255,16 @@ function validateMockAnnotationStatusUpdate(
   });
 }
 
+function checkProviderRevision(current: ProviderInstance, expected: number) {
+  if (current.revision !== expected) {
+    throw new HarnRpcError({
+      code: RPC_CODE_PROVIDER_CONFLICT,
+      message: "Account changed",
+      data: { kind: "provider_conflict", current },
+    });
+  }
+}
+
 function captureAnchor(
   files: FileDiff[],
   target: Pick<DiffAnnotation, "file_path" | "side" | "start_line" | "end_line" | "hunk_fingerprint">,
@@ -319,6 +331,7 @@ export class MockTransport implements RpcTransport {
   private readonly projects: Project[];
   private readonly workspaces: Workspace[];
   private readonly dirtyFilesByWs: Map<WorkspaceId, number>;
+  private readonly quotasById: Record<ProviderInstanceId, ProviderQuota>;
   private readonly providerInstances: ProviderInstance[];
   private readonly providerHealth: Map<ProviderInstanceId, ProviderHealthStatus>;
   private threads: Thread[];
@@ -375,6 +388,7 @@ export class MockTransport implements RpcTransport {
     this.workspaces = seed.workspaces;
     this.dirtyFilesByWs = seed.dirtyFilesByWs;
     this.providerInstances = seed.providerInstances;
+    this.quotasById = seed.quotasById;
     this.providerHealth = seed.providerHealth;
     this.threads = seed.threads;
     this.events = seed.events;
@@ -502,20 +516,9 @@ export class MockTransport implements RpcTransport {
           method: NOTIF_FOCUS_COUNTS_CHANGED,
           params: this.computeFocusCounts(),
         });
-        for (const inst of this.providerInstances) {
-          if (inst.quota_snapshot || inst.quota_availability.state !== "unknown") {
-            this.emit({
-              method: NOTIF_QUOTA_UPDATED,
-              params: {
-                provider_instance_id: inst.id,
-                quota_availability: inst.quota_availability,
-                quota_snapshot: inst.quota_snapshot,
-                updated_at_ms: inst.quota_updated_at_ms ?? undefined,
-              },
-            });
-          }
+        for (const quota of Object.values(this.quotasById)) {
+          this.emit({ method: NOTIF_QUOTA_UPDATED, params: quota });
         }
-
         for (const batch of this.workerBatches) {
           if (!wsFilter || batch.workspace_id === wsFilter) this.publishWorkerBatch(batch);
         }
@@ -1038,22 +1041,16 @@ export class MockTransport implements RpcTransport {
       }
 
       case METHOD_PROVIDER_LIST_INSTANCES: {
-        return { instances: [...this.providerInstances] } as RpcMethodMap[M]["result"];
+        return [...this.providerInstances] as RpcMethodMap[M]["result"];
       }
 
       case METHOD_PROVIDER_ADD_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_ADD_INSTANCE]["params"];
-        const trimmedLabel = p.label.trim();
-        if (!trimmedLabel) {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: "provider account label must not be empty",
-          });
-        }
+        const settings = this.normalizeProviderSettings(p.driver_kind, p.settings);
         if (
           p.isolation.mode === "host_default" &&
           this.providerInstances.some(
-            (i) => i.driver_kind === p.driver_kind && !i.isolated_home_dir,
+            (i) => i.driver_kind === p.driver_kind && i.isolation.mode === "host_default",
           )
         ) {
           throw new HarnRpcError({
@@ -1061,68 +1058,31 @@ export class MockTransport implements RpcTransport {
             message: `a host default login for \`${p.driver_kind}\` already exists`,
           });
         }
-        const normalized = normalizeProviderLabel(trimmedLabel);
-        if (
-          this.providerInstances.some(
-            (i) => i.driver_kind === p.driver_kind && normalizeProviderLabel(i.label) === normalized,
-          )
-        ) {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: `a \`${p.driver_kind}\` provider instance labeled \`${trimmedLabel}\` already exists`,
-          });
-        }
         const now = Date.now();
         const id = this.genId("prov");
-        const slug = p.label
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-");
-        const isolatedHome =
-          p.isolation.mode === "managed" ? `~/.harn/homes/${p.driver_kind}-${slug}` : null;
-
+        const driver = driverDescriptor(p.driver_kind);
         const inst: ProviderInstance = {
           id,
           driver_kind: p.driver_kind,
-          label: p.label.trim(),
-          allow_as_worker: true,
-          isolated_home_dir: isolatedHome,
-          quota_availability: { state: p.driver_kind === "codex" ? "available" : "unknown" },
-          quota_snapshot:
-            p.driver_kind === "codex"
-              ? {
-                  plan_type: "pro",
-                  ordinary_usage_allowed: true,
-                  buckets: [
-                    {
-                      limit_id: "codex",
-                      limit_name: "Codex",
-                      primary: {
-                        used_percent: 0,
-                        window_duration_mins: 300,
-                        resets_at_ms: now + 5 * 3600_000,
-                      },
-                    },
-                  ],
-                }
-              : null,
-          quota_updated_at_ms: p.driver_kind === "codex" ? now : null,
+          revision: 1,
+          settings,
+          isolation: p.isolation.mode === "managed" ? {mode:"managed",home_dir:`~/.harn/accounts/${id}`} : p.isolation,
           created_at_ms: now,
           updated_at_ms: now,
         };
         this.providerInstances.push(inst);
-        const agy = p.driver_kind === "agy";
+        const quota: ProviderQuota = {
+          instance_id: id,
+          state: { state: driver.quota_support === "none" ? "unsupported" : "unknown" },
+        };
+        this.quotasById[id] = quota;
         this.providerHealth.set(id, {
           state: "healthy",
-          quota_support: p.driver_kind === "codex" ? "included_in_health_probe" : agy ? "independent" : "none",
-          supports_system_prompt_append: agy ? true : undefined,
+          supports_system_prompt_append: driver.system_prompt !== "unsupported" ? true : undefined,
           cli_version: p.driver_kind === "codex" ? "codex-cli 0.173.0" : `${p.driver_kind} 1.4.0`,
           auth: {
             state: "unauthenticated",
-            login_hint:
-              p.driver_kind === "codex"
-                ? `Run CODEX_HOME=${isolatedHome ?? "~/.codex"} codex login in Terminal`
-                : `Sign in using the ${driverDisplayName(p.driver_kind)} CLI in Terminal`,
+            guidance: {instructions: `Sign in using the ${driverDisplayName(p.driver_kind)} CLI in Terminal`,action:{kind:"follow_provider_instructions"}},
           },
           models:
             p.driver_kind === "codex"
@@ -1154,9 +1114,42 @@ export class MockTransport implements RpcTransport {
           method: NOTIF_CATALOG_CHANGED,
           params: { kind: "provider_instance_upserted", instance: { ...inst } },
         });
-        return { instance: inst } as RpcMethodMap[M]["result"];
+        this.emit({ method: NOTIF_QUOTA_UPDATED, params: quota });
+        return inst as RpcMethodMap[M]["result"];
       }
 
+      case METHOD_PROVIDER_DISCOVER_DRIVERS:
+        return DRIVER_DESCRIPTORS.map(({ kind, executable }) => ({
+          driver_kind: kind,
+          availability: { state: "available", executable_path: "/usr/local/bin/" + executable },
+        })) as RpcMethodMap[M]["result"];
+      case METHOD_PROVIDER_REMOVAL_IMPACT: {
+        const { instance_id } = params as RpcMethodMap[typeof METHOD_PROVIDER_REMOVAL_IMPACT]["params"];
+        const current = this.providerInstances.find((i) => i.id === instance_id);
+        if (!current) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Account removed" });
+        const referencing_threads = this.threads
+          .filter((t) => t.provider_instance_id === instance_id)
+          .map((t) => {
+            const ws = this.workspaces.find((w) => w.id === t.workspace_id)!;
+            const project = this.projects.find((p) => p.id === ws.project_id)!;
+            return {
+              thread_id: t.id,
+              workspace_id: ws.id,
+              workspace_name: ws.name,
+              project_id: project.id,
+              project_name: project.name,
+              title: t.title,
+              role: t.role,
+              status: t.status,
+            };
+          });
+        return {
+          instance_id,
+          revision: current.revision,
+          referencing_threads,
+          retained_home: current.isolation.mode === "managed" ? current.isolation.home_dir : undefined,
+        } as RpcMethodMap[M]["result"];
+      }
       case METHOD_PROVIDER_REMOVE_INSTANCE: {
         const p = params as RpcMethodMap[typeof METHOD_PROVIDER_REMOVE_INSTANCE]["params"];
         const idx = this.providerInstances.findIndex((i) => i.id === p.instance_id);
@@ -1166,6 +1159,8 @@ export class MockTransport implements RpcTransport {
             message: `provider_instance not found: ${p.instance_id}`,
           });
         }
+        const current = this.providerInstances[idx]!;
+        checkProviderRevision(current, p.expected_revision);
         if (this.threads.some((t) => t.provider_instance_id === p.instance_id)) {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_STATE_TRANSITION,
@@ -1179,38 +1174,24 @@ export class MockTransport implements RpcTransport {
           method: NOTIF_CATALOG_CHANGED,
           params: { kind: "provider_instance_removed", instance_id: p.instance_id },
         });
-        return { instance_id: p.instance_id } as RpcMethodMap[M]["result"];
-      }
-
-      case METHOD_PROVIDER_SET_WORKER_ACCESS: {
-        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_WORKER_ACCESS]["params"];
-        const inst = this.providerInstances.find((i) => i.id === p.provider_instance_id);
-        if (!inst) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Provider not found" });
-        inst.allow_as_worker = p.access === "enabled";
-        inst.updated_at_ms = Date.now();
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: {
-            kind: "provider_worker_access_updated",
-            instance_id: inst.id,
-            allow_as_worker: inst.allow_as_worker,
-            updated_at_ms: inst.updated_at_ms,
-          },
-        });
-        return { updated_at_ms: inst.updated_at_ms } as RpcMethodMap[M]["result"];
+        delete this.quotasById[p.instance_id];
+        return {
+          instance_id: p.instance_id,
+          retained_home: current.isolation.mode === "managed" ? current.isolation.home_dir : undefined,
+        } as RpcMethodMap[M]["result"];
       }
 
       case METHOD_WORKER_LIST_TARGETS: {
         const targets = this.providerInstances.flatMap((inst) => {
           const health = this.providerHealth.get(inst.id);
-          if (!inst.allow_as_worker || health?.state !== "healthy" || health.auth.state === "unauthenticated") return [];
+          if (inst.settings.worker_access === "disabled" || health?.state !== "healthy" || health.auth.state === "unauthenticated") return [];
           return [{
             provider_instance_id: inst.id,
-            label: inst.label,
+            label: inst.settings.label,
             driver_kind: inst.driver_kind,
-            protection: driverWorkerProtectionNotes(inst.driver_kind),
+
             models: health.models,
-            quota_availability: inst.quota_availability,
+            quota_state: this.quotasById[inst.id]!.state,
           }];
         });
         return { targets } as RpcMethodMap[M]["result"];
@@ -1263,11 +1244,11 @@ export class MockTransport implements RpcTransport {
             };
           }
           const inst = this.providerInstances.find((i) => i.id === child.provider_instance_id);
-          if (!inst?.allow_as_worker) throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Worker unavailable" });
+          if (inst?.settings.worker_access !== "enabled") throw new HarnRpcError({ code: RPC_CODE_INVALID_STATE_TRANSITION, message: "Worker unavailable" });
           batch.runs.push({
             run_id: this.genId("wrun"), worker_thread_id: child.id, child_turn_id: this.genId("turn"),
             workspace, write_access: writeAccess,
-            provider: { instance_id: inst.id, label: inst.label, driver_kind: inst.driver_kind },
+            provider: { instance_id: inst.id, label: inst.settings.label, driver_kind: inst.driver_kind },
             brief, status: { state: "running" }, created_at_ms: batch.created_at_ms,
           });
           return child;
@@ -1401,79 +1382,43 @@ export class MockTransport implements RpcTransport {
         return { parent_turn_id: turnId } as RpcMethodMap[M]["result"];
       }
 
-      case METHOD_PROVIDER_SET_SYSTEM_PROMPT: {
-        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_SET_SYSTEM_PROMPT]["params"];
-        const index = this.providerInstances.findIndex((item) => item.id === p.instance_id);
-        const inst = this.providerInstances[index];
-        const health = this.providerHealth.get(p.instance_id);
-        if (!inst || health?.state !== "healthy" || health.supports_system_prompt_append == null) {
-          throw new HarnRpcError({
-            code: RPC_CODE_INVALID_PARAMS,
-            message: "provider instance does not support additional system instructions",
-          });
-        }
-        const updated = {
-          ...inst,
-          system_prompt_append: p.system_prompt_append.trim() ? p.system_prompt_append : null,
-          updated_at_ms: Date.now(),
+      case METHOD_PROVIDER_UPDATE_INSTANCE: {
+        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_UPDATE_INSTANCE]["params"];
+        const index = this.providerInstances.findIndex((i) => i.id === p.instance_id);
+        const current = this.providerInstances[index];
+        if (!current) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Account removed" });
+        checkProviderRevision(current, p.expected_revision);
+        const settings = this.normalizeProviderSettings(current.driver_kind, p.settings, current.id);
+        if (
+          settings.label === current.settings.label &&
+          settings.system_prompt === current.settings.system_prompt &&
+          settings.worker_access === current.settings.worker_access
+        ) return current as RpcMethodMap[M]["result"];
+        const instance = {
+          ...current, settings, revision: current.revision + 1, updated_at_ms: Date.now(),
         };
-        this.providerInstances[index] = updated;
-        this.emit({
-          method: NOTIF_CATALOG_CHANGED,
-          params: {
-            kind: "provider_system_prompt_updated",
-            instance_id: updated.id,
-            system_prompt_append: updated.system_prompt_append ?? null,
-            updated_at_ms: updated.updated_at_ms,
-          },
-        });
-        return updated as RpcMethodMap[M]["result"];
+        this.providerInstances[index] = instance;
+        this.emit({ method: NOTIF_CATALOG_CHANGED, params: { kind: "provider_instance_upserted", instance } });
+        return instance as RpcMethodMap[M]["result"];
       }
       case METHOD_PROVIDER_PROBE_HEALTH: {
-        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
-        const target = p.instance_id
-          ? this.providerInstances.filter((i) => i.id === p.instance_id)
-          : this.providerInstances;
-        const reports: ProviderInstanceHealth[] = target.map((inst) => ({
-          instance_id: inst.id,
-          driver_kind: inst.driver_kind,
-          label: inst.label,
-          health: this.providerHealth.get(inst.id) ?? {
-            state: "unavailable",
-            error: { code: -32020, message: "driver probe unavailable" },
-          },
-        }));
-        return { instances: reports } as RpcMethodMap[M]["result"];
+        const { instance_id, model_id } = params as RpcMethodMap[typeof METHOD_PROVIDER_PROBE_HEALTH]["params"];
+        const account = this.providerInstances.find((p) => p.id === instance_id);
+        if (model_id != null && account && driverDescriptor(account.driver_kind).model_probe !== "per_model") {
+          throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: "Model probing is unsupported" });
+        }
+        const health = this.providerHealth.get(instance_id);
+        if (!health) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Account removed" });
+        return { instance_id, health } as RpcMethodMap[M]["result"];
       }
-
       case METHOD_PROVIDER_REFRESH_QUOTA: {
-        const p = params as RpcMethodMap[typeof METHOD_PROVIDER_REFRESH_QUOTA]["params"];
-        const now = Date.now();
-        const target = p.instance_id
-          ? this.providerInstances.filter((i) => i.id === p.instance_id)
-          : this.providerInstances;
-        const quotas = target.map((inst) => {
-          if (inst.quota_snapshot) {
-            inst.quota_updated_at_ms = now;
-            this.emit({
-              method: NOTIF_QUOTA_UPDATED,
-              params: {
-                provider_instance_id: inst.id,
-                quota_availability: inst.quota_availability,
-                quota_snapshot: inst.quota_snapshot,
-                updated_at_ms: now,
-              },
-            });
-          }
-          return {
-            instance_id: inst.id,
-            driver_kind: inst.driver_kind,
-            quota_availability: inst.quota_availability,
-            quota_snapshot: inst.quota_snapshot ?? null,
-            updated_at_ms: inst.quota_updated_at_ms ?? null,
-          };
-        });
-        return { quotas } as RpcMethodMap[M]["result"];
+        const { instance_id } = params as RpcMethodMap[typeof METHOD_PROVIDER_REFRESH_QUOTA]["params"];
+        const current = this.quotasById[instance_id];
+        if (!current) throw new HarnRpcError({ code: RPC_CODE_NOT_FOUND, message: "Account removed" });
+        const quota = current.snapshot ? { ...current, snapshot_at_ms: Date.now() } : current;
+        this.quotasById[instance_id] = quota;
+        this.emit({ method: NOTIF_QUOTA_UPDATED, params: quota });
+        return quota as RpcMethodMap[M]["result"];
       }
 
       case METHOD_THREAD_LIST: {
@@ -2579,6 +2524,25 @@ export class MockTransport implements RpcTransport {
       });
     }
     return ws;
+  }
+
+  private normalizeProviderSettings(
+    kind: ProviderInstance["driver_kind"],
+    settings: ProviderSettings,
+    id?: ProviderInstanceId,
+  ): ProviderSettings {
+    const label = settings.label.trim();
+    const system_prompt = settings.system_prompt?.trim() || undefined;
+    if (!label || this.providerInstances.some((p) =>
+      p.id !== id && p.driver_kind === kind &&
+      normalizeProviderLabel(p.settings.label) === normalizeProviderLabel(label),
+    )) {
+      throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: "Choose a unique account label" });
+    }
+    if (system_prompt && driverDescriptor(kind).system_prompt === "unsupported") {
+      throw new HarnRpcError({ code: RPC_CODE_INVALID_PARAMS, message: "Unsupported system instructions" });
+    }
+    return { ...settings, label, system_prompt };
   }
 
   private defaultPermissionMode(id: ProviderInstanceId): string | undefined {

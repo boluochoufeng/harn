@@ -99,6 +99,7 @@ fn cancelled(name: &str) -> EventPayload {
 }
 fn failure(transient: bool) -> EventPayload {
     EventPayload::Error(ErrorEvent {
+        auth_guidance: None,
         transient,
         code: "provider".into(),
         message: "failed".into(),

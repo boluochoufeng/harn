@@ -100,7 +100,9 @@ pub(crate) async fn seed_minimal_chain(store: &dyn Store) -> SeedFixture {
             id: provider.clone(),
             driver_kind: DriverKind::Codex,
             label: "Codex Primary".to_owned(),
-            isolated_home_dir: Some("/home/harn/.harn/homes/codex-1".to_owned()),
+            system_prompt: None,
+            worker_access: Default::default(),
+            isolation: harn_protocol::HomeIsolation::Managed,
             created_at_ms: 1_200,
         })
         .await

@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger};
+use harn_ledger::{AccountHomes, QuotaDisplayState, UsageLedger};
 use harn_protocol::{
     ApprovalId, DaemonIdentity, EventPayload, ProviderInstanceId, RpcErrorObject,
     SystemShutdownResult, ThreadStreamSnapshotNotification, WorkspaceId,
@@ -82,7 +82,8 @@ pub(crate) struct DaemonRuntime {
     account_homes: AccountHomes,
     /// Coordinates the disk layout and lifecycle locks for workspaces.
     pub(crate) workspaces: Workspaces,
-    quotas: Quotas,
+    quotas: Arc<Quotas>,
+    quota_timer: Mutex<Option<tokio::task::JoinHandle<Result<(), StoreError>>>>,
     /// In-memory TTL cache and singleflight coordinator for `provider.probe_health`.
     health_cache: HealthProbeCache,
     admission: Admission,
@@ -146,18 +147,38 @@ impl DaemonRuntime {
         }
 
         let instances = store.list_provider_instances().await?;
+        let quotas = Arc::new(Quotas::hydrate(
+            instances,
+            store.list_provider_quotas().await?,
+        )?);
+        let projections = Arc::new(ProjectionHub::new());
+        let timer = tokio::spawn({
+            let quotas = quotas.clone();
+            let projections = projections.clone();
+            let store = store.clone();
+            let shutdown = shutdown_tx.clone();
+            async move {
+                let result = quotas.run_timer(store.as_ref(), &projections).await;
+                if let Err(e) = &result {
+                    tracing::error!(error=%e,"quota timer persistence failed");
+                    shutdown.send_replace(true);
+                }
+                result
+            }
+        });
         Ok(Arc::new(Self {
             store,
+            quota_timer: Mutex::new(Some(timer)),
             drivers,
             vcs,
             account_homes,
             workspaces: Workspaces::new(worktrees_dir),
-            quotas: Quotas::hydrate(instances),
+            quotas,
             health_cache: HealthProbeCache::new(),
             admission: Admission::new(),
             usage_ledger: Mutex::new(UsageLedger::new()),
             threads: ThreadRuntime::new(),
-            projections: Arc::new(ProjectionHub::new()),
+            projections,
             streams: StreamHub::new(),
             shutdown_tx,
             fatal_store_error: Mutex::new(None),
@@ -207,7 +228,8 @@ impl DaemonRuntime {
     }
 
     #[must_use]
-    pub(crate) fn quota_availability(&self, instance_id: &ProviderInstanceId) -> QuotaAvailability {
+    /// Evaluates the current account limits using the daemon clock.
+    pub(crate) fn quota_state(&self, instance_id: &ProviderInstanceId) -> QuotaDisplayState {
         self.quotas.availability(instance_id)
     }
 
@@ -242,6 +264,7 @@ impl DaemonRuntime {
                 self.store(),
                 &self.threads,
                 &self.quotas,
+                &self.account_homes,
                 &self.streams,
                 workspace_filter,
             )
@@ -319,6 +342,19 @@ impl DaemonRuntime {
     pub(crate) async fn shutdown(&self) -> Result<(), DaemonError> {
         let mut owned_tasks = self.admission.begin_forced_shutdown_and_take_tasks();
         self.health_cache.shutdown().await;
+        let timer = self
+            .quota_timer
+            .lock()
+            .expect("timer ownership survives shutdown")
+            .take();
+        if let Some(timer) = timer {
+            timer.abort();
+            match timer.await {
+                Ok(Err(err)) => self.shutdown_on_store_error(err),
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                _ => {}
+            }
+        }
 
         let drain_outcome = if owned_tasks.is_empty() {
             Ok(())
@@ -434,12 +470,15 @@ mod tests {
         let inst = runtime
             .provider_add_instance(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: tag.to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: tag.to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::HostDefault,
             })
             .await
-            .unwrap()
-            .instance;
+            .unwrap();
         (env, runtime, inst)
     }
 
@@ -755,7 +794,7 @@ mod tests {
             let id = inst.id.clone();
             let probe = tokio::spawn(async move {
                 rt.provider_probe_health(harn_protocol::ProviderProbeHealthParams {
-                    instance_id: Some(id),
+                    instance_id: id,
                     model_id: None,
                     freshness: ProbeFreshness::ForceRefresh,
                 })
@@ -786,23 +825,17 @@ mod tests {
             let result = probe.await.unwrap();
             if scenario == "late" {
                 assert!(
-                    matches!(&result.instances[0].health, ProviderHealthStatus::Unavailable {error} if error.message == "daemon is shutting down")
+                    matches!(&result.health, ProviderHealthStatus::Unavailable {error} if error.message == "daemon is shutting down")
                 );
                 assert!(!*runtime.shutdown_tx.borrow());
             }
             drop(commit);
-            let stored = env
-                .store
-                .get_provider_instance(&inst.id)
-                .await
-                .unwrap()
-                .unwrap();
             assert_eq!(
-                stored.quota_snapshot_json.is_some(),
+                !env.store.list_provider_quotas().await.unwrap().is_empty(),
                 scenario == "committed"
             );
             assert_eq!(
-                runtime.quotas.current_snapshot(&inst.id).is_some(),
+                runtime.quotas.current(&inst.id).unwrap().snapshot.is_some(),
                 scenario == "committed"
             );
             close_runtime(env, runtime).await.unwrap();
@@ -819,9 +852,13 @@ mod tests {
         let id = inst.id.clone();
         let write = tokio::spawn(async move {
             other.wait().await;
-            rt.provider_set_worker_access(harn_protocol::ProviderSetWorkerAccessParams {
-                provider_instance_id: id,
-                access: harn_protocol::WorkerAccess::Disabled,
+            rt.provider_update_instance(harn_protocol::ProviderUpdateInstanceParams {
+                instance_id: id,
+                expected_revision: inst.revision,
+                settings: harn_protocol::ProviderSettings {
+                    worker_access: harn_protocol::WorkerAccess::Disabled,
+                    ..inst.settings
+                },
             })
             .await
         });
@@ -838,7 +875,7 @@ mod tests {
         match stop {
             Ok((_, commit)) => {
                 assert_eq!(result.unwrap_err().message, "daemon is shutting down");
-                assert!(stored.allow_as_worker);
+                assert!(stored.worker_access == harn_protocol::WorkerAccess::Enabled);
                 commit.trigger();
             }
             Err(error) => {
@@ -850,7 +887,7 @@ mod tests {
                     })
                 ));
                 result.unwrap();
-                assert!(!stored.allow_as_worker);
+                assert!(stored.worker_access == harn_protocol::WorkerAccess::Disabled);
             }
         }
         close_runtime(env, runtime).await.unwrap();

@@ -342,7 +342,7 @@ async fn bridge_allowlist_parent_binding_manual_isolation_and_stop_all() {
         METHOD_THREAD_SEND_MESSAGE,
         METHOD_WORKER_WAKE_NOW,
         METHOD_WORKER_STOP_ALL,
-        METHOD_PROVIDER_SET_WORKER_ACCESS,
+        METHOD_PROVIDER_UPDATE_INSTANCE,
         METHOD_SYSTEM_STATUS,
     ] {
         assert_eq!(
@@ -607,6 +607,11 @@ async fn stdio_bridge_dispatches_replays_reviews_cancels_and_wakes_parent() {
         assert_eq!(tool["inputSchema"]["type"], "object");
     }
     let targets = mcp.tool("worker_list_targets", json!({})).await;
+    assert_eq!(targets["targets"][0]["quota_state"]["state"], "available");
+    assert_eq!(
+        targets["worker_protection"]["codex"],
+        json!(harn_protocol::driver_descriptor(harn_protocol::DriverKind::Codex).worker_protection)
+    );
     assert_eq!(
         targets["targets"][0]["provider_instance_id"],
         json!(parent.provider_instance_id)

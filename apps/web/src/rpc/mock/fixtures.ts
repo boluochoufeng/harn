@@ -7,6 +7,7 @@ import type {
   ProviderInstance,
   ProviderInstanceId,
   QuotaSnapshot,
+  ProviderQuota,
   Thread,
   ThreadEvent,
   ThreadId,
@@ -24,6 +25,7 @@ export interface InitialMockState {
   workspaces: Workspace[];
   dirtyFilesByWs: Map<WorkspaceId, number>;
   providerInstances: ProviderInstance[];
+  quotasById: Record<ProviderInstanceId, ProviderQuota>;
   providerHealth: Map<ProviderInstanceId, ProviderHealthStatus>;
   threads: Thread[];
   events: ThreadEvent[];
@@ -131,48 +133,36 @@ export function createInitialMockState(): InitialMockState {
     {
       id: "prov_codex_work",
       driver_kind: "codex",
-      label: "Codex · Work",
-      allow_as_worker: true,
-      isolated_home_dir: "~/.harn/homes/codex-work",
-      quota_availability: { state: "available" },
-      quota_snapshot: workQuota,
-      quota_updated_at_ms: now - 2 * min,
+      settings: { label: "Codex · Work", worker_access: "enabled" },
+      revision: 1,
+      isolation: { mode: "managed", home_dir: "~/.harn/accounts/prov_codex_work" },
       created_at_ms: now - 86_400_000,
       updated_at_ms: now - 2 * min,
     },
     {
       id: "prov_codex_backup",
       driver_kind: "codex",
-      label: "Codex · Backup",
-      allow_as_worker: true,
-      isolated_home_dir: "~/.harn/homes/codex-backup",
-      quota_availability: { state: "rate_limited", earliest_reset_at_ms: now + 38 * min },
-      quota_snapshot: backupQuota,
-      quota_updated_at_ms: now - 5 * min,
+      settings: { label: "Codex · Backup", worker_access: "enabled" },
+      revision: 1,
+      isolation: { mode: "managed", home_dir: "~/.harn/accounts/prov_codex_backup" },
       created_at_ms: now - 86_400_000,
       updated_at_ms: now - 5 * min,
     },
     {
       id: "prov_agy",
       driver_kind: "agy",
-      label: "Antigravity · Personal",
-      allow_as_worker: true,
-      isolated_home_dir: null,
-      quota_availability: { state: "unknown" },
-      quota_snapshot: null,
-      quota_updated_at_ms: null,
+      settings: { label: "Antigravity · Personal", worker_access: "enabled" },
+      revision: 1,
+      isolation: { mode: "host_default" },
       created_at_ms: now - 86_400_000,
       updated_at_ms: now - 10 * min,
     },
     {
       id: "prov_qwen",
       driver_kind: "qwen",
-      label: "Qwen Code · Personal",
-      allow_as_worker: true,
-      isolated_home_dir: null,
-      quota_availability: { state: "unknown" },
-      quota_snapshot: null,
-      quota_updated_at_ms: null,
+      settings: { label: "Qwen Code · Personal", worker_access: "enabled" },
+      revision: 1,
+      isolation: { mode: "host_default" },
       created_at_ms: now - 86_400_000,
       updated_at_ms: now - 10 * min,
     },
@@ -183,7 +173,6 @@ export function createInitialMockState(): InitialMockState {
       "prov_codex_work",
       {
         state: "healthy",
-        quota_support: "included_in_health_probe",
         cli_version: "codex-cli 0.173.0",
         auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "pro" },
         models: [
@@ -216,7 +205,6 @@ export function createInitialMockState(): InitialMockState {
       "prov_codex_backup",
       {
         state: "healthy",
-        quota_support: "included_in_health_probe",
         cli_version: "codex-cli 0.173.0",
         auth: { state: "authenticated", auth_mode: "chatgpt", plan_type: "plus" },
         models: [
@@ -239,7 +227,6 @@ export function createInitialMockState(): InitialMockState {
       "prov_agy",
       {
         state: "healthy",
-        quota_support: "independent",
         supports_system_prompt_append: true,
         cli_version: "agy 1.5.23",
         auth: { state: "authenticated", auth_mode: "oauth-personal", plan_type: null },
@@ -252,11 +239,10 @@ export function createInitialMockState(): InitialMockState {
       "prov_qwen",
       {
         state: "healthy",
-        quota_support: "none",
         cli_version: "qwen 1.0.0-preview.2",
         auth: {
           state: "unauthenticated",
-          login_hint: "Run `qwen auth login` in Terminal before starting a session.",
+          guidance: { instructions: "Open Qwen Code to sign in.", action: { kind: "open_cli", command: "qwen" } },
         },
         models: [{ id: "default", display_name: "Qwen Code Default", is_default: true, reasoning_efforts: { state: "unsupported" } }],
         allowed_permission_modes: ACP_PERMISSION_MODES,
@@ -960,6 +946,19 @@ export function createInitialMockState(): InitialMockState {
     workspaces,
     dirtyFilesByWs,
     providerInstances,
+    quotasById: {
+      prov_codex_work: {
+        instance_id: "prov_codex_work", state: { state: "available" },
+        snapshot: workQuota, snapshot_at_ms: now - 2 * min,
+      },
+      prov_codex_backup: {
+        instance_id: "prov_codex_backup",
+        state: { state: "rate_limited", earliest_reset_at_ms: now + 38 * min },
+        snapshot: backupQuota, snapshot_at_ms: now - 5 * min,
+      },
+      prov_agy: { instance_id: "prov_agy", state: { state: "unknown" } },
+      prov_qwen: { instance_id: "prov_qwen", state: { state: "unsupported" } },
+    },
     providerHealth,
     threads,
     events,

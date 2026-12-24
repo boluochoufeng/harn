@@ -22,10 +22,9 @@ use harn_protocol::{
     METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CREATE, METHOD_THREAD_LIST,
     METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST,
     PermissionModeOption, ProbeFreshness, ProjectAddParams, ProjectAddResult, ProjectListParams,
-    ProjectListResult, ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuotaBucket, QuotaSnapshot,
-    QuotaWindow, RPC_CODE_INVALID_STATE_TRANSITION, RpcErrorKind, SystemStatusResult,
+    ProjectListResult, ProviderAddInstanceParams, ProviderHealthStatus, ProviderProbeHealthParams,
+    ProviderRefreshQuotaParams, QuotaBucket, QuotaSnapshot, QuotaWindow,
+    RPC_CODE_INVALID_STATE_TRANSITION, RpcErrorKind, SystemStatusResult,
     ThreadAnswerQuestionParams, ThreadAnswerQuestionResult, ThreadCreateParams, ThreadCreateResult,
     ThreadListParams, ThreadListResult, ThreadResolveApprovalParams, ThreadResolveApprovalResult,
     ThreadSendMessageParams, ThreadSendMessageResult, ThreadStatus, TurnId, UsageReport,
@@ -78,6 +77,7 @@ pub(super) const STREAM_CHUNKS: usize = 32;
 /// - `"hold_open"`: stays open until session is closed (for shutdown/reconcile tests).
 /// - anything else: emits assistant delta + completed + `TurnCompleted` immediately.
 pub(super) struct ScriptedFakeDriver {
+    pub(super) kind: DriverKind,
     pub(super) model: Option<ModelInfo>,
     telemetry: Arc<FakeDriverTelemetry>,
     session_counter: AtomicU64,
@@ -91,6 +91,7 @@ pub(super) struct ScriptedFakeDriver {
 impl ScriptedFakeDriver {
     pub(super) fn new() -> Self {
         Self {
+            kind: DriverKind::Codex,
             model: None,
             telemetry: Arc::new(FakeDriverTelemetry::default()),
             session_counter: AtomicU64::new(0),
@@ -140,10 +141,14 @@ struct ScriptedFakeSession {
 
 impl AgentDriver for ScriptedFakeDriver {
     fn kind(&self) -> DriverKind {
-        DriverKind::Codex
+        self.kind
     }
 
     fn instance_profile(&self) -> DriverInstanceProfile {
+        if self.kind == DriverKind::Agy {
+            return harn_agent::acp::AcpDriver::new(harn_agent::acp::AcpAgent::Agy)
+                .instance_profile();
+        }
         let mut profile = harn_agent::codex::CodexDriver::new().instance_profile();
         profile.restart_session_after_interrupt = self
             .telemetry
@@ -594,6 +599,17 @@ async fn run_scripted_turn(tx: EventTx, turn_id: TurnId, prompt: String, signals
             }
             script_rate_limit(&tx, turn_id);
         }
+        "expiring_limit" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the test clock is after 1970");
+            let reset =
+                i64::try_from(now.as_millis()).expect("Unix milliseconds fit in i64") + 2500;
+            let _ = tx.send(Err(DriverError::RateLimited {
+                message: "temporary limit".to_owned(),
+                reset_at_ms: Some(reset),
+            }));
+        }
         "stream_rate_limit_err" => {
             let _ = tx.send(Ok(DriverEvent::AssistantMessageDelta {
                 turn_id,
@@ -958,17 +974,21 @@ pub(super) async fn seed_project_ws_provider(
             }),
         )
         .await;
-    let prov: ProviderAddInstanceResult = client
+    let prov: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Codex Work".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Codex Work".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation,
             }),
         )
         .await;
-    (project.project.id, project.workspace.id, prov.instance)
+    (project.project.id, project.workspace.id, prov)
 }
 
 pub(super) async fn create_thread(
@@ -1061,12 +1081,10 @@ pub(super) async fn assert_provider_probe_and_quota(
         .await;
     assert_eq!(listed_ws.workspaces.len(), 1);
 
-    let home_dir = PathBuf::from(
-        instance
-            .isolated_home_dir
-            .as_ref()
-            .expect("managed isolation must allocate home dir"),
-    );
+    let harn_protocol::ProviderIsolation::Managed { home_dir } = &instance.isolation else {
+        panic!("expected managed home")
+    };
+    let home_dir = PathBuf::from(home_dir);
     assert!(home_dir.is_dir());
     assert_eq!(
         fs::metadata(&home_dir)
@@ -1081,39 +1099,36 @@ pub(super) async fn assert_provider_probe_and_quota(
         instance.id.as_str().to_ascii_lowercase()
     );
 
-    let listed_prov: ProviderListInstancesResult = client
+    let listed_prov: Vec<harn_protocol::ProviderInstance> = client
         .call::<serde_json::Value, _>(METHOD_PROVIDER_LIST_INSTANCES, None)
         .await;
-    assert_eq!(listed_prov.instances.len(), 1);
+    assert_eq!(listed_prov.len(), 1);
 
-    let probe: ProviderProbeHealthResult = client
+    let probe: harn_protocol::ProviderInstanceHealth = client
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(instance.id.clone()),
+                instance_id: instance.id.clone(),
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
         )
         .await;
-    assert_eq!(probe.instances.len(), 1);
-    assert!(matches!(
-        probe.instances[0].health,
-        ProviderHealthStatus::Healthy { .. }
-    ));
+
+    assert!(matches!(probe.health, ProviderHealthStatus::Healthy { .. }));
 
     fake_driver.set_probe_quota_percent(35);
-    let refreshed: ProviderRefreshQuotaResult = client
+    let refreshed: harn_protocol::ProviderQuota = client
         .call(
             METHOD_PROVIDER_REFRESH_QUOTA,
             Some(ProviderRefreshQuotaParams {
-                instance_id: Some(instance.id.clone()),
+                instance_id: instance.id.clone(),
             }),
         )
         .await;
     assert_eq!(
-        refreshed.quotas[0]
-            .quota_snapshot
+        refreshed
+            .snapshot
             .as_ref()
             .expect("quota snapshot expected")
             .buckets[0]

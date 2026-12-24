@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use harn_ledger::{AccountHomes, QuotaAvailability};
+use harn_ledger::{AccountHomes, QuotaDisplayState};
 use harn_protocol::{DaemonIdentity, ProviderInstanceId};
 use harn_store::{Store, TursoStore};
 use harn_vcs::{GitVcs, WorkspaceVcs};
@@ -652,10 +652,10 @@ impl DaemonServer {
         self.runtime.store()
     }
 
-    /// Evaluates current [`QuotaAvailability`] tracked for `instance_id`.
+    /// Evaluates current [`QuotaDisplayState`] tracked for `instance_id`.
     #[must_use]
-    pub fn quota_availability(&self, instance_id: &ProviderInstanceId) -> QuotaAvailability {
-        self.runtime.quota_availability(instance_id)
+    pub fn quota_state(&self, instance_id: &ProviderInstanceId) -> QuotaDisplayState {
+        self.runtime.quota_state(instance_id)
     }
 
     /// Runs until the signal completes or the runtime requests shutdown, then drains connections,

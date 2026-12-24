@@ -15,13 +15,13 @@ use harn_protocol::{
     METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_LIST,
     METHOD_WORKSPACE_REMOVE, ProjectAddParams, ProjectAddResult, ProjectListParams,
     ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProviderAddInstanceParams,
-    ProviderAddInstanceResult, QueueAction, QueuedMessage, RPC_CODE_DIRTY_WORKSPACE,
-    RPC_CODE_INVALID_PARAMS, RPC_CODE_NOT_FOUND, RemoveMode, RequestId, RpcErrorKind, RpcResponse,
-    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadQueue,
-    ThreadQueueParams, ThreadSendMessageParams, ThreadSendMessageResult, WorkspaceChildPolicy,
-    WorkspaceCreateMode, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
+    QueueAction, QueuedMessage, RPC_CODE_DIRTY_WORKSPACE, RPC_CODE_INVALID_PARAMS,
+    RPC_CODE_NOT_FOUND, RemoveMode, RequestId, RpcErrorKind, RpcResponse, SystemStatusResult,
+    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadQueue, ThreadQueueParams,
+    ThreadSendMessageParams, ThreadSendMessageResult, WorkspaceChildPolicy, WorkspaceCreateMode,
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceListParams, WorkspaceListResult,
+    WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
 use harn_vcs::WorkspaceVcs;
 use tokio::time;
@@ -330,16 +330,19 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         .await;
 
     let provider = client
-        .call::<_, ProviderAddInstanceResult>(
+        .call::<_, harn_protocol::ProviderInstance>(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Test Codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Test Codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
-        .await
-        .instance;
+        .await;
 
     let project = client
         .call::<_, ProjectAddResult>(
@@ -856,16 +859,19 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
     let mut client2 = RpcClient::connect(server.socket_path()).await;
 
     let provider = client1
-        .call::<_, ProviderAddInstanceResult>(
+        .call::<_, harn_protocol::ProviderInstance>(
             METHOD_PROVIDER_ADD_INSTANCE,
             Some(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "Launch Codex".to_owned(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "Launch Codex".to_owned(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::Managed,
             }),
         )
-        .await
-        .instance;
+        .await;
 
     let project = client1
         .call::<_, ProjectAddResult>(
@@ -1371,12 +1377,16 @@ async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_
         let mut client = RpcClient::connect(server.socket_path()).await;
         let mut sub = RpcClient::connect(server.socket_path()).await;
         sub.subscribe_catalog().await;
-        let provider: ProviderAddInstanceResult = client
+        let provider: harn_protocol::ProviderInstance = client
             .call(
                 METHOD_PROVIDER_ADD_INSTANCE,
                 Some(ProviderAddInstanceParams {
                     driver_kind: DriverKind::Codex,
-                    label: "test".into(),
+                    settings: harn_protocol::ProviderSettings {
+                        label: "test".into(),
+                        system_prompt: None,
+                        worker_access: Default::default(),
+                    },
                     isolation: HomeIsolation::Managed,
                 }),
             )
@@ -1413,7 +1423,7 @@ async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_
                 Some(ThreadCreateParams {
                     client_request_id: None,
                     workspace_id: workspace_id.clone(),
-                    provider_instance_id: provider.instance.id,
+                    provider_instance_id: provider.id,
                     model_id: None,
                     permission_mode: Some("auto".into()),
                     title: None,
@@ -1498,6 +1508,10 @@ async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_
             serde_json::from_value(first.params.unwrap()).unwrap();
         assert!(!catalog.threads.iter().any(|t| t.id == thread_id));
         wait_for_focus_counts(&mut snapshot, FocusCounts::default()).await;
+        assert_eq!(
+            snapshot.next_notification().await.method,
+            harn_protocol::NOTIF_QUOTA_UPDATED
+        );
         assert_eq!(
             snapshot.next_notification().await.method,
             NOTIF_PROJECTION_SNAPSHOT_END

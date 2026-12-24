@@ -9,7 +9,7 @@ use harn_protocol::{
     AnnotationBatchReceipt, AnnotationId, AnnotationReconcileBatchParams,
     AnnotationSettleBatchParams, AnnotationStatus, AutoWakeHold, ClientRequestId, DispatchOrigin,
     EnvironmentId, EventSeq, FocusCounts, ProjectId, ProviderInstanceId, ThreadId, ThreadQueue,
-    ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId, WorkerAccess,
+    ThreadReconcileRequestParams, ThreadReconcileRequestResult, ThreadStatus, TurnId,
     WorkerBatchId, WorkerBatchSummary, WorkerCancelReason, WorkerRunWorkspace, WorkerWriteAccess,
     WorkspaceId,
 };
@@ -18,9 +18,9 @@ use crate::error::StoreError;
 use crate::models::{
     AnnotationPatch, AnnotationRecord, AnnotationSnapshot, DeletedThread, EnvironmentRecord,
     LaunchReceipt, NewAnnotation, NewEvent, NewProject, NewProviderInstance, NewRootWorkspace,
-    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord, ReconciledBoot,
-    SettledBatch, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
-    WorkerDispatch, WorkspaceRecord,
+    NewThread, NewWorkerBatch, NewWorkspace, ProjectRecord, ProviderInstanceRecord,
+    ProviderQuotaRecord, ReconciledBoot, SettledBatch, StoredEvent, StoredWorkspaceEvent,
+    ThreadRecord, ThreadTransitionCommit, UpdateProviderInstance, WorkerDispatch, WorkspaceRecord,
 };
 
 /// Heap-allocated `Send` future returned by object-safe [`Store`] methods.
@@ -172,29 +172,62 @@ pub trait Store: Send + Sync {
         instance_id: &ProviderInstanceId,
     ) -> BoxFuture<'_, Result<Option<ProviderInstanceRecord>, StoreError>>;
 
-    /// Replaces the instructions for future session handshakes, or clears them with `None`.
+    /// Replaces settings if the revision matches.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] when the instance does not exist.
-    fn set_provider_system_prompt(
+    /// Reports missing accounts, stale revisions and duplicate labels.
+    fn update_provider_instance(
         &self,
-        instance_id: &ProviderInstanceId,
-        append: Option<String>,
-        updated_at_ms: i64,
+        update: UpdateProviderInstance,
+    ) -> BoxFuture<'_, Result<ProviderInstanceRecord, StoreError>>;
+
+    /// Persists a snapshot or runtime limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid snapshot data or an unknown account.
+    fn upsert_provider_quota(
+        &self,
+        quota: ProviderQuotaRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
-    /// Persists the latest serialized quota snapshot and timestamp for a provider account instance.
+    /// Clears stored quota data.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Json`] if `quota_json` is not valid JSON, or
-    /// [`StoreError::NotFound`] if `instance_id` does not exist.
-    fn update_provider_quota(
+    /// Propagates database write errors.
+    fn delete_provider_quota(
         &self,
         instance_id: &ProviderInstanceId,
-        quota_json: String,
-        updated_at_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Lists persisted quota data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable or malformed rows.
+    fn list_provider_quotas(&self) -> BoxFuture<'_, Result<Vec<ProviderQuotaRecord>, StoreError>>;
+
+    /// Lists threads preventing account removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a referenced thread cannot be decoded.
+    fn list_provider_referencing_threads(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> BoxFuture<'_, Result<Vec<harn_protocol::ProviderReferencingThread>, StoreError>>;
+
+    /// Deletes an unused account if its revision matches.
+    ///
+    /// # Errors
+    ///
+    /// Reports missing accounts, stale revisions and remaining thread references.
+    fn delete_provider_instance(
+        &self,
+        instance_id: &ProviderInstanceId,
+        expected_revision: u64,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Lists all persisted provider account instances ordered deterministically.
@@ -205,17 +238,6 @@ pub trait Store: Send + Sync {
     fn list_provider_instances(
         &self,
     ) -> BoxFuture<'_, Result<Vec<ProviderInstanceRecord>, StoreError>>;
-
-    /// Deletes a provider account instance by identifier.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::NotFound`] if no instance with `instance_id` exists, or
-    /// [`StoreError::ConstraintViolation`] if any thread still references this instance.
-    fn delete_provider_instance(
-        &self,
-        instance_id: &ProviderInstanceId,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Reads a bound receipt or atomically seals an unseen write.
     ///
@@ -359,18 +381,6 @@ pub trait Store: Send + Sync {
         delta_output: u64,
         event: NewEvent,
     ) -> BoxFuture<'_, Result<EventSeq, StoreError>>;
-
-    /// Updates eligibility for future assignments without changing history.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::NotFound`] for a missing account.
-    fn set_provider_worker_access(
-        &self,
-        instance_id: &ProviderInstanceId,
-        access: WorkerAccess,
-        updated_at_ms: i64,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Changes the automatic delivery gate independently of thread status.
     ///

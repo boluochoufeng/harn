@@ -257,6 +257,7 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
         (
             EventKind::Error,
             EventPayload::Error(ErrorEvent {
+                auth_guidance: None,
                 code: "rate_limited".to_owned(),
                 message: "quota exceeded".to_owned(),
                 transient: false,

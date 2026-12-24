@@ -411,8 +411,18 @@ pub(super) struct RawTurnError {
 }
 
 impl RawTurnError {
-    pub(super) fn into_turn_failure(self, cached_reset_at_ms: Option<i64>) -> TurnFailure {
-        let kind = classify_codex_error_info(self.codex_error_info.as_ref(), cached_reset_at_ms);
+    /// Classifies the terminal error using the current account and quota reset.
+    pub(super) fn into_turn_failure(
+        self,
+        cached_reset_at_ms: Option<i64>,
+        home: Option<&std::path::Path>,
+    ) -> TurnFailure {
+        let kind = classify_codex_error_info(
+            self.codex_error_info.as_ref(),
+            cached_reset_at_ms,
+            home,
+            &self.message,
+        );
         TurnFailure {
             kind,
             message: self.message,
@@ -424,6 +434,8 @@ impl RawTurnError {
 fn classify_codex_error_info(
     info: Option<&Value>,
     cached_reset_at_ms: Option<i64>,
+    home: Option<&std::path::Path>,
+    message: &str,
 ) -> TurnFailureKind {
     match info {
         None | Some(Value::Null) => TurnFailureKind::Other { raw_code: None },
@@ -432,7 +444,11 @@ fn classify_codex_error_info(
                 reset_at_ms: cached_reset_at_ms,
             },
             "unauthorized" => TurnFailureKind::Unauthorized {
-                http_status_code: None,
+                guidance: crate::build_auth_guidance(
+                    harn_protocol::DriverKind::Codex,
+                    home,
+                    Some(message),
+                ),
             },
             "contextWindowExceeded" => TurnFailureKind::ContextWindowExceeded,
             "serverOverloaded" => TurnFailureKind::ServerOverloaded,
@@ -451,7 +467,11 @@ fn classify_codex_error_info(
                 match tag.as_str() {
                     "httpConnectionFailed" | "responseStreamDisconnected" => match status_code {
                         Some(401 | 403) => TurnFailureKind::Unauthorized {
-                            http_status_code: status_code,
+                            guidance: crate::build_auth_guidance(
+                                harn_protocol::DriverKind::Codex,
+                                home,
+                                Some(message),
+                            ),
                         },
                         Some(429) => TurnFailureKind::RateLimited {
                             reset_at_ms: cached_reset_at_ms,
@@ -464,7 +484,11 @@ fn classify_codex_error_info(
                         reset_at_ms: cached_reset_at_ms,
                     },
                     "unauthorized" => TurnFailureKind::Unauthorized {
-                        http_status_code: status_code,
+                        guidance: crate::build_auth_guidance(
+                            harn_protocol::DriverKind::Codex,
+                            home,
+                            Some(message),
+                        ),
                     },
                     "contextWindowExceeded" => TurnFailureKind::ContextWindowExceeded,
                     "serverOverloaded" => TurnFailureKind::ServerOverloaded,

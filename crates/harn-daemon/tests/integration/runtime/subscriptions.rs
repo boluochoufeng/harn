@@ -5,15 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
-use harn_ledger::QuotaAvailability;
+use harn_ledger::QuotaDisplayState;
 use harn_protocol::{
     EventAppendedNotification, EventKind, EventSeq, FocusCounts, HomeIsolation, METHOD_PROJECT_ADD,
     METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_SYSTEM_STATUS,
     METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ,
     NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
     NOTIF_THREAD_STATUS_CHANGED, ProbeFreshness, ProjectAddParams, ProjectAddResult,
-    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
-    QuotaUpdatedNotification, SystemStatusResult, SystemSubscribeEventsParams,
+    ProviderProbeHealthParams, SystemStatusResult, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, ThreadEventsParams, ThreadEventsResult, ThreadMarkReadParams,
     ThreadMarkReadResult, ThreadStatus, ThreadStatusChangedNotification, TurnId,
 };
@@ -40,7 +39,7 @@ async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clien
     )
     .await;
     let thread = create_thread(&mut client, &ws_id, &provider.id, None).await;
-    let expected = QuotaAvailability::RateLimited {
+    let expected = QuotaDisplayState::RateLimited {
         earliest_reset_at_ms: Some(4_102_444_800_000),
     };
     let mut sub = RpcClient::connect(server.socket_path()).await;
@@ -49,18 +48,21 @@ async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clien
     let live = loop {
         let notif = sub.next_notification().await;
         if notif.method == NOTIF_QUOTA_UPDATED {
-            break serde_json::from_value::<QuotaUpdatedNotification>(notif.params.unwrap())
-                .unwrap();
+            let q: harn_protocol::ProviderQuota =
+                serde_json::from_value(notif.params.unwrap()).unwrap();
+            if q.state.is_rate_limited() {
+                break q;
+            }
         }
     };
-    assert_eq!(live.provider_instance_id, provider.id);
-    assert_eq!(live.quota_availability, expected);
-    assert_eq!(live.quota_snapshot, None);
-    assert_eq!(live.updated_at_ms, None);
-    let listed: ProviderListInstancesResult = client
+    assert_eq!(live.instance_id, provider.id);
+    assert_eq!(live.state, expected);
+    assert_eq!(live.snapshot, None);
+    assert_eq!(live.snapshot_at_ms, None);
+    let listed: Vec<harn_protocol::ProviderInstance> = client
         .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
         .await;
-    assert_eq!(listed.instances[0].quota_availability, expected);
+    assert_eq!(listed[0], provider);
 
     let mut reconnect = RpcClient::connect(server.socket_path()).await;
     let _: SystemSubscribeEventsResult = reconnect
@@ -73,12 +75,12 @@ async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clien
             harn_protocol::NOTIF_CATALOG_SNAPSHOT => {
                 let catalog: harn_protocol::CatalogSnapshotNotification =
                     serde_json::from_value(notif.params.unwrap()).unwrap();
-                assert_eq!(catalog.provider_instances, listed.instances);
+                assert_eq!(catalog.provider_instances, listed);
                 catalog_seen = true;
             }
             NOTIF_QUOTA_UPDATED => {
                 assert_eq!(
-                    serde_json::from_value::<QuotaUpdatedNotification>(notif.params.unwrap())
+                    serde_json::from_value::<harn_protocol::ProviderQuota>(notif.params.unwrap())
                         .unwrap(),
                     live
                 );
@@ -125,6 +127,10 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
     );
     assert_eq!(
         sub.next_notification().await.method,
+        harn_protocol::NOTIF_QUOTA_UPDATED
+    );
+    assert_eq!(
+        sub.next_notification().await.method,
         harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END
     );
 
@@ -137,11 +143,11 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
     // 2. Emit `quota.updated` (35%) while `sub` is blocked, then push >1024 events so that
     //    notification is evicted from the broadcast ring and can ONLY arrive via lag resync.
     fake_driver.set_probe_quota_percent(35);
-    let _: ProviderProbeHealthResult = ctrl
+    let _: harn_protocol::ProviderInstanceHealth = ctrl
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(prov.id.clone()),
+                instance_id: prov.id.clone(),
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
@@ -197,15 +203,15 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
                 }
             }
             NOTIF_QUOTA_UPDATED => {
-                let q: QuotaUpdatedNotification =
+                let q: harn_protocol::ProviderQuota =
                     serde_json::from_value(notif.params.unwrap()).unwrap();
                 let used = q
-                    .quota_snapshot
+                    .snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.buckets.first())
                     .and_then(|b| b.primary.as_ref())
                     .map(|p| p.used_percent);
-                if q.provider_instance_id == prov.id && used == Some(35) {
+                if q.instance_id == prov.id && used == Some(35) {
                     saw_quota_35 = true;
                 }
             }
@@ -380,9 +386,9 @@ async fn collect_ws_notifications(
                 saw_focus = true;
             }
             NOTIF_QUOTA_UPDATED => {
-                let q: QuotaUpdatedNotification =
+                let q: harn_protocol::ProviderQuota =
                     serde_json::from_value(params).expect("quota.updated must deserialize");
-                assert_eq!(&q.provider_instance_id, prov_id);
+                assert_eq!(&q.instance_id, prov_id);
                 saw_quota = true;
             }
             harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END => {
@@ -450,11 +456,11 @@ async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_d
     assert!(sub_res.latest_event_seq > first_send.event_seq);
 
     let second_send = send_message(&mut ctrl, &t1.id, "second live on ws1").await;
-    let _: ProviderProbeHealthResult = ctrl
+    let _: harn_protocol::ProviderInstanceHealth = ctrl
         .call(
             METHOD_PROVIDER_PROBE_HEALTH,
             Some(ProviderProbeHealthParams {
-                instance_id: Some(prov.id.clone()),
+                instance_id: prov.id.clone(),
                 model_id: None,
                 freshness: ProbeFreshness::CachedOrProbe,
             }),
@@ -496,5 +502,74 @@ async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_d
 
     drop(sub);
     drop(ctrl);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persisted_runtime_limit_expires_after_restart_without_a_driver() {
+    use harn_protocol::{METHOD_PROVIDER_REFRESH_QUOTA, ProviderQuota, ProviderRefreshQuotaParams};
+    let temp = ShortTempDir::new("expiry");
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+    let server = DaemonServer::start_with_drivers(
+        &config,
+        DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
+    )
+    .await
+    .unwrap();
+    let mut client = RpcClient::connect(server.socket_path()).await;
+    let (_, ws, provider) = seed_project_ws_provider(
+        &mut client,
+        &temp.make_dir("repo"),
+        HomeIsolation::HostDefault,
+    )
+    .await;
+    let thread = create_thread(&mut client, &ws, &provider.id, None).await;
+    let initial: ProviderQuota = client
+        .call(
+            METHOD_PROVIDER_REFRESH_QUOTA,
+            Some(ProviderRefreshQuotaParams {
+                instance_id: provider.id,
+            }),
+        )
+        .await;
+    assert_eq!(initial.state, QuotaDisplayState::Available);
+    send_message(&mut client, &thread.id, "expiring_limit").await;
+    wait_for_thread_status(&mut client, &ws, &thread.id, |s| {
+        matches!(s, ThreadStatus::Error { .. })
+    })
+    .await;
+    drop(client);
+    server.shutdown().await.unwrap();
+
+    let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
+        .await
+        .unwrap();
+    let mut sub = RpcClient::connect(server.socket_path()).await;
+    let _: SystemSubscribeEventsResult = sub.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, None::<()>).await;
+    time::timeout(Duration::from_secs(8), async {
+        let mut limited = false;
+        let mut snapshot_end = false;
+        loop {
+            let notif = sub.next_notification().await;
+            if notif.method == harn_protocol::NOTIF_PROJECTION_SNAPSHOT_END {
+                assert!(limited);
+                snapshot_end = true;
+            }
+            if notif.method != NOTIF_QUOTA_UPDATED {
+                continue;
+            }
+            let quota: ProviderQuota = serde_json::from_value(notif.params.unwrap()).unwrap();
+            if snapshot_end {
+                assert_eq!(quota, initial);
+                break;
+            }
+            assert!(quota.state.is_rate_limited());
+            assert!(quota.limited_at_ms.is_some() && quota.limit_reset_at_ms.is_some());
+            limited = true;
+        }
+    })
+    .await
+    .unwrap();
+    drop(sub);
     server.shutdown().await.unwrap();
 }

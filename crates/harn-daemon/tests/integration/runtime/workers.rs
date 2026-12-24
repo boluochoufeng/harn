@@ -47,12 +47,23 @@ async fn setup_with_config(
 }
 
 async fn access(client: &mut RpcClient, parent: &Thread, access: WorkerAccess) {
-    let _: ProviderSetWorkerAccessResult = client
+    let accounts: Vec<ProviderInstance> = client
+        .call(METHOD_PROVIDER_LIST_INSTANCES, None::<()>)
+        .await;
+    let account = accounts
+        .into_iter()
+        .find(|p| p.id == parent.provider_instance_id)
+        .expect("the parent references a registered provider");
+    let _: ProviderInstance = client
         .call(
-            METHOD_PROVIDER_SET_WORKER_ACCESS,
-            Some(ProviderSetWorkerAccessParams {
-                provider_instance_id: parent.provider_instance_id.clone(),
-                access,
+            METHOD_PROVIDER_UPDATE_INSTANCE,
+            Some(ProviderUpdateInstanceParams {
+                instance_id: account.id,
+                expected_revision: account.revision,
+                settings: ProviderSettings {
+                    worker_access: access,
+                    ..account.settings
+                },
             }),
         )
         .await;
@@ -380,7 +391,9 @@ async fn parallel_auto_is_ordered_scoped_and_merged_before_queue() {
     let targets: WorkerListTargetsResult =
         client.call(METHOD_WORKER_LIST_TARGETS, None::<()>).await;
     assert_eq!(
-        targets.targets[0].protection.read_only,
+        driver_descriptor(targets.targets[0].driver_kind)
+            .worker_protection
+            .read_only,
         "Sandboxed read-only (prompts on escalation)"
     );
     assert_eq!(targets.targets[0].models.len(), 1);
@@ -1618,4 +1631,69 @@ async fn caller_orphan_cancel_settles_worker_run_after_restarted_session_close()
         }
     ));
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removed_account_stays_in_historical_worker_snapshot() {
+    let temp = ShortTempDir::new("history");
+    let (server, _, mut client, parent) = setup(&temp).await;
+    let account: ProviderInstance = client
+        .call(
+            METHOD_PROVIDER_ADD_INSTANCE,
+            Some(ProviderAddInstanceParams {
+                driver_kind: DriverKind::Codex,
+                isolation: HomeIsolation::Managed,
+                settings: ProviderSettings {
+                    label: "Reviewer".into(),
+                    worker_access: WorkerAccess::Enabled,
+                    system_prompt: None,
+                },
+            }),
+        )
+        .await;
+    let mut params = request(&parent, WorkerWakeMode::Auto, &["review"]);
+    params.tasks[0].target = WorkerTaskTarget::NewThread {
+        workspace: WorkerWorkspaceMode::Inherit {},
+        provider_instance_id: account.id.clone(),
+        model_id: None,
+    };
+    let batch = dispatch(&mut client, &params).await;
+    wait_status(&mut client, &parent, &parent.id, ThreadStatus::Ready).await;
+    let impact: ProviderRemovalImpact = client
+        .call(
+            METHOD_PROVIDER_REMOVAL_IMPACT,
+            Some(ProviderRemovalImpactParams {
+                instance_id: account.id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(impact.referencing_threads.len(), 1);
+    assert!(matches!(
+        impact.referencing_threads[0].role,
+        ThreadRole::Worker { .. }
+    ));
+    let _: ThreadDeleteResult = client
+        .call(
+            METHOD_THREAD_DELETE,
+            Some(ThreadDeleteParams {
+                thread_id: child(&batch, 0).clone(),
+            }),
+        )
+        .await;
+    let removed: ProviderRemoveInstanceResult = client
+        .call(
+            METHOD_PROVIDER_REMOVE_INSTANCE,
+            Some(ProviderRemoveInstanceParams {
+                instance_id: account.id.clone(),
+                expected_revision: impact.revision,
+            }),
+        )
+        .await;
+    assert!(removed.retained_home.is_some());
+    assert_eq!(removed.retained_home, impact.retained_home);
+    let history = status(&mut client, &batch).await;
+    assert_eq!(history.runs[0].provider, batch.runs[0].provider);
+    assert_eq!(history.runs[0].provider.instance_id, account.id);
+    drop(client);
+    server.shutdown().await.expect("the parent wake completed");
 }

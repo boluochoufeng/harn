@@ -11,6 +11,7 @@ tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
 futures-core.workspace = true
 harn-protocol = { path = "../harn-protocol", features = ["framing"] }
+shell-words = "1.1.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

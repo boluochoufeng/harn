@@ -146,12 +146,10 @@ impl DaemonRuntime {
             .await;
         match health {
             ProviderHealthStatus::Healthy {
-                auth: AuthStatus::Unauthenticated { login_hint },
+                auth: AuthStatus::Unauthenticated { guidance },
                 ..
             } => Err(RpcErrorObject::from_kind(
-                RpcErrorKind::DriverUnavailable {
-                    install_hint: login_hint,
-                },
+                RpcErrorKind::AuthenticationRequired { guidance },
                 format!(
                     "provider `{}` requires authentication before creating a thread without an explicit permission_mode",
                     provider.label

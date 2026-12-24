@@ -2,8 +2,8 @@
 
 use harn_protocol::{
     DiffFileStatus, DriverKind, PermissionModeOption, WorkerChangeReport, WorkerChangedFile,
-    WorkerDiffSummary, WorkerProtectionNotes, WorkerRunWorkspace, WorkerTaskSpec, WorkerWakeItem,
-    WorkerWakeMode, WorkerWriteAccess,
+    WorkerDiffSummary, WorkerRunWorkspace, WorkerTaskSpec, WorkerWakeItem, WorkerWakeMode,
+    WorkerWriteAccess,
 };
 
 /// Restricts dispatch to root conversations in the first release.
@@ -33,33 +33,6 @@ const MAX_WORKER_DIFF_UNAVAILABLE_BYTES: usize = 1024;
 const MAX_WAKE_CHANGED_FILES: usize = 32;
 /// Allows eight reports to share at most 24 KiB of the wake budget.
 const MAX_WAKE_CHANGES_BYTES: usize = 3 * 1024;
-
-/// Describes provider protections for both worker access policies.
-pub(super) fn protection_notes(kind: DriverKind) -> WorkerProtectionNotes {
-    let (read_only, read_write) = match kind {
-        DriverKind::Codex => (
-            "Sandboxed read-only (prompts on escalation)",
-            "Workspace-write sandbox (auto-review on escalation)",
-        ),
-        DriverKind::Qwen => (
-            "Blocks writes & shell (subject to saved Qwen rules)",
-            "Default edit mode (auto / acceptEdits / default by advertised support; no OS sandbox)",
-        ),
-        DriverKind::Agy => (
-            "Prompts before edits & commands",
-            "Default edit mode (auto / accept-edits / default by advertised support; no OS sandbox)",
-        ),
-        DriverKind::Cursor => (
-            "Advisory read-only (no runtime shell block)",
-            "Agent mode (no OS/shell sandbox from worktree)",
-        ),
-        _ => unreachable!("each registered driver has a worker policy"),
-    };
-    WorkerProtectionNotes {
-        read_only: read_only.into(),
-        read_write: read_write.into(),
-    }
-}
 
 /// Captures cumulative statistics while retaining only a bounded prefix of paths.
 pub(in crate::runtime) fn summarize_worker_diff(

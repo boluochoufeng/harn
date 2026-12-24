@@ -1,22 +1,13 @@
-import type {
-  DriverKind,
-  ProviderInstance,
-  QuotaAvailability,
-  WorkerProtectionNotes,
-} from "@/generated/protocol";
+import { DRIVER_DESCRIPTORS, type DriverKind, type ProviderInstance, type QuotaDisplayState } from "@/generated/protocol";
 
-/** Canonical display ordering shared by provider grouping and add-account presets. */
-export const DRIVER_KINDS: readonly DriverKind[] = ["codex", "agy", "qwen", "cursor"];
+export const DRIVER_KINDS = DRIVER_DESCRIPTORS.map((driver) => driver.kind);
 
-const DRIVER_NAMES: Record<DriverKind, string> = {
-  codex: "Codex",
-  agy: "Antigravity",
-  qwen: "Qwen Code",
-  cursor: "Cursor Agent",
-};
+export function driverDescriptor(kind: DriverKind) {
+  return DRIVER_DESCRIPTORS.find((driver) => driver.kind === kind)!;
+}
 
 export function driverDisplayName(kind: DriverKind): string {
-  return DRIVER_NAMES[kind];
+  return driverDescriptor(kind).display_name;
 }
 
 /** Matches SQLite/Turso `COLLATE NOCASE` and daemon `eq_ignore_ascii_case` after trimming. */
@@ -38,47 +29,20 @@ export function groupProvidersByDriver(
   for (const driverKind of DRIVER_KINDS) {
     const bucket = byDriver.get(driverKind);
     if (!bucket?.length) continue;
-    bucket.sort((a, b) => Number(Boolean(a.isolated_home_dir)) - Number(Boolean(b.isolated_home_dir)));
+    bucket.sort((a, b) => Number(a.isolation.mode === "managed") - Number(b.isolation.mode === "managed"));
     groups.push({ driverKind, instances: bucket });
   }
   return groups;
 }
 
-export function usesXdgIsolation(kind: DriverKind): boolean {
-  return kind !== "codex";
-}
-
 export function usesSessionScopedEffort(kind: DriverKind): boolean {
-  return kind !== "codex";
+  return driverDescriptor(kind).effort_scope === "session";
 }
 
-export function isQuotaAvailabilityRateLimited(
-  availability: QuotaAvailability | undefined,
-  nowMs = Date.now(),
-): boolean {
-  if (availability?.state !== "rate_limited") return false;
-  return availability.earliest_reset_at_ms == null || nowMs < availability.earliest_reset_at_ms;
+export function isRateLimited(state: QuotaDisplayState | undefined): boolean {
+  return state?.state === "rate_limited";
 }
 
-const WORKER_PROTECTION: Record<DriverKind, WorkerProtectionNotes> = {
-  codex: {
-    read_only: "Sandboxed read-only (prompts on escalation)",
-    read_write: "Workspace-write sandbox (auto-review on escalation)",
-  },
-  qwen: {
-    read_only: "Blocks writes & shell (subject to saved Qwen rules)",
-    read_write: "Default edit mode (auto / acceptEdits / default by advertised support; no OS sandbox)",
-  },
-  agy: {
-    read_only: "Prompts before edits & commands",
-    read_write: "Default edit mode (auto / accept-edits / default by advertised support; no OS sandbox)",
-  },
-  cursor: {
-    read_only: "Advisory read-only (no runtime shell block)",
-    read_write: "Agent mode (no OS/shell sandbox from worktree)",
-  },
-};
-
-export function driverWorkerProtectionNotes(kind: DriverKind): WorkerProtectionNotes {
-  return WORKER_PROTECTION[kind];
+export function driverWorkerProtectionNotes(kind: DriverKind) {
+  return driverDescriptor(kind).worker_protection;
 }

@@ -412,7 +412,8 @@ impl DaemonRuntime {
                     .await;
             }
             DriverEvent::QuotaUpdated { snapshot } => {
-                self.quotas
+                if let Err(err) = self
+                    .quotas
                     .record(
                         self.store(),
                         &self.projections,
@@ -421,7 +422,10 @@ impl DaemonRuntime {
                         snapshot,
                         QuotaCommitOrder::LiveStreamPush,
                     )
-                    .await;
+                    .await
+                {
+                    self.shutdown_on_store_error(err);
+                }
             }
             DriverEvent::TurnCompleted { duration_ms, .. } => {
                 return Ok(self
@@ -460,20 +464,27 @@ impl DaemonRuntime {
         failure: harn_agent::TurnFailure,
     ) {
         let (code, reset_at_ms) = classify_turn_failure(&failure);
-        if matches!(failure.kind, TurnFailureKind::RateLimited { .. }) {
-            self.quotas
+        if matches!(failure.kind, TurnFailureKind::RateLimited { .. })
+            && let Err(err) = self
+                .quotas
                 .mark_rate_limited(
+                    self.store(),
                     &self.projections,
                     ctx.instance_id,
                     ctx.driver_kind,
                     reset_at_ms,
                 )
-                .await;
+                .await
+        {
+            self.shutdown_on_store_error(err);
         }
         if matches!(failure.kind, TurnFailureKind::Unauthorized { .. }) {
             self.health_cache.invalidate_instance(ctx.instance_id);
         }
         let mut error = terminal_error(&code, failure.message);
+        if let TurnFailureKind::Unauthorized { guidance } = failure.kind {
+            error.auth_guidance = Some(guidance);
+        }
         error.additional_details = failure.additional_details;
         error.reset_at_ms = reset_at_ms;
         self.finish_turn_locked(
@@ -589,15 +600,19 @@ impl DaemonRuntime {
         let _thread_guard = self.threads.lock_thread(ctx.thread_id).await;
         let error = if let Some(driver_err) = driver_err {
             let (code, reset_at_ms) = classify_driver_error_code(&driver_err);
-            if matches!(driver_err, DriverError::RateLimited { .. }) {
-                self.quotas
+            if matches!(driver_err, DriverError::RateLimited { .. })
+                && let Err(err) = self
+                    .quotas
                     .mark_rate_limited(
+                        self.store(),
                         &self.projections,
                         ctx.instance_id,
                         ctx.driver_kind,
                         reset_at_ms,
                     )
-                    .await;
+                    .await
+            {
+                self.shutdown_on_store_error(err);
             }
             if matches!(
                 driver_err,
@@ -606,6 +621,9 @@ impl DaemonRuntime {
                 self.health_cache.invalidate_instance(ctx.instance_id);
             }
             let mut error = terminal_error(code, driver_err.to_string());
+            if let DriverError::Unauthenticated { guidance, .. } = driver_err {
+                error.auth_guidance = Some(guidance);
+            }
             error.reset_at_ms = reset_at_ms;
             error
         } else {

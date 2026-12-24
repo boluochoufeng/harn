@@ -55,14 +55,14 @@ pub struct CodexAccountReadResult {
 impl CodexAccountReadResult {
     /// Converts the raw account probe response into a normalized [`AuthStatus`].
     #[must_use]
-    pub fn to_auth_status(&self) -> AuthStatus {
+    pub fn to_auth_status(&self, home: Option<&std::path::Path>) -> AuthStatus {
         match &self.account {
             Some(acct) => AuthStatus::Authenticated {
                 auth_mode: acct.account_type.clone(),
                 plan_type: acct.plan_type.clone(),
             },
             None if self.requires_openai_auth.unwrap_or(true) => AuthStatus::Unauthenticated {
-                login_hint: Some("Run `codex login` or configure an OpenAI API key.".to_owned()),
+                guidance: crate::build_auth_guidance(harn_protocol::DriverKind::Codex, home, None),
             },
             None => AuthStatus::Unknown,
         }

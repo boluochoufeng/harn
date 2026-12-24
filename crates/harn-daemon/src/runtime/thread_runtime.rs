@@ -137,6 +137,8 @@ pub(super) enum CancelOwner {
 
 /// Associates a live session with its eviction guard.
 pub(super) struct SessionRecord {
+    /// Records the instructions supplied at session creation.
+    pub(super) applied_system_prompt: Option<String>,
     /// Revokes bridge access when the record leaves the slot.
     _bridge: Option<BridgeLease>,
     /// Distinguishes replacements from stale consumers.
@@ -339,6 +341,10 @@ impl ThreadRuntime {
     }
 
     /// Installs a new generation and watches model changes until eviction.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session installation binds runtime resources to the applied provider configuration"
+    )]
     pub(super) async fn install_session(
         &self,
         projections: &Arc<ProjectionHub>,
@@ -347,6 +353,7 @@ impl ThreadRuntime {
         generation: u64,
         session: Box<dyn AgentSession>,
         bridge: Option<BridgeLease>,
+        applied_system_prompt: Option<String>,
     ) {
         let updates = session.model_updates();
         {
@@ -355,6 +362,7 @@ impl ThreadRuntime {
                 generation,
                 session,
                 _bridge: bridge,
+                applied_system_prompt,
             });
             self.worker_auth.activate_generation(&thread.id, generation);
         }
@@ -870,12 +878,15 @@ mod tests {
         let provider = runtime
             .provider_add_instance(ProviderAddInstanceParams {
                 driver_kind: DriverKind::Codex,
-                label: "test".into(),
+                settings: harn_protocol::ProviderSettings {
+                    label: "test".into(),
+                    system_prompt: None,
+                    worker_access: Default::default(),
+                },
                 isolation: HomeIsolation::HostDefault,
             })
             .await
-            .unwrap()
-            .instance;
+            .unwrap();
         let workspace = runtime
             .project_add(ProjectAddParams {
                 root_path: root.display().to_string(),

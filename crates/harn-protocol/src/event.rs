@@ -263,6 +263,10 @@ pub struct UsageReportedEvent {
 /// Structured runtime or turn error persisted in the canonical event stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ErrorEvent {
+    /// Guides sign-in after an authentication failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_guidance: Option<crate::AuthGuidance>,
     /// Machine-readable error code (for example, `"rate_limited"`, `"transient_error"`).
     pub code: String,
     /// Human-readable error summary.

@@ -94,11 +94,16 @@ fn issue(state: &ProbeState) -> Option<String> {
             ))
         }
         Some(Health::Healthy {
-            auth: AuthStatus::Unauthenticated { login_hint },
+            auth: AuthStatus::Unauthenticated { guidance },
             ..
         }) => Some(format!(
             "Login needed · {}",
-            login_hint.as_deref().unwrap_or("Sign in to this account")
+            match &guidance.action {
+                harn_protocol::AuthAction::OpenCli { command }
+                | harn_protocol::AuthAction::RunCommand { command } =>
+                    format!("{} · {command}", guidance.instructions),
+                _ => guidance.instructions.clone(),
+            }
         )),
         Some(Health::Healthy { .. }) => None,
         _ => Some(match state {
@@ -149,7 +154,10 @@ impl WorkbenchView {
             )
             .map(|p| p.id.clone())
         };
-        let configured = account.as_ref().is_some_and(|id| c.provider(id).is_some());
+        let revision = account
+            .as_ref()
+            .and_then(|id| c.provider(id))
+            .map(|p| p.revision);
         let needs_brief = id.is_none()
             || self.editor().draft().is_some_and(|d| {
                 editing::mention(&d.text, self.editor().view.input.read(cx).cursor()).is_some()
@@ -161,9 +169,10 @@ impl WorkbenchView {
         {
             self.daemon.load_brief(ws.clone(), cx);
         }
-        if configured && let Some(provider) = &account {
+        if let (Some(revision), Some(provider)) = (revision, &account) {
             self.daemon.probe(
                 ProbeKey {
+                    revision,
                     provider: provider.clone(),
                     model: None,
                 },
@@ -229,11 +238,16 @@ impl WorkbenchView {
         if self.editor().selector == Some(Selector::Model) {
             for p in &c.provider_instances {
                 let key = ProbeKey {
+                    revision: p.revision,
                     provider: p.id.clone(),
                     model: None,
                 };
                 let probe = self.daemon.probe_state(&key);
-                let suffix = if p.quota_availability.is_rate_limited() {
+                let suffix = if c
+                    .quotas
+                    .get(&p.id)
+                    .is_some_and(|q| q.state.is_rate_limited())
+                {
                     " · Rate limited".to_owned()
                 } else if matches!(probe, ProbeState::Unknown) {
                     String::new()
@@ -245,13 +259,13 @@ impl WorkbenchView {
                 {
                     for m in models {
                         cfg.models.push((
-                            format!("{} · {}{suffix}", p.label, model_name(m)),
+                            format!("{} · {}{suffix}", p.settings.label, model_name(m)),
                             Pick::Model(p.id.clone(), Some(m.id.clone())),
                         ));
                     }
                 } else {
                     cfg.models.push((
-                        format!("{}{suffix}", p.label),
+                        format!("{}{suffix}", p.settings.label),
                         Pick::Model(p.id.clone(), None),
                     ));
                 }
@@ -267,6 +281,7 @@ impl WorkbenchView {
         cfg.codex = p.driver_kind == DriverKind::Codex;
         cfg.account = account;
         let base = self.daemon.probe_state(&ProbeKey {
+            revision: p.revision,
             provider: p.id.clone(),
             model: None,
         });
@@ -307,6 +322,7 @@ impl WorkbenchView {
             && cfg.warning.is_none()
         {
             let key = ProbeKey {
+                revision: p.revision,
                 provider: p.id.clone(),
                 model: Some(id.to_owned()),
             };
@@ -346,7 +362,7 @@ impl WorkbenchView {
             .map(model_name)
             .or(resolved.model)
             .unwrap_or("Driver default");
-        cfg.model_label = format!("{} · {model}", p.label);
+        cfg.model_label = format!("{} · {model}", p.settings.label);
         if resolved.unavailable && cfg.warning.is_none() {
             cfg.model_label.push_str(" · Unavailable");
             cfg.warning = Some(format!(
@@ -354,7 +370,10 @@ impl WorkbenchView {
                 t.and_then(|t| t.model_id.as_deref()).unwrap_or(model)
             ));
         }
-        if p.quota_availability.is_rate_limited() {
+        if c.quotas
+            .get(&p.id)
+            .is_some_and(|q| q.state.is_rate_limited())
+        {
             cfg.model_label.push_str(" · Rate limited");
         }
         cfg.enabled =

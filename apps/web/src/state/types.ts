@@ -37,7 +37,7 @@ import type {
   ThreadQueue,
   ThreadStatus,
   TurnId,
-  WorkerAccess,
+  ProviderSettings, ProviderQuota, ProviderRemovalImpact, DriverDiscovery,
   WorkerBatchId,
   WorkerBatchSummary,
   WorkerRunId,
@@ -228,6 +228,9 @@ export interface WorkbenchContextValue {
   projects: Project[];
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
+  quotasById: Record<ProviderInstanceId, ProviderQuota>;
+  draftAccount: DraftAccount;
+  selectDraftAccount: (id: ProviderInstanceId) => void;
   workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   probeModel: (
@@ -388,13 +391,14 @@ export interface WorkbenchContextValue {
     label: string;
     isolation: HomeIsolation;
   }) => Promise<ProviderInstance>;
-  removeProviderAccount: (instanceId: ProviderInstanceId) => Promise<ProviderRemoveInstanceResult>;
+  removeProviderAccount: (instanceId: ProviderInstanceId, revision: number) => Promise<ProviderRemoveInstanceResult>;
   loadWorkerBatch: (parentThreadId: ThreadId, batchId: WorkerBatchId) => Promise<WorkerBatchSummary | null>;
   wakeWorkers: (parentThreadId: ThreadId, opts?: { batchId?: WorkerBatchId; retryParentTurnId?: TurnId }) => Promise<boolean>;
   stopAllWorkers: (parentThreadId: ThreadId) => Promise<boolean>;
   cancelWorkerRun: (parentThreadId: ThreadId, runId: WorkerRunId) => Promise<boolean>;
-  setProviderWorkerAccess: (instanceId: ProviderInstanceId, access: WorkerAccess) => Promise<void>;
-  setProviderSystemPrompt: (instanceId: ProviderInstanceId, append: string) => Promise<void>;
+  discoverDrivers: () => Promise<DriverDiscovery[]>;
+  providerRemovalImpact: (id: ProviderInstanceId) => Promise<ProviderRemovalImpact>;
+  updateProviderAccount: (id: ProviderInstanceId, revision: number, settings: ProviderSettings) => Promise<ProviderInstance>;
   probeProviderHealth: (instanceId?: ProviderInstanceId) => Promise<ProviderInstanceHealth[]>;
   refreshQuotas: (instanceId?: ProviderInstanceId) => Promise<string | null>;
   listDirectory: (params?: Partial<FsListDirParams>) => Promise<FsListDirResult>;
@@ -441,3 +445,8 @@ export function getWorkspaceAggregateStatus(threads: readonly Thread[]): ThreadS
   }
   return "idle";
 }
+
+export type DraftAccount =
+  | { kind: "unselected" }
+  | { kind: "selected"; id: ProviderInstanceId }
+  | { kind: "removed"; id: ProviderInstanceId };
