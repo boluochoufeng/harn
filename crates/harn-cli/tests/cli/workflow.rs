@@ -19,7 +19,7 @@ async fn harn_cli_project_ws_provider_and_thread_workflow_end_to_end() {
     let temp = ShortTempDir::new("cli-e2e");
     let repo_dir = temp.root.join("demo-repo");
     fs::create_dir_all(&repo_dir).unwrap();
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let drivers = DriverRegistry::empty().with_driver(Arc::new(CliFakeDriver));
     let server = DaemonServer::start_with_drivers(&config, drivers)
         .await
@@ -180,7 +180,7 @@ async fn harn_cli_resolves_relative_paths_against_cli_cwd_and_fails_nonzero_on_f
     fs::create_dir_all(&repo_dir).unwrap();
     let canonical_repo = fs::canonicalize(&repo_dir).unwrap();
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(CliFakeDriver)),
@@ -276,7 +276,7 @@ async fn harn_cli_rejects_empty_path_and_removed_provider_home() {
     let work_dir = temp.root.join("caller-cwd");
     fs::create_dir_all(&work_dir).unwrap();
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(CliFakeDriver)),

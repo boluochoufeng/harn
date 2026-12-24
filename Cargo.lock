@@ -3755,6 +3755,7 @@ dependencies = [
 name = "harn-client"
 version = "0.1.0"
 dependencies = [
+ "harn-paths",
  "harn-protocol",
  "serde",
  "serde_json",
@@ -3773,6 +3774,7 @@ dependencies = [
  "futures-util",
  "harn-agent",
  "harn-ledger",
+ "harn-paths",
  "harn-protocol",
  "harn-store",
  "harn-vcs",
@@ -3783,6 +3785,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3812,6 +3815,13 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "harn-paths"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

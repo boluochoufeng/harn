@@ -383,7 +383,8 @@ pub(super) async fn start_daemon(
 ) -> (DaemonServer, RpcClient) {
     let mut registry = DriverRegistry::empty();
     registry.register(Arc::new(CapturingFakeDriver::new(driver_state)));
-    let config = DaemonConfig::from_data_dir(dir.data_dir());
+    let config = DaemonConfig::from_data_dir(dir.data_dir())
+        .expect("short test home fits the Unix socket limit");
     let server = DaemonServer::start_with_drivers_and_vcs(&config, registry, vcs)
         .await
         .expect("daemon should start");

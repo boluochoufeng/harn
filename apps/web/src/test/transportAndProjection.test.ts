@@ -91,14 +91,14 @@ describe("MockTransport Gate 1 state machine invariants", () => {
       protocol_version: PROTOCOL_VERSION,
       client_kind: "web",
     });
-    expect(hello.harnd_version).toBe("0.1.0");
+    expect(hello.daemon.version).toBe("0.1.0");
     expect(hello.latest_event_seq).toBeGreaterThan(0);
 
     const pushed: RpcNotificationEvent[] = [];
     transport.onNotification((n) => pushed.push(n));
 
     const sub = await transport.call(METHOD_SYSTEM_SUBSCRIBE_EVENTS, { after_seq: 0 });
-    expect(sub.subscribed).toBe(true);
+    expect(sub).toEqual({ latest_event_seq: hello.latest_event_seq });
     expect(pushed.some((e) => e.method === NOTIF_EVENT_APPENDED)).toBe(true);
     const snapshotIdx = pushed.findIndex((e) => e.method === NOTIF_CATALOG_SNAPSHOT);
     const firstStatusIdx = pushed.findIndex((e) => e.method === NOTIF_THREAD_STATUS_CHANGED);

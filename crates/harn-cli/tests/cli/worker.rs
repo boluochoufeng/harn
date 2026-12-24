@@ -21,7 +21,8 @@ use crate::support::*;
 
 async fn setup(temp: &ShortTempDir, access: WorkerAccess) -> (DaemonServer, Thread) {
     let repo = init_git_repo(&temp.root.join("repo"), "main");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .expect("short test home fits the Unix socket limit");
     let drivers = DriverRegistry::empty().with_driver(Arc::new(CliFakeDriver));
     let server = DaemonServer::start_with_drivers(&config, drivers)
         .await

@@ -19,7 +19,12 @@ use std::time::Duration;
 use tokio::time;
 
 async fn setup(temp: &ShortTempDir) -> (DaemonServer, Arc<ScriptedFakeDriver>, RpcClient, Thread) {
-    setup_with_config(temp, DaemonConfig::from_data_dir(temp.data_dir())).await
+    setup_with_config(
+        temp,
+        DaemonConfig::from_data_dir(temp.data_dir())
+            .expect("short test home fits the Unix socket limit"),
+    )
+    .await
 }
 
 async fn setup_with_config(
@@ -757,7 +762,8 @@ async fn restart_fails_orphaned_workers_and_quarantines_abandoned_claims() {
     server.shutdown().await.unwrap();
     let driver = Arc::new(ScriptedFakeDriver::new());
     let server = DaemonServer::start_with_drivers(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &DaemonConfig::from_data_dir(temp.data_dir())
+            .expect("short test home fits the Unix socket limit"),
         DriverRegistry::empty().with_driver(driver.clone()),
     )
     .await

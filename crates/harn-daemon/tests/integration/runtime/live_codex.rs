@@ -18,7 +18,7 @@ use crate::common::{RpcClient, ShortTempDir};
 async fn live_codex_isolated_daemon_probe_and_auth_preflight_smoke() {
     let temp = ShortTempDir::new("codex-smoke");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
 
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;

@@ -33,7 +33,7 @@ use crate::common::{RpcClient, ShortTempDir, init_git_repo};
 async fn project_remove_deletes_worktrees_leaf_first_and_reports_catalog_order() {
     let temp = ShortTempDir::new("forest");
     let repo = init_git_repo(&temp.path("repo"), "main");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let telemetry = Arc::new(TeardownTelemetry::default());
     let vcs = Arc::new(InstrumentedGitVcs::new(
         Arc::clone(&telemetry),
@@ -99,7 +99,7 @@ async fn workspace_remove_safe_keep_and_remove_children_atomic_preflight() {
     let temp = ShortTempDir::new("wsremove");
     let repo = init_git_repo(&temp.path("repo"), "main");
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .expect("daemon should start");
@@ -312,7 +312,7 @@ async fn workspace_and_project_remove_tear_down_active_sessions_before_disk_dele
         Duration::ZERO,
     ));
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers_and_vcs(&config, drivers, vcs)
         .await
         .expect("daemon should start");
@@ -766,7 +766,7 @@ async fn concurrent_workspace_mutations_on_same_project_are_serialized() {
         Duration::from_millis(80),
     ));
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers_and_vcs(
         &config,
         DriverRegistry::empty(),
@@ -847,7 +847,7 @@ async fn workspace_remove_during_session_launch_closes_session_before_deleting_w
         Duration::ZERO,
     ));
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers_and_vcs(&config, drivers, vcs)
         .await
         .expect("daemon should start");
@@ -1054,7 +1054,7 @@ async fn workspace_parent_validation_missing_dir_cleanup_and_safe_project_remove
     let repo_a = init_git_repo(&temp.path("repo-a"), "main");
     let repo_b = init_git_repo(&temp.path("repo-b"), "main");
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .expect("daemon should start");
@@ -1221,7 +1221,7 @@ async fn workspace_create_survives_client_disconnect_and_shutdown_drain_beyond_5
     ));
     let create_entered = Arc::clone(&vcs.create_entered);
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers_and_vcs(&config, DriverRegistry::empty(), vcs)
         .await
         .expect("daemon should start");
@@ -1354,7 +1354,7 @@ async fn thread_delete_drains_after_disconnect_before_project_or_workspace_disk_
         let drivers = DriverRegistry::empty()
             .with_driver(Arc::new(HoldingFakeDriver::new(telemetry.clone())));
         let vcs = Arc::new(InstrumentedGitVcs::new(telemetry.clone(), Duration::ZERO));
-        let config = DaemonConfig::from_data_dir(temp.data_dir());
+        let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
         let server = DaemonServer::start_with_drivers_and_vcs(&config, drivers, vcs)
             .await
             .unwrap();

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harn_ledger::{AccountHomes, QuotaAvailability};
-use harn_protocol::ProviderInstanceId;
+use harn_protocol::{DaemonIdentity, ProviderInstanceId};
 use harn_store::{Store, TursoStore};
 use harn_vcs::{GitVcs, WorkspaceVcs};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -24,9 +24,10 @@ use tokio::time;
 use crate::config::{DaemonConfig, prepare_daemon_dirs, validate_loopback_ws_addr};
 use crate::drivers::DriverRegistry;
 use crate::error::DaemonError;
+use crate::ids::next_daemon_instance_id;
+use crate::logging::{self, LogBridge, LogSink};
 use crate::rpc::{serve_connection, serve_ws_connection};
 use crate::runtime::DaemonRuntime;
-use crate::system_probe;
 
 /// Maximum grace window to wait for active client connections to finish during shutdown.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,11 +35,11 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Backoff applied after transient `accept()` errors (such as `EMFILE` or `ECONNABORTED`).
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
-/// RAII guard for the daemon socket advisory lock file.
+/// Releases a daemon advisory lock even across concurrent forks.
 #[derive(Debug)]
-struct SocketLock(fs::File);
+struct FileLock(fs::File);
 
-impl Drop for SocketLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
         // Explicit `LOCK_UN` releases `flock(2)` immediately even if a concurrent thread's
         // `fork()` still holds a pre-`execve` duplicate fd to the same open file description.
@@ -50,11 +51,11 @@ impl Drop for SocketLock {
 struct OwnedSocket {
     path: PathBuf,
     inode: (u64, u64),
-    _lock_file: SocketLock,
+    _lock_file: FileLock,
 }
 
 impl OwnedSocket {
-    fn new(path: PathBuf, lock_file: SocketLock) -> Result<Self, DaemonError> {
+    fn new(path: PathBuf, lock_file: FileLock) -> Result<Self, DaemonError> {
         let meta = fs::symlink_metadata(&path).map_err(|err| {
             DaemonError::io("inspect bound daemon socket", Some(path.clone()), err)
         })?;
@@ -92,8 +93,16 @@ fn socket_lock_path(socket_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn acquire_socket_lock(socket_path: &Path) -> Result<SocketLock, DaemonError> {
-    let lock_path = socket_lock_path(socket_path);
+fn acquire_socket_lock(socket_path: &Path) -> Result<FileLock, DaemonError> {
+    acquire_lock(socket_lock_path(socket_path), || DaemonError::SocketInUse {
+        path: socket_path.to_owned(),
+    })
+}
+
+fn acquire_lock(
+    lock_path: PathBuf,
+    in_use: impl FnOnce() -> DaemonError,
+) -> Result<FileLock, DaemonError> {
     let file = fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -101,15 +110,19 @@ fn acquire_socket_lock(socket_path: &Path) -> Result<SocketLock, DaemonError> {
         .truncate(false)
         .mode(0o600)
         .open(&lock_path)
-        .map_err(|err| DaemonError::io("open daemon socket lock", Some(lock_path.clone()), err))?;
+        .map_err(|err| DaemonError::io("open daemon lock", Some(lock_path.clone()), err))?;
 
     match file.try_lock() {
-        Ok(()) => Ok(SocketLock(file)),
-        Err(fs::TryLockError::WouldBlock) => Err(DaemonError::SocketInUse {
-            path: socket_path.to_path_buf(),
-        }),
+        Ok(()) => {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    DaemonError::io("set daemon lock permissions", Some(lock_path), err)
+                })?;
+            Ok(FileLock(file))
+        }
+        Err(fs::TryLockError::WouldBlock) => Err(in_use()),
         Err(fs::TryLockError::Error(err)) => {
-            Err(DaemonError::io("lock daemon socket", Some(lock_path), err))
+            Err(DaemonError::io("lock daemon file", Some(lock_path), err))
         }
     }
 }
@@ -146,84 +159,63 @@ fn remove_owned_socket(path: &Path, expected_inode: (u64, u64)) -> Result<(), Da
     }
 }
 
-async fn bind_daemon_socket(
-    socket_path: &Path,
-) -> Result<(UnixListener, OwnedSocket), DaemonError> {
-    match fs::symlink_metadata(socket_path) {
-        Ok(meta) if !meta.file_type().is_socket() => {
-            return Err(DaemonError::SocketPathOccupied {
-                path: socket_path.to_path_buf(),
-            });
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(DaemonError::io(
-                "inspect existing daemon socket path",
-                Some(socket_path.to_path_buf()),
-                err,
-            ));
-        }
+fn socket_exists(path: &Path) -> Result<bool, DaemonError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => Ok(true),
+        Ok(_) => Err(DaemonError::SocketPathOccupied {
+            path: path.to_owned(),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(DaemonError::io(
+            "inspect existing daemon socket path",
+            Some(path.to_owned()),
+            err,
+        )),
     }
+}
 
+async fn remove_stale_socket(path: &Path) -> Result<bool, DaemonError> {
+    match UnixStream::connect(path).await {
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(DaemonError::io(
+                "remove stale daemon socket",
+                Some(path.to_owned()),
+                err,
+            )),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() != io::ErrorKind::WouldBlock => Err(DaemonError::io(
+            "probe existing daemon socket",
+            Some(path.to_owned()),
+            err,
+        )),
+        _ => Err(DaemonError::SocketInUse {
+            path: path.to_owned(),
+        }),
+    }
+}
+
+struct BoundSocket {
+    listener: UnixListener,
+    socket: OwnedSocket,
+    data_dir_lock: FileLock,
+    removed_stale: bool,
+}
+
+async fn bind_daemon_socket(config: &DaemonConfig) -> Result<BoundSocket, DaemonError> {
+    prepare_daemon_dirs(config)?;
+    let socket_path = config.socket_path();
+    // Reject occupied paths without leaving a lock file, then recheck under ownership.
+    socket_exists(socket_path)?;
     let lock_file = acquire_socket_lock(socket_path)?;
-
-    match fs::symlink_metadata(socket_path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(DaemonError::SocketPathOccupied {
-                    path: socket_path.to_path_buf(),
-                });
-            }
-
-            match UnixStream::connect(socket_path).await {
-                Ok(stream) => {
-                    drop(stream);
-                    return Err(DaemonError::SocketInUse {
-                        path: socket_path.to_path_buf(),
-                    });
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    return Err(DaemonError::SocketInUse {
-                        path: socket_path.to_path_buf(),
-                    });
-                }
-                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-                    tracing::info!(
-                        path = %socket_path.display(),
-                        "removing stale daemon socket with no active listener"
-                    );
-                    match fs::remove_file(socket_path) {
-                        Ok(()) => {}
-                        Err(remove_err) if remove_err.kind() == io::ErrorKind::NotFound => {}
-                        Err(remove_err) => {
-                            return Err(DaemonError::io(
-                                "remove stale daemon socket",
-                                Some(socket_path.to_path_buf()),
-                                remove_err,
-                            ));
-                        }
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(DaemonError::io(
-                        "probe existing daemon socket",
-                        Some(socket_path.to_path_buf()),
-                        err,
-                    ));
-                }
-            }
+    let data_dir_lock = acquire_lock(config.home().data_dir_lock_path(), || {
+        DaemonError::DataDirInUse {
+            path: config.data_dir().to_owned(),
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(DaemonError::io(
-                "inspect existing daemon socket path",
-                Some(socket_path.to_path_buf()),
-                err,
-            ));
-        }
-    }
+    })?;
+    let removed_stale = socket_exists(socket_path)? && remove_stale_socket(socket_path).await?;
 
     let listener = UnixListener::bind(socket_path).map_err(|err| {
         if err.kind() == io::ErrorKind::AddrInUse {
@@ -247,7 +239,12 @@ async fn bind_daemon_socket(
         ));
     }
 
-    Ok((listener, owned_socket))
+    Ok(BoundSocket {
+        listener,
+        socket: owned_socket,
+        data_dir_lock,
+        removed_stale,
+    })
 }
 
 async fn bind_ws_listener(
@@ -309,6 +306,39 @@ impl Drop for AcceptLoopGuard {
     }
 }
 
+fn daemon_identity(
+    config: &DaemonConfig,
+    ws_local_addr: Option<SocketAddr>,
+) -> Result<DaemonIdentity, DaemonError> {
+    let executable = std::env::current_exe()
+        .map_err(|err| DaemonError::io("locate daemon executable", None, err))?;
+    Ok(DaemonIdentity {
+        instance_id: next_daemon_instance_id(),
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        host_os: std::env::consts::OS.to_owned(),
+        host_arch: std::env::consts::ARCH.to_owned(),
+        data_dir: config.data_dir().display().to_string(),
+        socket_path: config.socket_path().display().to_string(),
+        executable_path: executable.display().to_string(),
+        ws_listen: ws_local_addr.map(|addr| addr.to_string()),
+        launch_origin: config.launch_origin(),
+        logging: logging::destination(config),
+    })
+}
+
+/// Supplies boot metadata to runtime tests without binding a listener.
+#[cfg(test)]
+pub(crate) fn test_identity() -> DaemonIdentity {
+    daemon_identity(&DaemonConfig::from_data_dir("/tmp/h").unwrap(), None).unwrap()
+}
+
+struct DaemonFiles {
+    log: LogSink,
+    data_dir_lock: FileLock,
+    socket: OwnedSocket,
+}
+
 enum ServerStore {
     Owned(TursoStore),
     Shared(Arc<dyn Store>),
@@ -317,7 +347,7 @@ enum ServerStore {
 /// Running `harnd` Unix socket RPC server with pluggable storage and agent drivers.
 ///
 /// Dropping [`DaemonServer`] signals shutdown, aborts the accept loop, and releases the advisory
-/// socket lock without blocking or performing filesystem I/O. Call [`DaemonServer::shutdown`] or
+/// socket and data directory locks without blocking or performing filesystem I/O. Call [`DaemonServer::shutdown`] or
 /// [`DaemonServer::run_until`] for deterministic client draining, active agent session closing,
 /// Turso WAL flush, and async socket pathname cleanup.
 pub struct DaemonServer {
@@ -325,17 +355,16 @@ pub struct DaemonServer {
     accept_loop: AcceptLoopGuard,
     runtime: Arc<DaemonRuntime>,
     store: Option<Arc<TursoStore>>,
-    owned_socket: OwnedSocket,
+    files: DaemonFiles,
     ws_local_addr: Option<SocketAddr>,
-    cgroup_available: bool,
 }
 
 impl fmt::Debug for DaemonServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonServer")
-            .field("socket_path", &self.owned_socket.path())
+            .field("socket_path", &self.files.socket.path())
             .field("ws_local_addr", &self.ws_local_addr)
-            .field("cgroup_available", &self.cgroup_available)
+            .field("cgroup_available", &self.cgroup_available())
             .finish_non_exhaustive()
     }
 }
@@ -348,11 +377,35 @@ impl DaemonServer {
     /// # Errors
     ///
     /// Returns [`DaemonError::SocketInUse`] if another live `harnd` owns the socket,
+    /// [`DaemonError::DataDirInUse`] if another socket owns the same data directory,
     /// [`DaemonError::SocketPathOccupied`] if a non-socket file exists at the socket path,
     /// [`DaemonError::Store`] if opening, migrating, or reconciling Turso fails, or
     /// [`DaemonError::Io`] on filesystem or socket errors.
     pub async fn start(config: &DaemonConfig) -> Result<Self, DaemonError> {
         Self::start_with_drivers(config, DriverRegistry::default_live()).await
+    }
+
+    /// Attaches an installed tracing writer to the owned log before migration and reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same startup errors as [`Self::start`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Drive startup to completion to ensure cleanup of a bound socket on failure.
+    pub async fn start_with_log_bridge(
+        config: &DaemonConfig,
+        bridge: LogBridge,
+    ) -> Result<Self, DaemonError> {
+        Self::start_with_backend(
+            config,
+            None,
+            DriverRegistry::default_live(),
+            Arc::new(GitVcs::new()),
+            Some(bridge),
+        )
+        .await
     }
 
     /// Starts a daemon server backed by `config` with a custom [`DriverRegistry`] and the default
@@ -383,38 +436,7 @@ impl DaemonServer {
         drivers: DriverRegistry,
         vcs: Arc<dyn WorkspaceVcs>,
     ) -> Result<Self, DaemonError> {
-        prepare_daemon_dirs(config)?;
-        let (listener, owned_socket) = bind_daemon_socket(config.socket_path()).await?;
-
-        let ws_bound = match bind_ws_listener(config.ws_listen()).await {
-            Ok(bound) => bound,
-            Err(err) => {
-                let _ = owned_socket.cleanup_async().await;
-                drop(listener);
-                return Err(err);
-            }
-        };
-
-        let store = match open_and_migrate_store(config.db_path()).await {
-            Ok(store) => store,
-            Err(err) => {
-                drop(ws_bound);
-                let _ = owned_socket.cleanup_async().await;
-                drop(listener);
-                return Err(err);
-            }
-        };
-
-        Self::spawn_with_bound(
-            config,
-            listener,
-            owned_socket,
-            ws_bound,
-            ServerStore::Owned(store),
-            drivers,
-            vcs,
-        )
-        .await
+        Self::start_with_backend(config, None, drivers, vcs, None).await
     }
 
     /// Starts a daemon server with a pre-opened [`TursoStore`] and the default live driver
@@ -459,7 +481,7 @@ impl DaemonServer {
         drivers: DriverRegistry,
         vcs: Arc<dyn WorkspaceVcs>,
     ) -> Result<Self, DaemonError> {
-        Self::start_with_backend(config, ServerStore::Owned(store), drivers, vcs).await
+        Self::start_with_backend(config, Some(ServerStore::Owned(store)), drivers, vcs, None).await
     }
 
     /// Starts with a migrated shared store whose caller retains responsibility for closing it.
@@ -474,45 +496,70 @@ impl DaemonServer {
     ) -> Result<Self, DaemonError> {
         Self::start_with_backend(
             config,
-            ServerStore::Shared(store),
+            Some(ServerStore::Shared(store)),
             drivers,
             Arc::new(GitVcs::new()),
+            None,
         )
         .await
     }
 
     async fn start_with_backend(
         config: &DaemonConfig,
-        store: ServerStore,
+        mut store: Option<ServerStore>,
         drivers: DriverRegistry,
         vcs: Arc<dyn WorkspaceVcs>,
+        bridge: Option<LogBridge>,
     ) -> Result<Self, DaemonError> {
-        prepare_daemon_dirs(config)?;
-        let (listener, owned_socket) = bind_daemon_socket(config.socket_path()).await?;
-        let ws_bound = match bind_ws_listener(config.ws_listen()).await {
+        let BoundSocket {
+            listener,
+            socket,
+            data_dir_lock,
+            removed_stale,
+        } = match bind_daemon_socket(config).await {
             Ok(bound) => bound,
             Err(err) => {
-                let _ = owned_socket.cleanup_async().await;
-                drop(listener);
+                close_unstarted_store(store).await;
                 return Err(err);
             }
         };
-        Self::spawn_with_bound(
-            config,
-            listener,
-            owned_socket,
-            ws_bound,
-            store,
-            drivers,
-            vcs,
-        )
-        .await
+        let setup = async {
+            let ws_bound = bind_ws_listener(config.ws_listen()).await?;
+            let log = LogSink::open(config)?;
+            if let Some(bridge) = bridge {
+                bridge.attach(&log);
+            }
+            // Report recovery once both listeners are bound and diagnostics have a destination.
+            if removed_stale {
+                tracing::info!(path = %socket.path().display(), "removed stale daemon socket with no active listener");
+            }
+            let store = match store.take() {
+                Some(store) => store,
+                None => ServerStore::Owned(open_and_migrate_store(&config.db_path()).await?),
+            };
+            Ok((ws_bound, log, store))
+        }
+        .await;
+        let (ws_bound, log, store) = match setup {
+            Ok(bound) => bound,
+            Err(err) => {
+                close_unstarted_store(store).await;
+                let _ = socket.cleanup_async().await;
+                return Err(err);
+            }
+        };
+        let files = DaemonFiles {
+            log,
+            data_dir_lock,
+            socket,
+        };
+        Self::spawn_with_bound(config, listener, files, ws_bound, store, drivers, vcs).await
     }
 
     async fn spawn_with_bound(
         config: &DaemonConfig,
         listener: UnixListener,
-        owned_socket: OwnedSocket,
+        files: DaemonFiles,
         ws_bound: Option<(TcpListener, SocketAddr)>,
         store: ServerStore,
         drivers: DriverRegistry,
@@ -522,7 +569,6 @@ impl DaemonServer {
             Some((tcp, addr)) => (Some(tcp), Some(addr)),
             None => (None, None),
         };
-        let cgroup_available = system_probe::probe_cgroup_v2_available();
         let (backend, store): (Arc<dyn Store>, _) = match store {
             ServerStore::Owned(store) => {
                 let store = Arc::new(store);
@@ -531,19 +577,23 @@ impl DaemonServer {
             ServerStore::Shared(store) => (store, None),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let account_homes = AccountHomes::from_data_dir(config.data_dir());
+        let account_homes = AccountHomes::new(config.accounts_dir());
         let worktrees_dir = config.worktrees_dir();
 
-        let runtime = match DaemonRuntime::initialize(
-            backend,
-            drivers,
-            vcs,
-            account_homes,
-            worktrees_dir,
-            shutdown_tx.clone(),
-            cgroup_available,
-            Some(owned_socket.path().to_path_buf()),
-        )
+        let runtime = match async {
+            let identity = daemon_identity(config, ws_local_addr)?;
+            DaemonRuntime::initialize(
+                backend,
+                drivers,
+                vcs,
+                account_homes,
+                worktrees_dir,
+                shutdown_tx.clone(),
+                identity,
+                Some(files.socket.path().to_path_buf()),
+            )
+            .await
+        }
         .await
         {
             Ok(runtime) => runtime,
@@ -554,7 +604,7 @@ impl DaemonServer {
                 {
                     let _ = unwrapped.close().await;
                 }
-                let _ = owned_socket.cleanup_async().await;
+                let _ = files.socket.cleanup_async().await;
                 drop(listener);
                 return Err(err);
             }
@@ -571,16 +621,15 @@ impl DaemonServer {
             accept_loop: AcceptLoopGuard::new(shutdown_tx, server_task),
             runtime,
             store,
-            owned_socket,
+            files,
             ws_local_addr,
-            cgroup_available,
         })
     }
 
     /// Returns the bound Unix domain socket path.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
-        self.owned_socket.path()
+        self.files.socket.path()
     }
 
     /// Returns the bound loopback WebSocket listener address, if enabled.
@@ -589,10 +638,10 @@ impl DaemonServer {
         self.ws_local_addr
     }
 
-    /// Returns the cached Linux `cgroups v2` availability probe result.
+    /// Returns the cached cgroups v2 probe on Linux and `None` on other hosts.
     #[must_use]
-    pub const fn cgroup_available(&self) -> bool {
-        self.cgroup_available
+    pub fn cgroup_available(&self) -> Option<bool> {
+        self.runtime.cgroup_available()
     }
 
     /// Borrows the underlying [`Store`] handle while the daemon is running.
@@ -613,7 +662,12 @@ impl DaemonServer {
     /// # Errors
     ///
     /// Returns [`DaemonError::Store`] if persistence forced shutdown. Also reports failures
-    /// while joining the accept loop, draining the runtime, closing the store or removing the socket.
+    /// while joining the accept loop, draining the runtime, closing the store, flushing diagnostics,
+    /// or removing the socket.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future aborts the server without completing graceful teardown.
     pub async fn run_until<F>(self, shutdown_signal: F) -> Result<(), DaemonError>
     where
         F: Future<Output = ()>,
@@ -622,7 +676,7 @@ impl DaemonServer {
             mut accept_loop,
             runtime,
             store,
-            owned_socket,
+            files,
             ..
         } = self;
 
@@ -640,7 +694,7 @@ impl DaemonServer {
             None => accept_loop.join_in_place().await,
         };
 
-        finish_shutdown(accept_res, runtime, store, owned_socket).await
+        finish_shutdown(accept_res, runtime, store, files).await
     }
 
     /// Stops accepting new clients, drains active connections, closes active agent sessions,
@@ -649,19 +703,31 @@ impl DaemonServer {
     /// # Errors
     ///
     /// Reports the same fatal storage and teardown errors as [`Self::run_until`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Drive this future to completion to guarantee store closure and socket cleanup.
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         let Self {
             mut accept_loop,
             runtime,
             store,
-            owned_socket,
+            files,
             ..
         } = self;
 
         accept_loop.signal_shutdown();
         let accept_res = accept_loop.join_in_place().await;
 
-        finish_shutdown(accept_res, runtime, store, owned_socket).await
+        finish_shutdown(accept_res, runtime, store, files).await
+    }
+}
+
+async fn close_unstarted_store(store: Option<ServerStore>) {
+    if let Some(ServerStore::Owned(store)) = store
+        && let Err(err) = store.close().await
+    {
+        tracing::warn!(error = %err, "failed to close pre-opened store after startup failure");
     }
 }
 
@@ -678,7 +744,7 @@ async fn finish_shutdown(
     accept_res: Result<Result<UnixListener, DaemonError>, tokio::task::JoinError>,
     runtime: Arc<DaemonRuntime>,
     store: Option<Arc<TursoStore>>,
-    owned_socket: OwnedSocket,
+    files: DaemonFiles,
 ) -> Result<(), DaemonError> {
     let (listener, accept_outcome) = match accept_res {
         Ok(Ok(listener)) => (Some(listener), Ok(())),
@@ -699,12 +765,17 @@ async fn finish_shutdown(
         }),
     };
 
-    let socket_res = owned_socket.cleanup_async().await;
+    tracing::info!("harnd stopped serving");
+    let log_res = files.log.flush();
+    drop(files.log);
+    drop(files.data_dir_lock);
+    let socket_res = files.socket.cleanup_async().await;
     drop(listener);
 
     accept_outcome?;
     runtime_res?;
     store_res?;
+    log_res?;
     socket_res
 }
 
@@ -845,7 +916,7 @@ mod tests {
         let cloned_fd = lock.0.try_clone().unwrap();
         drop(lock);
 
-        // Explicit `LOCK_UN` in `SocketLock::drop` must allow immediate reacquisition while the
+        // Explicit `LOCK_UN` in `FileLock::drop` must allow immediate reacquisition while the
         // duplicate fd is still open.
         let reacquired = acquire_socket_lock(&sock_path);
         assert!(

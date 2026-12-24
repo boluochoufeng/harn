@@ -80,7 +80,9 @@ async fn follow(args: &[&str], script: impl AsyncFnOnce(&mut Peer)) -> Output {
             "cli"
         );
         let metadata = json!({
-            "harnd_version": "test", "host_arch": "test", "host_os": "test", "latest_event_seq": 6
+            "daemon": {"version":"test","host_arch":"test","host_os":"test","instance_id":"dmon_test",
+            "pid":123,"data_dir":"/tmp/h","socket_path":"/tmp/test.sock","executable_path":"/bin/harnd",
+            "ws_listen":null,"launch_origin":"manual","logging":{"kind":"stderr"}}, "latest_event_seq": 6
         });
         send(
             &mut socket,
@@ -142,8 +144,7 @@ impl Peer {
     }
 
     async fn acknowledge(&mut self) {
-        self.reply(json!({"subscribed":true, "latest_event_seq":9}))
-            .await;
+        self.reply(json!({"latest_event_seq":9})).await;
     }
 
     async fn reject(&mut self) {
@@ -310,7 +311,7 @@ async fn queued_terminal_event_precedes_eof() {
 
 #[tokio::test]
 async fn invalid_subscription_results_fail_even_after_a_terminal_event() {
-    for result in [json!({"subscribed":false, "latest_event_seq":9}), json!({})] {
+    for result in [json!({"latest_event_seq":null}), json!({})] {
         let output = follow(&["--json"], async |peer| {
             peer.expect_event(completed()).await;
             peer.reply(result).await;

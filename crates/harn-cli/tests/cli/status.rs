@@ -10,7 +10,7 @@ use crate::support::*;
 #[tokio::test]
 async fn harn_status_human_and_json_end_to_end() {
     let temp = ShortTempDir::new("e2e");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     seed_focus_state(server.store()).await;
 
@@ -37,8 +37,14 @@ async fn harn_status_human_and_json_end_to_end() {
     );
     assert_eq!(json_output.stderr, b"");
 
-    let parsed: SystemStatusResult = serde_json::from_slice(&json_output.stdout)
-        .expect("stdout must be valid SystemStatusResult JSON");
+    let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(report["daemon"]["pid"], std::process::id());
+    assert_eq!(
+        report["daemon"]["socket_path"],
+        socket_path.to_str().unwrap()
+    );
+    assert_eq!(report["latest_event_seq"], 3);
+    let parsed: SystemStatusResult = serde_json::from_value(report["status"].clone()).unwrap();
     assert_eq!(
         parsed.focus_counts,
         FocusCounts {
@@ -50,7 +56,7 @@ async fn harn_status_human_and_json_end_to_end() {
     assert_eq!(parsed.active_turns, 0);
     assert_eq!(parsed.cgroup_available, server.cgroup_available());
     #[cfg(target_os = "linux")]
-    assert!(parsed.memory_rss_bytes > 0);
+    assert!(parsed.memory_rss_bytes.is_some_and(|bytes| bytes > 0));
 
     // 2. `harn status --socket <path>` (human-readable)
     let sock_for_human = socket_path.clone();
@@ -93,9 +99,13 @@ async fn harn_status_human_and_json_end_to_end() {
         "HARN_HOME discovery failed: {}",
         String::from_utf8_lossy(&env_home_output.stderr)
     );
-    let env_home_parsed: SystemStatusResult =
+    let env_home_parsed: serde_json::Value =
         serde_json::from_slice(&env_home_output.stdout).unwrap();
-    assert_eq!(env_home_parsed.focus_counts, parsed.focus_counts);
+    assert_eq!(env_home_parsed["daemon"], report["daemon"]);
+    assert_eq!(
+        env_home_parsed["status"]["focus_counts"],
+        report["status"]["focus_counts"]
+    );
 
     // 4. `HARN_SOCKET` env discovery
     let env_sock_output = tokio::task::spawn_blocking(move || {

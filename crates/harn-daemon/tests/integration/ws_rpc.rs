@@ -149,7 +149,7 @@ impl WsTestClient {
 #[tokio::test]
 async fn ws_bridge_disabled_by_default_and_rejects_non_loopback_addrs() {
     let temp = ShortTempDir::new("default");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     assert_eq!(server.ws_local_addr(), None);
     server.shutdown().await.unwrap();
@@ -157,6 +157,7 @@ async fn ws_bridge_disabled_by_default_and_rejects_non_loopback_addrs() {
     for non_loopback in ["0.0.0.0:4869", "[::]:4869", "10.0.0.1:4869"] {
         let addr: SocketAddr = non_loopback.parse().unwrap();
         let err = DaemonConfig::from_data_dir(temp.data_dir())
+            .unwrap()
             .with_ws_listen(addr)
             .unwrap_err();
         assert!(matches!(err, DaemonError::NonLoopbackWsListenAddr { .. }));
@@ -186,6 +187,7 @@ async fn ws_bridge_disabled_by_default_and_rejects_non_loopback_addrs() {
 async fn ws_handshake_origin_validation_and_mandatory_system_hello() {
     let temp = ShortTempDir::new("origin");
     let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
         .with_ws_listen("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
@@ -238,7 +240,7 @@ async fn ws_handshake_origin_validation_and_mandatory_system_hello() {
             .await
             .expect("loopback Origin should succeed");
         let hello = client.hello(1).await;
-        assert_eq!(hello.harnd_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(hello.daemon.version, env!("CARGO_PKG_VERSION"));
         let status: SystemStatusResult =
             client.call_ok::<(), _>(2, METHOD_SYSTEM_STATUS, None).await;
         assert_eq!(status.active_turns, 0);
@@ -316,6 +318,7 @@ async fn ws_handshake_origin_validation_and_mandatory_system_hello() {
 async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
     let temp = ShortTempDir::new("live");
     let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
         .with_ws_listen("127.0.0.1:0".parse().unwrap())
         .unwrap();
 
@@ -424,7 +427,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             }),
         )
         .await;
-    assert!(sub_res.subscribed);
+    assert_eq!(sub_res.latest_event_seq, hello.latest_event_seq);
     // Replay + full initial projection burst must arrive on the wire BEFORE `subscribe_events` resolves.
     assert_eq!(
         subscriber
@@ -642,6 +645,7 @@ async fn ws_concurrent_rpc_dispatch_unblocks_fast_queries_and_shuts_down_cleanly
     }));
 
     let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
         .with_ws_listen("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let server = DaemonServer::start_with_drivers(&config, drivers)

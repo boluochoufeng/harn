@@ -186,7 +186,7 @@ export function StageOnboardingHero() {
         className="text-[18px] font-semibold tracking-[-0.02em]"
         style={{ color: "var(--harn-fg)" }}
       >
-        Connected to local harnd {wb.hello?.harnd_version ?? ""}
+        Connected to local harnd {wb.hello?.daemon.version ?? ""}
       </h1>
       <p className="mt-1.5 text-[13.5px]" style={{ color: "var(--harn-fg-2)" }}>
         This daemon database is empty. Add a project folder and a provider account to start your

@@ -69,18 +69,19 @@ pub use event::{
 pub use framing::{BoundedLineReader, LineReadError};
 pub use fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 pub use ids::{
-    AnnotationId, ApprovalId, ArtifactId, CheckpointId, ClientRequestId, EnvironmentId, EventSeq,
-    ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
+    AnnotationId, ApprovalId, ArtifactId, CheckpointId, ClientRequestId, DaemonInstanceId,
+    EnvironmentId, EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId,
+    WorkerRunId, WorkspaceId,
 };
 pub use notifications::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
-    FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
-    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END,
-    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED,
-    NOTIF_THREAD_STATUS_CHANGED, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT,
-    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
-    StreamDelta, StreamSnapshotItem, ThreadModelChangedNotification,
-    ThreadQueueChangedNotification, ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
+    NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, NOTIF_WORKER_BATCH_CHANGED,
+    ProjectionSnapshotEndNotification, QuotaUpdatedNotification, StreamDelta, StreamSnapshotItem,
+    ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
     ThreadStreamSnapshotNotification, WorkerBatchChangedNotification,
 };
 pub use project::{
@@ -104,9 +105,9 @@ pub use rpc::{
     encode_ndjson_line,
 };
 pub use system::{
-    ClientKind, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult,
+    ClientKind, DaemonIdentity, DaemonLogging, LaunchOrigin, METHOD_SYSTEM_HELLO,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, SystemHelloParams, SystemHelloResult,
+    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
 };
 pub use thread::{
     CancelTarget, DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,

@@ -421,9 +421,19 @@ export class MockTransport implements RpcTransport {
           });
         }
         return {
-          harnd_version: "0.1.0",
-          host_arch: "x86_64",
-          host_os: "linux",
+          daemon: {
+            instance_id: "dmon_mock",
+            pid: 123,
+            version: "0.1.0",
+            host_arch: "x86_64",
+            host_os: "linux",
+            data_dir: "/home/dev/.harn",
+            socket_path: "/home/dev/.harn/run/harnd.sock",
+            executable_path: "/usr/bin/harnd",
+            ws_listen: null,
+            launch_origin: "manual",
+            logging: { kind: "stderr" },
+          },
           latest_event_seq: this.latestSeq(),
         } as RpcMethodMap[M]["result"];
       }
@@ -511,7 +521,6 @@ export class MockTransport implements RpcTransport {
         }
         this.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
         return {
-          subscribed: true,
           latest_event_seq: this.latestSeq(),
         } as RpcMethodMap[M]["result"];
       }

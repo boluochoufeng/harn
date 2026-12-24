@@ -96,7 +96,7 @@ async fn run_restart_boot1(
 async fn restart_preserves_history_reconciles_interrupted_and_resumes_provider_session() {
     let temp = ShortTempDir::new("restart");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
 
     let (ws_id, resumed_thread_id, interrupted_thread_id, saved_session_id) =
         run_restart_boot1(&config, &repo_dir).await;
@@ -224,7 +224,7 @@ async fn thread_queue_survives_disconnect_and_pauses_on_failure_and_stop() {
     let driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = driver.telemetry();
     let server = DaemonServer::start_with_drivers(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
         DriverRegistry::empty().with_driver(driver),
     )
     .await

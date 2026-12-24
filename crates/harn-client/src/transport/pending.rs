@@ -314,15 +314,8 @@ impl Shared {
             }
             Reply::Subscribe(attempt, tx) => {
                 let result = result.and_then(|value| {
-                    let ack: SystemSubscribeEventsResult = serde_json::from_value(value)
-                        .map_err(|source| ClientError::InvalidPayload { method, source })?;
-                    if !ack.subscribed {
-                        return Err(ClientError::InvalidPayload {
-                            method,
-                            source: serde::de::Error::custom("expected subscribed=true"),
-                        });
-                    }
-                    Ok(ack)
+                    serde_json::from_value(value)
+                        .map_err(|source| ClientError::InvalidPayload { method, source })
                 });
                 if self.commit_subscription(&attempt, &result) {
                     let _ = tx.send(result);
@@ -422,7 +415,6 @@ mod tests {
         let attempt = shared.subscribe().unwrap();
         shared.lock().subscription = Subscription::Dispatched(attempt.id.clone());
         let result = Ok(SystemSubscribeEventsResult {
-            subscribed: true,
             latest_event_seq: harn_protocol::EventSeq::new(42),
         });
         shared.close();

@@ -61,6 +61,7 @@ async fn rejected(server: &DaemonServer, method: &str, params: Value) {
 async fn pending_hello_is_unix_only_and_cannot_dispatch_until_installation() {
     let temp = ShortTempDir::new("early");
     let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
         .with_ws_listen("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let (server, driver, mut client, parent) = setup_with_config(&temp, config).await;

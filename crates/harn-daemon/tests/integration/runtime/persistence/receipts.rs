@@ -205,7 +205,7 @@ async fn disconnected_launch_is_visible_and_provider_failure_cannot_revoke_persi
 #[tokio::test]
 async fn boot_seals_only_unfinished_launches_and_preserves_creation() {
     let temp = ShortTempDir::new("recover");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let boot = || {
         DaemonServer::start_with_drivers(
             &config,

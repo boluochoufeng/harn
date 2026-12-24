@@ -11,9 +11,12 @@ use super::*;
 use crate::common::RpcClient;
 
 async fn fixture(temp: &ShortTempDir) -> (DaemonServer, RpcClient, ThreadId) {
-    let server = DaemonServer::start(&DaemonConfig::from_data_dir(temp.data_dir()))
-        .await
-        .expect("fixture has an isolated writable daemon directory");
+    let server = DaemonServer::start(
+        &DaemonConfig::from_data_dir(temp.data_dir())
+            .expect("short test home fits the Unix socket limit"),
+    )
+    .await
+    .expect("fixture has an isolated writable daemon directory");
     seed_threads_and_events(server.store()).await;
     let client = RpcClient::connect(server.socket_path()).await;
     (

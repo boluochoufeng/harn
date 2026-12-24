@@ -41,7 +41,8 @@ async fn start(
     driver: Arc<ScriptedFakeDriver>,
     fault: Fault,
 ) -> (DaemonServer, Arc<FaultInjectingStore>, RpcClient, Thread) {
-    let config = DaemonConfig::from_data_dir(temp.make_dir("h"));
+    let config = DaemonConfig::from_data_dir(temp.make_dir("h"))
+        .expect("short test home fits the Unix socket limit");
     let inner = TursoStore::open(config.db_path())
         .await
         .expect("fixture directory is writable");
@@ -241,9 +242,12 @@ async fn failed_turn(fault: Fault, prompt: &str) {
         assert_eq!(telemetry.closed_sessions.load(Ordering::Acquire), 1);
         close_store(store).await;
 
-        let recovered = DaemonServer::start(&DaemonConfig::from_data_dir(temp.data_dir()))
-            .await
-            .expect("the recovered store can be reopened");
+        let recovered = DaemonServer::start(
+            &DaemonConfig::from_data_dir(temp.data_dir())
+                .expect("short test home fits the Unix socket limit"),
+        )
+        .await
+        .expect("the recovered store can be reopened");
         assert_error(recovered.store(), &id, &turn, "daemon_restarted").await;
         let queue = &recovered
             .store()
@@ -419,7 +423,8 @@ async fn caller_cancels_orphans_even_when_cached_session_accepts_or_does_not_kno
     let driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = driver.telemetry();
     let server = DaemonServer::start_with_drivers(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &DaemonConfig::from_data_dir(temp.data_dir())
+            .expect("short test home fits the Unix socket limit"),
         DriverRegistry::empty().with_driver(driver),
     )
     .await
@@ -491,7 +496,8 @@ async fn caller_orphan_cancel_closes_restarted_session_before_exposing_idle() {
         .restart_after_interrupt
         .store(true, Ordering::Release);
     let server = DaemonServer::start_with_drivers(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &DaemonConfig::from_data_dir(temp.data_dir())
+            .expect("short test home fits the Unix socket limit"),
         DriverRegistry::empty().with_driver(driver.clone()),
     )
     .await
@@ -694,7 +700,8 @@ async fn caller_orphan_cancel_yields_to_workspace_removal_fence() {
         .restart_after_interrupt
         .store(true, Ordering::Release);
     let server = DaemonServer::start_with_drivers(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &DaemonConfig::from_data_dir(temp.data_dir())
+            .expect("short test home fits the Unix socket limit"),
         DriverRegistry::empty().with_driver(driver.clone()),
     )
     .await

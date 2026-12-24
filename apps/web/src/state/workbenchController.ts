@@ -141,15 +141,15 @@ function synthesizeLocalEnvironment(
   helloRes: SystemHelloResult | null,
   status: EnvironmentConnectionState,
 ): EnvironmentInfo {
-  const os = helloRes?.host_os ?? "local";
-  const arch = helloRes?.host_arch ?? "";
+  const os = helloRes?.daemon.host_os ?? "local";
+  const arch = helloRes?.daemon.host_arch ?? "";
   return {
     id: "local",
     kind: "local",
     label: "Local",
     hostSummary: arch ? `${os}/${arch}` : os,
     arch: arch || "unknown",
-    harndVersion: helloRes?.harnd_version ?? "0.1.0",
+    harndVersion: helloRes?.daemon.version ?? "0.1.0",
     status,
   };
 }

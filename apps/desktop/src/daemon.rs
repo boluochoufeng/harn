@@ -22,3 +22,21 @@ pub(crate) enum Operation {
     /// Acquires the reviewed scope before submitting a destructive request.
     Remove(crate::catalog::RemovalScope),
 }
+
+/// Supplies consistent host metadata for desktop handshake fixtures.
+#[cfg(test)]
+pub(crate) fn test_identity(version: &str) -> harn_protocol::DaemonIdentity {
+    harn_protocol::DaemonIdentity {
+        instance_id: harn_protocol::DaemonInstanceId::try_new("dmon_test").unwrap(),
+        version: version.into(),
+        host_arch: "aarch64".into(),
+        host_os: "macos".into(),
+        pid: 123,
+        data_dir: "/tmp/harn".into(),
+        socket_path: "/tmp/harnd.sock".into(),
+        executable_path: "/bin/harnd".into(),
+        ws_listen: None,
+        launch_origin: harn_protocol::LaunchOrigin::Manual,
+        logging: harn_protocol::DaemonLogging::Stderr,
+    }
+}

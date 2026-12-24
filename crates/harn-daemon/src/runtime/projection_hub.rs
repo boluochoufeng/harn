@@ -2,11 +2,10 @@
 
 use harn_protocol::{
     AutoWakeHold, CatalogChangedNotification, CatalogSnapshotNotification,
-    EventAppendedNotification, FocusCountsChangedNotification, ProjectionSnapshotEndNotification,
-    QuotaUpdatedNotification, ThreadId, ThreadModelChangedNotification, ThreadQueue,
-    ThreadQueueChangedNotification, ThreadStatus, ThreadStatusChangedNotification,
-    ThreadStreamSnapshotNotification, WorkerBatchChangedNotification, WorkerBatchSummary,
-    WorkspaceId,
+    EventAppendedNotification, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
+    ThreadId, ThreadModelChangedNotification, ThreadQueue, ThreadQueueChangedNotification,
+    ThreadStatus, ThreadStatusChangedNotification, ThreadStreamSnapshotNotification,
+    WorkerBatchChangedNotification, WorkerBatchSummary, WorkspaceId,
 };
 use harn_store::{Store, StoreError};
 use tokio::sync::{
@@ -219,9 +218,7 @@ impl ProjectionHub {
             );
         }
         let counts = store.focus_counts().await?;
-        out.push(BroadcastMessage::FocusCountsChanged(
-            FocusCountsChangedNotification::from(counts),
-        ));
+        out.push(BroadcastMessage::FocusCountsChanged(counts));
         out.extend(
             quotas
                 .snapshots()

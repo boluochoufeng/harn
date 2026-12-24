@@ -7,9 +7,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harn_protocol::{
-    AnnotationId, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId,
-    WorkspaceId,
+    AnnotationId, DaemonInstanceId, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId,
+    WorkerRunId, WorkspaceId,
 };
+
+/// Generates an independent boot identity even across rapid process restarts.
+///
+/// # Panics
+///
+/// Panics if the OS cannot supply UUID randomness or the protocol rejects a prefixed UUID.
+pub(crate) fn next_daemon_instance_id() -> DaemonInstanceId {
+    DaemonInstanceId::try_new(format!("dmon_{}", uuid::Uuid::new_v4().simple()))
+        .expect("a prefixed lowercase UUID satisfies the protocol identifier grammar")
+}
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PROCESS_SALT: OnceLock<u16> = OnceLock::new();

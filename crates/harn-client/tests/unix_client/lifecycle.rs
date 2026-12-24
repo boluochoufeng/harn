@@ -133,7 +133,7 @@ async fn close_with_full_notification_queue_still_drains_cleanly() {
 async fn cancelling_hello_leaves_no_background_socket_owner() {
     let socket = TempSocket::new();
     let listener = socket.bind();
-    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let mut peer = {
         let mut connect = std::pin::pin!(DaemonClient::connect(&cfg));
         tokio::select! {

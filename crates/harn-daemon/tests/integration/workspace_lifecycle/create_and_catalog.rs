@@ -20,7 +20,7 @@ use crate::common::{RpcClient, ShortTempDir, git_in, init_git_repo, init_unborn_
 #[tokio::test]
 async fn project_add_detects_default_branch_handles_unborn_plain_dirs_and_canonicalizes() {
     let temp = ShortTempDir::new("projadd");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .expect("daemon should start");
@@ -127,7 +127,7 @@ async fn project_root_uses_the_directory_branch_independently_of_the_project_bas
     git_in(&bare, &["init", "--bare"]);
     let custom = init_git_repo(&temp.path("custom"), "topic");
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .unwrap();
@@ -164,7 +164,7 @@ async fn project_root_uses_the_directory_branch_independently_of_the_project_bas
 async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers() {
     let temp = ShortTempDir::new("catalog");
     let repo = init_git_repo(&temp.path("repo"), "main");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     let mut caller = RpcClient::connect(server.socket_path()).await;
     let mut sibling = RpcClient::connect(server.socket_path()).await;
@@ -271,7 +271,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let temp = ShortTempDir::new("prompts");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
     let account: ProviderAddInstanceResult = client
@@ -328,7 +328,7 @@ async fn workspace_create_new_child_existing_branch_in_use_and_root_protection()
     // Create an extra local branch `alt` (not checked out) for linked checkout testing.
     git_in(&repo, &["branch", "alt"]);
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .expect("daemon should start");
@@ -518,7 +518,7 @@ async fn workspace_create_new_child_existing_branch_in_use_and_root_protection()
 async fn project_folder_excludes_managed_paths_but_accepts_external_worktrees() {
     let temp = ShortTempDir::new("boundary");
     let repo = init_git_repo(&temp.path("repo"), "main");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .unwrap();
@@ -615,7 +615,7 @@ async fn automatic_branch_retries_only_collisions_and_refreshes_target() {
     use std::sync::{Arc, atomic::Ordering};
     let temp = ShortTempDir::new("auto");
     let repo = init_git_repo(&temp.path("repo"), "main");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let vcs = Arc::new(InstrumentedGitVcs::new(
         Arc::new(TeardownTelemetry::default()),
         std::time::Duration::ZERO,

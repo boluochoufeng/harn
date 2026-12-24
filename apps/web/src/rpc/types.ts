@@ -17,7 +17,7 @@ import type {
   CatalogSnapshotNotification,
   EnvironmentId,
   EventAppendedNotification,
-  FocusCountsChangedNotification,
+  FocusCounts,
   FsListDirParams,
   FsListDirResult,
   METHOD_ANNOTATION_CREATE,
@@ -278,7 +278,7 @@ export type RpcNotificationEvent =
   | { method: typeof NOTIF_THREAD_STREAM_DELTA; params: ThreadStreamDeltaNotification }
   | { method: typeof NOTIF_THREAD_STREAM_SNAPSHOT; params: ThreadStreamSnapshotNotification }
   | { method: typeof NOTIF_THREAD_STATUS_CHANGED; params: ThreadStatusChangedNotification }
-  | { method: typeof NOTIF_FOCUS_COUNTS_CHANGED; params: FocusCountsChangedNotification }
+  | { method: typeof NOTIF_FOCUS_COUNTS_CHANGED; params: FocusCounts }
   | { method: typeof NOTIF_QUOTA_UPDATED; params: QuotaUpdatedNotification };
 
 export class HarnRpcError extends Error {

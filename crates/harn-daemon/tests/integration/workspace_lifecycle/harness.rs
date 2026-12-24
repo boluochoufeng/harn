@@ -12,8 +12,8 @@ use harn_agent::{
     TurnRequest,
 };
 use harn_protocol::{
-    ApprovalDecision, ApprovalId, DriverKind, FocusCounts, FocusCountsChangedNotification,
-    NOTIF_FOCUS_COUNTS_CHANGED, RemoveMode, TurnId,
+    ApprovalDecision, ApprovalId, DriverKind, FocusCounts, NOTIF_FOCUS_COUNTS_CHANGED, RemoveMode,
+    TurnId,
 };
 use harn_vcs::{
     BoxFuture as VcsBoxFuture, ChildWorktreeSpec, CreatedWorkspace, DiffDetail, GitVcs,
@@ -422,10 +422,10 @@ pub(super) async fn wait_for_focus_counts(client: &mut RpcClient, expected: Focu
             .await
             .expect("timed out waiting for notification");
         if notif.method == NOTIF_FOCUS_COUNTS_CHANGED {
-            let counts: FocusCountsChangedNotification =
+            let counts: FocusCounts =
                 serde_json::from_value(notif.params.expect("focus notification must have params"))
                     .expect("focus notification should deserialize");
-            if FocusCounts::from(counts) == expected {
+            if counts == expected {
                 return;
             }
         }

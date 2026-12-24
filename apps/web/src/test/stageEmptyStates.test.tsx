@@ -25,6 +25,8 @@ import {
   type RpcTransport,
 } from "@/rpc";
 import { WorkbenchProvider } from "@/state/workbenchStore";
+import { DaemonSettingsSection } from "@/components/modals/settings/GeneralAndDaemonSections";
+import { testDaemon } from "./daemonFixture";
 
 class StubEndpointTransport implements RpcTransport {
   readonly mode = "websocket" as const;
@@ -44,9 +46,7 @@ class StubEndpointTransport implements RpcTransport {
         throw new Error(`Cannot connect to harnd at ${this.endpoint ?? "/ws"}`);
       }
       const result: SystemHelloResult = {
-        harnd_version: "0.1.0",
-        host_arch: "x86_64",
-        host_os: "linux",
+        daemon: testDaemon,
         latest_event_seq: 0,
       };
       return result as unknown as RpcMethodMap[M]["result"];
@@ -55,8 +55,8 @@ class StubEndpointTransport implements RpcTransport {
       const result: SystemStatusResult = {
         focus_counts: { needs_decision: 0, ready: 0, error: 0 },
         active_turns: 0,
-        memory_rss_bytes: 0,
-        cgroup_available: false,
+        memory_rss_bytes: null,
+        cgroup_available: null,
       };
       return result as unknown as RpcMethodMap[M]["result"];
     }
@@ -75,7 +75,7 @@ class StubEndpointTransport implements RpcTransport {
       for (const event of events) {
         for (const listener of this.listeners) listener(event);
       }
-      const result: SystemSubscribeEventsResult = { subscribed: true, latest_event_seq: 0 };
+      const result: SystemSubscribeEventsResult = { latest_event_seq: 0 };
       return result as unknown as RpcMethodMap[M]["result"];
     }
     throw new Error(`Unexpected RPC method in stub transport: ${method}`);
@@ -97,6 +97,17 @@ class StubEndpointTransport implements RpcTransport {
 
   close(): void {}
 }
+
+it("distinguishes an unavailable RSS measurement from unsupported cgroups", async () => {
+  render(
+    <WorkbenchProvider transport={new StubEndpointTransport({})}>
+      <DaemonSettingsSection />
+    </WorkbenchProvider>,
+  );
+  expect(await screen.findByText("Unsupported")).toBeInTheDocument();
+  expect(screen.getByText("Unavailable")).toBeInTheDocument();
+  expect(screen.getByText("harnd 0.1.0")).toBeInTheDocument();
+});
 
 describe("StageEmptyStates connection retry hints", () => {
   it("extracts host:port only for explicit plain ws numeric loopback endpoints with nonzero port", () => {

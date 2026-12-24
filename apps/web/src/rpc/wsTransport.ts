@@ -16,7 +16,7 @@ import {
   type CatalogChangedNotification,
   type CatalogSnapshotNotification,
   type EventAppendedNotification,
-  type FocusCountsChangedNotification,
+  type FocusCounts,
   type JsonValue,
   type QuotaUpdatedNotification,
   type RpcFrame,
@@ -306,7 +306,7 @@ export class WebSocketRpcTransport implements RpcTransport {
     } else if (method === NOTIF_THREAD_STATUS_CHANGED) {
       event = { method, params: params as ThreadStatusChangedNotification };
     } else if (method === NOTIF_FOCUS_COUNTS_CHANGED) {
-      event = { method, params: params as FocusCountsChangedNotification };
+      event = { method, params: params as FocusCounts };
     } else if (method === NOTIF_QUOTA_UPDATED) {
       event = { method, params: params as QuotaUpdatedNotification };
     }

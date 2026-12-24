@@ -5,58 +5,81 @@ use std::fs::{self, DirBuilder};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use harn_paths::{DaemonPaths, HarnHome, PathResolutionError, resolve_daemon_paths_with_env};
+use harn_protocol::LaunchOrigin;
+
 use crate::error::DaemonError;
-
-/// Environment variable overriding the default `~/.harn` data directory.
-pub const ENV_HARN_HOME: &str = "HARN_HOME";
-
-/// Environment variable overriding the default `<data_dir>/run/harnd.sock` socket path.
-pub const ENV_HARN_SOCKET: &str = "HARN_SOCKET";
 
 /// Environment variable enabling the optional loopback-only WebSocket JSON-RPC listener.
 pub const ENV_HARN_WS_LISTEN: &str = "HARN_WS_LISTEN";
 
-const DEFAULT_HOME_DIR_NAME: &str = ".harn";
-const DEFAULT_DB_FILENAME: &str = "state.db";
-const DEFAULT_RUN_DIR_NAME: &str = "run";
-const DEFAULT_SOCKET_FILENAME: &str = "harnd.sock";
-const DEFAULT_WORKTREES_DIR_NAME: &str = "worktrees";
+/// Collects explicit startup settings before environment resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonOptions {
+    /// Overrides the persistent state directory.
+    pub data_dir: Option<PathBuf>,
+    /// Overrides the Unix listener independently of the state directory.
+    pub socket: Option<PathBuf>,
+    /// Overrides the loopback address supplied through HARN_WS_LISTEN.
+    pub ws_listen: Option<String>,
+    /// Identifies the application requesting startup.
+    pub launch_origin: LaunchOrigin,
+    /// Enables rolling diagnostics at the supplied location.
+    pub log_file: Option<PathBuf>,
+}
 
-/// Resolved filesystem paths and optional loopback listener settings used by [`crate::DaemonServer`].
+/// Holds resolved startup settings for [`crate::DaemonServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
-    data_dir: PathBuf,
-    db_path: PathBuf,
-    socket_path: PathBuf,
+    paths: DaemonPaths,
     ws_listen: Option<SocketAddr>,
+    launch_origin: LaunchOrigin,
+    log_file: Option<PathBuf>,
 }
 
 impl DaemonConfig {
-    /// Builds a configuration anchored at `data_dir`, using `<data_dir>/state.db` and
-    /// `<data_dir>/run/harnd.sock`, with the optional WebSocket bridge disabled.
-    #[must_use]
-    pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Self {
-        let data_dir = data_dir.into();
-        let db_path = data_dir.join(DEFAULT_DB_FILENAME);
-        let socket_path = data_dir
-            .join(DEFAULT_RUN_DIR_NAME)
-            .join(DEFAULT_SOCKET_FILENAME);
-        Self {
-            data_dir,
-            db_path,
-            socket_path,
-            ws_listen: None,
-        }
+    /// Uses the specified home and default socket without consulting environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Reports an empty directory, inaccessible working directory, or oversized socket path.
+    pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Result<Self, DaemonError> {
+        Self::resolve_with_env(
+            DaemonOptions {
+                data_dir: Some(data_dir.into()),
+                ..Default::default()
+            },
+            |_| None,
+        )
     }
 
-    /// Overrides the Unix socket path while keeping `data_dir` and `db_path`.
+    /// Selects an independent Unix socket for this home.
     ///
-    /// Custom socket paths should be placed inside a private (`0700`) directory so other local
-    /// users cannot traverse to the socket path.
+    /// # Errors
+    ///
+    /// Reports an invalid endpoint or inaccessible working directory.
+    pub fn with_socket_path(mut self, socket_path: impl AsRef<Path>) -> Result<Self, DaemonError> {
+        self.paths =
+            harn_paths::resolve_daemon_paths(Some(self.data_dir()), Some(socket_path.as_ref()))?;
+        Ok(self)
+    }
+
+    /// Records which application requested this boot.
     #[must_use]
-    pub fn with_socket_path(mut self, socket_path: impl Into<PathBuf>) -> Self {
-        self.socket_path = socket_path.into();
+    pub fn with_launch_origin(mut self, origin: LaunchOrigin) -> Self {
+        self.launch_origin = origin;
         self
+    }
+
+    /// Enables rolling diagnostics at the specified path.
+    ///
+    /// # Errors
+    ///
+    /// Reports an empty path or inaccessible working directory.
+    pub fn with_log_file(mut self, path: impl AsRef<Path>) -> Result<Self, DaemonError> {
+        let cwd = std::env::current_dir().map_err(PathResolutionError::CurrentDir)?;
+        self.log_file = Some(resolve_log_file(&cwd, path.as_ref())?);
+        Ok(self)
     }
 
     /// Enables the loopback-only WebSocket JSON-RPC bridge on `addr`.
@@ -70,84 +93,87 @@ impl DaemonConfig {
         Ok(self)
     }
 
-    /// Resolves daemon paths and optional WebSocket listener settings from CLI overrides,
-    /// environment variables (`HARN_HOME`, `HARN_SOCKET`, `HARN_WS_LISTEN`), and `$HOME/.harn`.
+    /// Applies explicit startup settings before environment defaults.
     ///
     /// # Errors
     ///
-    /// Returns [`DaemonError::MissingHomeDir`] if no data directory override is provided and
-    /// neither `HARN_HOME` nor `HOME` is set, [`DaemonError::InvalidWsListenAddr`] if the
-    /// WebSocket address cannot be parsed, or [`DaemonError::NonLoopbackWsListenAddr`] if it does
-    /// not resolve to a loopback IP address.
-    pub fn resolve(
-        data_dir_override: Option<PathBuf>,
-        socket_override: Option<PathBuf>,
-        ws_listen_override: Option<String>,
-    ) -> Result<Self, DaemonError> {
-        Self::resolve_with_env(
-            data_dir_override,
-            socket_override,
-            ws_listen_override,
-            |key| std::env::var_os(key),
-        )
+    /// Reports invalid paths, malformed addresses, and non-loopback listeners.
+    pub fn resolve(options: DaemonOptions) -> Result<Self, DaemonError> {
+        Self::resolve_with_env(options, |key| std::env::var_os(key))
     }
 
     fn resolve_with_env(
-        data_dir_override: Option<PathBuf>,
-        socket_override: Option<PathBuf>,
-        ws_listen_override: Option<String>,
-        get_env: impl Fn(&str) -> Option<OsString>,
+        options: DaemonOptions,
+        mut get_env: impl FnMut(&str) -> Option<OsString>,
     ) -> Result<Self, DaemonError> {
-        let data_dir = if let Some(dir) = data_dir_override {
-            dir
-        } else if let Some(harn_home) = non_empty_env(&get_env, ENV_HARN_HOME) {
-            PathBuf::from(harn_home)
-        } else if let Some(home) = non_empty_env(&get_env, "HOME") {
-            PathBuf::from(home).join(DEFAULT_HOME_DIR_NAME)
-        } else {
-            return Err(DaemonError::MissingHomeDir);
-        };
+        let cwd = std::env::current_dir().map_err(PathResolutionError::CurrentDir)?;
+        let paths = resolve_daemon_paths_with_env(
+            options.data_dir.as_deref(),
+            options.socket.as_deref(),
+            &cwd,
+            &mut get_env,
+        )?;
+        let ws_listen = options
+            .ws_listen
+            .map(OsString::from)
+            .or_else(|| get_env(ENV_HARN_WS_LISTEN).filter(|raw| !raw.is_empty()))
+            .map(|raw| {
+                let value = raw
+                    .into_string()
+                    .map_err(|raw| DaemonError::InvalidWsListenAddr {
+                        value: raw.to_string_lossy().into_owned(),
+                        reason: "environment variable is not valid UTF-8".into(),
+                    })?;
+                parse_loopback_ws_addr(&value)
+            })
+            .transpose()?;
+        let log_file = options
+            .log_file
+            .as_deref()
+            .map(|path| resolve_log_file(&cwd, path))
+            .transpose()?;
+        Ok(Self {
+            paths,
+            ws_listen,
+            launch_origin: options.launch_origin,
+            log_file,
+        })
+    }
 
-        let mut config = Self::from_data_dir(data_dir);
-        if let Some(socket_path) = socket_override {
-            config.socket_path = socket_path;
-        } else if let Some(env_socket) = non_empty_env(&get_env, ENV_HARN_SOCKET) {
-            config.socket_path = PathBuf::from(env_socket);
-        }
+    /// Returns the application responsible for this boot.
+    #[must_use]
+    pub fn launch_origin(&self) -> LaunchOrigin {
+        self.launch_origin
+    }
 
-        if let Some(raw_ws) = ws_listen_override {
-            let addr = parse_loopback_ws_addr(&raw_ws)?;
-            config.ws_listen = Some(addr);
-        } else if let Some(env_ws) = non_empty_env(&get_env, ENV_HARN_WS_LISTEN) {
-            let raw_ws = env_ws
-                .into_string()
-                .map_err(|raw| DaemonError::InvalidWsListenAddr {
-                    value: raw.to_string_lossy().into_owned(),
-                    reason: "environment variable is not valid UTF-8".to_owned(),
-                })?;
-            let addr = parse_loopback_ws_addr(&raw_ws)?;
-            config.ws_listen = Some(addr);
-        }
+    /// Returns the active file path when rolling diagnostics are enabled.
+    #[must_use]
+    pub fn log_file(&self) -> Option<&Path> {
+        self.log_file.as_deref()
+    }
 
-        Ok(config)
+    /// Borrows the resolved daemon layout.
+    #[must_use]
+    pub fn home(&self) -> &HarnHome {
+        self.paths.home()
     }
 
     /// Returns the daemon data directory (default `~/.harn`).
     #[must_use]
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        self.home().data_dir()
     }
 
     /// Returns the embedded Turso database file path (`<data_dir>/state.db`).
     #[must_use]
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
+    pub fn db_path(&self) -> PathBuf {
+        self.home().db_path()
     }
 
     /// Returns the Unix domain socket path (default `<data_dir>/run/harnd.sock`).
     #[must_use]
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.paths.socket_path()
     }
 
     /// Returns the optional loopback WebSocket JSON-RPC bind address, if enabled.
@@ -159,16 +185,32 @@ impl DaemonConfig {
     /// Returns the directory holding per-account isolated credential homes (`<data_dir>/accounts`).
     #[must_use]
     pub fn accounts_dir(&self) -> PathBuf {
-        self.data_dir.join(harn_ledger::ACCOUNTS_DIR_NAME)
+        self.home().accounts_dir()
     }
 
     /// Returns the directory holding daemon-managed linked Git worktrees (`<data_dir>/worktrees`).
     #[must_use]
     pub fn worktrees_dir(&self) -> PathBuf {
-        self.data_dir.join(DEFAULT_WORKTREES_DIR_NAME)
+        self.home().worktrees_dir()
     }
 }
 
+fn resolve_log_file(cwd: &Path, path: &Path) -> Result<PathBuf, DaemonError> {
+    if path.to_str().is_some_and(|value| value.trim().is_empty()) {
+        return Err(DaemonError::io(
+            "resolve log file",
+            Some(path.to_owned()),
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "blank log file path"),
+        ));
+    }
+    Ok(cwd.join(path))
+}
+
+/// Restricts the unauthenticated WebSocket bridge to loopback.
+///
+/// # Errors
+///
+/// Returns [`DaemonError::NonLoopbackWsListenAddr`] for a non-loopback IP.
 pub(crate) fn validate_loopback_ws_addr(addr: SocketAddr) -> Result<(), DaemonError> {
     if !addr.ip().is_loopback() {
         return Err(DaemonError::NonLoopbackWsListenAddr { addr });
@@ -188,32 +230,37 @@ fn parse_loopback_ws_addr(raw: &str) -> Result<SocketAddr, DaemonError> {
     Ok(addr)
 }
 
-fn non_empty_env(get_env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<OsString> {
-    get_env(key).filter(|val| !val.is_empty())
-}
-
 /// Ensures `data_dir` and the socket parent directory exist with mode `0o700` on Unix.
 ///
 /// Newly created directories inherit mode `0o700` from `DirBuilder`. Explicit `chmod 0700`
 /// hardening is applied only to `data_dir` and socket parent directories whose canonicalized path
 /// lies within canonicalized `data_dir`, leaving external shared directories (such as `/tmp`,
 /// `<data_dir>/../shared`, or `<data_dir>/missing/../../shared`) untouched.
+///
+/// # Errors
+///
+/// Reports directory creation, canonicalization, or permission failures.
 pub(crate) fn prepare_daemon_dirs(config: &DaemonConfig) -> Result<(), DaemonError> {
     create_private_dir(config.data_dir())?;
     #[cfg(unix)]
     harden_dir_permissions(config.data_dir())?;
 
-    if let Some(socket_parent) = config.socket_path().parent()
-        && !socket_parent.as_os_str().is_empty()
-    {
-        create_private_dir(socket_parent)?;
+    prepare_parent(config.socket_path(), config.data_dir())
+}
 
+/// Creates a private parent and hardens existing directories only within the daemon home.
+///
+/// # Errors
+///
+/// Reports directory creation, canonicalization, or permission errors.
+pub(crate) fn prepare_parent(path: &Path, data_dir: &Path) -> Result<(), DaemonError> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
         #[cfg(unix)]
-        if is_within_canonical_dir(socket_parent, config.data_dir())? {
-            harden_dir_permissions(socket_parent)?;
+        if is_within_canonical_dir(parent, data_dir)? {
+            harden_dir_permissions(parent)?;
         }
     }
-
     Ok(())
 }
 
@@ -263,7 +310,7 @@ fn is_within_canonical_dir(candidate: &Path, root: &Path) -> Result<bool, Daemon
     })?;
     let canon_candidate = fs::canonicalize(candidate).map_err(|err| {
         DaemonError::io(
-            "canonicalize socket parent directory",
+            "canonicalize daemon file parent directory",
             Some(candidate.to_path_buf()),
             err,
         )
@@ -275,108 +322,40 @@ fn is_within_canonical_dir(candidate: &Path, root: &Path) -> Result<bool, Daemon
 mod tests {
     use super::*;
 
-    #[test]
-    fn resolves_default_paths_from_home() {
-        let cfg = DaemonConfig::resolve_with_env(None, None, None, |key| match key {
-            "HOME" => Some(OsString::from("/home/tester")),
-            _ => None,
-        })
-        .unwrap();
-
-        assert_eq!(cfg.data_dir(), Path::new("/home/tester/.harn"));
-        assert_eq!(cfg.db_path(), Path::new("/home/tester/.harn/state.db"));
-        assert_eq!(
-            cfg.socket_path(),
-            Path::new("/home/tester/.harn/run/harnd.sock")
-        );
-        assert_eq!(cfg.ws_listen(), None);
+    fn resolve_ws(addr: Option<&str>) -> Result<DaemonConfig, DaemonError> {
+        DaemonConfig::resolve_with_env(
+            DaemonOptions {
+                data_dir: Some("/tmp/h".into()),
+                ws_listen: addr.map(str::to_owned),
+                ..Default::default()
+            },
+            |key| (key == ENV_HARN_WS_LISTEN).then(|| "127.0.0.1:4869".into()),
+        )
     }
 
     #[test]
-    fn env_and_cli_overrides_follow_precedence() {
-        let cfg =
-            DaemonConfig::resolve_with_env(Some(PathBuf::from("/cli/data")), None, None, |key| {
-                match key {
-                    "HOME" => Some(OsString::from("/home/tester")),
-                    ENV_HARN_HOME => Some(OsString::from("/env/harn")),
-                    ENV_HARN_SOCKET => Some(OsString::from("/env/custom.sock")),
-                    ENV_HARN_WS_LISTEN => Some(OsString::from("127.0.0.1:4869")),
-                    _ => None,
-                }
-            })
-            .unwrap();
-
-        assert_eq!(cfg.data_dir(), Path::new("/cli/data"));
-        assert_eq!(cfg.db_path(), Path::new("/cli/data/state.db"));
-        assert_eq!(cfg.socket_path(), Path::new("/env/custom.sock"));
-        assert_eq!(cfg.ws_listen(), Some("127.0.0.1:4869".parse().unwrap()));
-
-        let cfg_cli_overrides = DaemonConfig::resolve_with_env(
-            None,
-            Some(PathBuf::from("/cli/override.sock")),
-            Some("[::1]:4870".to_owned()),
-            |key| match key {
-                ENV_HARN_HOME => Some(OsString::from("/env/harn")),
-                ENV_HARN_SOCKET => Some(OsString::from("/env/custom.sock")),
-                ENV_HARN_WS_LISTEN => Some(OsString::from("127.0.0.1:4869")),
-                _ => None,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(cfg_cli_overrides.data_dir(), Path::new("/env/harn"));
+    fn ws_override_precedes_environment() {
         assert_eq!(
-            cfg_cli_overrides.socket_path(),
-            Path::new("/cli/override.sock")
+            resolve_ws(None).unwrap().ws_listen(),
+            Some("127.0.0.1:4869".parse().unwrap())
         );
         assert_eq!(
-            cfg_cli_overrides.ws_listen(),
+            resolve_ws(Some("[::1]:4870")).unwrap().ws_listen(),
             Some("[::1]:4870".parse().unwrap())
         );
     }
 
     #[test]
-    fn empty_env_vars_fall_back_and_missing_home_errors() {
-        let err = DaemonConfig::resolve_with_env(None, None, None, |key| match key {
-            ENV_HARN_HOME | "HOME" => Some(OsString::new()),
-            _ => None,
-        })
-        .unwrap_err();
-
-        assert!(matches!(err, DaemonError::MissingHomeDir));
-    }
-
-    #[test]
     fn rejects_non_loopback_and_malformed_ws_listen_addresses() {
         for bad in ["0.0.0.0:4869", "[::]:4869", "192.168.1.5:4869"] {
-            let err = DaemonConfig::resolve_with_env(
-                Some(PathBuf::from("/tmp/h")),
-                None,
-                Some(bad.to_owned()),
-                |_| None,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(err, DaemonError::NonLoopbackWsListenAddr { .. }),
-                "expected NonLoopbackWsListenAddr for {bad}, got {err:?}"
-            );
+            assert!(matches!(
+                resolve_ws(Some(bad)),
+                Err(DaemonError::NonLoopbackWsListenAddr { .. })
+            ));
         }
-
-        let err = DaemonConfig::from_data_dir("/tmp/h")
-            .with_ws_listen("0.0.0.0:4869".parse().unwrap())
-            .unwrap_err();
-        assert!(matches!(err, DaemonError::NonLoopbackWsListenAddr { .. }));
-
-        let bad_syntax = DaemonConfig::resolve_with_env(
-            Some(PathBuf::from("/tmp/h")),
-            None,
-            Some("localhost:4869".to_owned()),
-            |_| None,
-        )
-        .unwrap_err();
         assert!(matches!(
-            bad_syntax,
-            DaemonError::InvalidWsListenAddr { .. }
+            resolve_ws(Some("localhost:4869")),
+            Err(DaemonError::InvalidWsListenAddr { .. })
         ));
     }
 }

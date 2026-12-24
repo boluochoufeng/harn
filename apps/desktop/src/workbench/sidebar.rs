@@ -128,9 +128,9 @@ impl WorkbenchView {
                 DaemonConnectionState::Connected { snapshot, sync } => match sync {
                     ConnectedSyncState::Idle => format!(
                         "Local · harnd v{} · {}/{} · {} active",
-                        snapshot.hello.harnd_version,
-                        snapshot.hello.host_os,
-                        snapshot.hello.host_arch,
+                        snapshot.hello.daemon.version,
+                        snapshot.hello.daemon.host_os,
+                        snapshot.hello.daemon.host_arch,
                         snapshot
                             .status
                             .as_ref()
@@ -139,7 +139,7 @@ impl WorkbenchView {
                     ConnectedSyncState::Refreshing => {
                         format!(
                             "Local · harnd v{} · Refreshing status…",
-                            snapshot.hello.harnd_version
+                            snapshot.hello.daemon.version
                         )
                     }
                 },

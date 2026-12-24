@@ -5,20 +5,20 @@ use std::str::FromStr;
 
 use harn_protocol::{
     AnnotationId, ApprovalAction, ApprovalDecision, ApprovalId, ApprovalOption, ApprovalOptionKind,
-    ArtifactId, AssistantMessagePhase, CheckpointId, ClientKind, DriverKind, EnvVar, EnvironmentId,
-    EventKind, EventSeq, FileChangeEntry, FileChangeKind, FocusCounts, HttpHeader, InvalidIdReason,
-    METHOD_PROJECT_ADD, METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE,
-    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA,
-    METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    METHOD_THREAD_ANSWER_QUESTION, METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE,
-    METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS, METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ,
-    METHOD_THREAD_RESOLVE_APPROVAL, METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_PREFLIGHT_CREATE, McpServerSpec, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION,
-    PermissionModeOption, ProjectId, ProtocolError, ProviderInstanceId, QuotaBucket, QuotaCredits,
-    QuotaSnapshot, QuotaWindow, RemoveMode, SystemHelloParams, SystemHelloResult,
-    SystemStatusResult, ThreadId, ThreadStatus, TurnId, UsageReport, UsageScope, VcsKind,
-    WorkspaceId,
+    ArtifactId, AssistantMessagePhase, CheckpointId, ClientKind, DaemonIdentity, DaemonInstanceId,
+    DaemonLogging, DriverKind, EnvVar, EnvironmentId, EventKind, EventSeq, FileChangeEntry,
+    FileChangeKind, FocusCounts, HttpHeader, InvalidIdReason, LaunchOrigin, METHOD_PROJECT_ADD,
+    METHOD_PROJECT_LIST, METHOD_PROVIDER_ADD_INSTANCE, METHOD_PROVIDER_LIST_INSTANCES,
+    METHOD_PROVIDER_PROBE_HEALTH, METHOD_PROVIDER_REFRESH_QUOTA, METHOD_SYSTEM_HELLO,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_ANSWER_QUESTION,
+    METHOD_THREAD_CANCEL_TURN, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENTS,
+    METHOD_THREAD_LIST, METHOD_THREAD_MARK_READ, METHOD_THREAD_RESOLVE_APPROVAL,
+    METHOD_THREAD_SEND_MESSAGE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_PREFLIGHT_CREATE,
+    McpServerSpec, NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_STATUS_CHANGED, PROTOCOL_VERSION, PermissionModeOption, ProjectId, ProtocolError,
+    ProviderInstanceId, QuotaBucket, QuotaCredits, QuotaSnapshot, QuotaWindow, RemoveMode,
+    SystemHelloParams, SystemHelloResult, SystemStatusResult, ThreadId, ThreadStatus, TurnId,
+    UsageReport, UsageScope, VcsKind, WorkspaceId,
 };
 use serde_json::json;
 
@@ -307,18 +307,36 @@ fn system_handshake_and_status_dtos_round_trip() {
     );
 
     let hello_result = SystemHelloResult {
-        harnd_version: "0.1.0".to_owned(),
-        host_arch: "x86_64".to_owned(),
-        host_os: "linux".to_owned(),
+        daemon: DaemonIdentity {
+            instance_id: DaemonInstanceId::try_new("dmon_1").unwrap(),
+            pid: 123,
+            version: "0.1.0".into(),
+            host_arch: "x86_64".into(),
+            host_os: "linux".into(),
+            data_dir: "/state".into(),
+            socket_path: "/state/run/harnd.sock".into(),
+            executable_path: "/bin/harnd".into(),
+            ws_listen: None,
+            launch_origin: LaunchOrigin::Desktop,
+            logging: DaemonLogging::RollingFile {
+                path: "/state/log".into(),
+                max_bytes: 512,
+                retained_files: 3,
+            },
+        },
         latest_event_seq: EventSeq::new(42),
     };
     let hello_val = serde_json::to_value(&hello_result).unwrap();
     assert_eq!(
         hello_val,
         json!({
-            "harnd_version": "0.1.0",
-            "host_arch": "x86_64",
-            "host_os": "linux",
+            "daemon": {
+                "instance_id": "dmon_1", "pid": 123, "version": "0.1.0",
+                "host_arch": "x86_64", "host_os": "linux", "data_dir": "/state",
+                "socket_path": "/state/run/harnd.sock", "executable_path": "/bin/harnd",
+                "ws_listen": null, "launch_origin": "desktop",
+                "logging": {"kind":"rolling_file", "path":"/state/log","max_bytes":512,"retained_files":3}
+            },
             "latest_event_seq": 42
         })
     );
@@ -334,9 +352,25 @@ fn system_handshake_and_status_dtos_round_trip() {
             error: 0,
         },
         active_turns: 2,
-        memory_rss_bytes: 28_500_000,
-        cgroup_available: true,
+        memory_rss_bytes: Some(28_500_000),
+        cgroup_available: Some(true),
     };
+    let unsupported = serde_json::to_value(SystemStatusResult {
+        memory_rss_bytes: None,
+        cgroup_available: None,
+        ..status_result.clone()
+    })
+    .unwrap();
+    assert_eq!(unsupported.get("memory_rss_bytes"), Some(&json!(null)));
+    assert_eq!(unsupported.get("cgroup_available"), Some(&json!(null)));
+    assert_eq!(
+        serde_json::to_value(LaunchOrigin::default()).unwrap(),
+        "manual"
+    );
+    assert_eq!(
+        serde_json::to_value(DaemonLogging::Stderr).unwrap(),
+        json!({"kind":"stderr"})
+    );
     let status_val = serde_json::to_value(&status_result).unwrap();
     assert_eq!(
         status_val,

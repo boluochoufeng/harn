@@ -139,9 +139,9 @@ async fn delete_serializes_with_settlement_and_publishes_detached_batch() {
                             }
                         }
                         NOTIF_FOCUS_COUNTS_CHANGED if cleared => {
-                            let counts: FocusCountsChangedNotification =
+                            let counts: FocusCounts =
                                 serde_json::from_value(n.params.unwrap()).unwrap();
-                            assert_eq!(FocusCounts::from(counts), FocusCounts::default());
+                            assert_eq!(counts, FocusCounts::default());
                             break;
                         }
                         _ => {}

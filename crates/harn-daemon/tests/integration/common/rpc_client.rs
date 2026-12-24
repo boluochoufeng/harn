@@ -51,7 +51,7 @@ impl RpcClient {
                 }),
             )
             .await;
-        assert_eq!(hello.harnd_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(hello.daemon.version, env!("CARGO_PKG_VERSION"));
         client
     }
 

@@ -140,6 +140,10 @@ macro_rules! define_id {
 }
 
 define_id!(
+    /// Identifies a single daemon boot across client connections.
+    DaemonInstanceId
+);
+define_id!(
     /// Unique identifier for a local or SSH execution environment.
     EnvironmentId
 );

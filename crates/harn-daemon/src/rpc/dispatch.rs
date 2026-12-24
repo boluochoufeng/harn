@@ -119,9 +119,7 @@ async fn handle_handshake_frame(
     };
 
     let result = SystemHelloResult {
-        harnd_version: env!("CARGO_PKG_VERSION").to_owned(),
-        host_arch: std::env::consts::ARCH.to_owned(),
-        host_os: std::env::consts::OS.to_owned(),
+        daemon: runtime.identity.clone(),
         latest_event_seq,
     };
 
@@ -633,10 +631,7 @@ async fn handle_system_subscribe_events(req: RpcRequest, runtime: &DaemonRuntime
     let response = encode_result(
         req.id,
         METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-        SystemSubscribeEventsResult {
-            subscribed: true,
-            latest_event_seq,
-        },
+        SystemSubscribeEventsResult { latest_event_seq },
     );
 
     FrameAction::Subscribe {

@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use harn_ledger::{AccountHomes, QuotaAvailability, UsageLedger};
 use harn_protocol::{
-    ApprovalId, EventPayload, ProviderInstanceId, RpcErrorObject, ThreadStreamSnapshotNotification,
-    WorkspaceId,
+    ApprovalId, DaemonIdentity, EventPayload, ProviderInstanceId, RpcErrorObject,
+    ThreadStreamSnapshotNotification, WorkspaceId,
 };
 use harn_store::{Store, StoreError};
 use harn_vcs::WorkspaceVcs;
@@ -108,13 +108,19 @@ pub(crate) struct DaemonRuntime {
     pub(crate) streams: StreamHub,
     shutdown_tx: watch::Sender<bool>,
     fatal_store_error: Mutex<Option<StoreError>>,
-    cgroup_available: bool,
+    /// Reports the immutable identity negotiated on every connection.
+    pub(crate) identity: DaemonIdentity,
+    cgroup_available: Option<bool>,
     worker_bridge_socket: Option<PathBuf>,
 }
 
 impl DaemonRuntime {
     /// Initializes runtime state, reconciles interrupted threads from prior crashes, and hydrates
     /// [`harn_ledger::QuotaTracker`] from persisted provider account instances.
+    ///
+    /// # Errors
+    ///
+    /// Reports failures reconciling interrupted work or reading provider accounts.
     #[expect(
         clippy::too_many_arguments,
         reason = "server supplies the bound socket alongside the runtime dependencies"
@@ -126,7 +132,7 @@ impl DaemonRuntime {
         account_homes: AccountHomes,
         worktrees_dir: PathBuf,
         shutdown_tx: watch::Sender<bool>,
-        cgroup_available: bool,
+        identity: DaemonIdentity,
         worker_bridge_socket: Option<PathBuf>,
     ) -> Result<Arc<Self>, DaemonError> {
         let reconciled = store
@@ -169,7 +175,8 @@ impl DaemonRuntime {
             streams: StreamHub::new(),
             shutdown_tx,
             fatal_store_error: Mutex::new(None),
-            cgroup_available,
+            identity,
+            cgroup_available: crate::system_probe::probe_cgroup_v2_available(),
             worker_bridge_socket,
         }))
     }
@@ -179,8 +186,9 @@ impl DaemonRuntime {
         self.store.as_ref()
     }
 
+    /// Returns the boot-time Linux capability probe, absent on other platforms.
     #[must_use]
-    pub(crate) const fn cgroup_available(&self) -> bool {
+    pub(crate) const fn cgroup_available(&self) -> Option<bool> {
         self.cgroup_available
     }
 
@@ -418,7 +426,7 @@ mod tests {
             AccountHomes::new(env.root.join("accounts")),
             env.root.join("worktrees"),
             watch::channel(false).0,
-            false,
+            crate::server::test_identity(),
             None,
         )
         .await

@@ -3,7 +3,6 @@ import type {
   CatalogChangedNotification,
   CatalogSnapshotNotification,
   FocusCounts,
-  FocusCountsChangedNotification,
   ModelInfo,
   Project,
   ProjectId,
@@ -294,16 +293,9 @@ export function applyQuotaUpdated(
 
 export function applyFocusCountsChanged(
   state: CatalogState,
-  notif: FocusCountsChangedNotification,
+  focusCounts: FocusCounts,
 ): CatalogState {
-  return {
-    ...state,
-    focusCounts: {
-      needs_decision: notif.needs_decision,
-      ready: notif.ready,
-      error: notif.error,
-    },
-  };
+  return { ...state, focusCounts };
 }
 
 export function applyThreadModelChanged(

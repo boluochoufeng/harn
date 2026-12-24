@@ -1,15 +1,16 @@
-//! `harnd` binary entrypoint: parses flags, initializes tracing, and serves Unix socket RPC until
-//! `SIGINT` or `SIGTERM`.
+//! Parses harnd startup options and serves RPC until shutdown.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use clap::builder::{PathBufValueParser, TypedValueParser as _};
 use clap::error::ErrorKind;
-use harn_daemon::{DaemonConfig, DaemonServer};
-use harn_protocol::ThreadId;
+use harn_daemon::{DaemonConfig, DaemonOptions, DaemonServer, LogBridge};
+use harn_protocol::{LaunchOrigin, ThreadId};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedArgs {
@@ -19,11 +20,14 @@ enum ParsedArgs {
         socket: PathBuf,
         thread_id: ThreadId,
     },
-    Run {
-        data_dir: Option<PathBuf>,
-        socket: Option<PathBuf>,
-        ws_listen: Option<String>,
-    },
+    Run(DaemonOptions),
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Origin {
+    Manual,
+    Desktop,
+    Cli,
 }
 
 #[derive(Debug, Parser)]
@@ -57,6 +61,14 @@ struct Cli {
         help = "Enable loopback-only WebSocket JSON-RPC bridge (env: HARN_WS_LISTEN)"
     )]
     ws_listen: Option<String>,
+
+    /// Writes rolling diagnostics to a private file.
+    #[arg(long, value_name = "PATH", value_parser = PathBufValueParser::new().try_map(parse_log_file))]
+    log_file: Option<PathBuf>,
+
+    /// Identifies the application launching harnd.
+    #[arg(long, value_enum, default_value = "manual")]
+    launch_origin: Origin,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -86,20 +98,18 @@ async fn main() -> Result<()> {
             println!("harnd {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        ParsedArgs::Run {
-            data_dir,
-            socket,
-            ws_listen,
-        } => {
-            init_tracing();
-
-            let config = DaemonConfig::resolve(data_dir, socket, ws_listen)
-                .context("failed to resolve harnd configuration")?;
+        ParsedArgs::Run(options) => {
+            let config =
+                DaemonConfig::resolve(options).context("failed to resolve harnd configuration")?;
             let signals =
                 ShutdownSignals::install().context("failed to register SIGINT/SIGTERM handlers")?;
-            let server = DaemonServer::start(&config)
-                .await
-                .context("failed to start harnd")?;
+            let bridge = config.log_file().map(|_| LogBridge::default());
+            init_tracing(bridge.as_ref())?;
+            let server = match bridge {
+                Some(bridge) => DaemonServer::start_with_log_bridge(&config, bridge).await,
+                None => DaemonServer::start(&config).await,
+            }
+            .context("failed to start harnd")?;
 
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -115,19 +125,20 @@ async fn main() -> Result<()> {
                 .await
                 .context("harnd exited with error")?;
 
-            tracing::info!("harnd shut down cleanly");
             Ok(())
         }
     }
 }
 
-fn init_tracing() {
+fn init_tracing(bridge: Option<&LogBridge>) -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("harn_daemon=info,harnd=info,warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+    tracing_subscriber::fmt()
+        .with_ansi(bridge.is_none())
+        .with_writer(bridge.map_or_else(|| BoxMakeWriter::new(std::io::stderr), LogBridge::writer))
         .with_env_filter(filter)
-        .try_init();
+        .try_init()
+        .map_err(anyhow::Error::from_boxed)
 }
 
 struct ShutdownSignals {
@@ -188,17 +199,30 @@ where
             command: Some(Command::McpWorkerBridge { socket, thread_id }),
             ..
         }) => Ok(ParsedArgs::Bridge { socket, thread_id }),
-        Ok(cli) => Ok(ParsedArgs::Run {
+        Ok(cli) => Ok(ParsedArgs::Run(DaemonOptions {
             data_dir: cli.data_dir,
             socket: cli.socket,
             ws_listen: cli.ws_listen,
-        }),
+            log_file: cli.log_file,
+            launch_origin: match cli.launch_origin {
+                Origin::Manual => LaunchOrigin::Manual,
+                Origin::Desktop => LaunchOrigin::Desktop,
+                Origin::Cli => LaunchOrigin::Cli,
+            },
+        })),
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp => Ok(ParsedArgs::Help(err.to_string().trim_end().to_owned())),
             ErrorKind::DisplayVersion => Ok(ParsedArgs::Version),
             _ => Err(anyhow::Error::new(err)),
         },
     }
+}
+
+fn parse_log_file(raw: PathBuf) -> std::result::Result<PathBuf, &'static str> {
+    if raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err("log file path must not be blank");
+    }
+    Ok(raw)
 }
 
 fn parse_non_blank(raw: &str) -> std::result::Result<String, &'static str> {
@@ -227,11 +251,13 @@ mod tests {
     fn parses_run_flags_in_both_forms() {
         assert_eq!(
             parse_args(os_args(&[])).unwrap(),
-            ParsedArgs::Run {
+            ParsedArgs::Run(DaemonOptions {
                 data_dir: None,
                 socket: None,
                 ws_listen: None,
-            }
+                launch_origin: LaunchOrigin::Manual,
+                log_file: None,
+            })
         );
         assert_eq!(
             parse_args(os_args(&[
@@ -240,21 +266,33 @@ mod tests {
                 "--socket=/tmp/s.sock",
                 "--ws-listen",
                 "127.0.0.1:4869",
+                "--launch-origin=desktop",
+                "--log-file",
+                "logs/harnd.log",
             ]))
             .unwrap(),
-            ParsedArgs::Run {
+            ParsedArgs::Run(DaemonOptions {
                 data_dir: Some(PathBuf::from("/tmp/d")),
                 socket: Some(PathBuf::from("/tmp/s.sock")),
                 ws_listen: Some("127.0.0.1:4869".to_owned()),
-            }
+                launch_origin: LaunchOrigin::Desktop,
+                log_file: Some("logs/harnd.log".into()),
+            })
         );
         assert_eq!(
-            parse_args(os_args(&["--ws-listen=[::1]:4869"])).unwrap(),
-            ParsedArgs::Run {
+            parse_args(os_args(&[
+                "--ws-listen=[::1]:4869",
+                "--launch-origin",
+                "cli"
+            ]))
+            .unwrap(),
+            ParsedArgs::Run(DaemonOptions {
                 data_dir: None,
                 socket: None,
                 ws_listen: Some("[::1]:4869".to_owned()),
-            }
+                launch_origin: LaunchOrigin::Cli,
+                log_file: None,
+            })
         );
         let ParsedArgs::Help(usage) = parse_args(os_args(&["--help"])).unwrap() else {
             panic!("expected help output");
@@ -279,9 +317,15 @@ mod tests {
                 thread_id: ThreadId::try_new("thr_1").unwrap()
             }
         );
-        for flag in ["--socket", "--data-dir", "--ws-listen"] {
+        for flag in [
+            "--socket",
+            "--data-dir",
+            "--ws-listen",
+            "--log-file",
+            "--launch-origin",
+        ] {
             assert!(
-                parse_args(os_args(&[flag, "other"]).into_iter().chain(os_args(&args))).is_err()
+                parse_args(os_args(&[flag, "manual"]).into_iter().chain(os_args(&args))).is_err()
             );
         }
         for invalid in [
@@ -306,6 +350,9 @@ mod tests {
     #[test]
     fn rejects_unknown_or_missing_values() {
         for invalid in [
+            &["--log-file="][..],
+            &["--log-file", "   "][..],
+            &["--launch-origin", "unknown"][..],
             &["--bogus"][..],
             &["unexpected-positional"][..],
             &["--data-dir"][..],

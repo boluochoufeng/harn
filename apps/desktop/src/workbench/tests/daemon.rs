@@ -146,9 +146,7 @@ impl Drop for MockServerHandle {
 
 fn sample_hello() -> SystemHelloResult {
     SystemHelloResult {
-        harnd_version: "0.1.0-test".to_owned(),
-        host_arch: "aarch64".to_owned(),
-        host_os: "macos".to_owned(),
+        daemon: crate::daemon::test_identity("0.1.0-test"),
         latest_event_seq: EventSeq::new(42),
     }
 }
@@ -157,8 +155,8 @@ fn sample_status(active_turns: u32, focus_counts: FocusCounts) -> SystemStatusRe
     SystemStatusResult {
         focus_counts,
         active_turns,
-        memory_rss_bytes: 12 * 1024 * 1024 + 512 * 1024,
-        cgroup_available: false,
+        memory_rss_bytes: Some(12 * 1024 * 1024 + 512 * 1024),
+        cgroup_available: Some(false),
     }
 }
 
@@ -308,7 +306,7 @@ async fn subscribe(
     push(writer, "projection.snapshot_end", json!({})).await;
     write_response(
         writer,
-        RpcResponse::ok(sub.id, json!({"subscribed":true,"latest_event_seq":42})),
+        RpcResponse::ok(sub.id, json!({"latest_event_seq":42})),
     )
     .await;
     status
@@ -464,7 +462,7 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         let _ = done_rx.await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
@@ -505,12 +503,20 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
     );
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-socket"),
-        sock_path.display().to_string()
+        sample_hello().daemon.socket_path
     );
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-version"),
         "harnd v0.1.0-test"
     );
+    for (row, value) in [
+        ("daemon-row-instance", "dmon_test"),
+        ("daemon-row-pid", "123"),
+        ("daemon-row-data-dir", "/tmp/harn"),
+        ("daemon-row-logging", "stderr"),
+    ] {
+        assert_eq!(element_label(&mut visual_cx, row), value);
+    }
     assert_eq!(
         element_label(&mut visual_cx, "daemon-row-host"),
         "macos / aarch64"
@@ -594,7 +600,7 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
 fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext) {
     let sock = TempSocket::new("miss");
     let missing_path = sock.path().to_path_buf();
-    let cfg = ClientConfig::new(&missing_path, ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(&missing_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
@@ -690,7 +696,7 @@ fn surfaces_protocol_version_mismatch_details(cx: &mut TestAppContext) {
         write_response(&mut wh, RpcResponse::err(Some(req.id), error)).await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
@@ -751,7 +757,8 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
         let _ = release_rx.await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop)
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop)
+        .unwrap()
         .with_connect_timeout(Duration::from_secs(2))
         .with_rpc_timeout(Duration::from_millis(500));
     let (view, mut visual_cx, _window) =
@@ -875,7 +882,7 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
         let _ = done_rx.await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
@@ -981,7 +988,7 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
         let _ = done_rx.await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
@@ -1103,7 +1110,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         let _ = done_rx.await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop).unwrap();
     let (view, mut visual_cx, _window) =
         open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
 
@@ -1248,7 +1255,8 @@ fn window_close_cancels_hung_rpc_stops_bridge_and_leaves_listener_healthy(cx: &m
         let _ = reader.next_line().await;
     });
 
-    let cfg = ClientConfig::new(&sock_path, ClientKind::Desktop)
+    let cfg = ClientConfig::resolve(Some(&sock_path), ClientKind::Desktop)
+        .unwrap()
         .with_connect_timeout(Duration::from_secs(10))
         .with_rpc_timeout(Duration::from_secs(10));
     let (view, mut visual_cx, window_handle) =
@@ -1375,7 +1383,7 @@ fn live_tabs_limit_hints_and_show_only_known_mixed_provider_labels(cx: &mut Test
         push(&mut wh, "projection.snapshot_end", json!({})).await;
         assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
-    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
     wait_until(&mut vcx, WAIT_TIMEOUT, "mixed provider tabs", |vcx| {
         vcx.update(|window, _| !window.find_all("tab-0").is_empty())
@@ -1439,7 +1447,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
         .await;
         assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
-    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
     wait_until(&mut vcx, WAIT_TIMEOUT, "empty catalog", |vcx| {
         vcx.update(|_, cx| view.read(cx).daemon_state().synced)
@@ -1619,7 +1627,7 @@ fn removal_lock_survives_dropped_caller_and_resync_until_rpc_completion(cx: &mut
         .await;
         assert!(read_non_history(&mut reader, &mut wh).await.is_none());
     });
-    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let (view, mut vcx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
     wait_until(&mut vcx, WAIT_TIMEOUT, "initial projection", |vcx| {
         vcx.update(|_, cx| view.read(cx).daemon_state().synced)

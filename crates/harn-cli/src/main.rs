@@ -66,12 +66,7 @@ async fn run(action: Action, format: OutputFormat, session: &mut Session) -> Res
         Action::Status => {
             let client = session.client().await?;
             let status = client.handle().status().await?;
-            print_line(&render_status(
-                format,
-                client.socket_path(),
-                client.hello(),
-                &status,
-            )?)?;
+            print_line(&render_status(format, client.hello(), &status)?)?;
             Ok(())
         }
         Action::Project(cmd) => run_project(cmd, format, session).await,

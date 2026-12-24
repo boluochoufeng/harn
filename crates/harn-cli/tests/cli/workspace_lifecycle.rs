@@ -18,7 +18,7 @@ async fn harn_cli_ws_create_lineage_existing_branch_and_branch_in_use() {
     let repo = init_git_repo(&temp.root.join("repo"), "trunk");
     git_in(&repo, &["branch", "alt"]);
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .unwrap();
@@ -188,7 +188,7 @@ async fn harn_cli_ws_rm_dirty_children_policies_and_project_rm() {
     let temp = ShortTempDir::new("g2a-rm");
     let repo = init_git_repo(&temp.root.join("repo"), "main");
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .unwrap();
@@ -437,7 +437,7 @@ async fn concurrent_creation_between_list_and_remove_reports_updated_snapshot() 
 
     let temp = ShortTempDir::new("rm-race");
     let repo = init_git_repo(&temp.root.join("repo"), "main");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
         .await
         .unwrap();

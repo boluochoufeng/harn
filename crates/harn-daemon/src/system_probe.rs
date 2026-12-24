@@ -10,20 +10,19 @@ use std::path::Path;
 /// Reads the current process resident set size in bytes.
 ///
 /// On Linux this parses `VmRSS` from `/proc/self/status` without spawning subprocesses or using
-/// `unsafe`. Returns `0` when unavailable or on unsupported platforms.
+/// `unsafe`. Returns `None` when unavailable or on unsupported platforms.
 #[must_use]
-pub(crate) fn read_memory_rss_bytes() -> u64 {
+pub(crate) fn read_memory_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|status| parse_vm_rss_bytes(&status))
-            .unwrap_or(0)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        0
+        None
     }
 }
 
@@ -33,18 +32,22 @@ pub(crate) fn read_memory_rss_bytes() -> u64 {
 /// session bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`), and an executable
 /// `systemd-run` binary on `PATH`.
 #[must_use]
-pub(crate) fn probe_cgroup_v2_available() -> bool {
+pub(crate) fn probe_cgroup_v2_available() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         let has_memory_controller = fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
             .is_ok_and(|contents| controllers_support_memory(&contents));
 
-        has_memory_controller && has_user_session_bus() && has_executable_in_path("systemd-run")
+        Some(
+            has_memory_controller
+                && has_user_session_bus()
+                && has_executable_in_path("systemd-run"),
+        )
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        None
     }
 }
 
@@ -123,9 +126,17 @@ mod tests {
         assert!(!controllers_support_memory("shared_memory\n"));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_probes_report_absence() {
+        assert_eq!(read_memory_rss_bytes(), None);
+        assert_eq!(probe_cgroup_v2_available(), None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn reads_positive_rss_on_linux() {
-        assert!(read_memory_rss_bytes() > 0);
+    fn linux_reports_probe_results() {
+        assert!(probe_cgroup_v2_available().is_some());
+        assert!(read_memory_rss_bytes().is_some_and(|bytes| bytes > 0));
     }
 }

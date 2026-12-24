@@ -50,18 +50,18 @@ use crate::event::{
 };
 use crate::fs::{FsDirEntry, FsListDirParams, FsListDirResult, METHOD_FS_LIST_DIR};
 use crate::ids::{
-    AnnotationId, ApprovalId, ArtifactId, CheckpointId, EnvironmentId, EventSeq, ProjectId,
-    ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
+    AnnotationId, ApprovalId, ArtifactId, CheckpointId, DaemonInstanceId, EnvironmentId, EventSeq,
+    ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkerBatchId, WorkerRunId, WorkspaceId,
 };
 use crate::notifications::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
-    FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
-    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END,
-    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED,
-    NOTIF_THREAD_STATUS_CHANGED, NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT,
-    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
-    StreamDelta, StreamSnapshotItem, ThreadModelChangedNotification,
-    ThreadQueueChangedNotification, ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
+    NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    NOTIF_THREAD_STREAM_DELTA, NOTIF_THREAD_STREAM_SNAPSHOT, NOTIF_WORKER_BATCH_CHANGED,
+    ProjectionSnapshotEndNotification, QuotaUpdatedNotification, StreamDelta, StreamSnapshotItem,
+    ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    ThreadStatusChangedNotification, ThreadStreamDeltaNotification,
     ThreadStreamSnapshotNotification, WorkerBatchChangedNotification,
 };
 use crate::project::{
@@ -84,9 +84,9 @@ use crate::rpc::{
     RpcFrame, RpcNotification, RpcRequest, RpcResponse,
 };
 use crate::system::{
-    ClientKind, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    SystemHelloParams, SystemHelloResult, SystemStatusResult, SystemSubscribeEventsParams,
-    SystemSubscribeEventsResult,
+    ClientKind, DaemonIdentity, DaemonLogging, LaunchOrigin, METHOD_SYSTEM_HELLO,
+    METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS, SystemHelloParams, SystemHelloResult,
+    SystemStatusResult, SystemSubscribeEventsParams, SystemSubscribeEventsResult,
 };
 use crate::thread::{
     DiffNoteAttachmentOrigin, DiffNoteAttachmentRef, METHOD_THREAD_ANSWER_QUESTION,
@@ -314,6 +314,7 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
     // Semantic IDs & cursor
     collector.collect::<EnvironmentId>();
     collector.collect::<ProjectId>();
+    collector.collect::<DaemonInstanceId>();
     collector.collect::<WorkspaceId>();
     collector.collect::<ProviderInstanceId>();
     collector.collect::<ThreadId>();
@@ -423,6 +424,9 @@ fn collect_core_types(collector: &mut DeclCollector<'_>) {
 fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     // system.* RPC DTOs
     collector.collect::<ClientKind>();
+    collector.collect::<LaunchOrigin>();
+    collector.collect::<DaemonLogging>();
+    collector.collect::<DaemonIdentity>();
     collector.collect::<SystemHelloParams>();
     collector.collect::<SystemHelloResult>();
     collector.collect::<SystemStatusResult>();
@@ -592,7 +596,6 @@ fn collect_rpc_types(collector: &mut DeclCollector<'_>) {
     collector.collect::<ThreadStreamDeltaNotification>();
     collector.collect::<ThreadStreamSnapshotNotification>();
     collector.collect::<ThreadStatusChangedNotification>();
-    collector.collect::<FocusCountsChangedNotification>();
     collector.collect::<QuotaUpdatedNotification>();
 }
 

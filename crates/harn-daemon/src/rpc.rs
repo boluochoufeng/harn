@@ -790,7 +790,7 @@ mod tests {
             harn_ledger::AccountHomes::new(std::env::temp_dir()),
             std::env::temp_dir(),
             watch::channel(false).0,
-            false,
+            crate::server::test_identity(),
             None,
         )
         .await

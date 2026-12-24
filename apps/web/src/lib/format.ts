@@ -17,7 +17,8 @@ export function formatTokensCompact(count: number): string {
 }
 
 export function formatMemoryMb(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return "--";
+  if (bytes === undefined) return "—";
+  if (bytes === null) return "Unavailable";
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 

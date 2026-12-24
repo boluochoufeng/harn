@@ -1,3 +1,4 @@
+import { testDaemon } from "./daemonFixture";
 import { StrictMode } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -529,9 +530,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           });
         }
         return {
-          harnd_version: "0.1.0",
-          host_arch: "x86_64",
-          host_os: "linux",
+          daemon: testDaemon,
           latest_event_seq: this.seq,
         } as RpcMethodMap[M]["result"];
       }
@@ -563,7 +562,7 @@ class FakeGate1LiveTransport implements RpcTransport {
           }
         }
         this.emit({ method: NOTIF_PROJECTION_SNAPSHOT_END, params: {} });
-        return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
+        return { latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
       }
       case METHOD_FS_LIST_DIR: {
         const p = params as RpcMethodMap[typeof METHOD_FS_LIST_DIR]["params"];
@@ -1564,9 +1563,7 @@ class ControllableWebSocket {
         return;
       }
       this.respondOk(req.id, {
-        harnd_version: "0.1.0",
-        host_arch: "x86_64",
-        host_os: "linux",
+        daemon: testDaemon,
         latest_event_seq: 0,
       });
       return;
@@ -1581,7 +1578,7 @@ class ControllableWebSocket {
       return;
     }
     if (req.method === METHOD_SYSTEM_SUBSCRIBE_EVENTS) {
-      this.respondOk(req.id, { subscribed: true, latest_event_seq: 0 });
+      this.respondOk(req.id, { latest_event_seq: 0 });
       this.pushNotification(NOTIF_CATALOG_SNAPSHOT, {
         projects: [],
         workspaces: [],

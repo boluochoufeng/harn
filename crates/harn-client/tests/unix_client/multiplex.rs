@@ -183,9 +183,11 @@ async fn bidirectional_pressure_preserves_committed_frame_and_skips_cancelled_qu
     let req = peer.request().await;
     assert_eq!(req.id, RequestId::Int(3));
     assert_eq!(req.method, harn_protocol::METHOD_SYSTEM_SUBSCRIBE_EVENTS);
-    peer.ok(req.id, json!({"subscribed":true,"latest_event_seq":1}))
-        .await;
-    assert!(retry.await.unwrap().subscribed);
+    peer.ok(req.id, json!({"latest_event_seq":1})).await;
+    assert_eq!(
+        retry.await.unwrap().latest_event_seq,
+        harn_protocol::EventSeq::new(1)
+    );
     client.close().await.unwrap();
 }
 
@@ -195,7 +197,7 @@ async fn clients_on_one_listener_isolate_subscriptions_requests_and_failures() {
 
     let socket = TempSocket::new();
     let listener = socket.bind();
-    let config = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let config = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let (subscriber, caller, (mut a, mut b)) = tokio::join!(
         DaemonClient::connect(&config),
         DaemonClient::connect(&config),
@@ -235,11 +237,12 @@ async fn clients_on_one_listener_isolate_subscriptions_requests_and_failures() {
             Some(json!(sample_status(1).focus_counts)),
         )
         .await;
-    pushes
-        .ok(sub.id, json!({"subscribed": true, "latest_event_seq": 42}))
-        .await;
+    pushes.ok(sub.id, json!({"latest_event_seq": 42})).await;
     replies.ok(status.id, json!(sample_status(2))).await;
-    assert!(subscription.await.unwrap().subscribed);
+    assert_eq!(
+        subscription.await.unwrap().latest_event_seq,
+        harn_protocol::EventSeq::new(42)
+    );
     assert_eq!(first.await.unwrap(), sample_status(2));
     assert_eq!(second.await.unwrap(), sample_status(3));
     assert!(matches!(

@@ -91,7 +91,8 @@ impl Desktop {
                 }
             },
         );
-        let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop)
+        let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop)
+            .unwrap()
             .with_extended_rpc_timeout(timeout);
         let (view, mut cx, _) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
         wait_until(&mut cx, WAIT_TIMEOUT, "live tabs", |cx| {

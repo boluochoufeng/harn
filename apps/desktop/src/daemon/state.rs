@@ -42,10 +42,8 @@ pub(crate) enum DaemonBootstrap {
 /// Latest handshake and runtime status snapshot fetched from a connected `harnd` instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonSnapshot {
-    /// Unix socket path used for the active connection.
-    pub(crate) socket_path: PathBuf,
     /// Handshake metadata returned by `system.hello`.
-    pub(crate) hello: SystemHelloResult,
+    pub(crate) hello: Box<SystemHelloResult>,
     /// Runtime counters returned by `system.status`.
     pub(crate) status: Option<SystemStatusResult>,
 }
@@ -580,10 +578,10 @@ impl DaemonStatusModel {
 
 /// Formats resident set size memory using integer binary-unit arithmetic matching the CLI formatter.
 #[must_use]
-pub(crate) fn format_memory_rss(bytes: u64) -> String {
-    if bytes == 0 {
+pub(crate) fn format_memory_rss(bytes: Option<u64>) -> String {
+    let Some(bytes) = bytes else {
         return "Unavailable".to_owned();
-    }
+    };
     if bytes >= GIB {
         let tenths = bytes.saturating_mul(10) / GIB;
         format!("{}.{} GiB", tenths / 10, tenths % 10)
@@ -603,7 +601,6 @@ mod tests {
     use std::io;
     use std::time::Duration;
 
-    use harn_client::SocketPathError;
     use harn_protocol::{EventSeq, FocusCounts, RpcErrorObject};
 
     use super::*;
@@ -731,13 +728,10 @@ mod tests {
 
     fn sample_snapshot(active_turns: u32) -> DaemonSnapshot {
         DaemonSnapshot {
-            socket_path: PathBuf::from("/tmp/harnd.sock"),
-            hello: SystemHelloResult {
-                harnd_version: "0.1.0".to_owned(),
-                host_arch: "aarch64".to_owned(),
-                host_os: "macos".to_owned(),
+            hello: Box::new(SystemHelloResult {
+                daemon: crate::daemon::test_identity("0.1.0"),
                 latest_event_seq: EventSeq::new(7),
-            },
+            }),
             status: Some(SystemStatusResult {
                 focus_counts: FocusCounts {
                     needs_decision: 1,
@@ -745,8 +739,8 @@ mod tests {
                     error: 0,
                 },
                 active_turns,
-                memory_rss_bytes: 12 * MIB + MIB / 2,
-                cgroup_available: false,
+                memory_rss_bytes: Some(12 * MIB + MIB / 2),
+                cgroup_available: Some(false),
             }),
         }
     }
@@ -804,11 +798,17 @@ mod tests {
         assert!(!model.apply_event(DaemonEvent(closing, Event::Disconnected)));
     }
 
+    fn configuration_error() -> ClientError {
+        harn_client::ClientConfig::resolve(
+            Some(std::path::Path::new("")),
+            harn_protocol::ClientKind::Desktop,
+        )
+        .unwrap_err()
+    }
+
     #[test]
     fn projects_all_error_categories_and_protocol_details() {
-        let cfg = DaemonErrorReport::from_client_error(&ClientError::SocketPath(
-            SocketPathError::Unresolved,
-        ));
+        let cfg = DaemonErrorReport::from_client_error(&configuration_error());
         assert_eq!(cfg.disposition, ErrorDisposition::Configuration);
         assert_eq!(cfg.category, ClientErrorCategory::Configuration);
         assert_eq!(
@@ -1004,7 +1004,7 @@ mod tests {
                 server_version: 2,
                 message: String::new(),
             },
-            ClientError::SocketPath(SocketPathError::Unresolved),
+            configuration_error(),
             ConnectionError::UncorrelatedRpcError {
                 error: Box::new(RpcErrorObject::internal_error("error")),
             }
@@ -1194,12 +1194,13 @@ mod tests {
 
     #[test]
     fn formats_memory_rss_with_integer_binary_units() {
-        assert_eq!(format_memory_rss(0), "Unavailable");
-        assert_eq!(format_memory_rss(512), "512 B");
-        assert_eq!(format_memory_rss(KIB), "1.0 KiB");
-        assert_eq!(format_memory_rss(1536), "1.5 KiB");
-        assert_eq!(format_memory_rss(12 * MIB + MIB / 2), "12.5 MiB");
-        assert_eq!(format_memory_rss(2 * GIB + GIB / 4), "2.2 GiB");
-        assert_eq!(format_memory_rss(u64::MAX), "1717986918.3 GiB");
+        assert_eq!(format_memory_rss(None), "Unavailable");
+        assert_eq!(format_memory_rss(Some(0)), "0 B");
+        assert_eq!(format_memory_rss(Some(512)), "512 B");
+        assert_eq!(format_memory_rss(Some(KIB)), "1.0 KiB");
+        assert_eq!(format_memory_rss(Some(1536)), "1.5 KiB");
+        assert_eq!(format_memory_rss(Some(12 * MIB + MIB / 2)), "12.5 MiB");
+        assert_eq!(format_memory_rss(Some(2 * GIB + GIB / 4)), "2.2 GiB");
+        assert_eq!(format_memory_rss(Some(u64::MAX)), "1717986918.3 GiB");
     }
 }

@@ -203,10 +203,12 @@ async fn provider_probe_health_caches_deduplicates_singleflight_and_probes_insta
     registry.register(Arc::clone(&codex_driver) as Arc<dyn AgentDriver>);
     registry.register(Arc::clone(&acp_driver) as Arc<dyn AgentDriver>);
 
-    let server =
-        DaemonServer::start_with_drivers(&DaemonConfig::from_data_dir(temp.data_dir()), registry)
-            .await
-            .unwrap();
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
+        registry,
+    )
+    .await
+    .unwrap();
 
     let mut c1 = RpcClient::connect(server.socket_path()).await;
     let mut c2 = RpcClient::connect(server.socket_path()).await;
@@ -482,10 +484,12 @@ async fn stale_slow_probe_cannot_rollback_newer_force_refresh_or_refresh_quota()
     let mut registry = DriverRegistry::empty();
     registry.register(Arc::clone(&driver) as Arc<dyn AgentDriver>);
 
-    let server =
-        DaemonServer::start_with_drivers(&DaemonConfig::from_data_dir(temp.data_dir()), registry)
-            .await
-            .unwrap();
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
+        registry,
+    )
+    .await
+    .unwrap();
 
     let mut c1 = RpcClient::connect(server.socket_path()).await;
     let mut c2 = RpcClient::connect(server.socket_path()).await;
@@ -739,10 +743,12 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
     let mut registry = DriverRegistry::empty();
     registry.register(Arc::clone(&driver) as Arc<dyn AgentDriver>);
 
-    let server =
-        DaemonServer::start_with_drivers(&DaemonConfig::from_data_dir(temp.data_dir()), registry)
-            .await
-            .unwrap();
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
+        registry,
+    )
+    .await
+    .unwrap();
 
     let mut client = RpcClient::connect(server.socket_path()).await;
     let project: ProjectAddResult = client
@@ -979,10 +985,12 @@ async fn provider_uniqueness_and_removal_lifecycle() {
         "agy-1.0",
     )));
 
-    let server =
-        DaemonServer::start_with_drivers(&DaemonConfig::from_data_dir(temp.data_dir()), registry)
-            .await
-            .unwrap();
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
+        registry,
+    )
+    .await
+    .unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
     let mut sub = RpcClient::connect(server.socket_path()).await;
 

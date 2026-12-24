@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agent::{AssistantMessagePhase, ModelInfo, QuotaSnapshot};
-use crate::domain::{EventKind, FocusCounts, ThreadStatus};
+use crate::domain::{EventKind, ThreadStatus};
 use crate::event::EventPayload;
 use crate::ids::{EventSeq, ProjectId, ProviderInstanceId, ThreadId, TurnId, WorkspaceId};
 use crate::provider::QuotaAvailability;
@@ -241,7 +241,7 @@ pub struct ThreadModelChangedNotification {
 /// Server push notification emitted whenever a thread transitions [`ThreadStatus`].
 pub const NOTIF_THREAD_STATUS_CHANGED: &str = "thread.status_changed";
 
-/// Server push notification emitted whenever global Focus Bar attention counts change.
+/// Carries [`crate::FocusCounts`] whenever global Focus Bar attention counts change.
 pub const NOTIF_FOCUS_COUNTS_CHANGED: &str = "focus.counts_changed";
 
 /// Publishes changes to an account's quota snapshot or availability.
@@ -283,37 +283,6 @@ pub struct ThreadStatusChangedNotification {
     pub workspace_id: WorkspaceId,
     /// New deterministic lifecycle state.
     pub status: ThreadStatus,
-}
-
-/// Payload for [`NOTIF_FOCUS_COUNTS_CHANGED`] (`focus.counts_changed`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct FocusCountsChangedNotification {
-    /// Threads blocked on human approval or input.
-    pub needs_decision: u32,
-    /// Threads with an unread completed turn.
-    pub ready: u32,
-    /// Threads currently in an error state.
-    pub error: u32,
-}
-
-impl From<FocusCounts> for FocusCountsChangedNotification {
-    fn from(counts: FocusCounts) -> Self {
-        Self {
-            needs_decision: counts.needs_decision,
-            ready: counts.ready,
-            error: counts.error,
-        }
-    }
-}
-
-impl From<FocusCountsChangedNotification> for FocusCounts {
-    fn from(notif: FocusCountsChangedNotification) -> Self {
-        Self {
-            needs_decision: notif.needs_decision,
-            ready: notif.ready,
-            error: notif.error,
-        }
-    }
 }
 
 /// Payload for [`NOTIF_QUOTA_UPDATED`] (`quota.updated`).

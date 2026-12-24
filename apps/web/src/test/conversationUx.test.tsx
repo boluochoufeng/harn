@@ -1,3 +1,4 @@
+import { testDaemon } from "./daemonFixture";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as contextRing from "@/components/stage/ContextRing";
@@ -221,9 +222,7 @@ class Phase1TestTransport implements RpcTransport {
       case METHOD_SYSTEM_HELLO:
         this.closedSocket = false;
         return {
-          harnd_version: "0.1.0",
-          host_arch: "x86_64",
-          host_os: "linux",
+          daemon: testDaemon,
           latest_event_seq: this.seq,
         } as RpcMethodMap[M]["result"];
       case METHOD_SYSTEM_STATUS:
@@ -250,7 +249,7 @@ class Phase1TestTransport implements RpcTransport {
             },
           });
         }
-        return { subscribed: true, latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
+        return { latest_event_seq: this.seq } as RpcMethodMap[M]["result"];
       }
       case METHOD_PROJECT_LIST:
         return { projects: [...this.projects] } as RpcMethodMap[M]["result"];

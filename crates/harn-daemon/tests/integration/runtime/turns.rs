@@ -37,7 +37,7 @@ use crate::common::{RpcClient, ShortTempDir};
 async fn full_lifecycle_approvals_questions_usage_dedup_and_invalid_transitions() {
     let temp = ShortTempDir::new("life");
     let project_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let fake_driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = fake_driver.telemetry();
     let server = DaemonServer::start_with_drivers(
@@ -217,7 +217,7 @@ async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
         RPC_CODE_INVALID_PARAMS,
     };
     let temp = ShortTempDir::new("instructions");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = RpcClient::connect(server.socket_path()).await;
     for driver_kind in [DriverKind::Agy, DriverKind::Qwen, DriverKind::Cursor] {
@@ -276,7 +276,7 @@ async fn provider_instructions_are_persisted_per_agy_instance_and_clearable() {
 async fn acp_live_rpc_approvals_cancel_and_persist_events() {
     let temp = ShortTempDir::new("acp");
     let repo = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let mock = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../harn-agent/tests/mock_acp_agent.py")
         .canonicalize()
@@ -486,7 +486,7 @@ async fn acp_live_rpc_approvals_cancel_and_persist_events() {
 async fn cancel_turn_and_rate_limit_error_retry_flow() {
     let temp = ShortTempDir::new("cancel-rl");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
@@ -573,7 +573,7 @@ async fn cancel_turn_and_rate_limit_error_retry_flow() {
 async fn cancel_during_session_launch_converges_cleanly_without_orphaning_session() {
     let temp = ShortTempDir::new("launch-cancel");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let fake_driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = fake_driver.telemetry();
     let server = DaemonServer::start_with_drivers(
@@ -669,7 +669,7 @@ async fn resolve_approval_once(
 async fn simultaneous_approvals_queue_in_order_with_strict_chronology() {
     let temp = ShortTempDir::new("par-apr");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
@@ -791,7 +791,7 @@ async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path
 
     let temp = ShortTempDir::new("stream-err");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let mut driver = ScriptedFakeDriver::new();
     driver.model = Some(ModelInfo {
         id: "live".into(),
@@ -888,7 +888,7 @@ async fn post_start_stream_error_evicts_cached_session_and_rejects_relative_path
 async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_terminal_event() {
     let temp = ShortTempDir::new("close-cancel");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let fake_driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = fake_driver.telemetry();
     let server = DaemonServer::start_with_drivers(
@@ -986,7 +986,7 @@ async fn cancel_during_broken_session_close_blocks_overlap_and_emits_single_term
 async fn resumed_session_after_restart_does_not_double_count_cumulative_usage() {
     let temp = ShortTempDir::new("resume-usage");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
 
     let (ws_id, thr_id) = {
         let server1 = DaemonServer::start_with_drivers(
@@ -1038,7 +1038,7 @@ async fn resumed_session_after_restart_does_not_double_count_cumulative_usage() 
 async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
     let temp = ShortTempDir::new("effort");
     let project_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let fake_driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = fake_driver.telemetry();
     let server =
@@ -1131,7 +1131,7 @@ async fn forwards_per_turn_reasoning_effort_and_rejects_blank() {
 #[tokio::test]
 async fn live_chunks_resume_from_snapshot_and_only_milestones_consume_event_sequences() {
     let temp = ShortTempDir::new("chunks");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let driver = Arc::new(ScriptedFakeDriver::new());
     let telemetry = driver.telemetry();
     let server =

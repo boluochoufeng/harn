@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/harn-paths",
     "crates/harn-protocol",
     "crates/harn-client",
     "crates/harn-ledger",

@@ -448,8 +448,7 @@ impl ActiveSession<'_> {
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         tick.tick().await;
         let mut pending = Some(Event::Connected(DaemonSnapshot {
-            socket_path: self.client.socket_path().to_path_buf(),
-            hello: self.client.hello().clone(),
+            hello: Box::new(self.client.hello().clone()),
             status: None,
         }));
         self.tasks.spawn(status(op)(self.client.handle()));
@@ -572,7 +571,7 @@ impl ActiveSession<'_> {
             N::ThreadStatusChanged(n) => Update::Status(n),
             N::ThreadQueueChanged(n) => Update::Queue(n),
             N::WorkerBatchChanged(n) => Update::Batch(n),
-            N::FocusCountsChanged(n) => Update::Focus(n.into()),
+            N::FocusCountsChanged(n) => Update::Focus(n),
             N::QuotaUpdated(n) => Update::Quota(n),
             _ => return Ok(None),
         };
@@ -666,9 +665,7 @@ mod tests {
 
     fn sample_hello() -> SystemHelloResult {
         SystemHelloResult {
-            harnd_version: "0.1.0-bridge".to_owned(),
-            host_arch: "aarch64".to_owned(),
-            host_os: "macos".to_owned(),
+            daemon: crate::daemon::test_identity("0.1.0-bridge"),
             latest_event_seq: EventSeq::new(9),
         }
     }
@@ -681,8 +678,8 @@ mod tests {
                 error: 0,
             },
             active_turns,
-            memory_rss_bytes: 20 * 1024 * 1024,
-            cgroup_available: false,
+            memory_rss_bytes: Some(20 * 1024 * 1024),
+            cgroup_available: Some(false),
         }
     }
 
@@ -820,7 +817,7 @@ mod tests {
         bridge.connect(
             session,
             op,
-            ClientConfig::new(socket.path(), ClientKind::Desktop),
+            ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
         );
         let (mut stream, _) = listener.accept().await.unwrap();
         let (rh, mut wh) = stream.split();
@@ -840,12 +837,7 @@ mod tests {
             .await
             .unwrap();
         send_ok(&mut wh, status.id, json!(sample_status(32))).await;
-        send_ok(
-            &mut wh,
-            sub.id,
-            json!({"subscribed":true,"latest_event_seq":10}),
-        )
-        .await;
+        send_ok(&mut wh, sub.id, json!({"latest_event_seq":10})).await;
         for _ in 0..3 {
             assert!(model.apply_event(events.recv().await.unwrap()));
         }
@@ -921,7 +913,7 @@ mod tests {
         bridge.connect(
             session,
             op,
-            ClientConfig::new(socket.path(), ClientKind::Desktop),
+            ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
         );
         let (mut stream, _) = listener.accept().await.unwrap();
         let (rh, mut wh) = stream.split();
@@ -944,12 +936,7 @@ mod tests {
             assert!(model.apply_event(events.recv().await.unwrap()));
         }
         assert!(!model.synced);
-        send_ok(
-            &mut wh,
-            sub.id,
-            json!({"subscribed":true,"latest_event_seq":10}),
-        )
-        .await;
+        send_ok(&mut wh, sub.id, json!({"latest_event_seq":10})).await;
         let initial = events.recv().await.unwrap();
         assert!(
             matches!(&initial.1,Event::Snapshot{events,streams,..} if events.len()==1 && streams.len()==1)
@@ -1049,7 +1036,7 @@ mod tests {
         bridge.connect(
             session,
             op,
-            ClientConfig::new(socket.path(), ClientKind::Desktop),
+            ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
         );
         let (mut stream, _) = listener.accept().await.unwrap();
         let (rh, mut wh) = stream.split();
@@ -1061,12 +1048,7 @@ mod tests {
             assert!(model.apply_event(events.recv().await.unwrap()));
         }
         assert!(model.catalog.is_none());
-        send_ok(
-            &mut wh,
-            sub.id,
-            json!({"subscribed":true,"latest_event_seq":9}),
-        )
-        .await;
+        send_ok(&mut wh, sub.id, json!({"latest_event_seq":9})).await;
         assert!(model.apply_event(events.recv().await.unwrap()));
         assert!(model.synced);
 
@@ -1193,7 +1175,7 @@ mod tests {
                 bridge.connect(
                     session,
                     op,
-                    ClientConfig::new(socket.path(), ClientKind::Desktop),
+                    ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
                 );
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let (rh, mut wh) = stream.split();
@@ -1225,7 +1207,7 @@ mod tests {
                 bridge.connect(
                     session,
                     op,
-                    ClientConfig::new(socket.path(), ClientKind::Desktop),
+                    ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
                 );
                 let (mut stream, _) = listener.accept().await.unwrap();
                 // Withhold hello until the loop has consumed and discarded the stale call.
@@ -1237,12 +1219,7 @@ mod tests {
                 let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
                 let (_, sub) = handshake(&mut reader, &mut wh).await;
                 wh.write_all(snapshot().as_bytes()).await.unwrap();
-                send_ok(
-                    &mut wh,
-                    sub.id,
-                    json!({"subscribed":true,"latest_event_seq":9}),
-                )
-                .await;
+                send_ok(&mut wh, sub.id, json!({"latest_event_seq":9})).await;
                 for _ in 0..2 {
                     assert!(model.apply_event(events.recv().await.unwrap()));
                 }
@@ -1294,19 +1271,14 @@ mod tests {
         bridge.connect(
             session,
             op,
-            ClientConfig::new(socket.path(), ClientKind::Desktop),
+            ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
         );
         let (mut stream, _) = listener.accept().await.unwrap();
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
         let (status, sub) = handshake(&mut reader, &mut wh).await;
         wh.write_all(snapshot().as_bytes()).await.unwrap();
-        send_ok(
-            &mut wh,
-            sub.id,
-            json!({"subscribed":true,"latest_event_seq":9}),
-        )
-        .await;
+        send_ok(&mut wh, sub.id, json!({"latest_event_seq":9})).await;
         send_ok(&mut wh, status.id, json!(sample_status(1))).await;
         for _ in 0..3 {
             assert!(model.apply_event(events.recv().await.unwrap()));
@@ -1389,19 +1361,14 @@ mod tests {
         bridge.connect(
             session,
             op,
-            ClientConfig::new(socket.path(), ClientKind::Desktop),
+            ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap(),
         );
         let (mut stream, _) = listener.accept().await.unwrap();
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
         let (_, sub) = handshake(&mut reader, &mut wh).await;
         wh.write_all(snapshot().as_bytes()).await.unwrap();
-        send_ok(
-            &mut wh,
-            sub.id,
-            json!({"subscribed":true,"latest_event_seq":9}),
-        )
-        .await;
+        send_ok(&mut wh, sub.id, json!({"latest_event_seq":9})).await;
         for _ in 0..2 {
             assert!(model.apply_event(events.recv().await.unwrap()));
         }

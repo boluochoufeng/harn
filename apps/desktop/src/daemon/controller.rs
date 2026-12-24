@@ -628,13 +628,10 @@ mod tests {
         assert!(status.apply_event(DaemonEvent(
             session,
             Event::Connected(DaemonSnapshot {
-                socket_path: "/tmp/test".into(),
-                hello: harn_protocol::SystemHelloResult {
-                    harnd_version: "test".into(),
-                    host_arch: "test".into(),
-                    host_os: "test".into(),
+                hello: Box::new(harn_protocol::SystemHelloResult {
+                    daemon: crate::daemon::test_identity("test"),
                     latest_event_seq: Default::default()
-                },
+                }),
                 status: None,
             })
         )));

@@ -7,21 +7,8 @@ use std::string::FromUtf8Error;
 use std::sync::Arc;
 use std::time::Duration;
 
+use harn_paths::PathResolutionError;
 use harn_protocol::{ProtocolError, RequestId, RpcErrorObject};
-
-/// Failure encountered while resolving the `harnd` Unix socket path.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum SocketPathError {
-    /// Caller passed an explicitly empty socket override path.
-    #[error("daemon socket path override must not be empty")]
-    EmptyOverride,
-    /// Neither `HARN_SOCKET`, `HARN_HOME`, nor `HOME` supplied a non-empty socket location.
-    #[error(
-        "cannot determine default harnd socket path: neither HARN_SOCKET, HARN_HOME, nor HOME is set"
-    )]
-    Unresolved,
-}
 
 /// High-level failure category suitable for UI status presentation and retry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,7 +76,7 @@ impl fmt::Display for TimeoutStage {
 pub enum ClientError {
     /// Socket path resolution failed.
     #[error("{0}")]
-    SocketPath(#[from] SocketPathError),
+    SocketPath(#[from] PathResolutionError),
 
     /// Target Unix socket path does not exist on disk.
     #[error("daemon socket not found at {}: {source}", path.display())]
@@ -356,7 +343,7 @@ impl ClientError {
 
 const _: () = {
     const fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
-    assert_error_bounds::<SocketPathError>();
+    assert_error_bounds::<PathResolutionError>();
     assert_error_bounds::<ClientError>();
     assert_error_bounds::<ConnectionError>();
 };
@@ -369,7 +356,7 @@ mod tests {
 
     #[test]
     fn categorizes_all_error_groups_and_exposes_rpc_error() {
-        let cfg = ClientError::SocketPath(SocketPathError::Unresolved);
+        let cfg = ClientError::SocketPath(PathResolutionError::MissingHomeDir);
         assert_eq!(cfg.category(), ClientErrorCategory::Configuration);
         assert!(cfg.rpc_error().is_none());
 

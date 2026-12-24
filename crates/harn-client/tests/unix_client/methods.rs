@@ -191,7 +191,7 @@ async fn all_post_handshake_methods() {
         subscribe_events,
         "system.subscribe_events",
         SystemSubscribeEventsResult,
-        json!({"subscribed":true,"latest_event_seq":42}),
+        json!({"latest_event_seq":42}),
         json!({"after_seq":5})
     );
     rpc!(

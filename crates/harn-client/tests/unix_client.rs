@@ -54,9 +54,20 @@ impl Drop for TempSocket {
 
 fn sample_hello() -> SystemHelloResult {
     SystemHelloResult {
-        harnd_version: "0.1.0-test".to_owned(),
-        host_arch: "aarch64".to_owned(),
-        host_os: "macos".to_owned(),
+        daemon: harn_protocol::DaemonIdentity {
+            instance_id: harn_protocol::DaemonInstanceId::try_new("dmon_test")
+                .expect("fixture instance ID uses the protocol alphabet"),
+            version: "0.1.0-test".to_owned(),
+            host_arch: "aarch64".to_owned(),
+            host_os: "macos".to_owned(),
+            pid: 123,
+            data_dir: "/tmp/harn".into(),
+            socket_path: "/tmp/harnd.sock".into(),
+            executable_path: "/bin/harnd".into(),
+            ws_listen: None,
+            launch_origin: harn_protocol::LaunchOrigin::Manual,
+            logging: harn_protocol::DaemonLogging::Stderr,
+        },
         latest_event_seq: EventSeq::new(42),
     }
 }
@@ -69,8 +80,8 @@ fn sample_status(active_turns: u32) -> SystemStatusResult {
             error: 3,
         },
         active_turns,
-        memory_rss_bytes: 12_345_678,
-        cgroup_available: false,
+        memory_rss_bytes: Some(12_345_678),
+        cgroup_available: Some(false),
     }
 }
 
@@ -182,7 +193,7 @@ async fn connects_reuses_connection_buffers_notifications_and_closes_cleanly() {
             let _ = eof_tx.send(next.is_none());
         });
 
-        let cfg = ClientConfig::new(sock.path(), kind);
+        let cfg = ClientConfig::resolve(Some(sock.path()), kind).unwrap();
         let mut client = DaemonClient::connect(&cfg).await.unwrap();
         assert_eq!(client.socket_path(), sock.path());
         assert_eq!(client.client_kind(), kind);
@@ -211,18 +222,22 @@ async fn connects_reuses_connection_buffers_notifications_and_closes_cleanly() {
 #[tokio::test]
 async fn distinguishes_missing_and_stale_sockets() {
     let missing = TempSocket::new();
-    let err = DaemonClient::connect(&ClientConfig::new(missing.path(), ClientKind::Desktop))
-        .await
-        .unwrap_err();
+    let err = DaemonClient::connect(
+        &ClientConfig::resolve(Some(missing.path()), ClientKind::Desktop).unwrap(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Connection);
     assert!(matches!(err, ClientError::SocketNotFound { .. }));
 
     let stale = TempSocket::new();
     let listener = stale.bind();
     drop(listener);
-    let err = DaemonClient::connect(&ClientConfig::new(stale.path(), ClientKind::Desktop))
-        .await
-        .unwrap_err();
+    let err = DaemonClient::connect(
+        &ClientConfig::resolve(Some(stale.path()), ClientKind::Desktop).unwrap(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Connection);
     assert!(matches!(err, ClientError::ConnectionRefused { .. }));
 }
@@ -264,7 +279,7 @@ async fn distinguishes_protocol_version_mismatch_from_plain_invalid_params() {
         .await;
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop).unwrap();
     let err1 = DaemonClient::connect(&cfg).await.unwrap_err();
     assert_eq!(err1.category(), ClientErrorCategory::Protocol);
     assert!(matches!(
@@ -314,9 +329,11 @@ async fn server_business_error_with_matching_id_keeps_connection_open() {
         .await;
     });
 
-    let client = DaemonClient::connect(&ClientConfig::new(sock.path(), ClientKind::Desktop))
-        .await
-        .unwrap();
+    let client = DaemonClient::connect(
+        &ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop).unwrap(),
+    )
+    .await
+    .unwrap();
     let err = client.handle().status().await.unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Server);
     assert_eq!(
@@ -349,7 +366,8 @@ async fn handshake_timeout_closes_but_status_timeout_keeps_session() {
         let _ = release_rx.await;
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop)
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop)
+        .unwrap()
         .with_connect_timeout(Duration::from_millis(60))
         .with_rpc_timeout(Duration::from_millis(60));
 
@@ -401,7 +419,7 @@ async fn reports_unexpected_eof_during_handshake_and_status() {
         drop(s2);
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop).unwrap();
     let err = DaemonClient::connect(&cfg).await.unwrap_err();
     assert_eq!(err.category(), ClientErrorCategory::Connection);
     assert!(matches!(
@@ -466,7 +484,7 @@ async fn rejects_oversized_invalid_utf8_malformed_and_server_request_frames() {
         .await;
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop).unwrap();
 
     let c1 = DaemonClient::connect(&cfg).await.unwrap();
     let e1 = c1.handle().status().await.unwrap_err();
@@ -578,7 +596,7 @@ async fn handles_mismatched_ids_null_error_id_and_invalid_payload() {
         .await;
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop).unwrap();
 
     let c1 = DaemonClient::connect(&cfg).await.unwrap();
     let e1 = c1.handle().status().await.unwrap_err();
@@ -651,7 +669,7 @@ async fn close_after_peer_disconnect_drop_and_cancel_deliver_eof() {
         let _ = cancel_eof_tx.send(br3.next_line().await.unwrap().is_none());
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop).unwrap();
 
     let c1 = DaemonClient::connect(&cfg).await.unwrap();
     peer_closed_rx.await.unwrap();
@@ -710,7 +728,8 @@ async fn max_duration_timeouts_proceed_without_deadline_overflow_panic() {
         .await;
     });
 
-    let cfg = ClientConfig::new(sock.path(), ClientKind::Desktop)
+    let cfg = ClientConfig::resolve(Some(sock.path()), ClientKind::Desktop)
+        .unwrap()
         .with_connect_timeout(Duration::MAX)
         .with_rpc_timeout(Duration::MAX)
         .with_extended_rpc_timeout(Duration::from_secs(90));
@@ -747,7 +766,7 @@ mod unix_client {
         async fn connect() -> (DaemonClient, Self) {
             let socket = TempSocket::new();
             let listener = socket.bind();
-            let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+            let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
             let (client, peer) = tokio::join!(DaemonClient::connect(&cfg), Self::accept(&listener));
             (client.unwrap(), peer)
         }

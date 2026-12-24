@@ -7,16 +7,15 @@ use std::time::Duration;
 use harn_daemon::{DaemonConfig, DaemonServer, DriverRegistry};
 use harn_ledger::QuotaAvailability;
 use harn_protocol::{
-    EventAppendedNotification, EventKind, EventSeq, FocusCounts, FocusCountsChangedNotification,
-    HomeIsolation, METHOD_PROJECT_ADD, METHOD_PROVIDER_LIST_INSTANCES,
-    METHOD_PROVIDER_PROBE_HEALTH, METHOD_SYSTEM_STATUS, METHOD_SYSTEM_SUBSCRIBE_EVENTS,
-    METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ, NOTIF_EVENT_APPENDED,
-    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED, NOTIF_THREAD_STATUS_CHANGED, ProbeFreshness,
-    ProjectAddParams, ProjectAddResult, ProviderListInstancesResult, ProviderProbeHealthParams,
-    ProviderProbeHealthResult, QuotaUpdatedNotification, SystemStatusResult,
-    SystemSubscribeEventsParams, SystemSubscribeEventsResult, ThreadEventsParams,
-    ThreadEventsResult, ThreadMarkReadParams, ThreadMarkReadResult, ThreadStatus,
-    ThreadStatusChangedNotification, TurnId,
+    EventAppendedNotification, EventKind, EventSeq, FocusCounts, HomeIsolation, METHOD_PROJECT_ADD,
+    METHOD_PROVIDER_LIST_INSTANCES, METHOD_PROVIDER_PROBE_HEALTH, METHOD_SYSTEM_STATUS,
+    METHOD_SYSTEM_SUBSCRIBE_EVENTS, METHOD_THREAD_EVENTS, METHOD_THREAD_MARK_READ,
+    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_STATUS_CHANGED, ProbeFreshness, ProjectAddParams, ProjectAddResult,
+    ProviderListInstancesResult, ProviderProbeHealthParams, ProviderProbeHealthResult,
+    QuotaUpdatedNotification, SystemStatusResult, SystemSubscribeEventsParams,
+    SystemSubscribeEventsResult, ThreadEventsParams, ThreadEventsResult, ThreadMarkReadParams,
+    ThreadMarkReadResult, ThreadStatus, ThreadStatusChangedNotification, TurnId,
 };
 use tokio::time;
 
@@ -26,7 +25,7 @@ use crate::common::{RpcClient, ShortTempDir};
 #[tokio::test]
 async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clients() {
     let temp = ShortTempDir::new("limit");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
@@ -97,7 +96,7 @@ async fn runtime_rate_limit_without_snapshot_reaches_live_and_reconnecting_clien
 async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() {
     let temp = ShortTempDir::new("lag-resync");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let fake_driver = Arc::new(ScriptedFakeDriver::new());
     let server = DaemonServer::start_with_drivers(
         &config,
@@ -192,9 +191,8 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
                 }
             }
             NOTIF_FOCUS_COUNTS_CHANGED => {
-                let fc: FocusCountsChangedNotification =
-                    serde_json::from_value(notif.params.unwrap()).unwrap();
-                if FocusCounts::from(fc) == FocusCounts::default() {
+                let fc: FocusCounts = serde_json::from_value(notif.params.unwrap()).unwrap();
+                if fc == FocusCounts::default() {
                     saw_zero_focus = true;
                 }
             }
@@ -233,7 +231,7 @@ async fn lagged_subscriber_resyncs_catalog_status_focus_and_quota_projections() 
 async fn initial_subscribe_reconnect_resyncs_offline_mark_read_without_new_events() {
     let temp = ShortTempDir::new("reconn-proj");
     let repo_dir = temp.make_dir("repo");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
@@ -307,9 +305,8 @@ async fn initial_subscribe_reconnect_resyncs_offline_mark_read_without_new_event
                 }
             }
             NOTIF_FOCUS_COUNTS_CHANGED => {
-                let fc: FocusCountsChangedNotification =
-                    serde_json::from_value(notif.params.unwrap()).unwrap();
-                if FocusCounts::from(fc) == FocusCounts::default() {
+                let fc: FocusCounts = serde_json::from_value(notif.params.unwrap()).unwrap();
+                if fc == FocusCounts::default() {
                     saw_zero_focus = true;
                 }
             }
@@ -378,7 +375,7 @@ async fn collect_ws_notifications(
                 }
             }
             NOTIF_FOCUS_COUNTS_CHANGED => {
-                let _fc: FocusCountsChangedNotification =
+                let _fc: FocusCounts =
                     serde_json::from_value(params).expect("focus.counts_changed must deserialize");
                 saw_focus = true;
             }
@@ -403,7 +400,7 @@ async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_d
     let temp = ShortTempDir::new("sub");
     let repo_dir = temp.make_dir("repo");
     let ws2_dir = temp.make_dir("ws2");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(
         &config,
         DriverRegistry::empty().with_driver(Arc::new(ScriptedFakeDriver::new())),
@@ -449,7 +446,7 @@ async fn subscribe_events_replays_after_seq_filters_workspace_and_streams_zero_d
             }),
         )
         .await;
-    assert!(sub_res.subscribed);
+
     assert!(sub_res.latest_event_seq > first_send.event_seq);
 
     let second_send = send_message(&mut ctrl, &t1.id, "second live on ws1").await;

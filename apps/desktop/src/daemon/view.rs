@@ -122,7 +122,7 @@ pub(crate) fn render_status_page<V: 'static>(
     };
 
     let socket_display = snapshot
-        .map(|snap| snap.socket_path.display().to_string())
+        .map(|snap| snap.hello.daemon.socket_path.clone())
         .or_else(|| {
             status
                 .target_socket()
@@ -133,11 +133,16 @@ pub(crate) fn render_status_page<V: 'static>(
     let transport_display = format!("Unix socket · Desktop · protocol v{PROTOCOL_VERSION}");
     let version_display = snapshot.map_or_else(
         || "—".to_owned(),
-        |snap| format!("harnd v{}", snap.hello.harnd_version),
+        |snap| format!("harnd v{}", snap.hello.daemon.version),
     );
     let host_display = snapshot.map_or_else(
         || "—".to_owned(),
-        |snap| format!("{} / {}", snap.hello.host_os, snap.hello.host_arch),
+        |snap| {
+            format!(
+                "{} / {}",
+                snap.hello.daemon.host_os, snap.hello.daemon.host_arch
+            )
+        },
     );
     let event_seq_display = snapshot.map_or_else(
         || "—".to_owned(),
@@ -150,12 +155,46 @@ pub(crate) fn render_status_page<V: 'static>(
         || "—".to_owned(),
         |snap| format_memory_rss(snap.memory_rss_bytes),
     );
-    let cgroup_display = counters.map_or("—", |snap| {
-        if snap.cgroup_available {
-            "Available"
-        } else {
-            "Unavailable"
-        }
+    let cgroup_display = counters.map_or("—", |snap| match snap.cgroup_available {
+        Some(true) => "Available",
+        Some(false) => "Unavailable",
+        None => "Unsupported",
+    });
+
+    let identity_rows = snapshot.into_iter().flat_map(|snap| {
+        let daemon = &snap.hello.daemon;
+        [
+            (
+                "daemon-row-instance",
+                "Instance ID",
+                daemon.instance_id.to_string(),
+            ),
+            ("daemon-row-pid", "Process ID", daemon.pid.to_string()),
+            (
+                "daemon-row-data-dir",
+                "Data directory",
+                daemon.data_dir.clone(),
+            ),
+            (
+                "daemon-row-executable",
+                "Executable",
+                daemon.executable_path.clone(),
+            ),
+            (
+                "daemon-row-ws",
+                "WebSocket",
+                daemon
+                    .ws_listen
+                    .clone()
+                    .unwrap_or_else(|| "Disabled".into()),
+            ),
+            (
+                "daemon-row-origin",
+                "Launch origin",
+                daemon.launch_origin.to_string(),
+            ),
+            ("daemon-row-logging", "Logging", daemon.logging.to_string()),
+        ]
     });
 
     let focus_counts = status
@@ -441,6 +480,9 @@ pub(crate) fn render_status_page<V: 'static>(
                                         mono_font.clone(),
                                         palette,
                                     ))
+                                    .children(identity_rows.map(|(id, label, value)| {
+                                        render_mono_row(id, label, value, false, mono_font.clone(), palette)
+                                    }))
                                     .child(render_mono_row(
                                         "daemon-row-event-seq",
                                         "Event cursor",

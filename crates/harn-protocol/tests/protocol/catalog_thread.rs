@@ -5,16 +5,16 @@ use std::collections::BTreeMap;
 use harn_protocol::{
     ApprovalDecision, ApprovalId, AssistantMessageEvent, AssistantMessagePhase, AuthStatus,
     DriverKind, EnvironmentId, EventAppendedNotification, EventPayload, EventSeq, FocusCounts,
-    FocusCountsChangedNotification, HomeIsolation, METHOD_PROJECT_REMOVE, METHOD_WORKSPACE_CREATE,
-    METHOD_WORKSPACE_REMOVE, MarkReadMode, MarkReadOutcome, ModelInfo, PermissionModeOption,
-    ProbeFreshness, Project, ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams,
-    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, PromptAttachment,
-    ProviderAddInstanceParams, ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance,
-    ProviderInstanceHealth, ProviderInstanceId, ProviderListInstancesResult,
-    ProviderProbeHealthParams, ProviderProbeHealthResult, ProviderQuotaEntry,
-    ProviderRefreshQuotaParams, ProviderRefreshQuotaResult, QuestionAskedEvent, QuestionItem,
-    QuestionOption, QuotaAvailability, QuotaUpdatedNotification, ReasoningEffortCatalog,
-    ReasoningEffortOption, RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
+    HomeIsolation, METHOD_PROJECT_REMOVE, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_REMOVE,
+    MarkReadMode, MarkReadOutcome, ModelInfo, PermissionModeOption, ProbeFreshness, Project,
+    ProjectAddParams, ProjectAddResult, ProjectId, ProjectListParams, ProjectListResult,
+    ProjectRemoveParams, ProjectRemoveResult, PromptAttachment, ProviderAddInstanceParams,
+    ProviderAddInstanceResult, ProviderHealthStatus, ProviderInstance, ProviderInstanceHealth,
+    ProviderInstanceId, ProviderListInstancesResult, ProviderProbeHealthParams,
+    ProviderProbeHealthResult, ProviderQuotaEntry, ProviderRefreshQuotaParams,
+    ProviderRefreshQuotaResult, QuestionAskedEvent, QuestionItem, QuestionOption,
+    QuotaAvailability, QuotaUpdatedNotification, ReasoningEffortCatalog, ReasoningEffortOption,
+    RemoveMode, RpcErrorKind, RpcErrorObject, SystemSubscribeEventsParams,
     SystemSubscribeEventsResult, Thread, ThreadAnswerQuestionParams, ThreadAnswerQuestionResult,
     ThreadCancelTurnParams, ThreadCancelTurnResult, ThreadCreateParams, ThreadCreateResult,
     ThreadDeleteParams, ThreadDeleteResult, ThreadEvent, ThreadEventCursor, ThreadEventsParams,
@@ -40,7 +40,6 @@ fn project_workspace_and_subscribe_dtos_round_trip() {
         workspace_id: Some(workspace_id.clone()),
     });
     assert_json_round_trip(&SystemSubscribeEventsResult {
-        subscribed: true,
         latest_event_seq: EventSeq::new(45),
     });
 
@@ -536,9 +535,7 @@ fn notification_dtos_round_trip() {
         ready: 2,
         error: 3,
     };
-    let focus_notif = FocusCountsChangedNotification::from(focus);
-    assert_eq!(FocusCounts::from(focus_notif), focus);
-    assert_json_round_trip(&focus_notif);
+    assert_json_round_trip(&focus);
     assert_json_round_trip(&QuotaUpdatedNotification {
         provider_instance_id: instance_id,
         quota_availability: QuotaAvailability::Available,

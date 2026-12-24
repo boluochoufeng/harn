@@ -35,7 +35,7 @@ pub enum ServerNotification {
     /// Carries a [`protocol::NOTIF_THREAD_STREAM_SNAPSHOT`] update.
     ThreadStreamSnapshot(protocol::ThreadStreamSnapshotNotification),
     /// Carries a [`protocol::NOTIF_FOCUS_COUNTS_CHANGED`] update.
-    FocusCountsChanged(protocol::FocusCountsChangedNotification),
+    FocusCountsChanged(protocol::FocusCounts),
     /// Carries a [`protocol::NOTIF_QUOTA_UPDATED`] update.
     QuotaUpdated(protocol::QuotaUpdatedNotification),
     /// Carries a [`protocol::NOTIF_WORKER_BATCH_CHANGED`] update.

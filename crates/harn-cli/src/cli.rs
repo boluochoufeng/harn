@@ -245,7 +245,10 @@ impl OutputArgs {
 
 #[derive(Debug, Args)]
 struct StatusArgs {
-    #[arg(long, help = "Output SystemStatusResult as JSON")]
+    #[arg(
+        long,
+        help = "Output daemon identity, event cursor, and status as JSON"
+    )]
     json: bool,
 }
 

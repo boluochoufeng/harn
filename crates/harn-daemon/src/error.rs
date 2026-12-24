@@ -11,9 +11,16 @@ use harn_store::StoreError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DaemonError {
-    /// Neither `--data-dir`, `HARN_HOME`, nor `HOME` provided a usable data directory.
-    #[error("cannot resolve default harn data directory: HOME is not set")]
-    MissingHomeDir,
+    /// Daemon home or socket resolution failed.
+    #[error(transparent)]
+    Paths(#[from] harn_paths::PathResolutionError),
+
+    /// Another daemon owns the persistent state directory.
+    #[error("daemon data directory is already in use: {}", path.display())]
+    DataDirInUse {
+        /// Names the directory protected by the conflicting lock.
+        path: PathBuf,
+    },
 
     /// Configured WebSocket listen address could not be parsed as a socket address.
     #[error("invalid websocket listen address `{value}`: {reason}")]

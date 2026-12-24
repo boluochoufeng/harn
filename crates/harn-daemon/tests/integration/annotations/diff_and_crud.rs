@@ -1113,7 +1113,7 @@ async fn workspace_diff_summary_and_annotation_list_skip_reconcile_avoid_unneces
     let vcs: Arc<dyn WorkspaceVcs> = Arc::new(FaultInjectableGitVcs::new(Arc::clone(&fault_mode)));
 
     let server = DaemonServer::start_with_drivers_and_vcs(
-        &DaemonConfig::from_data_dir(temp.data_dir()),
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
         DriverRegistry::empty(),
         vcs,
     )

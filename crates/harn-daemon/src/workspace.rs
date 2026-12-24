@@ -1267,7 +1267,7 @@ mod tests {
             AccountHomes::new(root.join("accounts")),
             root.join("worktrees"),
             tokio::sync::watch::channel(false).0,
-            false,
+            crate::server::test_identity(),
             None,
         )
         .await

@@ -303,7 +303,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
         let mut registry = DriverRegistry::empty();
         registry.register(Arc::clone(&driver) as Arc<dyn AgentDriver>);
         let server = DaemonServer::start_with_drivers(
-            &DaemonConfig::from_data_dir(temp.data_dir()),
+            &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
             registry,
         )
         .await
@@ -405,7 +405,7 @@ async fn shutdown_unblocks_stalled_queued_send_and_aborts_stale_session_retry() 
         let mut registry = DriverRegistry::empty();
         registry.register(Arc::clone(&driver) as Arc<dyn AgentDriver>);
         let server = DaemonServer::start_with_drivers(
-            &DaemonConfig::from_data_dir(temp.data_dir()),
+            &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
             registry,
         )
         .await
@@ -511,10 +511,12 @@ async fn older_quota_request_cannot_clear_rate_limit_mark_and_unauthorized_inval
 
     let mut registry = DriverRegistry::empty();
     registry.register(Arc::clone(&driver) as Arc<dyn AgentDriver>);
-    let server =
-        DaemonServer::start_with_drivers(&DaemonConfig::from_data_dir(temp.data_dir()), registry)
-            .await
-            .unwrap();
+    let server = DaemonServer::start_with_drivers(
+        &DaemonConfig::from_data_dir(temp.data_dir()).unwrap(),
+        registry,
+    )
+    .await
+    .unwrap();
 
     let mut client = RpcClient::connect(server.socket_path()).await;
     let project: ProjectAddResult = client

@@ -82,7 +82,7 @@ fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
                     assert_eq!(req.params.unwrap()["after_seq"], high);
                     write_response(
                         &mut wh,
-                        RpcResponse::ok(req.id, json!({"subscribed":true,"latest_event_seq":high})),
+                        RpcResponse::ok(req.id, json!({"latest_event_seq":high})),
                     )
                     .await;
                 }
@@ -113,7 +113,7 @@ fn open(cx: &mut TestAppContext, sessions: Vec<Session>) -> (Desktop, Peer) {
             }
         }
     });
-    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let (view, mut cx, window) = open_daemon_workbench(DaemonBootstrap::AutoConnect(Ok(cfg)), cx);
     cx.update(|_, cx| view.update(cx, |v, _| v.daemon.set_retry_delay(DELAY)));
     let mut d = Desktop {

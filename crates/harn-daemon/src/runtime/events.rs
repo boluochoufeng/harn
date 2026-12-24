@@ -4,13 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use harn_protocol::{
     CatalogChangedNotification, CatalogSnapshotNotification, EventAppendedNotification,
-    FocusCounts, FocusCountsChangedNotification, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT,
-    NOTIF_EVENT_APPENDED, NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END,
-    NOTIF_QUOTA_UPDATED, NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED,
-    NOTIF_THREAD_STATUS_CHANGED, NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification,
-    QuotaUpdatedNotification, RpcNotification, ThreadModelChangedNotification,
-    ThreadQueueChangedNotification, ThreadStatusChangedNotification,
-    WorkerBatchChangedNotification, WorkspaceId,
+    FocusCounts, NOTIF_CATALOG_CHANGED, NOTIF_CATALOG_SNAPSHOT, NOTIF_EVENT_APPENDED,
+    NOTIF_FOCUS_COUNTS_CHANGED, NOTIF_PROJECTION_SNAPSHOT_END, NOTIF_QUOTA_UPDATED,
+    NOTIF_THREAD_MODEL_CHANGED, NOTIF_THREAD_QUEUE_CHANGED, NOTIF_THREAD_STATUS_CHANGED,
+    NOTIF_WORKER_BATCH_CHANGED, ProjectionSnapshotEndNotification, QuotaUpdatedNotification,
+    RpcNotification, ThreadModelChangedNotification, ThreadQueueChangedNotification,
+    ThreadStatusChangedNotification, WorkerBatchChangedNotification, WorkspaceId,
 };
 use tokio::sync::broadcast;
 
@@ -36,7 +35,7 @@ pub(crate) enum BroadcastMessage {
     ThreadModelChanged(ThreadModelChangedNotification),
     ThreadQueueChanged(ThreadQueueChangedNotification),
     ThreadStatusChanged(ThreadStatusChangedNotification),
-    FocusCountsChanged(FocusCountsChangedNotification),
+    FocusCountsChanged(FocusCounts),
     QuotaUpdated(QuotaUpdatedNotification),
     /// Routes one assignment group by its parent workspace.
     WorkerBatchChanged(WorkerBatchChangedNotification),
@@ -173,9 +172,7 @@ impl EventBus {
     }
 
     pub(crate) fn publish_focus_counts(&self, counts: FocusCounts) {
-        self.publish(BroadcastMessage::FocusCountsChanged(
-            FocusCountsChangedNotification::from(counts),
-        ));
+        self.publish(BroadcastMessage::FocusCountsChanged(counts));
     }
 
     pub(super) fn publish_quota_updated(&self, notification: QuotaUpdatedNotification) {

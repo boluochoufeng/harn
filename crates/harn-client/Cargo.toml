@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+harn-paths = { path = "../harn-paths" }
 harn-protocol = { path = "../harn-protocol", features = ["framing"] }
 serde.workspace = true
 serde_json.workspace = true

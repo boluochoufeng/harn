@@ -1,14 +1,13 @@
 //! Output formatting for `harn` subcommands (human-readable and JSON modes).
 
 use std::fmt::Write as _;
-use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use harn_protocol::{
     AgentActivity, ApprovalAction, ApprovalDecision, ApprovalResolution, AuthStatus,
-    ContextCompactionPhase, DispatchOrigin, EventPayload, Project, ProjectAddResult,
-    ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult, ProviderHealthStatus,
-    ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
+    ContextCompactionPhase, DaemonIdentity, DispatchOrigin, EventPayload, EventSeq, Project,
+    ProjectAddResult, ProjectListResult, ProjectRemoveResult, ProviderAddInstanceResult,
+    ProviderHealthStatus, ProviderInstance, ProviderListInstancesResult, ProviderProbeHealthResult,
     ProviderRefreshQuotaResult, ProviderRemoveInstanceResult, QuestionConstraint, QuestionItem,
     QuotaAvailability, SubAgentActivityKind, SystemHelloResult, SystemStatusResult, Thread,
     ThreadCreateResult, ThreadDeleteResult, ThreadEventsResult, ThreadListResult,
@@ -31,15 +30,30 @@ pub(crate) fn render_json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string_pretty(value).context("failed to format output as json")
 }
 
+#[derive(Serialize)]
+struct DaemonStatusReport<'a> {
+    daemon: &'a DaemonIdentity,
+    latest_event_seq: EventSeq,
+    status: &'a SystemStatusResult,
+}
+
+/// Renders handshake identity and live counters in one report.
+///
+/// # Errors
+///
+/// Reports a JSON serialization failure.
 pub(crate) fn render_status(
     format: OutputFormat,
-    socket_path: &Path,
     hello: &SystemHelloResult,
     status: &SystemStatusResult,
 ) -> Result<String> {
     match format {
-        OutputFormat::Json => render_json(status),
-        OutputFormat::Human => Ok(render_human_status(socket_path, hello, status)),
+        OutputFormat::Json => render_json(&DaemonStatusReport {
+            daemon: &hello.daemon,
+            latest_event_seq: hello.latest_event_seq,
+            status,
+        }),
+        OutputFormat::Human => Ok(render_human_status(hello, status)),
     }
 }
 
@@ -1060,18 +1074,26 @@ fn format_auth_status(auth: &AuthStatus) -> String {
     }
 }
 
-fn render_human_status(
-    socket_path: &Path,
-    hello: &SystemHelloResult,
-    status: &SystemStatusResult,
-) -> String {
+fn render_human_status(hello: &SystemHelloResult, status: &SystemStatusResult) -> String {
+    let daemon = &hello.daemon;
     let mut out = String::new();
     let _ = writeln!(
         out,
         "harnd v{} ({}/{})",
-        hello.harnd_version, hello.host_os, hello.host_arch
+        daemon.version, daemon.host_os, daemon.host_arch
     );
-    let _ = writeln!(out, "socket: {}", socket_path.display());
+    let _ = writeln!(out, "instance_id: {}", daemon.instance_id);
+    let _ = writeln!(out, "pid: {}", daemon.pid);
+    let _ = writeln!(out, "data_dir: {}", daemon.data_dir);
+    let _ = writeln!(out, "socket_path: {}", daemon.socket_path);
+    let _ = writeln!(out, "executable_path: {}", daemon.executable_path);
+    let _ = writeln!(
+        out,
+        "ws_listen: {}",
+        daemon.ws_listen.as_deref().unwrap_or("Disabled")
+    );
+    let _ = writeln!(out, "launch_origin: {}", daemon.launch_origin);
+    let _ = writeln!(out, "logging: {}", daemon.logging);
     let _ = writeln!(out, "events: seq {}", hello.latest_event_seq);
     let _ = writeln!(
         out,
@@ -1079,24 +1101,26 @@ fn render_human_status(
         status.focus_counts.needs_decision, status.focus_counts.ready, status.focus_counts.error
     );
     let _ = writeln!(out, "active_turns: {}", status.active_turns);
-    let _ = writeln!(out, "memory_rss: {}", format_rss(status.memory_rss_bytes));
+    let _ = writeln!(
+        out,
+        "memory_rss: {}",
+        status
+            .memory_rss_bytes
+            .map_or_else(|| "Unavailable".to_owned(), format_rss)
+    );
     let _ = write!(
         out,
         "cgroup_v2: {}",
-        if status.cgroup_available {
-            "available"
-        } else {
-            "unavailable"
+        match status.cgroup_available {
+            None => "Unsupported",
+            Some(true) => "Available",
+            Some(false) => "Unavailable",
         }
     );
     out
 }
 
 fn format_rss(bytes: u64) -> String {
-    if bytes == 0 {
-        return "unavailable".to_owned();
-    }
-
     if bytes >= GIB {
         let tenths = bytes.saturating_mul(10) / GIB;
         format!("{}.{} GiB ({bytes} B)", tenths / 10, tenths % 10)
@@ -1352,9 +1376,19 @@ mod tests {
 
     fn sample_hello() -> SystemHelloResult {
         SystemHelloResult {
-            harnd_version: "0.1.0".to_owned(),
-            host_arch: "x86_64".to_owned(),
-            host_os: "linux".to_owned(),
+            daemon: harn_protocol::DaemonIdentity {
+                instance_id: harn_protocol::DaemonInstanceId::try_new("dmon_test").unwrap(),
+                version: "0.1.0".to_owned(),
+                host_arch: "x86_64".to_owned(),
+                host_os: "linux".to_owned(),
+                pid: 123,
+                data_dir: "/tmp/harn".into(),
+                socket_path: "/tmp/harnd.sock".into(),
+                executable_path: "/bin/harnd".into(),
+                ws_listen: None,
+                launch_origin: harn_protocol::LaunchOrigin::Manual,
+                logging: harn_protocol::DaemonLogging::Stderr,
+            },
             latest_event_seq: EventSeq::new(42),
         }
     }
@@ -1367,47 +1401,59 @@ mod tests {
                 error: 3,
             },
             active_turns: 0,
-            memory_rss_bytes: 12 * MIB + 512 * KIB,
-            cgroup_available: true,
+            memory_rss_bytes: Some(12 * MIB + 512 * KIB),
+            cgroup_available: Some(true),
         }
     }
 
     #[test]
-    fn renders_valid_json_matching_system_status_result() {
-        let rendered = render_status(
-            OutputFormat::Json,
-            Path::new("/tmp/harnd.sock"),
-            &sample_hello(),
-            &sample_status(),
-        )
-        .unwrap();
+    fn renders_one_composed_daemon_report() {
+        let rendered =
+            render_status(OutputFormat::Json, &sample_hello(), &sample_status()).unwrap();
 
-        let parsed: SystemStatusResult = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(parsed, sample_status());
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"daemon":sample_hello().daemon,"latest_event_seq":42,"status":sample_status()})
+        );
     }
 
     #[test]
     fn renders_human_summary_with_all_fields() {
-        let rendered = render_status(
-            OutputFormat::Human,
-            Path::new("/tmp/harnd.sock"),
-            &sample_hello(),
-            &sample_status(),
-        )
-        .unwrap();
+        let rendered =
+            render_status(OutputFormat::Human, &sample_hello(), &sample_status()).unwrap();
 
         assert!(rendered.contains("harnd v0.1.0 (linux/x86_64)"));
-        assert!(rendered.contains("socket: /tmp/harnd.sock"));
+        for field in [
+            "socket_path: /tmp/harnd.sock",
+            "instance_id: dmon_test",
+            "pid: 123",
+            "data_dir: /tmp/harn",
+            "executable_path: /bin/harnd",
+            "ws_listen: Disabled",
+            "launch_origin: manual",
+            "logging: stderr",
+        ] {
+            assert!(rendered.contains(field), "{field} missing in {rendered}");
+        }
         assert!(rendered.contains("events: seq 42"));
         assert!(rendered.contains("focus: needs_decision=1 ready=2 error=3"));
         assert!(rendered.contains("active_turns: 0"));
         assert!(rendered.contains("memory_rss: 12.5 MiB (13107200 B)"));
-        assert!(rendered.contains("cgroup_v2: available"));
+        assert!(rendered.contains("cgroup_v2: Available"));
     }
 
     #[test]
     fn formats_rss_thresholds_cleanly() {
-        assert_eq!(format_rss(0), "unavailable");
+        let mut status = sample_status();
+        status.memory_rss_bytes = None;
+        status.cgroup_available = None;
+        let rendered = render_human_status(&sample_hello(), &status);
+        assert!(rendered.contains("memory_rss: Unavailable"));
+        assert!(rendered.contains("cgroup_v2: Unsupported"));
+        status.cgroup_available = Some(false);
+        assert!(render_human_status(&sample_hello(), &status).contains("cgroup_v2: Unavailable"));
+        assert_eq!(format_rss(0), "0 B");
         assert_eq!(format_rss(512), "512 B");
         assert_eq!(format_rss(2 * KIB), "2.0 KiB (2048 B)");
         assert_eq!(format_rss(3 * GIB), "3.0 GiB (3221225472 B)");

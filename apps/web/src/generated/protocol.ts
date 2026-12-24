@@ -857,6 +857,77 @@ command: string, };
 export type ContextCompactionPhase = "active" | "completed" | "interrupted";
 
 /**
+ * Describes the daemon process and endpoints for one boot.
+ */
+export type DaemonIdentity = {
+/**
+ * Distinguishes restarts even when the OS reuses a process ID.
+ */
+instance_id: DaemonInstanceId,
+/**
+ * Identifies the process on the daemon host.
+ */
+pid: number,
+/**
+ * Reports the running daemon's semantic version.
+ */
+version: string,
+/**
+ * Names the host operating system.
+ */
+host_os: string,
+/**
+ * Names the host CPU architecture.
+ */
+host_arch: string,
+/**
+ * Names the directory holding persistent daemon state.
+ */
+data_dir: string,
+/**
+ * Names the bound Unix socket.
+ */
+socket_path: string,
+/**
+ * Names the executable running this daemon.
+ */
+executable_path: string,
+/**
+ * Reports the actual bound loopback address when WebSocket RPC is enabled.
+ */
+ws_listen: string | null,
+/**
+ * Identifies the source of this boot.
+ */
+launch_origin: LaunchOrigin,
+/**
+ * Describes where diagnostics are written.
+ */
+logging: DaemonLogging, };
+
+/**
+ * Identifies a single daemon boot across client connections.
+ */
+export type DaemonInstanceId = string;
+
+/**
+ * Describes the running daemon's log destination and retention policy.
+ */
+export type DaemonLogging = { "kind": "stderr" } | { "kind": "rolling_file",
+/**
+ * Names the active log file.
+ */
+path: string,
+/**
+ * Limits the size of each file.
+ */
+max_bytes: number,
+/**
+ * Counts all retained files including the active file.
+ */
+retained_files: number, };
+
+/**
  * Persisted line-range review annotation anchored to a workspace diff.
  */
 export type DiffAnnotation = {
@@ -1262,23 +1333,6 @@ ready: number,
 error: number, };
 
 /**
- * Payload for [`NOTIF_FOCUS_COUNTS_CHANGED`] (`focus.counts_changed`).
- */
-export type FocusCountsChangedNotification = {
-/**
- * Threads blocked on human approval or input.
- */
-needs_decision: number,
-/**
- * Threads with an unread completed turn.
- */
-ready: number,
-/**
- * Threads currently in an error state.
- */
-error: number, };
-
-/**
  * Single subdirectory entry returned by `fs.list_dir`.
  */
 export type FsDirEntry = {
@@ -1374,6 +1428,11 @@ name: string,
 value: string, };
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
+
+/**
+ * Identifies the application that launched the daemon.
+ */
+export type LaunchOrigin = "manual" | "desktop" | "cli";
 
 /**
  * Identifies the intent behind a read receipt.
@@ -2675,17 +2734,9 @@ client_kind: ClientKind, };
  */
 export type SystemHelloResult = {
 /**
- * Running `harnd` semantic version string.
+ * Identifies the daemon serving this connection.
  */
-harnd_version: string,
-/**
- * Host CPU architecture (for example, `"x86_64"` or `"aarch64"`).
- */
-host_arch: string,
-/**
- * Host operating system (for example, `"linux"` or `"macos"`).
- */
-host_os: string,
+daemon: DaemonIdentity,
 /**
  * Latest persisted canonical event sequence cursor.
  */
@@ -2704,13 +2755,13 @@ focus_counts: FocusCounts,
  */
 active_turns: number,
 /**
- * Resident set size of the `harnd` process in bytes.
+ * Resident set size of the `harnd` process in bytes, when measurable.
  */
-memory_rss_bytes: number,
+memory_rss_bytes: number | null,
 /**
- * Whether Linux `cgroups v2` process scoping is available on this host.
+ * Reports cgroups v2 availability on Linux and `None` on other hosts.
  */
-cgroup_available: boolean, };
+cgroup_available: boolean | null, };
 
 /**
  * Parameters for `system.subscribe_events`.
@@ -2729,10 +2780,6 @@ workspace_id?: WorkspaceId | null, };
  * Result returned by `harnd` for `system.subscribe_events`.
  */
 export type SystemSubscribeEventsResult = {
-/**
- * Confirms that event notifications are active on the current connection.
- */
-subscribed: boolean,
 /**
  * Latest persisted canonical event sequence observed when subscribing.
  */

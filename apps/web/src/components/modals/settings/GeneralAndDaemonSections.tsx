@@ -142,10 +142,10 @@ export function DaemonSettingsSection() {
         : { label: "Disconnected", dot: "var(--harn-error)", bg: "var(--harn-error-bg)", fg: "var(--harn-error-fg)" };
 
   const rows: { label: string; value: string; mono?: boolean }[] = [
-    { label: "Daemon version", value: wb.hello ? `harnd ${wb.hello.harnd_version}` : "—", mono: true },
+    { label: "Daemon version", value: wb.hello ? `harnd ${wb.hello.daemon.version}` : "—", mono: true },
     {
       label: "Host platform",
-      value: wb.hello ? `${wb.hello.host_os} / ${wb.hello.host_arch}` : "—",
+      value: wb.hello ? `${wb.hello.daemon.host_os} / ${wb.hello.daemon.host_arch}` : "—",
       mono: true,
     },
     {
@@ -168,7 +168,9 @@ export function DaemonSettingsSection() {
     },
     {
       label: "Linux cgroups v2",
-      value: wb.systemStatus ? (wb.systemStatus.cgroup_available ? "Available" : "Unavailable") : "—",
+      value: !wb.systemStatus ? "—" : wb.systemStatus.cgroup_available === null
+        ? "Unsupported"
+        : wb.systemStatus.cgroup_available ? "Available" : "Unavailable",
     },
     { label: "Telemetry", value: "Local only · 0 telemetry" },
   ];

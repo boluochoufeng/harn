@@ -523,7 +523,7 @@ async fn delivery_outage_recovers_for_a_fresh_client_even_after_thread_deletion(
     ));
     assert_eq!(driver.telemetry().sent_prompts.lock().unwrap().len(), 1);
     close_store(store).await;
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let recovered = DaemonServer::start(&config).await.unwrap();
     let mut fresh = RpcClient::connect(recovered.socket_path()).await;
     let snapshot = list(&mut fresh, &thread, AnnotationReconcileMode::Skip).await;

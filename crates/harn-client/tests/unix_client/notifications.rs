@@ -17,7 +17,7 @@ fn snapshot_end() -> String {
 }
 
 fn ack() -> Value {
-    json!({"subscribed":true,"latest_event_seq":42})
+    json!({"latest_event_seq":42})
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn notification_size() {
 async fn handshake_preserves_same_packet_notifications() {
     let socket = TempSocket::new();
     let listener = socket.bind();
-    let cfg = ClientConfig::new(socket.path(), ClientKind::Desktop);
+    let cfg = ClientConfig::resolve(Some(socket.path()), ClientKind::Desktop).unwrap();
     let (client, _server) = tokio::join!(DaemonClient::connect(&cfg), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut reader = BoundedLineReader::new(BufReader::new(&mut stream), MAX_FRAME_BYTES);
@@ -131,7 +131,7 @@ async fn replay_before_ack_preserves_order_and_commits_before_caller_resumes() {
 
 #[tokio::test]
 async fn rejection_permits_retry_but_bad_acknowledgment_is_uncertain() {
-    for malformed in [json!({"subscribed":false,"latest_event_seq":1}), json!({})] {
+    for malformed in [json!({"latest_event_seq":null}), json!({})] {
         let (mut client, mut peer) = Peer::connect().await;
         let rx = client.take_notifications().unwrap();
         let h = client.handle();
@@ -311,5 +311,8 @@ async fn writer_releases_expired_attempt_before_its_caller_resumes() {
     assert!(matches!(expired.await, Err(ClientError::Timeout { .. })));
     let req = peer.request().await;
     peer.ok(req.id, ack()).await;
-    assert!(retry.await.unwrap().subscribed);
+    assert_eq!(
+        retry.await.unwrap().latest_event_seq,
+        harn_protocol::EventSeq::new(42)
+    );
 }

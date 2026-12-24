@@ -10,16 +10,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harn_daemon::{
-    DaemonConfig, DaemonError, DaemonServer, FramingError, read_ndjson_line_bounded,
+    DaemonConfig, DaemonError, DaemonServer, FramingError, LogBridge, read_ndjson_line_bounded,
 };
 use harn_protocol::{
-    ApprovalId, ClientKind, DriverKind, EnvironmentId, EventPayload, EventSeq, FocusCounts,
-    FsListDirParams, FsListDirResult, MAX_FRAME_BYTES, METHOD_FS_LIST_DIR, METHOD_SYSTEM_HELLO,
-    METHOD_SYSTEM_STATUS, PROTOCOL_VERSION, ProjectId, ProviderInstanceId, RPC_CODE_INVALID_PARAMS,
-    RPC_CODE_INVALID_REQUEST, RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_PARSE_ERROR, RequestId, RpcFrame,
-    RpcNotification, RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult,
-    SystemStatusResult, ThreadId, ThreadStatus, TurnId, UserMessageEvent, WorkspaceId,
-    decode_frame, encode_ndjson_line,
+    ApprovalId, ClientKind, DaemonLogging, DriverKind, EnvironmentId, EventPayload, EventSeq,
+    FocusCounts, FsListDirParams, FsListDirResult, LaunchOrigin, MAX_FRAME_BYTES,
+    METHOD_FS_LIST_DIR, METHOD_SYSTEM_HELLO, METHOD_SYSTEM_STATUS, PROTOCOL_VERSION, ProjectId,
+    ProviderInstanceId, RPC_CODE_INVALID_PARAMS, RPC_CODE_INVALID_REQUEST,
+    RPC_CODE_METHOD_NOT_FOUND, RPC_CODE_PARSE_ERROR, RequestId, RpcFrame, RpcNotification,
+    RpcRequest, RpcResponse, SystemHelloParams, SystemHelloResult, SystemStatusResult, ThreadId,
+    ThreadStatus, TurnId, UserMessageEvent, WorkspaceId, decode_frame, encode_ndjson_line,
 };
 use harn_store::{
     NewEvent, NewProject, NewProviderInstance, NewThread, NewWorkspace, Store, TursoStore, VcsKind,
@@ -303,7 +303,7 @@ async fn seed_threads_and_events(store: &dyn Store) {
 #[tokio::test]
 async fn handshake_status_focus_counts_and_unix_permissions() {
     let temp = ShortTempDir::new("ok");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
 
     // Verify Unix permissions: 0700 on data_dir and run dir, 0600 on socket and state.db.
@@ -331,9 +331,9 @@ async fn handshake_status_focus_counts_and_unix_permissions() {
 
     let mut client = TestClient::connect(server.socket_path()).await;
     let hello = client.hello(1, ClientKind::Cli).await;
-    assert_eq!(hello.harnd_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(hello.host_os, std::env::consts::OS);
-    assert_eq!(hello.host_arch, std::env::consts::ARCH);
+    assert_eq!(hello.daemon.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello.daemon.host_os, std::env::consts::OS);
+    assert_eq!(hello.daemon.host_arch, std::env::consts::ARCH);
     assert_eq!(hello.latest_event_seq, EventSeq::ZERO);
 
     let initial_status = client.status(2).await;
@@ -341,7 +341,11 @@ async fn handshake_status_focus_counts_and_unix_permissions() {
     assert_eq!(initial_status.active_turns, 0);
     assert_eq!(initial_status.cgroup_available, server.cgroup_available());
     #[cfg(target_os = "linux")]
-    assert!(initial_status.memory_rss_bytes > 0);
+    assert!(
+        initial_status
+            .memory_rss_bytes
+            .is_some_and(|bytes| bytes > 0)
+    );
 
     // Seed threads and events on the live daemon store.
     seed_threads_and_events(server.store()).await;
@@ -397,7 +401,7 @@ async fn handshake_status_focus_counts_and_unix_permissions() {
 #[tokio::test]
 async fn rejects_non_hello_first_frame_and_protocol_version_mismatch() {
     let temp = ShortTempDir::new("hs");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
 
     // 1. First frame is system.status instead of system.hello -> -32600 + close.
@@ -477,7 +481,7 @@ async fn rejects_non_hello_first_frame_and_protocol_version_mismatch() {
 #[tokio::test]
 async fn rejects_parse_errors_unknown_methods_and_oversized_frames() {
     let temp = ShortTempDir::new("err");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
 
     let mut client = TestClient::connect(server.socket_path()).await;
@@ -578,9 +582,9 @@ fn create_stale_socket(path: &Path) {
 }
 
 #[tokio::test]
-async fn recovers_stale_socket_and_rejects_live_duplicate_and_regular_file() {
+async fn recovers_stale_socket_and_rejects_live_duplicate() {
     let temp = ShortTempDir::new("sock");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let run_dir = config.socket_path().parent().unwrap();
     fs::create_dir_all(run_dir).unwrap();
 
@@ -606,8 +610,13 @@ async fn recovers_stale_socket_and_rejects_live_duplicate_and_regular_file() {
 
     server.shutdown().await.unwrap();
     assert!(!config.socket_path().exists());
+}
 
-    // A regular file occupying the socket path must never be unlinked.
+#[tokio::test]
+async fn occupied_path_is_untouched_and_leaves_no_socket_lock() {
+    let temp = ShortTempDir::new("occupied");
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+    fs::create_dir_all(config.home().run_dir()).unwrap();
     fs::write(config.socket_path(), b"do-not-delete").unwrap();
     let occupied_err = DaemonServer::start(&config).await.unwrap_err();
     assert!(
@@ -615,12 +624,148 @@ async fn recovers_stale_socket_and_rejects_live_duplicate_and_regular_file() {
         "expected SocketPathOccupied, got {occupied_err:?}"
     );
     assert_eq!(fs::read(config.socket_path()).unwrap(), b"do-not-delete");
+    assert!(!config.home().run_dir().join("harnd.sock.lock").exists());
+}
+
+#[tokio::test]
+async fn failed_log_setup_releases_the_socket_and_preopened_store() {
+    let temp = ShortTempDir::new("logerr");
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+    let store = TursoStore::open(config.db_path()).await.unwrap();
+    store.migrate().await.unwrap();
+    seed_threads_and_events(&store).await;
+    let bad = config
+        .clone()
+        .with_log_file(temp.make_dir("directory"))
+        .unwrap();
+    assert!(matches!(
+        DaemonServer::start_with_store(&bad, store).await,
+        Err(DaemonError::Io { .. })
+    ));
+    assert!(!config.socket_path().exists());
+    let reopened = TursoStore::open(config.db_path()).await.unwrap();
+    assert_eq!(reopened.latest_event_seq().await.unwrap(), EventSeq::new(2));
+    let server = DaemonServer::start_with_store(&config, reopened)
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hello_identity_is_stable_until_restart_and_reports_bound_port() {
+    let temp = ShortTempDir::new("boot");
+    let config = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
+        .with_ws_listen("127.0.0.1:0".parse().unwrap())
+        .unwrap()
+        .with_launch_origin(LaunchOrigin::Desktop);
+    let server = DaemonServer::start(&config).await.unwrap();
+    let first = TestClient::connect(server.socket_path())
+        .await
+        .hello(1, ClientKind::Desktop)
+        .await
+        .daemon;
+    let second = TestClient::connect(server.socket_path())
+        .await
+        .hello(1, ClientKind::Cli)
+        .await
+        .daemon;
+    assert_eq!(first, second);
+    let id = first.instance_id.as_str().strip_prefix("dmon_").unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(first.pid, std::process::id());
+    assert_eq!(first.launch_origin, LaunchOrigin::Desktop);
+    assert_eq!(first.logging, DaemonLogging::Stderr);
+    assert_eq!(
+        Path::new(&first.executable_path),
+        std::env::current_exe().unwrap()
+    );
+    assert_eq!(Path::new(&first.data_dir), config.data_dir());
+    assert_eq!(Path::new(&first.socket_path), config.socket_path());
+    let addr = server.ws_local_addr().unwrap();
+    assert_ne!(addr.port(), 0);
+    assert_eq!(first.ws_listen, Some(addr.to_string()));
+    server.shutdown().await.unwrap();
+    let restarted = DaemonServer::start(&config).await.unwrap();
+    let next = TestClient::connect(restarted.socket_path())
+        .await
+        .hello(1, ClientKind::Cli)
+        .await;
+    assert_ne!(next.daemon.instance_id, first.instance_id);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_home_excludes_other_sockets_before_opening_or_rotating_logs() {
+    let temp = ShortTempDir::new("lock");
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
+    let path = config.home().log_file_path();
+    let config = config.with_log_file(&path).unwrap();
+    let server = DaemonServer::start(&config).await.unwrap();
+    let daemon = TestClient::connect(server.socket_path())
+        .await
+        .hello(1, ClientKind::Cli)
+        .await
+        .daemon;
+    assert_eq!(
+        daemon.logging,
+        DaemonLogging::RollingFile {
+            path: path.display().to_string(),
+            max_bytes: 5 * 1024 * 1024,
+            retained_files: 3
+        }
+    );
+    assert_eq!(
+        fs::metadata(config.home().data_dir_lock_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(config.home().logs_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let contents = vec![b'x'; 5 * 1024 * 1024];
+    fs::write(&path, &contents).unwrap();
+    assert!(matches!(
+        DaemonServer::start(&config).await,
+        Err(DaemonError::SocketInUse { .. })
+    ));
+    let other = config
+        .clone()
+        .with_socket_path(temp.path("second.sock"))
+        .unwrap();
+    assert!(matches!(
+        DaemonServer::start_with_log_bridge(&other, LogBridge::default()).await,
+        Err(DaemonError::DataDirInUse { path }) if path == config.data_dir()
+    ));
+    assert_eq!(fs::read(&path).unwrap(), contents);
+    assert!(!path.with_extension("log.1").exists());
+    assert!(!other.socket_path().exists());
+    let untouched = temp.path("new/harnd.log");
+    let loser = other.clone().with_log_file(&untouched).unwrap();
+    assert!(matches!(
+        DaemonServer::start_with_log_bridge(&loser, LogBridge::default()).await,
+        Err(DaemonError::DataDirInUse { .. })
+    ));
+    assert!(!untouched.parent().unwrap().exists());
+    server.shutdown().await.unwrap();
+    let next = DaemonServer::start(&other).await.unwrap();
+    assert_eq!(fs::read(path.with_extension("log.1")).unwrap(), contents);
+    next.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn graceful_shutdown_drains_idle_client_closes_store_and_preserves_data() {
     let temp = ShortTempDir::new("shut");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
 
     seed_threads_and_events(server.store()).await;
@@ -651,11 +796,26 @@ async fn graceful_shutdown_drains_idle_client_closes_store_and_preserves_data() 
     reopened.close().await.unwrap();
 }
 
+async fn seed_interrupted_boot(config: &DaemonConfig) {
+    let store = TursoStore::open(config.db_path())
+        .await
+        .expect("fixture home is writable");
+    store
+        .migrate()
+        .await
+        .expect("fixture database starts empty");
+    seed_threads_and_events(&store).await;
+    store
+        .close()
+        .await
+        .expect("fixture owns the only store handle");
+}
+
 #[tokio::test]
 async fn harnd_binary_handles_sigterm_gracefully_and_cleans_socket() {
     let temp = ShortTempDir::new("bin");
     let data_dir = temp.data_dir();
-    let config = DaemonConfig::from_data_dir(&data_dir);
+    let config = DaemonConfig::from_data_dir(&data_dir).unwrap();
     let harnd_bin = env!("CARGO_BIN_EXE_harnd");
 
     // Verify --help and --version first.
@@ -670,9 +830,17 @@ async fn harnd_binary_handles_sigterm_gracefully_and_cleans_socket() {
             .contains(&format!("harnd {}", env!("CARGO_PKG_VERSION")))
     );
 
+    seed_interrupted_boot(&config).await;
+    fs::create_dir_all(config.home().run_dir()).unwrap();
+    create_stale_socket(config.socket_path());
+
     let mut child = Command::new(harnd_bin)
         .arg("--data-dir")
         .arg(&data_dir)
+        .arg("--log-file")
+        .arg(config.home().log_file_path())
+        .arg("--launch-origin=cli")
+        .env("RUST_LOG", "info")
         .env_remove("HARN_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -701,11 +869,13 @@ async fn harnd_binary_handles_sigterm_gracefully_and_cleans_socket() {
     };
 
     let hello = client.hello(1, ClientKind::Cli).await;
-    assert_eq!(hello.harnd_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello.daemon.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello.daemon.launch_origin, LaunchOrigin::Cli);
+    assert_eq!(hello.daemon.pid, child.id());
     let status = client.status(2).await;
     assert_eq!(status.active_turns, 0);
     #[cfg(target_os = "linux")]
-    assert!(status.memory_rss_bytes > 0);
+    assert!(status.memory_rss_bytes.is_some_and(|bytes| bytes > 0));
     drop(client);
 
     // Send SIGTERM to harnd and verify exit code 0 + socket cleanup + clean DB reopen.
@@ -730,6 +900,11 @@ async fn harnd_binary_handles_sigterm_gracefully_and_cleans_socket() {
     );
 
     let reopened = TursoStore::open(config.db_path()).await.unwrap();
+    let log = fs::read_to_string(config.home().log_file_path()).unwrap();
+    let (boot, _) = log.split_once("harnd listening").unwrap();
+    assert!(boot.contains("removed stale daemon socket"));
+    assert!(boot.contains("reconciled interrupted threads to error state on boot"));
+    assert!(log.contains("received SIGTERM"));
     let envs = reopened.list_environments().await.unwrap();
     assert_eq!(envs.len(), 1);
     assert_eq!(envs[0].id, EnvironmentId::local());
@@ -741,7 +916,7 @@ async fn competing_starts_on_stale_socket_elect_single_reachable_winner() {
     const COMPETITORS: usize = 8;
 
     let temp = ShortTempDir::new("race");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let run_dir = config.socket_path().parent().unwrap();
     fs::create_dir_all(run_dir).unwrap();
 
@@ -775,7 +950,7 @@ async fn competing_starts_on_stale_socket_elect_single_reachable_winner() {
     let winner = winners.pop().unwrap();
     let mut client = TestClient::connect(winner.socket_path()).await;
     let hello = client.hello(1, ClientKind::Cli).await;
-    assert_eq!(hello.harnd_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello.daemon.version, env!("CARGO_PKG_VERSION"));
     let status = client.status(2).await;
     assert_eq!(status.active_turns, 0);
     drop(client);
@@ -793,7 +968,10 @@ async fn external_sibling_and_symlinked_socket_parents_keep_existing_permissions
 
     // 1. Lexical descendant via `..` (`<data_dir>/../shared/h.sock`) must not chmod `shared`.
     let sibling_socket = temp.data_dir().join("../shared/h.sock");
-    let cfg_sibling = DaemonConfig::from_data_dir(temp.data_dir()).with_socket_path(sibling_socket);
+    let cfg_sibling = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
+        .with_socket_path(sibling_socket)
+        .unwrap();
     let server = DaemonServer::start(&cfg_sibling).await.unwrap();
 
     let shared_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
@@ -816,7 +994,10 @@ async fn external_sibling_and_symlinked_socket_parents_keep_existing_permissions
     let link_dir = temp.data_dir().join("ext_link");
     symlink(&shared_dir, &link_dir).unwrap();
     let symlink_socket = link_dir.join("h2.sock");
-    let cfg_symlink = DaemonConfig::from_data_dir(temp.data_dir()).with_socket_path(symlink_socket);
+    let cfg_symlink = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
+        .with_socket_path(symlink_socket)
+        .unwrap();
     let server2 = DaemonServer::start(&cfg_symlink).await.unwrap();
 
     let shared_mode_after = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
@@ -828,8 +1009,10 @@ async fn external_sibling_and_symlinked_socket_parents_keep_existing_permissions
 
     // 3. Path with a missing intermediate component traversing outside `data_dir` must not chmod `shared`.
     let traverse_socket = temp.data_dir().join("missing/../../shared/h3.sock");
-    let cfg_traverse =
-        DaemonConfig::from_data_dir(temp.data_dir()).with_socket_path(traverse_socket);
+    let cfg_traverse = DaemonConfig::from_data_dir(temp.data_dir())
+        .unwrap()
+        .with_socket_path(traverse_socket)
+        .unwrap();
     let server3 = DaemonServer::start(&cfg_traverse).await.unwrap();
 
     let shared_mode_traverse = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
@@ -843,7 +1026,7 @@ async fn external_sibling_and_symlinked_socket_parents_keep_existing_permissions
 #[tokio::test]
 async fn max_size_unknown_method_request_returns_method_not_found() {
     let temp = ShortTempDir::new("maxm");
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
 
     let mut client = TestClient::connect(server.socket_path()).await;
@@ -885,12 +1068,14 @@ async fn max_size_unknown_method_request_returns_method_not_found() {
 async fn harnd_binary_handles_early_sigterm_when_socket_appears() {
     let temp = ShortTempDir::new("early");
     let data_dir = temp.data_dir();
-    let config = DaemonConfig::from_data_dir(&data_dir);
+    let config = DaemonConfig::from_data_dir(&data_dir).unwrap();
     let harnd_bin = env!("CARGO_BIN_EXE_harnd");
 
+    seed_interrupted_boot(&config).await;
     let mut child = Command::new(harnd_bin)
         .arg("--data-dir")
         .arg(&data_dir)
+        .env("RUST_LOG", "harn_daemon=info,harnd=info")
         .env_remove("HARN_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -928,6 +1113,9 @@ async fn harnd_binary_handles_early_sigterm_when_socket_appears() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (boot, _) = stderr.split_once("harnd listening").unwrap();
+    assert!(boot.contains("reconciled interrupted threads to error state on boot"));
     assert!(
         !config.socket_path().exists(),
         "harnd must unlink its socket after early SIGTERM"
@@ -947,7 +1135,7 @@ async fn fs_list_dir_rpc_browses_directories_detects_git_repos_and_rejects_files
     fs::create_dir_all(&hidden_dir).unwrap();
     fs::write(&plain_file, "hello").unwrap();
 
-    let config = DaemonConfig::from_data_dir(temp.data_dir());
+    let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start(&config).await.unwrap();
     let mut client = TestClient::connect(server.socket_path()).await;
     client.hello(1, ClientKind::Desktop).await;
