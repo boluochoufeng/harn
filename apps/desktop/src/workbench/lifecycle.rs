@@ -145,14 +145,19 @@ impl WorkbenchView {
             let footer = (!matches!(modal.read(cx).form, Form::Palette(_)))
                 .then(|| FormFooter::new(&modal, cx));
             window.open_dialog(cx, move |dialog, window, cx| {
+                let content = init(window, cx);
+                let width = match &content.read(cx).form {
+                    Form::Add(p) => p.dialog_width(),
+                    _ => px(560.),
+                };
                 dialog
                     .title(title)
-                    .width(px(560.))
+                    .width(width)
                     .centered()
                     .entrance(DialogEntrance::None)
                     .on_ok(|_, _, _| false)
                     .on_close(close.clone())
-                    .child(init(window, cx))
+                    .child(content)
                     .when_some(footer.clone(), |dialog, footer| dialog.footer(footer))
             })
         };
@@ -225,6 +230,7 @@ impl Modal {
                         self.task = None;
                         p.close_picker();
                     }
+                    Form::Add(p) if *input == p.filter => p.prune_selection_for_filter(cx),
                     _ => {}
                 }
                 cx.notify();
@@ -338,8 +344,10 @@ impl Modal {
         let Some(rx) = rx else { return };
         self.error = None;
         self.submitting = true;
-        if let Form::Remove(r) = &mut self.form {
-            r.submitted();
+        match &mut self.form {
+            Form::Add(p) => p.close_picker(),
+            Form::Remove(r) => r.submitted(),
+            _ => {}
         }
         self.cancel.focus(window, cx);
         self.task = Some(cx.spawn_in(window, async move |this, cx| {

@@ -112,6 +112,11 @@ impl Desktop {
         draw_frame(&mut self.cx);
     }
 
+    fn double_click(&mut self, id: &'static str) {
+        self.cx.update(|w, cx| w.double_click(id, cx));
+        draw_frame(&mut self.cx);
+    }
+
     fn key(&mut self, spec: &str) {
         self.cx.update(|w, cx| w.press(spec, cx));
         draw_frame(&mut self.cx);
@@ -134,6 +139,14 @@ impl Desktop {
     fn wait(&mut self, id: &'static str) {
         wait_until(&mut self.cx, WAIT_TIMEOUT, id, |cx| {
             cx.update(|w, _| w.try_find(id).is_some())
+        });
+    }
+    fn wait_for_listing(&mut self) {
+        wait_until(&mut self.cx, WAIT_TIMEOUT, "folder listing ready", |cx| {
+            cx.update(|w, _| {
+                w.try_find("use-folder")
+                    .is_some_and(|b| b.disabled() != Some(true))
+            })
         });
     }
     fn contains(&mut self, id: &'static str, text: &str) {
@@ -491,15 +504,18 @@ fn directory_browser_rejects_stale_queries_and_preserves_canonical_spaces(cx: &m
     let req = d.request("fs.list_dir");
     assert_eq!(req.params.as_ref().unwrap()["show_hidden"], true);
     d.ok(req, directory);
-    d.wait("folder-/home/me/Docs");
+    d.wait_for_listing();
+    assert!(d.has("folder-/home/me/Docs"));
     d.click("folder-filter");
     d.input("REp");
     assert!(!d.has("folder-/home/me/Docs"));
-    d.click("folder-/home/me/Repo ");
+    d.cx.update(|w, cx| w.hover("folder-/home/me/Repo ", cx));
+    draw_frame(&mut d.cx);
+    d.click("open-folder-/home/me/Repo ");
     let req = d.request("fs.list_dir");
     assert_eq!(req.params.as_ref().unwrap()["path"], "/home/me/Repo ");
     d.ok(req,json!({"current_path":"/canonical/Repo ","parent_path":"/canonical","is_git_repo":true,"entries":[],"truncated":false}));
-    d.wait("use-folder");
+    d.wait_for_listing();
     d.click("use-folder");
     d.click("form-confirm");
     let req = d.request("project.add");
@@ -900,10 +916,189 @@ fn stale_scope_error_after_round_trip_keeps_latest_review_actionable(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn project_browser_scrolls_many_folders_without_shrinking_rows(cx: &mut TestAppContext) {
+    let mut d = Desktop::open(cx);
+    d.click("env-add-project");
+    d.click("browse");
+    let req = d.request("fs.list_dir");
+    let entries = (0..35)
+        .map(|i| json!({"name":format!("dir{i}"),"path":format!("/home/dir{i}"),"is_git_repo":false}))
+        .collect::<Vec<_>>();
+    d.ok(req, json!({"current_path":"/home","parent_path":"/","entries":entries,"is_git_repo":false,"truncated":false}));
+    d.wait("folder-/home/dir0");
+    d.cx.update(|w, cx| {
+        let list = w.find("folder-entries").bounds();
+        assert!(
+            (px(120.)..=px(204.)).contains(&list.size.height),
+            "{list:?}"
+        );
+        for id in ["folder-/home/dir0", "folder-/home/dir1"] {
+            let row = w.find(id).bounds();
+            assert!(row.size.height >= px(24.), "{id} shrank to {row:?}");
+        }
+        w.scroll(
+            "folder-entries",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.))),
+            cx,
+        );
+        let last = w.find("folder-/home/dir34").bounds();
+        assert!(
+            last.top() >= list.top() && last.bottom() <= list.bottom(),
+            "{last:?} outside {list:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn project_browser_selects_a_folder_and_submits_while_browsing(cx: &mut TestAppContext) {
+    let mut d = Desktop::open(cx);
+    d.click("env-add-project");
+    d.input("   ");
+    d.cx.update(|w, _| {
+        assert_eq!(w.find("surface").bounds().size.width, px(460.));
+        assert_eq!(w.find("form-confirm").disabled(), Some(true));
+    });
+    d.click("browse");
+    let req = d.request("fs.list_dir");
+    assert!(req.params.as_ref().unwrap()["path"].is_null());
+    d.ok(req, json!({"current_path":"/home","parent_path":"/","entries":[{"name":"Repo ","path":"/home/Repo ","is_git_repo":true}],"is_git_repo":false,"truncated":false}));
+    d.wait("folder-/home/Repo ");
+    d.cx.update(|w, _| assert_eq!(w.find("surface").bounds().size.width, px(540.)));
+    d.click("folder-/home/Repo ");
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use selected");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home/Repo ");
+    d.cx.update(|w, _| assert_eq!(w.find("folder-/home/Repo ").selected(), Some(true)));
+    assert!(d.requests.try_recv().is_err());
+    d.click("use-folder");
+    assert!(!d.has("folder-entries"));
+    d.cx.update(|w, _| assert_eq!(w.find("surface").bounds().size.width, px(460.)));
+    d.click("browse");
+    let pending = d.request("fs.list_dir");
+    assert_eq!(pending.params.as_ref().unwrap()["path"], "/home/Repo ");
+    d.cx.update(|w, _| assert_ne!(w.find("form-confirm").disabled(), Some(true)));
+    d.click("form-confirm");
+    assert!(!d.has("folder-entries"));
+    let add = d.request("project.add");
+    assert_eq!(add.params.as_ref().unwrap()["root_path"], "/home/Repo ");
+    d.error(pending, RpcErrorKind::NotFound);
+    d.error(add, RpcErrorKind::NotFound);
+    d.wait("form-error");
+    assert!(!d.has("picker-go-home"));
+}
+
+#[gpui_kit::test]
+fn project_browser_opens_on_double_click_and_only_confirms_visible_selections(
+    cx: &mut TestAppContext,
+) {
+    let mut d = Desktop::open(cx);
+    d.click("env-add-project");
+    d.click("browse");
+    let req = d.request("fs.list_dir");
+    d.ok(
+        req,
+        json!({
+            "current_path":"/home", "parent_path":"/", "is_git_repo":false, "truncated":false,
+            "entries":[{"name":"me", "path":"/home/me", "is_git_repo":false}]
+        }),
+    );
+    d.wait_for_listing();
+    assert!(!d.has("clear-folder-selection"));
+    d.click("folder-/home/me");
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use selected");
+    d.cx.update(|w, _| assert_ne!(w.find("crumb-0").role(), Some(gpui_kit::Role::Button)));
+    d.click("crumb-0");
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use selected");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home/me");
+    assert!(d.requests.try_recv().is_err());
+
+    d.click("clear-folder-selection");
+    assert!(!d.has("clear-folder-selection"));
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use current folder");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home");
+
+    d.click("folder-/home/me");
+    assert!(d.has("clear-folder-selection"));
+    d.cx.update(|w, cx| {
+        let list = w.find("folder-entries").bounds();
+        w.click_at(
+            "folder-entries",
+            gpui_kit::point(px(20.), list.size.height - px(8.)),
+            cx,
+        );
+    });
+    draw_frame(&mut d.cx);
+    assert!(!d.has("clear-folder-selection"));
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use current folder");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home");
+
+    d.double_click("folder-/home/me");
+    let req = d.request("fs.list_dir");
+    assert_eq!(req.params.as_ref().unwrap()["path"], "/home/me");
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use current folder");
+    d.ok(req, json!({
+        "current_path":"/home/me", "parent_path":"/home", "is_git_repo":false, "truncated":false,
+        "entries":[
+            {"name":"Docs", "path":"/home/me/Docs", "is_git_repo":false},
+            {"name":"Repo", "path":"/home/me/Repo", "is_git_repo":true}
+        ]
+    }));
+    d.wait_for_listing();
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use current folder");
+    d.click("folder-/home/me/Repo");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home/me/Repo");
+    d.click("folder-filter");
+    d.input("  REp ");
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use selected");
+    d.primary("a");
+    d.input("docs");
+    assert!(d.has("folder-/home/me/Docs"));
+    assert!(!d.has("folder-/home/me/Repo"));
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use current folder");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home/me");
+    d.primary("a");
+    d.key("backspace");
+    d.cx.update(|w, _| assert_eq!(w.find("folder-/home/me/Repo").selected(), Some(false)));
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use current folder");
+    assert!(!d.has("clear-folder-selection"));
+    d.click("use-folder");
+    d.click("form-confirm");
+    assert_eq!(
+        d.request("project.add").params.unwrap()["root_path"],
+        "/home/me"
+    );
+}
+
+#[gpui_kit::test]
+fn project_browser_recovers_from_inline_error_at_home(cx: &mut TestAppContext) {
+    let mut d = Desktop::open(cx);
+    d.click("env-add-project");
+    d.input("/missing");
+    d.click("browse");
+    let req = d.request("fs.list_dir");
+    d.error(req, RpcErrorKind::NotFound);
+    d.contains("form-error", "Cannot open");
+    d.cx.update(|w, _| {
+        let list = w.find("folder-entries").bounds();
+        assert!(list.contains(&w.find("form-error").bounds().center()));
+        assert_eq!(w.find("use-folder").disabled(), Some(true));
+    });
+    d.click("picker-go-home");
+    let req = d.request("fs.list_dir");
+    assert!(req.params.as_ref().unwrap()["path"].is_null());
+    d.ok(req, json!({"current_path":"/home/me","parent_path":"/home","entries":[],"is_git_repo":false,"truncated":false}));
+    d.wait_for_listing();
+    assert!(!d.has("form-error"));
+    d.click("close-browser");
+    assert!(!d.has("folder-entries"));
+}
+
+#[gpui_kit::test]
 fn project_browser_closes_without_losing_manual_path_or_base(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
     d.click("env-add-project");
     d.input("/manual ");
+    assert!(!d.has("project-base-ref"));
+    d.click("project-advanced");
     d.click("project-base-ref");
     d.input("  origin/main  ");
     d.click("browse");
@@ -921,12 +1116,24 @@ fn project_browser_closes_without_losing_manual_path_or_base(cx: &mut TestAppCon
     let req = d.request("fs.list_dir");
     d.error(old, RpcErrorKind::NotFound);
     d.ok(req,json!({"current_path":"/home/me","parent_path":"/home","entries":[],"is_git_repo":false,"truncated":false}));
-    d.wait("use-folder");
+    d.wait_for_listing();
+    d.cx.update(|w, _| {
+        assert_eq!(w.find("crumb-root").label(), Some("/"));
+        assert_eq!(w.find("crumb-0").label(), Some("home"));
+        assert_eq!(w.find("crumb-1").label(), Some("me"));
+    });
     d.click("crumb-root");
     let req = d.request("fs.list_dir");
     assert_eq!(req.params.as_ref().unwrap()["path"], "/");
     d.ok(req,json!({"current_path":"/","parent_path":null,"entries":[],"is_git_repo":false,"truncated":false}));
-    d.wait("use-folder");
+    d.wait_for_listing();
+    assert!(!d.has("crumb-0"));
+    d.cx.update(|w, _| {
+        assert_eq!(w.find("crumb-root").label(), Some("/"));
+        assert_ne!(w.find("crumb-root").role(), Some(gpui_kit::Role::Button));
+    });
+    d.click("crumb-root");
+    assert!(d.requests.try_recv().is_err());
     d.click("browse");
     assert!(!d.has("home"));
     d.click("form-confirm");
@@ -941,8 +1148,16 @@ fn project_browser_is_read_only_during_resync(cx: &mut TestAppContext) {
     d.click("env-add-project");
     d.click("browse");
     let req = d.request("fs.list_dir");
-    d.ok(req,json!({"current_path":"/home/me","parent_path":"/home","entries":[{"name":"src","path":"/home/me/src","is_git_repo":false}],"is_git_repo":false,"truncated":false}));
-    d.wait("use-folder");
+    d.ok(req, json!({
+        "current_path":"/home/me", "parent_path":"/home", "is_git_repo":false, "truncated":false,
+        "entries":[
+            {"name":"docs", "path":"/home/me/docs", "is_git_repo":false},
+            {"name":"src", "path":"/home/me/src", "is_git_repo":false}
+        ]
+    }));
+    d.wait_for_listing();
+    d.click("folder-/home/me/src");
+    assert!(d.has("clear-folder-selection"));
     d.push("catalog.snapshot", live_snapshot());
     d.wait("live-connection");
     d.cx.update(|w, _| {
@@ -952,12 +1167,22 @@ fn project_browser_is_read_only_during_resync(cx: &mut TestAppContext) {
             "hidden",
             "crumb-root",
             "crumb-0",
+            "open-folder-/home/me/src",
+            "clear-folder-selection",
+            "close-browser",
             "use-folder",
         ] {
             assert_eq!(w.find(id).disabled(), Some(true), "{id}");
         }
     });
-    d.click("folder-/home/me/src");
+    d.click("folder-/home/me/docs");
+    d.double_click("folder-/home/me/src");
+    d.click("open-folder-/home/me/src");
+    d.click("clear-folder-selection");
+    d.cx.update(|w, cx| w.click_at("folder-entries", gpui_kit::point(px(20.), px(100.)), cx));
+    assert_eq!(element_label(&mut d.cx, "use-folder"), "Use selected");
+    assert_eq!(element_label(&mut d.cx, "folder-target"), "/home/me/src");
+    assert!(d.requests.try_recv().is_err());
     d.push("projection.snapshot_end", json!({}));
     wait_until(&mut d.cx, WAIT_TIMEOUT, "browser enabled", |cx| {
         cx.update(|w, _| w.find("home").disabled() != Some(true))

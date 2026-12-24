@@ -450,9 +450,12 @@ impl WorkbenchView {
                 self.daemon.select_workspace(&id, cx);
                 self.show_conversation_stage(window, cx);
             }
-            PaletteCommand::Add => {
-                self.present(Form::Add(ProjectForm::new(window, cx)), title, window, cx)
-            }
+            PaletteCommand::Add => self.present(
+                Form::Add(ProjectForm::new(window, cx)),
+                "Add project to Local",
+                window,
+                cx,
+            ),
             PaletteCommand::Create(project, parent) => self.present(
                 Form::Create(Create::new(project, parent, window, cx)),
                 title,
