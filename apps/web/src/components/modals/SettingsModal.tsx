@@ -186,7 +186,7 @@ export function SettingsModal({
           </div>
 
           <div className="harn-mono px-2 text-[11px]" style={{ color: "var(--harn-fg-muted)" }}>
-            harnd {wb.hello?.daemon.version ?? "0.1.0"}
+            {wb.hello ? `harnd v${wb.hello.daemon.version}` : "harnd offline"}
           </div>
         </aside>
 

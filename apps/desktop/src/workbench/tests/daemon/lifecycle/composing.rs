@@ -214,7 +214,7 @@ fn model_probe_and_partial_summary_preserve_other_choices_and_utf8_mentions(
     d.click("provider-retry");
     let retry = d.request("provider.probe_health");
     assert_eq!(retry.params.as_ref().unwrap()["freshness"], "force_refresh");
-    d.ok(retry,health(json!([{"id":"a","display_name":"Alpha","is_default":true,"reasoning_efforts":{"state":"requires_model_probe"}},{"id":"b","display_name":"Beta","is_default":false}])));
+    d.ok(retry,health(json!([{"id":"a","display_name":"Alpha","is_default":true,"reasoning_efforts":{"state":"requires_model_probe"}},{"id":"b","display_name":"Beta","is_default":false,"reasoning_efforts":{"state":"unsupported"}}])));
     let model = d.request("provider.probe_health");
     assert_eq!(model.params.as_ref().unwrap()["model_id"], "a");
     d.contains("composer-effort", "Loading");
@@ -370,7 +370,7 @@ fn stale_discovery_is_ignored_and_native_effort_is_consumed_by_revision(cx: &mut
     d.contains("composer-model", "Current");
     d.ok(
         stale,
-        health(json!([{"id":"stale","display_name":"Old","is_default":true}])),
+        health(json!([{"id":"stale","display_name":"Old","is_default":true,"reasoning_efforts":{"state":"unsupported"}}])),
     );
     d.click("composer-effort");
     d.click("choice-1");

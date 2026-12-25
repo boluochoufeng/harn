@@ -149,7 +149,7 @@ mod tests {
         }
         store.appended(serde_json::from_value(json!({
             "seq":2,"thread_id":"a","workspace_id":"main","turn_id":"first","created_at_ms":2,
-            "kind":"usage_reported","payload":{"usage":{},"delta_input_tokens":2,"delta_output_tokens":3}
+            "kind":"usage_reported","payload":{"usage":{"scope":"incremental"},"delta_input_tokens":2,"delta_output_tokens":3}
         })).unwrap()).unwrap();
         assert!(eligible(&id, store.get(&id).unwrap()).eligible(&id, seq));
         store.appended(serde_json::from_value(json!({"seq":3,"thread_id":"a","workspace_id":"main","turn_id":"next","created_at_ms":2,"kind":"user_message","payload":{"text":"next"}})).unwrap()).unwrap();

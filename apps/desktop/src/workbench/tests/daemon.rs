@@ -195,7 +195,7 @@ fn discovery_response(req: &RpcRequest) -> Option<RpcResponse> {
     let params = req.params.as_ref()?;
     let result = match req.method.as_str() {
         "provider.probe_health" => {
-            json!({"instance_id":params["instance_id"],"health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"}}})
+            json!({"instance_id":params["instance_id"],"health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":[],"allowed_permission_modes":[]}})
         }
         "annotation.list" => {
             assert!(matches!(

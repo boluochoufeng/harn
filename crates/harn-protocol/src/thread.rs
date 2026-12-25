@@ -153,7 +153,6 @@ pub struct DiffNoteAttachmentRef {
     /// Hunk fingerprint recorded at capture time.
     pub hunk_fingerprint: String,
     /// Distinguishes formal `annotation.send_batch` deliveries from manual composer references.
-    #[serde(default)]
     pub origin: DiffNoteAttachmentOrigin,
     /// Captured anchored code lines and surrounding context at capture time.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -6,8 +6,8 @@ use crate::provider::{ProbeKey, ProbeState, Probes};
 use gpui_kit::Context;
 use harn_protocol::{
     AuthStatus, DriverDiscovery, ProbeFreshness, ProviderHealthStatus, ProviderInstance,
-    ProviderInstanceHealth, ProviderInstanceId, ProviderProbeHealthParams, ProviderQuotaSupport,
-    ProviderRefreshQuotaParams, RpcErrorData, RpcErrorKind, driver_descriptor,
+    ProviderInstanceId, ProviderProbeHealthParams, ProviderQuotaSupport,
+    ProviderRefreshQuotaParams, driver_descriptor,
 };
 use std::collections::HashMap;
 
@@ -203,25 +203,7 @@ impl<V: 'static> DaemonController<V> {
         cx.spawn(async move |this, cx| {
             let result = match rx.await {
                 Ok(Ok(res)) => Ok(res),
-                Ok(Err(e)) => match e.rpc_error() {
-                    Some(error)
-                        if matches!(
-                            error.data,
-                            Some(RpcErrorData::Structured(
-                                RpcErrorKind::AuthenticationRequired { .. }
-                                    | RpcErrorKind::DriverUnavailable { .. }
-                            ))
-                        ) =>
-                    {
-                        Ok(ProviderInstanceHealth {
-                            instance_id: key.provider.clone(),
-                            health: ProviderHealthStatus::Unavailable {
-                                error: error.clone(),
-                            },
-                        })
-                    }
-                    _ => Err(e.to_string()),
-                },
+                Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("Probe interrupted".into()),
             };
             let _ = this.update(cx, |v, cx| {

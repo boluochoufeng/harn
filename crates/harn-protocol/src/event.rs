@@ -285,7 +285,7 @@ pub struct ErrorEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub limit_mb: Option<u64>,
-    /// Optional user-facing install or login hint for `driver_unavailable` failures.
+    /// Optional user-facing install hint for `driver_unavailable` failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub install_hint: Option<String>,

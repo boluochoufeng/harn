@@ -160,7 +160,7 @@ async fn all_post_handshake_methods() {
         "provider.add_instance",
         ProviderInstance,
         account.clone(),
-        json!({"settings":{"label":"test"},"driver_kind":"codex"})
+        json!({"settings":{"label":"test","worker_access":"enabled"},"driver_kind":"codex"})
     );
     rpc!(
         10,
@@ -176,7 +176,7 @@ async fn all_post_handshake_methods() {
         "provider.update_instance",
         ProviderInstance,
         account.clone(),
-        json!({"instance_id":"a","expected_revision":1,"settings":{"label":"local"}})
+        json!({"instance_id":"a","expected_revision":1,"settings":{"label":"local","worker_access":"enabled"}})
     );
     rpc!(
         10,
@@ -343,7 +343,7 @@ async fn all_post_handshake_methods() {
         provider_probe_health,
         "provider.probe_health",
         ProviderInstanceHealth,
-        json!({"instance_id":"a","health":{"state":"healthy","auth":{"state":"unknown"}}}),
+        json!({"instance_id":"a","health":{"state":"healthy","auth":{"state":"unknown"},"models":[],"allowed_permission_modes":[]}}),
         json!({"instance_id":"a"})
     );
     rpc!(

@@ -166,7 +166,7 @@ pub(super) enum Detection {
 }
 
 impl WorkbenchView {
-    /// Resolves authentication and installation guidance from either health response shape.
+    /// Resolves login, installation and quota guidance for the selected account.
     pub(super) fn provider_guidance(&self, inst: &ProviderInstance) -> Option<ProviderGuidance> {
         use ProviderGuidance as G;
         let revision = inst.revision;
@@ -176,22 +176,20 @@ impl WorkbenchView {
             revision,
             error,
         };
-        let login = |guidance: &AuthGuidance| G::Unauthenticated {
-            provider: provider.clone(),
-            revision,
-            guidance: guidance.clone(),
-        };
         let issue = match self.daemon.account_probe(inst) {
             ProbeState::Ready(h) => match &h.health {
                 Health::Healthy {
                     auth: AuthStatus::Unauthenticated { guidance },
                     ..
-                } => return Some(login(guidance)),
+                } => {
+                    return Some(G::Unauthenticated {
+                        provider: provider.clone(),
+                        revision,
+                        guidance: guidance.clone(),
+                    });
+                }
                 Health::Healthy { .. } => None,
                 Health::Unavailable { error } => match &error.data {
-                    Some(RpcErrorData::Structured(RpcErrorKind::AuthenticationRequired {
-                        guidance,
-                    })) => return Some(login(guidance)),
                     Some(RpcErrorData::Structured(RpcErrorKind::DriverUnavailable {
                         install_hint,
                     })) => {

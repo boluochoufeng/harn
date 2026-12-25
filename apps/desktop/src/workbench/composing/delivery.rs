@@ -196,7 +196,11 @@ impl WorkbenchView {
         let account = e.config.account.clone();
         let permission = e.config.permission.clone();
         let model = e.config.model.clone();
-        let keep = e.config.codex.then(|| draft.effort.clone()).flatten();
+        let keep = e
+            .config
+            .turn_scoped_effort
+            .then(|| draft.effort.clone())
+            .flatten();
         let e = self.editor_mut();
         let Some(frozen) = e
             .book
@@ -534,7 +538,10 @@ impl WorkbenchView {
                             c.thread(&id)
                                 .and_then(|t| c.provider(&t.provider_instance_id))
                         })
-                        .is_some_and(|p| p.driver_kind == harn_protocol::DriverKind::Codex)
+                        .is_some_and(|p| {
+                            harn_protocol::driver_descriptor(p.driver_kind).effort_scope
+                                == harn_protocol::ReasoningEffortScope::Turn
+                        })
                         && self.editor().book.get(&dest).is_none()
                         && draft.draft.effort.is_some()
                     {

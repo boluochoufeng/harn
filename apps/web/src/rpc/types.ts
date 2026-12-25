@@ -305,7 +305,7 @@ export class HarnRpcError extends Error {
 }
 
 export interface RpcTransport {
-  readonly mode: "mock" | "websocket" | "tauri";
+  readonly mode: "mock" | "websocket";
   readonly endpoint?: string;
   call<M extends RpcMethodName>(
     method: M,

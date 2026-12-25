@@ -1,4 +1,4 @@
-import { AuthInstructions, authGuidanceFromError } from "@/components/ui/AuthInstructions";
+import { AuthInstructions } from "@/components/ui/AuthInstructions";
 import { AlertTriangle, FileDiff, KeyRound, Terminal } from "lucide-react";
 import type { ProviderHealthStatus } from "@/generated/protocol";
 import { useWorkbench } from "@/state/workbenchStore";
@@ -30,7 +30,6 @@ export function NewThreadCanvas({
   const hasProviders = wb.providerInstances.length > 0;
   const unavailableError =
     effectiveHealth?.state === "unavailable" ? effectiveHealth.error : null;
-  const authGuidance = authGuidanceFromError(unavailableError);
   const installHint =
     unavailableError?.data &&
     typeof unavailableError.data === "object" &&
@@ -215,10 +214,9 @@ export function NewThreadCanvas({
         >
           <div className="inline-flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={13} />
-            <span>{authGuidance ? "Sign-in required" : "Selected provider driver is unavailable"}</span>
+            <span>Selected provider driver is unavailable</span>
           </div>
           <div style={{ color: "var(--harn-fg)" }}>{unavailableError.message}</div>
-          {authGuidance && <AuthInstructions guidance={authGuidance} />}
           {installHint && (
             <code className="harn-mono text-[11.5px]" style={{ color: "var(--harn-fg-2)" }}>
               {installHint}

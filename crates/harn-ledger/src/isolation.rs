@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use harn_protocol::{HomeIsolation, ProviderInstanceId};
+use harn_protocol::ProviderInstanceId;
 
 use crate::error::LedgerError;
 
@@ -116,7 +116,7 @@ impl AccountHomes {
     /// Rejects unsafe paths and reports directory creation errors.
     pub fn create_home_dir(&self, id: &ProviderInstanceId) -> Result<PathBuf, LedgerError> {
         let path = self.resolve_home_dir(id)?;
-        ensure_private_directory(&self.accounts_root, true, "accounts root")?;
+        ensure_private_root(&self.accounts_root)?;
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
@@ -128,93 +128,27 @@ impl AccountHomes {
             .map_err(|err| LedgerError::io("allocate account home", path.clone(), err))?;
         Ok(path)
     }
-
-    /// Ensures the isolated home directory for `instance_id` exists, is not a symlink, stays
-    /// within `accounts_root`, and has mode `0o700` on Unix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LedgerError::InvalidInstanceId`] for unsafe IDs, [`LedgerError::UnsafePath`] if
-    /// the root or target path is a symlink, non-directory, or escapes the canonical root, or
-    /// [`LedgerError::Io`] on filesystem errors.
-    pub fn ensure_home_dir(
-        &self,
-        instance_id: &ProviderInstanceId,
-    ) -> Result<PathBuf, LedgerError> {
-        let target_dir = self.resolve_home_dir(instance_id)?;
-        ensure_private_directory(&self.accounts_root, true, "accounts root")?;
-        ensure_private_directory(&target_dir, false, "isolated account home")?;
-
-        let canon_root = fs::canonicalize(&self.accounts_root).map_err(|err| {
-            LedgerError::io(
-                "canonicalize accounts root",
-                self.accounts_root.clone(),
-                err,
-            )
-        })?;
-        let canon_target = fs::canonicalize(&target_dir).map_err(|err| {
-            LedgerError::io(
-                "canonicalize isolated account home",
-                target_dir.clone(),
-                err,
-            )
-        })?;
-
-        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
-            return Err(LedgerError::UnsafePath {
-                path: target_dir,
-                reason: "resolved isolated account directory escapes accounts root".to_owned(),
-            });
-        }
-
-        Ok(target_dir)
-    }
-
-    /// Prepares the requested account home, leaving host defaults untouched.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LedgerError`] for invalid managed IDs, unsafe paths, unsupported modes,
-    /// or filesystem failures while preparing the directory.
-    pub fn prepare_isolation(
-        &self,
-        isolation: &HomeIsolation,
-        instance_id: &ProviderInstanceId,
-    ) -> Result<Option<PathBuf>, LedgerError> {
-        match isolation {
-            HomeIsolation::HostDefault => Ok(None),
-            HomeIsolation::Managed => self.ensure_home_dir(instance_id).map(Some),
-            _ => Err(LedgerError::UnsafePath {
-                path: PathBuf::new(),
-                reason: "unsupported home isolation mode".to_owned(),
-            }),
-        }
-    }
 }
 
-fn ensure_private_directory(
-    path: &Path,
-    recursive: bool,
-    label: &'static str,
-) -> Result<(), LedgerError> {
+fn ensure_private_root(path: &Path) -> Result<(), LedgerError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(LedgerError::UnsafePath {
                     path: path.to_path_buf(),
-                    reason: format!("{label} must not be a symlink"),
+                    reason: "accounts root must not be a symlink".to_owned(),
                 });
             }
             if !meta.is_dir() {
                 return Err(LedgerError::UnsafePath {
                     path: path.to_path_buf(),
-                    reason: format!("{label} exists and is not a directory"),
+                    reason: "accounts root exists and is not a directory".to_owned(),
                 });
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
-            builder.recursive(recursive);
+            builder.recursive(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt as _;
@@ -236,7 +170,7 @@ fn ensure_private_directory(
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(LedgerError::UnsafePath {
                     path: path.to_path_buf(),
-                    reason: format!("{label} must be a real directory"),
+                    reason: "accounts root must be a real directory".to_owned(),
                 });
             }
         }
@@ -262,7 +196,7 @@ fn ensure_private_directory(
         .map_err(|err| match err {
             Errno::LOOP | Errno::NOTDIR => LedgerError::UnsafePath {
                 path: path.to_path_buf(),
-                reason: format!("{label} must be a real directory"),
+                reason: "accounts root must be a real directory".to_owned(),
             },
             _ => LedgerError::io("open isolated directory", path.to_path_buf(), err.into()),
         })?;

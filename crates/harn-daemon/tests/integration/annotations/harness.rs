@@ -87,10 +87,8 @@ impl AgentDriver for CapturingFakeDriver {
         Box::pin(async {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
-                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
                 tier: None,
                 kind: DriverKind::Codex,
-                agent_name: Some("Capturing Fake Codex".to_owned()),
                 cli_version: Some("fake-0.1".to_owned()),
                 auth: AuthStatus::Authenticated {
                     auth_mode: "chatgpt".to_owned(),

@@ -2,7 +2,9 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema as acp;
-use harn_protocol::{DriverKind, ProviderQuotaSupport, QuotaSnapshot};
+use harn_protocol::{
+    DriverKind, ProviderQuotaSupport, QuotaSnapshot, SystemPromptSupport, driver_descriptor,
+};
 use tokio::time::timeout;
 
 use crate::redaction::SecretRedactor;
@@ -56,7 +58,6 @@ impl AcpDriver {
         let result = timeout(self.config.handshake_timeout, async {
             let mut state = SessionState::default();
             let init = initialize(&mut connection, &mut state).await?;
-            let name = agent_name(&init, &preset.display_name);
             let response = connection
                 .call(acp::NewSessionRequest::new(cwd), &mut state)
                 .await;
@@ -101,7 +102,7 @@ impl AcpDriver {
                     guidance: crate::build_auth_guidance(
                         self.kind(),
                         spec.isolated_home_dir.as_deref(),
-                        Some(&auth_instructions(&init, &name)),
+                        Some(&auth_instructions(&init, self.kind())),
                     ),
                 },
                 Err(err) => return Err(err),
@@ -109,12 +110,10 @@ impl AcpDriver {
             let models = state.models(preset.eager_per_model_effort_probe);
             Ok(DriverHealth {
                 kind: self.kind(),
-                agent_name: Some(name),
                 cli_version: init.agent_info.map(|info| info.version),
-                supports_system_prompt_append: preset
-                    .accepts_system_prompt_append
+                supports_system_prompt_append: (driver_descriptor(self.kind()).system_prompt
+                    == SystemPromptSupport::RequiresAgentAdvertisement)
                     .then(|| super::agy::supports_append(&init.agent_capabilities)),
-                quota_support: preset.quota_support,
                 tier,
                 auth,
                 models,
@@ -156,7 +155,8 @@ impl AcpDriver {
                 &mut state,
                 &spec,
                 &capabilities,
-                preset.accepts_system_prompt_append,
+                driver_descriptor(self.kind()).system_prompt
+                    == SystemPromptSupport::RequiresAgentAdvertisement,
             )
             .await;
             let (id, start_kind) = match session {
@@ -164,14 +164,13 @@ impl AcpDriver {
                     code: ACP_ERR_AUTH_REQUIRED,
                     message,
                 }) => {
-                    let name = agent_name(&init, &preset.display_name);
                     return Err(DriverError::Unauthenticated {
                         driver: self.kind(),
                         detail: message,
                         guidance: crate::build_auth_guidance(
                             self.kind(),
                             spec.isolated_home_dir.as_deref(),
-                            Some(&auth_instructions(&init, &name)),
+                            Some(&auth_instructions(&init, self.kind())),
                         ),
                     });
                 }
@@ -215,10 +214,7 @@ impl AgentDriver for AcpDriver {
     fn instance_profile(&self) -> DriverInstanceProfile {
         let preset = AcpVendorPreset::for_agent(self.agent);
         DriverInstanceProfile {
-            accepts_system_prompt_append: preset.accepts_system_prompt_append,
             restart_session_after_interrupt: preset.dialect.restart_runtime_after_interrupt,
-            supports_model_scoped_probe: harn_protocol::driver_descriptor(self.kind()).model_probe
-                == harn_protocol::ModelProbeSupport::PerModel,
             static_default_permission_mode: None,
         }
     }
@@ -235,9 +231,7 @@ impl AgentDriver for AcpDriver {
         spec: DriverProbeSpec,
     ) -> BoxFuture<'_, Result<Option<QuotaSnapshot>, DriverError>> {
         Box::pin(async move {
-            if AcpVendorPreset::for_agent(self.agent).quota_support
-                != ProviderQuotaSupport::Independent
-            {
+            if driver_descriptor(self.kind()).quota_support != ProviderQuotaSupport::Independent {
                 return Ok(None);
             }
             let launch = self.config.resolve(self.agent);
@@ -286,14 +280,11 @@ async fn initialize(
     Ok(response)
 }
 
-fn agent_name(init: &acp::InitializeResponse, display_name: &str) -> String {
-    init.agent_info.as_ref().map_or_else(
-        || display_name.to_owned(),
+fn auth_instructions(init: &acp::InitializeResponse, kind: DriverKind) -> String {
+    let name = init.agent_info.as_ref().map_or_else(
+        || driver_descriptor(kind).display_name,
         |info| info.title.as_ref().unwrap_or(&info.name).clone(),
-    )
-}
-
-fn auth_instructions(init: &acp::InitializeResponse, name: &str) -> String {
+    );
     let methods: Vec<_> = init
         .auth_methods
         .iter()

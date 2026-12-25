@@ -130,7 +130,7 @@ impl WorkbenchView {
         let Some(c) = self.daemon.status().catalog.as_ref() else {
             return;
         };
-        let kind = kind.unwrap_or(DriverKind::Codex);
+        let kind = kind.unwrap_or_else(|| driver_descriptors()[0].kind);
         let (label, isolation) = defaults(&c.provider_instances, kind);
         let settings = ProviderSettings {
             label,

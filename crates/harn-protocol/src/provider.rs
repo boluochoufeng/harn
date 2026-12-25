@@ -96,7 +96,6 @@ pub struct ProviderSettings {
     #[ts(optional)]
     pub system_prompt: Option<String>,
     /// Controls eligibility for new worker assignments.
-    #[serde(default)]
     pub worker_access: WorkerAccess,
 }
 
@@ -273,10 +272,8 @@ pub enum ProviderHealthStatus {
         /// Probed authentication state for the target account.
         auth: AuthStatus,
         /// Models available to this provider instance.
-        #[serde(default)]
         models: Vec<ModelInfo>,
         /// Effective native permission modes allowed for this provider instance.
-        #[serde(default)]
         allowed_permission_modes: Vec<PermissionModeOption>,
         /// Driver-recommended default permission mode when thread creation omits one, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3,9 +3,7 @@
 use super::*;
 use crate::composer::config::{Settings, new_provider, resolve_composer_config};
 use crate::provider::ProbeState;
-use harn_protocol::{
-    DriverKind, ModelInfo, ProviderHealthStatus as Health, ReasoningEffortCatalog as Efforts,
-};
+use harn_protocol::{ModelInfo, ProviderHealthStatus as Health, ReasoningEffortCatalog as Efforts};
 
 use crate::workbench::accounts::ProviderGuidance;
 
@@ -50,8 +48,8 @@ pub(super) enum Pick {
 pub(super) struct Configuration {
     /// Identifies the configured account.
     pub(super) account: Option<ProviderInstanceId>,
-    /// Keeps the selected effort across direct Codex submissions.
-    pub(super) codex: bool,
+    /// Keeps the selected effort across submissions when it applies per turn.
+    pub(super) turn_scoped_effort: bool,
     /// Identifies a native model when explicitly known.
     pub(super) model: Option<String>,
     /// Preserves the native permission identifier without assuming list order.
@@ -282,7 +280,8 @@ impl WorkbenchView {
             }
             return cfg;
         };
-        cfg.codex = p.driver_kind == DriverKind::Codex;
+        cfg.turn_scoped_effort = harn_protocol::driver_descriptor(p.driver_kind).effort_scope
+            == harn_protocol::ReasoningEffortScope::Turn;
         cfg.account = account;
         let base = self.daemon.account_probe(p);
         cfg.warning = self.provider_guidance(p);

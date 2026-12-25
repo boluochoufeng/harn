@@ -214,7 +214,6 @@ impl Transcript {
             );
         }
         if agent == AcpAgent::Cursor {
-            assert_eq!(health.agent_name.as_deref(), Some("Cursor Agent"));
             assert!(
                 health
                     .models

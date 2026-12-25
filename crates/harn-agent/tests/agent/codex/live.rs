@@ -172,7 +172,7 @@ async fn probe_health_handles_paginated_models_auth_quota_and_missing_binary() {
         .unwrap();
     assert_eq!(health.cli_version.as_deref(), Some("0.174.0"));
     assert_eq!(
-        health.quota_support,
+        harn_protocol::driver_descriptor(health.kind).quota_support,
         harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe
     );
     assert!(health.models.iter().all(|m| matches!(

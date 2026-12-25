@@ -215,11 +215,6 @@ impl AgentDriver for CodexDriver {
     }
     fn instance_profile(&self) -> DriverInstanceProfile {
         DriverInstanceProfile {
-            accepts_system_prompt_append: harn_protocol::driver_descriptor(self.kind())
-                .system_prompt
-                == harn_protocol::SystemPromptSupport::RequiresAgentAdvertisement,
-            supports_model_scoped_probe: harn_protocol::driver_descriptor(self.kind()).model_probe
-                == harn_protocol::ModelProbeSupport::PerModel,
             restart_session_after_interrupt: false,
             static_default_permission_mode: Some(CodexPermissionMode::Auto.mode_id()),
         }
@@ -488,10 +483,8 @@ async fn run_health_probe(
 
     Ok(DriverHealth {
         supports_system_prompt_append: None,
-        quota_support: harn_protocol::driver_descriptor(DriverKind::Codex).quota_support,
         tier: None,
         kind: DriverKind::Codex,
-        agent_name: Some(harn_protocol::driver_descriptor(DriverKind::Codex).display_name),
         cli_version,
         auth,
         models,

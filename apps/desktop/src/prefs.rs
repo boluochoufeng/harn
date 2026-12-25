@@ -8,7 +8,7 @@ use std::{fs, io};
 
 /// Selects how to open local files and workspaces.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ExternalEditorPreference {
     /// Tries the user's environment before the system opener.
     #[default]
@@ -21,6 +21,7 @@ pub(crate) enum ExternalEditorPreference {
     /// Parses an explicit program and argument template.
     Custom {
         /// Stores the exact user-entered command.
+        #[serde(deserialize_with = "read_custom_command")]
         command: String,
     },
 }
@@ -37,33 +38,19 @@ pub(crate) enum EditorPreset {
     Zed,
 }
 
-fn read_editor<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<ExternalEditorPreference, D::Error> {
-    let value = serde_json::Value::deserialize(de)?;
-    match serde_json::from_value(value) {
-        Ok(ExternalEditorPreference::Custom { command })
-            if crate::editor::validate_custom_command(&command).is_err() =>
-        {
-            tracing::warn!("Ignoring malformed custom editor command");
-            Ok(ExternalEditorPreference::Automatic)
-        }
-        Ok(pref) => Ok(pref),
-        Err(error) => {
-            tracing::warn!(%error, "Using automatic editor selection");
-            Ok(ExternalEditorPreference::Automatic)
-        }
-    }
+fn read_custom_command<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let command = String::deserialize(de)?;
+    crate::editor::validate_custom_command(&command).map_err(serde::de::Error::custom)?;
+    Ok(command)
 }
 
 /// Defines the defaults and persisted settings for live windows.
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DesktopPrefs {
     /// Selects both workbench and review colors.
     pub appearance: HarnAppearance,
     /// Chooses the editor independently of daemon configuration.
-    #[serde(default, deserialize_with = "read_editor")]
     pub external_editor: ExternalEditorPreference,
 }
 
@@ -147,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editor_round_trips_and_recovers_independently() {
+    fn editor_preferences_round_trip() {
         for external_editor in [
             ExternalEditorPreference::Automatic,
             ExternalEditorPreference::Preset {
@@ -171,8 +158,17 @@ mod tests {
             let decoded: DesktopPrefs = serde_json::from_slice(&encoded).unwrap();
             assert_eq!(decoded.external_editor, prefs.external_editor);
         }
+    }
+
+    #[test]
+    fn invalid_preferences_revert_the_whole_file() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("preferences.json");
+        let store = PrefsStore::at(path.clone());
         for bad in [
             None,
+            Some(serde_json::json!({"kind":"unknown"})),
             Some(serde_json::json!({"kind":"preset","preset":"unknown"})),
             Some(serde_json::json!({"kind":"custom","command":42})),
             Some(serde_json::json!({"kind":"custom","command":"code '"})),
@@ -181,10 +177,13 @@ mod tests {
             if let Some(bad) = bad {
                 value["external_editor"] = bad;
             }
-            let prefs: DesktopPrefs = serde_json::from_value(value).unwrap();
-            assert_eq!(prefs.appearance, HarnAppearance::Light);
+            assert!(serde_json::from_value::<DesktopPrefs>(value.clone()).is_err());
+            fs::write(&path, value.to_string()).unwrap();
+            let prefs = store.load();
+            assert_eq!(prefs.appearance, HarnAppearance::Dark);
             assert_eq!(prefs.external_editor, ExternalEditorPreference::Automatic);
         }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

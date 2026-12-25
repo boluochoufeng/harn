@@ -38,12 +38,8 @@ pub enum SandboxLaunchPolicy {
 /// Describes instance behavior available before launching the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverInstanceProfile {
-    /// Indicates whether this instance accepts saved additional instructions.
-    pub accepts_system_prompt_append: bool,
     /// Requires a fresh runtime before resuming an interrupted session.
     pub restart_session_after_interrupt: bool,
-    /// Indicates whether a probe may select a specific model.
-    pub supports_model_scoped_probe: bool,
     /// Supplies the default permission mode when no runtime discovery is needed.
     pub static_default_permission_mode: Option<&'static str>,
 }
@@ -62,14 +58,10 @@ pub struct DriverProbeSpec {
 pub struct DriverHealth {
     /// Driver backend kind.
     pub kind: DriverKind,
-    /// Resolved agent name, if available.
-    pub agent_name: Option<String>,
     /// Resolved CLI or runtime version string, if reported.
     pub cli_version: Option<String>,
     /// Reports CLI support for appended session instructions when applicable.
     pub supports_system_prompt_append: Option<bool>,
-    /// Describes how the instance refreshes account quota.
-    pub quota_support: harn_protocol::ProviderQuotaSupport,
     /// Subscription metadata independent of authentication and quota.
     pub tier: Option<harn_protocol::SubscriptionTier>,
     /// Probed authentication state for the target account / isolated home.

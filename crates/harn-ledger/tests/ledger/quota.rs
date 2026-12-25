@@ -244,7 +244,7 @@ fn quota_tracker_ignores_stale_snapshots_and_reports_only_active_future_resets()
 }
 
 #[test]
-fn hydrated_limits_recheck_only_active_boundaries_and_drop_empty_rows() {
+fn hydrated_limits_recheck_active_boundaries_and_omit_expired_marks() {
     use harn_ledger::PersistedQuotaState;
     let mut tracker = QuotaTracker::new();
     let codex = instance_id("codex");
@@ -275,11 +275,13 @@ fn hydrated_limits_recheck_only_active_boundaries_and_drop_empty_rows() {
         QuotaDisplayState::Unsupported
     );
     assert_eq!(tracker.next_recheck_at_ms(150), Some(200));
-    for account in tracker.iter_mut() {
-        assert!(account.prune_expired_runtime_mark(200));
-        assert!(!account.prune_expired_runtime_mark(200));
+    for account in tracker.iter() {
+        assert!(!account.has_expired_runtime_mark(149));
+        assert!(account.has_expired_runtime_mark(200));
+        let quota = account.to_provider_quota(200);
+        assert_eq!(quota.limited_at_ms, None);
+        assert_eq!(quota.limit_reset_at_ms, None);
     }
-    assert!(tracker.get(&cursor).unwrap().to_persisted_state().is_none());
     assert_eq!(tracker.next_recheck_at_ms(200), Some(300));
     assert_eq!(tracker.next_recheck_at_ms(300), None);
     assert_eq!(

@@ -1291,7 +1291,7 @@ reset_at_ms?: number,
  */
 limit_mb?: number,
 /**
- * Optional user-facing install or login hint for `driver_unavailable` failures.
+ * Optional user-facing install hint for `driver_unavailable` failures.
  */
 install_hint?: string, };
 

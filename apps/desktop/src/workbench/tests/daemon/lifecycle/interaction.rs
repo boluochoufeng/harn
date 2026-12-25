@@ -219,8 +219,8 @@ fn only_matching_unsettled_decisions_can_be_acted_on(cx: &mut TestAppContext) {
 
 fn fields() -> Value {
     json!([
-        {"id":"value","question":"Private value","is_secret":true,"required":true,"constraint":{"kind":"text","min_length":7,"max_length":7}},
-        {"id":"plain","question":"Public note","required":false}
+        {"id":"value","question":"Private value","allow_other":false,"allow_multiple":false,"is_secret":true,"required":true,"constraint":{"kind":"text","min_length":7,"max_length":7}},
+        {"id":"plain","question":"Public note","allow_other":false,"allow_multiple":false,"is_secret":false,"required":false}
     ])
 }
 
@@ -268,7 +268,7 @@ fn masked_value_is_single_line_and_not_restored_after_navigation(cx: &mut TestAp
 #[gpui_kit::test]
 fn composing_secret_blocks_enter_mouse_and_escape_then_collapses(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
-    d.ask(json!([{"id":"secret","question":"Code","is_secret":true,"required":true}]));
+    d.ask(json!([{"id":"secret","question":"Code","allow_other":false,"allow_multiple":false,"is_secret":true,"required":true}]));
     let input = d.answer_field("answer-0");
     d.cx.update(|w, cx| {
         input.update(cx, |s, cx| {
@@ -300,7 +300,7 @@ fn composing_secret_blocks_enter_mouse_and_escape_then_collapses(cx: &mut TestAp
 }
 
 pub(super) fn steps() -> Value {
-    json!([{"id":"one","question":"Choose","options":[{"label":"One"},{"label":"Two"}],"allow_other":true},{"id":"two","question":"Explain","required":true}])
+    json!([{"id":"one","question":"Choose","options":[{"label":"One"},{"label":"Two"}],"allow_other":true,"allow_multiple":false,"is_secret":false},{"id":"two","question":"Explain","allow_other":false,"allow_multiple":false,"is_secret":false,"required":true}])
 }
 
 #[gpui_kit::test]
@@ -452,7 +452,7 @@ fn enqueue_freezes_inherited_effort_and_keeps_attachments_on_edit(cx: &mut TestA
     d.push("projection.snapshot_end", json!({}));
     d.error(stale, RpcErrorKind::NotFound);
     let health = d.request("provider.probe_health");
-    d.ok(health,json!({"instance_id":"account","health":{"state":"healthy","auth":{"state":"authenticated","auth_mode":"test"},"models":[{"id":"model","display_name":"Model","is_default":true,"reasoning_efforts":{"state":"supported","options":[{"id":"high"}],"default":"high"}}]}}));
+    d.ok(health,json!({"instance_id":"account","health":{"state":"healthy","allowed_permission_modes":[],"auth":{"state":"authenticated","auth_mode":"test"},"models":[{"id":"model","display_name":"Model","is_default":true,"reasoning_efforts":{"state":"supported","options":[{"id":"high"}],"default":"high"}}]}}));
     d.ready_editor();
     d.running("Build", "t");
     d.wait("composer-queue");

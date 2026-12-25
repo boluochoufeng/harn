@@ -3,7 +3,6 @@
 use std::fs;
 
 use harn_ledger::{ACCOUNTS_DIR_NAME, AccountHomes, LedgerError};
-use harn_protocol::HomeIsolation;
 
 use crate::common::*;
 
@@ -21,17 +20,10 @@ fn isolated_home_creation_sets_private_permissions_and_preserves_host_codex_dir(
     assert_eq!(homes.accounts_root(), data_dir.join(ACCOUNTS_DIR_NAME));
 
     let acct_a = instance_id("codex-acct-a");
-    assert_eq!(
-        homes
-            .prepare_isolation(&HomeIsolation::HostDefault, &acct_a)
-            .unwrap(),
-        None
-    );
+    let expected = homes.resolve_home_dir(&acct_a).unwrap();
     assert!(!homes.accounts_root().exists());
-    let home = homes
-        .prepare_isolation(&HomeIsolation::Managed, &acct_a)
-        .unwrap()
-        .unwrap();
+    let home = homes.create_home_dir(&acct_a).unwrap();
+    assert_eq!(home, expected);
     assert_eq!(home, data_dir.join("accounts").join("codex-acct-a"));
     assert!(home.is_dir());
 
@@ -47,11 +39,6 @@ fn isolated_home_creation_sets_private_permissions_and_preserves_host_codex_dir(
         let acct_mode = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(root_mode, 0o700, "accounts root must be 0o700");
         assert_eq!(acct_mode, 0o700, "account home must be 0o700");
-
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
-        homes.ensure_home_dir(&acct_a).unwrap();
-        let tightened = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
-        assert_eq!(tightened, 0o700);
     }
 
     let after_meta = fs::metadata(&sentinel_file).unwrap();
@@ -78,7 +65,7 @@ fn rejects_traversal_hidden_and_unsafe_instance_ids() {
         "acct:colon",
     ] {
         let id = instance_id(bad);
-        let err = homes.ensure_home_dir(&id).unwrap_err();
+        let err = homes.create_home_dir(&id).unwrap_err();
         assert!(
             matches!(err, LedgerError::InvalidInstanceId { .. }),
             "expected InvalidInstanceId for `{bad}`, got {err:?}"
@@ -87,7 +74,7 @@ fn rejects_traversal_hidden_and_unsafe_instance_ids() {
 
     let too_long = instance_id(&"a".repeat(129));
     assert!(matches!(
-        homes.ensure_home_dir(&too_long).unwrap_err(),
+        homes.create_home_dir(&too_long).unwrap_err(),
         LedgerError::InvalidInstanceId { .. }
     ));
 
@@ -108,8 +95,8 @@ fn rejects_non_directory_and_symlink_account_targets() {
     let file_acct = instance_id("occupied-by-file");
     fs::write(homes.accounts_root().join("occupied-by-file"), "not a dir").unwrap();
     assert!(matches!(
-        homes.ensure_home_dir(&file_acct).unwrap_err(),
-        LedgerError::UnsafePath { .. }
+        homes.create_home_dir(&file_acct),
+        Err(LedgerError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists
     ));
 
     #[cfg(unix)]
@@ -122,8 +109,8 @@ fn rejects_non_directory_and_symlink_account_targets() {
         let sym_acct = instance_id("symlinked-acct");
         symlink(&outside, homes.accounts_root().join("symlinked-acct")).unwrap();
         assert!(matches!(
-            homes.ensure_home_dir(&sym_acct).unwrap_err(),
-            LedgerError::UnsafePath { .. }
+            homes.create_home_dir(&sym_acct),
+            Err(LedgerError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists
         ));
 
         let linked_root = sandbox.path().join("linked-root");
@@ -131,7 +118,7 @@ fn rejects_non_directory_and_symlink_account_targets() {
         let bad_homes = AccountHomes::new(&linked_root);
         assert!(matches!(
             bad_homes
-                .ensure_home_dir(&instance_id("valid-acct"))
+                .create_home_dir(&instance_id("valid-acct"))
                 .unwrap_err(),
             LedgerError::UnsafePath { .. }
         ));

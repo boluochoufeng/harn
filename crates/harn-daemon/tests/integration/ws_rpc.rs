@@ -659,10 +659,8 @@ impl AgentDriver for BlockingProbeDriver {
             release.notified().await;
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
-                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
                 tier: None,
                 kind: DriverKind::Codex,
-                agent_name: Some("Codex".to_owned()),
                 cli_version: Some("1.0".to_owned()),
                 auth: AuthStatus::Unknown,
                 models: Vec::new(),

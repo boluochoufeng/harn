@@ -117,7 +117,6 @@ pub enum UsageScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UsageReport {
     /// Whether token totals are incremental deltas or cumulative session totals.
-    #[serde(default)]
     pub scope: UsageScope,
     /// Input tokens reported for this scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,7 +295,6 @@ pub struct QuotaSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_groups: Vec<ModelQuotaGroup>,
     /// Account quota buckets ordered deterministically by `limit_id`.
-    #[serde(default)]
     pub buckets: Vec<QuotaBucket>,
 }
 
@@ -550,7 +548,6 @@ pub struct ModelInfo {
     /// Whether the provider designates this model as its default selection.
     pub is_default: bool,
     /// Known reasoning effort support for this model.
-    #[serde(default)]
     pub reasoning_efforts: ReasoningEffortCatalog,
 }
 
@@ -757,13 +754,10 @@ pub struct QuestionItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<QuestionOption>,
     /// Whether the user may supply a custom free-text response in addition to listed options.
-    #[serde(default)]
     pub allow_other: bool,
     /// Permits selecting several options in a single answer.
-    #[serde(default)]
     pub allow_multiple: bool,
     /// Whether the user's answer should be masked as secret input.
-    #[serde(default)]
     pub is_secret: bool,
     /// Explicit provider requirement (`Some(true)` required, `Some(false)` optional, `None` unspecified).
     #[serde(default, skip_serializing_if = "Option::is_none")]

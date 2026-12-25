@@ -58,7 +58,7 @@ pub(super) fn attachments() -> Vec<Value> {
         json!({
             "kind":"diff_note","id":id,"label":id,"payload":"Keep this explanation","file_path":FILE,
             "diff_note":{"annotation_id":id,"scope":BASE,"side":"old","start_line":1,"end_line":1,
-                "hunk_fingerprint":"fp","anchor":{"target_lines":[text],"before_context":[],"after_context":[]}}
+                "hunk_fingerprint":"fp","origin":"manual","anchor":{"target_lines":[text],"before_context":[],"after_context":[]}}
         })
     };
     vec![milestone(

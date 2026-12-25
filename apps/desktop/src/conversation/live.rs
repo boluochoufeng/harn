@@ -1373,7 +1373,7 @@ impl LiveReader {
                 )
                 .into_any_element(),
             HandoffIn(h) => render_handoff_card(h, p, mono_font),
-            Error(err) => render_error_card(err, p),
+            Error(err) => render_error_card(err, p, mono_font),
             _ => return None,
         })
     }
@@ -1445,18 +1445,56 @@ fn render_handoff_card(
         .into_any_element()
 }
 
-fn render_error_card(err: &harn_protocol::ErrorEvent, p: HarnPalette) -> AnyElement {
-    let is_oom = err.code == "cgroup_oom";
+struct ErrorCardText<'a> {
+    heading: String,
+    instructions: Option<&'a str>,
+    command: Option<&'a str>,
+}
+
+fn error_card_text(err: &harn_protocol::ErrorEvent) -> ErrorCardText<'_> {
+    use harn_protocol::AuthAction;
     let heading = match err.code.as_str() {
         "rate_limited" => "Account rate limit reached".to_owned(),
         "cgroup_oom" => format!(
             "Workspace memory limit exceeded ({} MiB)",
             err.limit_mb.unwrap_or(4096)
         ),
-        "driver_unavailable" => "Agent CLI unavailable or unauthenticated".to_owned(),
+        "driver_unavailable" => "Agent CLI unavailable".to_owned(),
+        "authentication_required" => "Login required".to_owned(),
         _ if err.transient => format!("Temporary error ({})", err.code),
         _ => format!("Error ({})", err.code),
     };
+    let (instructions, command) = match (err.code.as_str(), &err.auth_guidance) {
+        ("authentication_required", Some(guidance)) => {
+            let command = match &guidance.action {
+                AuthAction::RunCommand { command } | AuthAction::OpenCli { command } => {
+                    Some(command.as_str())
+                }
+                _ => None,
+            };
+            (Some(guidance.instructions.as_str()), command)
+        }
+        ("driver_unavailable", _) => (err.install_hint.as_deref(), None),
+        _ => (None, None),
+    };
+    ErrorCardText {
+        heading,
+        instructions,
+        command,
+    }
+}
+
+fn render_error_card(
+    err: &harn_protocol::ErrorEvent,
+    p: HarnPalette,
+    mono_font: SharedString,
+) -> AnyElement {
+    let is_oom = err.code == "cgroup_oom";
+    let ErrorCardText {
+        heading,
+        instructions,
+        command,
+    } = error_card_text(err);
     v_flex()
         .w_full()
         .rounded(px(10.))
@@ -1489,6 +1527,23 @@ fn render_error_card(err: &harn_protocol::ErrorEvent, p: HarnPalette) -> AnyElem
                 .text_color(p.fg)
                 .child(err.message.clone()),
         )
+        .when_some(instructions, |card, text| {
+            card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(p.fg_2)
+                    .child(text.to_owned()),
+            )
+        })
+        .when_some(command, |card, command| {
+            card.child(
+                div()
+                    .font_family(mono_font)
+                    .text_size(px(12.))
+                    .text_color(p.fg)
+                    .child(command.to_owned()),
+            )
+        })
         .into_any_element()
 }
 

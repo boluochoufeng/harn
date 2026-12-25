@@ -114,6 +114,15 @@ fn project_workspace_and_subscribe_dtos_round_trip() {
 }
 
 #[test]
+fn provider_settings_require_explicit_worker_access() {
+    let mut settings = json!({"label":"Work", "worker_access":"disabled"});
+    let parsed: harn_protocol::ProviderSettings = serde_json::from_value(settings.clone()).unwrap();
+    assert_eq!(parsed.worker_access, harn_protocol::WorkerAccess::Disabled);
+    settings.as_object_mut().unwrap().remove("worker_access");
+    assert!(serde_json::from_value::<harn_protocol::ProviderSettings>(settings).is_err());
+}
+
+#[test]
 fn provider_dtos_round_trip() {
     let instance_id = ProviderInstanceId::try_new("prv_1").unwrap();
     let quota = sample_quota_snapshot();

@@ -168,10 +168,8 @@ impl AgentDriver for ScriptedFakeDriver {
         Box::pin(async move {
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
-                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
                 tier: None,
                 kind: DriverKind::Codex,
-                agent_name: Some("Codex".to_owned()),
                 cli_version: Some("0.174.0-fake".to_owned()),
                 auth: AuthStatus::Authenticated {
                     auth_mode: "chatgpt".to_owned(),

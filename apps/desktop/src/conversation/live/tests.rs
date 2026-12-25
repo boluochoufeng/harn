@@ -245,3 +245,35 @@ fn reasoning_preview_ignores_metadata_and_hidden_steps_but_yields_to_visible_act
         assert_eq!(rail.latest_activity(&blocks, None), Some(4));
     });
 }
+
+#[test]
+fn error_cards_distinguish_login_actions_from_install_hints() {
+    for (action, command) in [
+        (
+            json!({"kind":"run_command","command":"codex login"}),
+            Some("codex login"),
+        ),
+        (json!({"kind":"open_cli","command":"qwen"}), Some("qwen")),
+        (json!({"kind":"follow_provider_instructions"}), None),
+    ] {
+        let err = serde_json::from_value(json!({
+            "code":"authentication_required","message":"Signed out","transient":false,
+            "auth_guidance":{"instructions":"Sign in to this account.","action":action}
+        }))
+        .unwrap();
+        let card = error_card_text(&err);
+        assert_eq!(card.heading, "Login required");
+        assert_eq!(card.instructions, Some("Sign in to this account."));
+        assert_eq!(card.command, command);
+    }
+
+    let err = serde_json::from_value(json!({
+        "code":"driver_unavailable","message":"CLI missing","transient":false,
+        "install_hint":"Install the Codex CLI."
+    }))
+    .unwrap();
+    let card = error_card_text(&err);
+    assert_eq!(card.heading, "Agent CLI unavailable");
+    assert_eq!(card.instructions, Some("Install the Codex CLI."));
+    assert_eq!(card.command, None);
+}

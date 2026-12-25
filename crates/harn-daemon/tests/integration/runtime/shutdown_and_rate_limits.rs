@@ -195,10 +195,8 @@ impl AgentDriver for ScriptedShutdownDriver {
                 .clone();
             Ok(DriverHealth {
                 kind: DriverKind::Codex,
-                agent_name: Some("Codex".to_owned()),
                 cli_version: Some(ver),
                 supports_system_prompt_append: None,
-                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
                 tier: None,
                 auth: AuthStatus::Authenticated {
                     auth_mode: "chatgpt".to_owned(),

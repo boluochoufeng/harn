@@ -166,7 +166,7 @@ fn usage(seq: i64) -> Value {
     milestone(
         seq,
         "usage_reported",
-        json!({"usage":{},"delta_input_tokens":3,"delta_output_tokens":4}),
+        json!({"usage":{"scope":"incremental"},"delta_input_tokens":3,"delta_output_tokens":4}),
     )
 }
 fn initial(d: &mut Desktop, events: Vec<Value>) {
@@ -751,7 +751,7 @@ fn connection_loss_drops_private_field_and_disables_queue_writes(cx: &mut TestAp
         vec![milestone(
             1,
             "question_asked",
-            json!({"approval_id":"q","is_blocking":true,"questions":[{"id":"secret","question":"Private","is_secret":true}]}),
+            json!({"approval_id":"q","is_blocking":true,"questions":[{"id":"secret","question":"Private","allow_other":false,"allow_multiple":false,"is_secret":true}]}),
         )],
     );
     d.wait("answer-0");

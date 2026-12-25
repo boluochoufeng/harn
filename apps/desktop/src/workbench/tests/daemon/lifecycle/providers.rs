@@ -380,21 +380,19 @@ fn hud_separates_attention_from_active_quota_and_dismisses_before_diff(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn authentication_rpc_error_exposes_the_same_command_across_surfaces(cx: &mut TestAppContext) {
+fn unauthenticated_health_exposes_the_same_command_across_surfaces(cx: &mut TestAppContext) {
     let mut d = Desktop::open_with_queries(cx, false, true);
     let req = d.request("provider.probe_health");
     let command = "CODEX_HOME='/private/my account' codex login";
-    d.error(
-        req,
-        RpcErrorKind::AuthenticationRequired {
-            guidance: harn_protocol::AuthGuidance {
-                instructions: "Log in to your isolated CLI.".into(),
-                action: harn_protocol::AuthAction::RunCommand {
-                    command: command.into(),
-                },
-            },
-        },
-    );
+    let mut response = composing::health(json!([]));
+    response["health"]["auth"] = json!({
+        "state":"unauthenticated",
+        "guidance":{
+            "instructions":"Log in to your isolated CLI.",
+            "action":{"kind":"run_command","command":command}
+        }
+    });
+    d.ok(req, response);
     d.contains("provider-guidance", "isolated CLI");
     d.cx.simulate_resize(size(px(820.), px(540.)));
     draw_frame(&mut d.cx);
@@ -650,7 +648,7 @@ fn rate_limit_does_not_bypass_a_pending_or_failed_probe(cx: &mut TestAppContext)
     let retry = d.request("provider.probe_health");
     d.ok(
         retry,
-        composing::health(json!([{"id":"a","display_name":"Alpha","is_default":true}])),
+        composing::health(json!([{"id":"a","display_name":"Alpha","is_default":true,"reasoning_efforts":{"state":"unsupported"}}])),
     );
     d.key("escape");
     d.contains("composer-model", "Alpha");

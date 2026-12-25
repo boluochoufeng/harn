@@ -150,7 +150,7 @@ function synthesizeLocalEnvironment(
     label: "Local",
     hostSummary: arch ? `${os}/${arch}` : os,
     arch: arch || "unknown",
-    harndVersion: helloRes?.daemon.version ?? "0.1.0",
+    harndVersion: helloRes?.daemon.version ?? "—",
     status,
   };
 }

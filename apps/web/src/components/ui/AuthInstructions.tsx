@@ -1,11 +1,5 @@
-import { HarnRpcError } from "@/rpc";
-import type { AuthGuidance, RpcErrorObject } from "@/generated/protocol";
+import type { AuthGuidance } from "@/generated/protocol";
 import { useState } from "react";
-
-export function authGuidanceFromError(error: RpcErrorObject | null) {
-  const kind = error && new HarnRpcError(error).structuredKind;
-  return kind?.kind === "authentication_required" ? kind.guidance : null;
-}
 
 export function AuthInstructions({ guidance, label }: { guidance: AuthGuidance; label?: string }) {
   const [status, setStatus] = useState("Copy");

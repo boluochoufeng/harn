@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use harn_protocol::{
     AgentActivity, AgentActivityEvent, ApprovalAction, ApprovalDecision, ApprovalId,
     ApprovalOption, ApprovalOptionKind, ApprovalRequestedEvent, ApprovalResolution,
-    ApprovalResolvedEvent, AssistantMessageEvent, AssistantMessagePhase, CommandAction,
-    ContextCompactionPhase, ErrorEvent, EventAppendedNotification, EventKind, EventPayload,
-    EventSeq, FileChangeEntry, FileChangeKind, FiniteF64, HandoffInEvent, NonFiniteF64Error,
-    PlanStep, PlanStepStatus, PlanUpdatedEvent, PromptContext, QuestionAnsweredEvent,
-    QuestionAskedEvent, QuestionConstraint, QuestionItem, ReasoningEvent, SubAgentActivityKind,
-    ThreadEvent, ThreadId, ToolAutoReview, ToolCallEvent, ToolCallInput, ToolCallKind,
-    ToolCallStatus, ToolResultEvent, TurnCancelledEvent, TurnCompletedEvent, TurnId,
+    ApprovalResolvedEvent, AssistantMessageEvent, AssistantMessagePhase, AuthAction, AuthGuidance,
+    CommandAction, ContextCompactionPhase, ErrorEvent, EventAppendedNotification, EventKind,
+    EventPayload, EventSeq, FileChangeEntry, FileChangeKind, FiniteF64, HandoffInEvent,
+    NonFiniteF64Error, PlanStep, PlanStepStatus, PlanUpdatedEvent, PromptContext,
+    QuestionAnsweredEvent, QuestionAskedEvent, QuestionConstraint, QuestionItem, ReasoningEvent,
+    SubAgentActivityKind, ThreadEvent, ThreadId, ToolAutoReview, ToolCallEvent, ToolCallInput,
+    ToolCallKind, ToolCallStatus, ToolResultEvent, TurnCancelledEvent, TurnCompletedEvent, TurnId,
     TurnStartedEvent, UsageReport, UsageReportedEvent, UsageScope, UserMessageEvent, WorkspaceId,
 };
 use serde_json::{Value, json};
@@ -264,7 +264,38 @@ fn event_payload_all_variants_round_trip_wire_and_store_split() {
                 additional_details: Some("retry later".to_owned()),
                 reset_at_ms: Some(1_764_800_000_000),
                 limit_mb: Some(4096),
-                install_hint: Some("login again".to_owned()),
+                install_hint: None,
+            }),
+        ),
+        (
+            EventKind::Error,
+            EventPayload::Error(ErrorEvent {
+                code: "driver_unavailable".into(),
+                message: "Codex CLI missing".into(),
+                transient: false,
+                additional_details: None,
+                reset_at_ms: None,
+                limit_mb: None,
+                install_hint: Some("Install the Codex CLI.".into()),
+                auth_guidance: None,
+            }),
+        ),
+        (
+            EventKind::Error,
+            EventPayload::Error(ErrorEvent {
+                code: "authentication_required".into(),
+                message: "Login required".into(),
+                transient: false,
+                additional_details: None,
+                reset_at_ms: None,
+                limit_mb: None,
+                install_hint: None,
+                auth_guidance: Some(AuthGuidance {
+                    instructions: "Sign in to Codex.".into(),
+                    action: AuthAction::RunCommand {
+                        command: "codex login".into(),
+                    },
+                }),
             }),
         ),
     ];
@@ -439,13 +470,17 @@ fn finite_f64_and_question_constraints_round_trip_and_reject_non_finite() {
     });
     assert_json_round_trip(&event);
 
-    let legacy = EventPayload::from_kind_and_json(
-        EventKind::QuestionAsked,
-        r#"{"approval_id":"apr_old","is_blocking":true,"questions":[{"id":"q","question":"Why?"}]}"#,
-    )
-    .unwrap();
-    let serialized = serde_json::to_string(&legacy).unwrap();
-    assert!(!serialized.contains("message"));
-    assert!(!serialized.contains("required"));
-    assert!(!serialized.contains("constraint"));
+    let (kind, payload) = event.to_kind_and_json().unwrap();
+    for field in ["allow_other", "allow_multiple", "is_secret"] {
+        let mut value: Value = serde_json::from_str(&payload).unwrap();
+        value["questions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        assert!(
+            EventPayload::from_kind_and_json(kind, &value.to_string()).is_err(),
+            "missing {field}"
+        );
+    }
 }

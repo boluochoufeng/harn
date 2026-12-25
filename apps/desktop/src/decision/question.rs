@@ -235,7 +235,7 @@ mod tests {
         QuestionDraftBook::default().take(&key(0), items)
     }
     fn item(required: Option<bool>) -> QuestionItem {
-        serde_json::from_value(json!({"id":"field","question":"Answer","required":required}))
+        serde_json::from_value(json!({"id":"field","question":"Answer","allow_other":false,"allow_multiple":false,"is_secret":false,"required":required}))
             .unwrap()
     }
 
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn other_text_is_independent_of_preset_and_selection_count() {
-        let mut q:QuestionItem=serde_json::from_value(json!({"id":"f","question":"Pick","options":[{"label":"A"},{"label":"B"}],"allow_other":true,"required":true})).unwrap();
+        let mut q:QuestionItem=serde_json::from_value(json!({"id":"f","question":"Pick","options":[{"label":"A"},{"label":"B"}],"allow_other":true,"allow_multiple":false,"is_secret":false,"required":true})).unwrap();
         let mut s = form(std::slice::from_ref(&q));
         s.answers[0].choose(&q, 2);
         s.answers[0].choose(&q, 0);

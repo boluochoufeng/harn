@@ -43,11 +43,10 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
     std::fs::create_dir(&home).unwrap();
     let (driver, record) = mock(root.path(), AcpAgent::Qwen, "basic");
     let health = driver.probe_health(probe_spec(&home)).await.unwrap();
-    assert_eq!(health.agent_name.as_deref(), Some("Mock ACP"));
     assert_eq!(health.cli_version.as_deref(), Some("1.2.3"));
     assert_eq!(health.models.len(), 2);
     assert_eq!(
-        health.quota_support,
+        harn_protocol::driver_descriptor(health.kind).quota_support,
         harn_protocol::ProviderQuotaSupport::None
     );
     assert!(
@@ -89,7 +88,6 @@ async fn probe_discovers_metadata_models_modes_and_isolation() {
 
     let (driver, _) = mock(root.path(), AcpAgent::Qwen, "no-info");
     let health = driver.probe_health(probe_spec(&home)).await.unwrap();
-    assert_eq!(health.agent_name.as_deref(), Some("Qwen Code"));
     assert_eq!(health.cli_version, None);
 
     let (driver, _) = mock(root.path(), AcpAgent::Qwen, "auth-required");
@@ -651,7 +649,7 @@ async fn agy_instructions_are_only_sent_on_supported_session_handshakes() {
         ReasoningEffortCatalog::RequiresModelProbe
     );
     assert_eq!(
-        health.quota_support,
+        harn_protocol::driver_descriptor(health.kind).quota_support,
         harn_protocol::ProviderQuotaSupport::Independent
     );
     assert!(
@@ -1372,7 +1370,6 @@ async fn isolated_local_acp_smoke() {
         std::fs::create_dir(&home).unwrap();
         let health = driver.probe_health(probe_spec(&home)).await.unwrap();
         assert_eq!(health.kind, agent.driver_kind());
-        assert!(health.agent_name.is_some());
     }
 }
 

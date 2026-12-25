@@ -35,17 +35,6 @@ fn badge(text: impl Into<SharedString>, p: HarnPalette) -> gpui_kit::Div {
         .child(text.into())
 }
 
-fn driver(kind: harn_protocol::DriverKind) -> &'static str {
-    use harn_protocol::DriverKind::*;
-    match kind {
-        Codex => "Codex",
-        Agy => "Antigravity",
-        Qwen => "Qwen Code",
-        Cursor => "Cursor Agent",
-        _ => kind.as_str(),
-    }
-}
-
 fn branch(workspace: &WorkerRunWorkspace, p: HarnPalette) -> Option<gpui_kit::Div> {
     match workspace {
         WorkerRunWorkspace::Isolated {
@@ -254,7 +243,10 @@ impl Card<'_> {
                         .text_color(p.fg)
                         .child(run.provider.label.clone()),
                 )
-                .child(badge(driver(run.provider.driver_kind), p))
+                .child(badge(
+                    harn_protocol::driver_descriptor(run.provider.driver_kind).display_name,
+                    p,
+                ))
                 .child(access(run.write_access, p))
                 .children(branch(workspace, p))
                 .child(div().flex_1().min_w_0())

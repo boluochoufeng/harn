@@ -384,7 +384,7 @@ fn automatic_footer_yields_to_running_and_questions_then_wakes_only_auto(cx: &mu
     d.running("Build", "t");
     d.wait("composer-queue");
     assert!(!d.has("worker-status"));
-    d.push("event.appended",milestone(43,"question_asked",json!({"approval_id":"ask","is_blocking":true,"questions":[{"id":"q","question":"Choose"}]})));
+    d.push("event.appended",milestone(43,"question_asked",json!({"approval_id":"ask","is_blocking":true,"questions":[{"id":"q","question":"Choose","allow_other":false,"allow_multiple":false,"is_secret":false}]})));
     d.push("thread.status_changed",json!({"thread_id":"Build","workspace_id":"main","status":{"state":"needs_decision","turn_id":"t","approval_id":"ask"}}));
     d.wait("question-dock");
     assert!(!d.has("worker-status") && !d.has("live-activity"));

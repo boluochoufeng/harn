@@ -753,10 +753,8 @@ mod tests {
                 self.returned.notify_one();
                 Ok(DriverHealth {
                     kind: self.kind(),
-                    agent_name: None,
                     cli_version: None,
                     supports_system_prompt_append: None,
-                    quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
                     tier: None,
                     auth: AuthStatus::Unknown,
                     models: vec![],

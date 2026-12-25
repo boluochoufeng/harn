@@ -3,8 +3,6 @@
 mod navigation;
 mod removal;
 mod state;
-#[cfg(test)]
-mod tests;
 mod tree;
 
 pub(crate) use navigation::{Attention, NavigationState};
@@ -23,3 +21,6 @@ pub(crate) enum RemovalTarget {
     /// Deletes one conversation without deleting its children.
     Thread(harn_protocol::ThreadId),
 }
+
+#[cfg(test)]
+mod tests;

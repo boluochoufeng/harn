@@ -211,7 +211,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         .catalog_mutation(
             &mut sibling,
             METHOD_PROVIDER_ADD_INSTANCE,
-            json!({"driver_kind":"agy","settings":{"label":"Agy"}}),
+            json!({"driver_kind":"agy","settings":{"label":"Agy","worker_access":"enabled"}}),
             "provider_instance_upserted",
         )
         .await;
@@ -220,7 +220,7 @@ async fn catalog_mutations_precede_responses_and_reach_only_global_subscribers()
         .catalog_mutation(
             &mut sibling,
             harn_protocol::METHOD_PROVIDER_UPDATE_INSTANCE,
-            json!({"instance_id": account_id, "settings":{"label":"Agy","system_prompt":"Use Rust."},"expected_revision":1}),
+            json!({"instance_id": account_id, "settings":{"label":"Agy","worker_access":"enabled","system_prompt":"Use Rust."},"expected_revision":1}),
             "provider_instance_upserted",
         ).await;
     assert_eq!(
@@ -279,7 +279,7 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
     let account: harn_protocol::ProviderInstance = client
         .call(
             METHOD_PROVIDER_ADD_INSTANCE,
-            Some(json!({"driver_kind":"agy","settings":{"label":"Agy"}})),
+            Some(json!({"driver_kind":"agy","settings":{"label":"Agy","worker_access":"enabled"}})),
         )
         .await;
     client.subscribe_catalog().await;
@@ -292,7 +292,7 @@ async fn concurrent_prompt_deltas_end_at_the_persisted_value() {
                 harn_protocol::METHOD_PROVIDER_UPDATE_INSTANCE,
                 Some(json!({
                     "instance_id": account.id,
-                    "settings":{"label":"Agy","system_prompt":id.to_string()},"expected_revision":1
+                    "settings":{"label":"Agy","worker_access":"enabled","system_prompt":id.to_string()},"expected_revision":1
                 })),
             )
             .await;

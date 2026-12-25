@@ -1,5 +1,5 @@
 import { HarnRpcError } from "@/rpc";
-import { AuthInstructions, authGuidanceFromError } from "@/components/ui/AuthInstructions";
+import { AuthInstructions } from "@/components/ui/AuthInstructions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -457,7 +457,6 @@ export function ProvidersSettingsSection({
 
             const home = inst.isolation.mode === "managed" ? inst.isolation.home_dir : undefined;
             const accountQuota = wb.quotasById[inst.id];
-            const authGuidance = authGuidanceFromError(health?.state === "unavailable" ? health.error : null);
             const installHint =
               isUnavailable && health.state === "unavailable"
                 ? extractInstallHint(health.error.data)
@@ -565,7 +564,6 @@ export function ProvidersSettingsSection({
                       <AlertTriangle size={12} />
                       <span>{health.error.message}</span>
                     </div>
-                    {authGuidance && <AuthInstructions guidance={authGuidance} label={inst.settings.label} />}
                     {installHint && (
                       <div className="text-[11.5px]" style={{ color: "var(--harn-fg-2)" }}>
                         {installHint}

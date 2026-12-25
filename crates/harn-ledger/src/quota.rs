@@ -144,16 +144,6 @@ impl TrackedQuota {
         matches!(self.runtime_mark, RuntimeRateLimitMark::Active { reset_at_ms: Some(at), .. } if at <= now_ms)
     }
 
-    /// Clears an elapsed runtime limit, reporting whether persistence must change.
-    pub fn prune_expired_runtime_mark(&mut self, now_ms: i64) -> bool {
-        if self.has_expired_runtime_mark(now_ms) {
-            self.runtime_mark = RuntimeRateLimitMark::Clear;
-            true
-        } else {
-            false
-        }
-    }
-
     fn mark_times(&self) -> (Option<i64>, Option<i64>) {
         match self.runtime_mark {
             RuntimeRateLimitMark::Clear => (None, None),
@@ -391,11 +381,6 @@ impl QuotaTracker {
         self.iter()
             .filter_map(|q| q.next_recheck_at_ms(now_ms))
             .min()
-    }
-
-    /// Visits registered accounts for expiry maintenance.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut TrackedQuota> {
-        self.accounts.values_mut()
     }
 
     /// Removes `instance_id` from quota tracking, returning `true` if it was present.

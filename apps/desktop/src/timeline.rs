@@ -4,8 +4,6 @@ mod output;
 mod projection;
 mod receipt;
 mod stream;
-#[cfg(test)]
-mod tests;
 
 use harn_protocol::{
     EventAppendedNotification, EventSeq, ThreadEvent, ThreadEventCursor, ThreadEventsResult,
@@ -498,3 +496,6 @@ impl ThreadTimelineStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

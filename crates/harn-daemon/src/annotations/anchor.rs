@@ -162,6 +162,7 @@ impl RepoRelativePath {
 /// Structured anchor payload persisted in `diff_annotations.anchor_json` for Exception #6
 /// re-anchoring and deterministic code-excerpt rendering on both `new` and `old` diff sides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AnnotationAnchor {
     v: u8,
     /// Stores the exact lines used to render a batch excerpt.
@@ -871,13 +872,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_anchor_scope_is_ignored_and_omitted_on_write() {
+    fn parse_anchor_rejects_unknown_scope() {
         let raw = r#"{"v":1,"scope":"against_base","target_lines":["code"],"before_context":[],"after_context":[]}"#;
-        let anchor = parse_anchor(raw).unwrap();
-        assert_eq!(anchor.target_lines, ["code"]);
-        let stored = serde_json::to_value(&anchor).unwrap();
-        assert!(stored.get("scope").is_none());
-        assert_eq!(parse_anchor(&stored.to_string()), Some(anchor));
+        assert!(parse_anchor(raw).is_none());
     }
 
     #[test]

@@ -110,10 +110,8 @@ impl AgentDriver for BarrierProbeDriver {
                 .expect("probe_quota_percent mutex poisoned");
             Ok(DriverHealth {
                 supports_system_prompt_append: None,
-                quota_support: harn_protocol::ProviderQuotaSupport::IncludedInHealthProbe,
                 tier: None,
                 kind,
-                agent_name: Some(format!("{kind:?}")),
                 cli_version: Some(version),
                 auth: AuthStatus::Authenticated {
                     auth_mode: "token".to_owned(),
@@ -715,10 +713,8 @@ async fn thread_create_resolves_omitted_acp_permission_mode_via_singleflight_and
     let repo = temp.make_dir("repo");
     let driver = Arc::new(ConfigurableAcpProbeDriver::new(DriverHealth {
         kind: DriverKind::Cursor,
-        agent_name: Some("Cursor".to_owned()),
         cli_version: Some("1.0".to_owned()),
         supports_system_prompt_append: None,
-        quota_support: harn_protocol::ProviderQuotaSupport::None,
         tier: None,
         auth: AuthStatus::Unknown,
         models: Vec::new(),
