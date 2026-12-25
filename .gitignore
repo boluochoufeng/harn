@@ -2,11 +2,11 @@
 /target
 **/*.rs.bk
 
-# Frontend / Tauri
+# Frontend / Packaging
 node_modules/
 apps/web/dist/
 apps/desktop/dist/
-apps/desktop/src-tauri/target/
+/dist/
 
 # Local databases & runtime state
 *.db

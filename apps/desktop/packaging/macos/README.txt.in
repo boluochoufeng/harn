@@ -1,0 +1,53 @@
+Harn @VERSION@ for macOS (@ARCH@)
+=================================
+
+Harn.app contains the native desktop workbench and its local daemon, harnd.
+The standalone harn CLI talks to the same daemon. LICENSE covers redistribution.
+Run "shasum -a 256 -c SHA256SUMS" here to check the files before installation.
+
+Requirements
+------------
+Use macOS 14 or later on Apple Silicon (arm64), Git >= 2.36, and at least one
+supported agent CLI on PATH (codex, agy, qwen, or cursor-agent). You do not
+need Rust, Node.js, or a Web development server to run this bundle.
+
+Install and launch
+------------------
+1. Drag Harn.app to /Applications or open it from this folder.
+   Local trial builds are ad-hoc signed and have no Apple notarization.
+   Gatekeeper may block a downloaded copy. Only if you trust the source,
+   try right-click → Open. To remove quarantine for this app alone, run
+   this command from the folder containing the app.
+
+       xattr -dr com.apple.quarantine Harn.app
+
+2. On first launch Harn starts the bundled harnd automatically. Onboarding
+   discovers installed agent CLIs and guides account setup and login.
+   You can add a local project before or after setting up an account.
+
+3. Optionally install the CLI in a directory on PATH.
+
+       install -m 755 harn /usr/local/bin/harn
+
+   For a per-user installation, put harn in ~/.local/bin instead.
+
+       mkdir -p ~/.local/bin
+       install -m 755 harn ~/.local/bin/harn
+
+Close, quit, or stop
+--------------------
+Cmd+W closes the window. Harn stays in the Dock. Click its icon to reopen.
+Cmd+Q quits the desktop UI. In both cases harnd and active agent runs keep
+running. Use "harn status --json" to inspect the daemon after quitting.
+
+When idle, stop harnd with Settings → Daemon → Stop Local Daemon or run
+"harn daemon stop" (use "./harn daemon stop" here without installation).
+
+Data and logs
+-------------
+~/.harn/state.db          Projects, threads, and shared state
+~/.harn/run/harnd.sock    Local daemon socket
+~/.harn/logs/harnd.log    Desktop-launched daemon log
+~/.harn/accounts/         Isolated agent accounts
+
+Desktop preferences live in ~/Library/Application Support/Harn/preferences.json.

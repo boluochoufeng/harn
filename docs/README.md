@@ -1,5 +1,9 @@
 # Harn Documentation Index
 
+## Platform Guides
+
+- [Harn on Linux](desktop-linux.md) — Ubuntu dependencies, source builds, headless operation, and outstanding desktop verification.
+
 ## Core Design Baseline
 
 - [Architecture Design Document](design/harn-architecture.md) — Living v1.3 architecture covering daemon ownership, the four runtime pillars, Turso storage, the current workspace, and native GPUI desktop integration.
