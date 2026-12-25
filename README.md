@@ -55,11 +55,11 @@ Use **macOS 14+**, **Git 2.36+** and at least one local agent CLI on `PATH` (`co
 
 **Cmd+W** closes the window. Click Harn in the Dock to reopen it. **Cmd+Q** quits the UI. In both cases, the daemon and active runs continue. When idle, stop it under **Settings → Daemon → Stop Local Daemon** or run `harn daemon stop` (`./harn daemon stop` from the extracted folder).
 
-To build a local trial bundle, install Rust with Edition 2024 support and the Xcode command line tools. From the repository root, run the build script, then use the verification command it prints for your version.
+To build a local trial bundle, install Rust with Edition 2024 support and the Xcode command line tools. Run these commands from the repository root. Verification defaults to the archive in `dist/macos/` for the workspace version and host architecture. You can also pass a ZIP file or staged directory.
 
 ```bash
-apps/desktop/packaging/macos/build-macos.sh
-apps/desktop/packaging/macos/verify-macos.sh dist/macos/Harn-0.1.0-macos-arm64.zip
+cargo xtask package-macos
+cargo xtask verify-macos
 ```
 
 The build signs ad hoc by default. For Developer ID distribution, set `SIGN_IDENTITY` to your Developer ID Application identity and `NOTARY_PROFILE` to a configured notarytool keychain profile to submit and staple the app. Local verification does not establish Apple notarization.
@@ -68,11 +68,10 @@ The build signs ad hoc by default. For Developer ID distribution, set `SIGN_IDEN
 
 Use Rust with Edition 2024 support and the Git and agent prerequisites above. On Linux, follow the [Ubuntu dependency and runtime guide](docs/desktop-linux.md). CI covers compilation and headless tests. Live Wayland and X11 sessions still need verification.
 
-Build the sibling daemon first. The desktop connects to an existing local `harnd` or starts it automatically.
+The following command builds `harnd` and then runs `harn-desktop` from the same directory. The desktop connects to an existing local `harnd` or starts it automatically.
 
 ```bash
-cargo build --locked -p harn-daemon
-cargo run -p harn-desktop
+cargo xtask desktop
 ```
 
 ### 3. Web workbench and CLI
@@ -163,13 +162,16 @@ Planned user-facing capabilities not yet implemented:
 │   └── harn-cli/               # Machine-readable `harn` CLI client
 ├── apps/
 │   ├── web/                    # React 19 + TypeScript + Vite workbench UI
-│   └── desktop/                # Native GPUI desktop workbench & macOS packaging (packaging/macos/)
+│   └── desktop/                # Native GPUI workbench & static macOS packaging assets (packaging/macos/)
+├── xtask/                      # Cargo tasks for development, verification & macOS packaging
 └── docs/                       # Architecture, product specs, roadmap & spike reports
 ```
 
 ### Verification
 
-Rust workspace:
+After installing the npm dependencies in `apps/web`, run `cargo xtask check` from the repository root for both Rust and Web checks. Use `--rust-only` or `--web-only` to select one suite. The Rust suite also checks dependency isolation and runs Clippy on the release desktop.
+
+Individual Rust workspace commands:
 
 ```bash
 cargo fmt --check
@@ -181,7 +183,7 @@ cargo test --workspace
 Regenerate `apps/web/src/generated/protocol.ts` whenever `crates/harn-protocol` DTOs change:
 
 ```bash
-HARN_UPDATE_TS=1 cargo test -p harn-protocol
+cargo xtask update-ts
 ```
 
 Web frontend:

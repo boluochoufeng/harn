@@ -67,20 +67,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Verify daemon and CLI graphics-dependency isolation
-        shell: bash
-        run: |
-          deps="$(cargo tree --locked -p harn-daemon -p harn-cli -p harn-client --prefix none | awk '{print $1}' | sort -u)"
-          test -n "$deps"
-          if grep -E '^(gpui|wgpu|wayland|x11|xcb|xkbcommon|yeslogic-fontconfig|fontconfig|freetype|accesskit|ashpd|vulkan|khronos|metal|cocoa|core-graphics|core-text|objc2-(app-kit|metal|core-graphics)|winit|gtk|egui)' <<< "$deps"; then
-            echo "::error::harn-daemon, harn-cli or harn-client pulled in desktop graphics dependencies"
-            exit 1
-          fi
-          desktop="$(cargo tree --locked -p harn-desktop --prefix none | awk '{print $1}')"
-          test -n "$desktop"
-          if grep -Fx harn-daemon <<< "$desktop"; then
-            echo "::error::harn-desktop must communicate with harn-daemon over RPC"
-            exit 1
-          fi
+        run: cargo run --locked -p xtask -- check-isolation
 
       - name: Verify release desktop builds without Web artifacts
         run: |

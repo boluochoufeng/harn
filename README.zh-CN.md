@@ -55,24 +55,23 @@
 
 **Cmd+W** 关闭窗口，点击程序坞中的 Harn 图标即可重开。**Cmd+Q** 退出桌面界面。两种操作都会让守护进程和进行中的任务继续运行。空闲时可通过 **Settings → Daemon → Stop Local Daemon** 停止守护进程，也可运行 `harn daemon stop`（在解压目录中运行 `./harn daemon stop`）。
 
-如需本地打包，请安装支持 Edition 2024 的 Rust 工具链和 Xcode 命令行工具。在仓库根目录运行打包脚本，再执行脚本输出的对应版本校验命令。
+如需本地打包，请安装支持 Edition 2024 的 Rust 工具链和 Xcode 命令行工具。在仓库根目录运行以下命令。校验命令默认检查 `dist/macos/` 下与工作区版本和本机架构匹配的压缩包，也可指定 ZIP 文件或打包目录的路径。
 
 ```bash
-apps/desktop/packaging/macos/build-macos.sh
-apps/desktop/packaging/macos/verify-macos.sh dist/macos/Harn-0.1.0-macos-arm64.zip
+cargo xtask package-macos
+cargo xtask verify-macos
 ```
 
-脚本默认使用临时签名。如需通过 Developer ID 分发，可将 `SIGN_IDENTITY` 设为 Developer ID Application 签名身份，将 `NOTARY_PROFILE` 设为已配置的 notarytool 钥匙串配置名称，以提交公证并将票据附加到应用。本地校验通过并不代表已获得 Apple 公证。
+打包时默认使用临时签名。如需通过 Developer ID 分发，可将 `SIGN_IDENTITY` 设为 Developer ID Application 签名身份，将 `NOTARY_PROFILE` 设为已配置的 notarytool 钥匙串配置名称，以提交公证并将票据附加到应用。本地校验通过并不代表已获得 Apple 公证。
 
 ### 2. 从源码运行原生桌面端（macOS 和 Linux）
 
 请安装支持 Edition 2024 的 Rust 工具链，并按上文准备 Git 和 Agent CLI。Linux 用户请先查阅 [Ubuntu 构建依赖与运行验证范围](docs/desktop-linux.md)。CI 覆盖编译与无头测试，Wayland 和 X11 图形会话仍待实机验证。
 
-先构建与桌面程序位于同一目录的守护进程。桌面端会连接已有的本机 `harnd`，若未运行则自动启动。
+以下命令先构建 `harnd`，再运行同一目录下的 `harn-desktop`。桌面端会连接已有的本机 `harnd`，若未运行则自动启动。
 
 ```bash
-cargo build --locked -p harn-daemon
-cargo run -p harn-desktop
+cargo xtask desktop
 ```
 
 ### 3. Web 工作台与 CLI
@@ -163,13 +162,16 @@ cargo run -p harn-cli -- daemon stop
 │   └── harn-cli/               # 机器可读的 harn CLI 客户端
 ├── apps/
 │   ├── web/                    # React 19 + TypeScript + Vite 工作台前端
-│   └── desktop/                # GPUI 原生桌面工作台与 macOS 打包脚本（packaging/macos/）
+│   └── desktop/                # GPUI 原生桌面工作台与 macOS 打包静态资源（packaging/macos/）
+├── xtask/                      # Cargo 开发、校验与 macOS 打包命令
 └── docs/                       # 架构、产品/UX 规格、路线图与技术 Spike 报告
 ```
 
 ### 校验命令
 
-Rust 工作区：
+安装 `apps/web` 的 npm 依赖后，在仓库根目录运行 `cargo xtask check`，依次执行 Rust 和 Web 校验。可用 `--rust-only` 或 `--web-only` 单独校验。Rust 校验还包括依赖隔离和桌面端 Release Clippy。
+
+Rust 工作区常用命令：
 
 ```bash
 cargo fmt --check
@@ -181,7 +183,7 @@ cargo test --workspace
 修改 `crates/harn-protocol` 中的协议类型后，重新生成 `apps/web/src/generated/protocol.ts`：
 
 ```bash
-HARN_UPDATE_TS=1 cargo test -p harn-protocol
+cargo xtask update-ts
 ```
 
 Web 前端：

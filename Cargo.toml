@@ -11,6 +11,7 @@ members = [
     "crates/harn-daemon",
     "crates/harn-cli",
     "apps/desktop",
+    "xtask",
 ]
 
 [workspace.package]

@@ -8,6 +8,7 @@ Harn is in active pre-release development: do **not** preserve backwards compati
 
 ## Verification
 
+- Run `cargo xtask check` for the Rust and Web gates, including dependency isolation and release desktop Clippy. Use `--rust-only` or `--web-only` to select a suite. Run `cargo xtask update-ts` to regenerate protocol bindings.
 - Rust workspace (lints and test-only `unwrap` rules are enforced via `Cargo.toml` and `clippy.toml`; regenerate TS bindings with `HARN_UPDATE_TS=1 cargo test -p harn-protocol` when protocol types change):
   ```bash
   cargo fmt --check
