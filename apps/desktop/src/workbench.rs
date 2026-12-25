@@ -665,13 +665,13 @@ impl WorkbenchView {
     }
 
     fn connect_daemon(&mut self, cx: &mut Context<Self>) {
-        if self.daemon.connect() {
+        if self.daemon.connect(cx) {
             cx.notify();
         }
     }
 
     fn refresh_daemon_status(&mut self, cx: &mut Context<Self>) {
-        if self.daemon.refresh() {
+        if self.daemon.refresh(cx) {
             cx.notify();
         }
     }

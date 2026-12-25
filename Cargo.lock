@@ -3786,6 +3786,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "turso",
  "uuid",
 ]
 

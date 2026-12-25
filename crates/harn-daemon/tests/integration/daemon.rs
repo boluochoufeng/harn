@@ -664,6 +664,77 @@ async fn occupied_path_is_untouched_and_leaves_no_socket_lock() {
     assert!(!config.home().run_dir().join("harnd.sock.lock").exists());
 }
 
+async fn incompatible_home(temp: &ShortTempDir) -> DaemonConfig {
+    let config = DaemonConfig::from_data_dir(temp.make_dir("h"))
+        .expect("the short test home supports a Unix socket");
+    let db = turso::Builder::new_local(config.db_path().to_str().expect("the test path is UTF-8"))
+        .build()
+        .await
+        .expect("the fixture database is new and writable");
+    db.connect()
+        .expect("the fixture database is open")
+        .execute(
+            "CREATE TABLE provider_instances (id TEXT PRIMARY KEY, driver_kind TEXT, label TEXT)",
+            (),
+        )
+        .await
+        .expect("the fixture has no provider table yet");
+    let log = config.home().log_file_path();
+    config
+        .with_log_file(log)
+        .expect("the log path belongs to the test home")
+}
+
+#[tokio::test]
+async fn migration_failure_never_exposes_a_listener_and_logs_without_a_bridge() {
+    let temp = ShortTempDir::new("bad");
+    let config = incompatible_home(&temp).await;
+    let mut startup = std::pin::pin!(DaemonServer::start(&config));
+    let err = std::future::poll_fn(|cx| {
+        let result = startup.as_mut().poll(cx);
+        assert!(!config.socket_path().exists());
+        result
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, DaemonError::Store(_)));
+    assert!(err.to_string().contains("isolation"), "{err}");
+    let log = fs::read_to_string(config.home().log_file_path()).unwrap();
+    assert!(log.contains(&err.to_string()), "{log}");
+}
+
+#[tokio::test]
+async fn harnd_reports_migration_failure_to_stderr_and_flushes_the_log() {
+    for filter in ["harn_daemon=info", "off"] {
+        let temp = ShortTempDir::new("fail");
+        let config = incompatible_home(&temp).await;
+        let output = time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_harnd"))
+                .arg("--data-dir")
+                .arg(config.data_dir())
+                .arg("--log-file")
+                .arg(config.home().log_file_path())
+                .env_remove("HARN_SOCKET")
+                .env_remove("HARN_WS_LISTEN")
+                .env("RUST_LOG", filter)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(!config.socket_path().exists());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("failed to start harnd"), "{stderr}");
+        assert!(stderr.contains("isolation"), "{stderr}");
+        let log = fs::read_to_string(config.home().log_file_path()).unwrap();
+        assert_eq!(log.matches("harnd startup failed").count(), 1, "{log}");
+        assert!(log.contains("isolation"), "{log}");
+    }
+}
+
 #[tokio::test]
 async fn failed_log_setup_releases_the_socket_and_preopened_store() {
     let temp = ShortTempDir::new("logerr");

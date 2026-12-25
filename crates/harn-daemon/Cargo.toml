@@ -28,5 +28,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+turso.workspace = true
+
 [lints]
 workspace = true

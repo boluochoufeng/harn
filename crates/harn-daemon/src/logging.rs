@@ -67,6 +67,14 @@ impl LogSink {
         Ok(Self { file })
     }
 
+    /// Records a fatal error directly when tracing cannot deliver it to the file.
+    pub(crate) fn write_startup_failure(&self, err: &DaemonError) {
+        if let Some(file) = &self.file {
+            let line = format!("ERROR harnd startup failed: {err}\n");
+            let _ = EventWriter(Arc::downgrade(file)).write_all(line.as_bytes());
+        }
+    }
+
     /// Flushes buffered diagnostics before releasing ownership.
     ///
     /// # Errors

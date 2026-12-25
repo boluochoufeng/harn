@@ -18,16 +18,17 @@ impl Home {
         ClientConfig::from_target(DaemonTarget::Home(self.0.clone()), ClientKind::Desktop).unwrap()
     }
     fn policy(&self) -> ConnectionPolicy {
+        ConnectionPolicy::EnsureRunning(self.launch_options("exit 42"))
+    }
+    fn launch_options(&self, script: &str) -> LaunchOptions {
         let path = self.0.data_dir().join("fake");
         fs::write(
             &path,
-            "#!/bin/sh\necho started >> \"$2/attempts\"\nexit 42\n",
+            format!("#!/bin/sh\necho started >> \"$2/attempts\"\n{script}\n"),
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        ConnectionPolicy::EnsureRunning(
-            LaunchOptions::new(LaunchOrigin::Desktop).with_executable(path),
-        )
+        LaunchOptions::new(LaunchOrigin::Desktop).with_executable(path)
     }
     fn attempts(&self) -> PathBuf {
         self.0.data_dir().join("attempts")
@@ -59,6 +60,18 @@ async fn only_missing_home_can_launch_and_exit_is_reported_promptly() {
     }
     assert!(!home.attempts().exists());
     drop(UnixListener::bind(home.0.socket_path()).unwrap());
+    // A concurrent fork can retain the listener until exec closes its descriptors.
+    time::timeout(Duration::from_secs(1), async {
+        loop {
+            match UnixStream::connect(home.0.socket_path()).await {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(err) => panic!("unexpected stale socket error: {err}"),
+                Ok(_) => time::sleep(Duration::from_millis(2)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
     let error = time::timeout(
         Duration::from_secs(4),
         DaemonClient::connect_with_policy(&home.config(), &policy),
@@ -66,10 +79,75 @@ async fn only_missing_home_can_launch_and_exit_is_reported_promptly() {
     .await
     .unwrap()
     .unwrap_err();
-    assert!(
-        matches!(error, ClientError::DaemonLaunch{exit_status:Some(42),log_path,..} if log_path == home.0.log_file_path())
-    );
+    let ClientError::DaemonLaunch {
+        exit_status,
+        log_path,
+        detail,
+        ..
+    } = error
+    else {
+        panic!("unexpected error: {error}");
+    };
+    assert_eq!(exit_status, Some(42));
+    assert_eq!(log_path, home.0.log_file_path());
+    assert_eq!(detail, "daemon exited early (exit status: 42)");
     assert_eq!(fs::read_to_string(home.attempts()).unwrap(), "started\n");
+}
+
+#[tokio::test]
+async fn launch_stderr_is_sanitized_bounded_and_unlinked() {
+    let home = Home::new();
+    // Isolate TMPDIR without mutating the environment of concurrent tests.
+    if std::env::var_os("HARN_TEST_PRIVATE_TMPDIR").is_none() {
+        let dir = home.0.data_dir().join("tmp");
+        fs::create_dir(&dir).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env("HARN_TEST_PRIVATE_TMPDIR", "1")
+            .env("TMPDIR", &dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        return;
+    }
+
+    let script = format!(
+        "printf '  bad schema\\r\\n \\n\\007missing\\tcolumn: {}' >&2\nexit 42",
+        "列".repeat(1000)
+    );
+    let policy = ConnectionPolicy::EnsureRunning(home.launch_options(&script));
+    let error = DaemonClient::connect_with_policy(&home.config(), &policy)
+        .await
+        .unwrap_err();
+    let ClientError::DaemonLaunch { detail, .. } = error else {
+        panic!("unexpected error: {error}");
+    };
+    let diagnostic = detail
+        .strip_prefix("daemon exited early (exit status: 42): ")
+        .unwrap();
+    assert!(diagnostic.starts_with("bad schema\nmissing\tcolumn: 列"));
+    assert!(diagnostic.ends_with("列…"));
+    assert!((1000..=1024).contains(&diagnostic.len()));
+}
+
+#[tokio::test]
+async fn startup_timeout_includes_stderr_while_the_child_is_running() {
+    let home = Home::new();
+    let options = home
+        .launch_options("echo 'waiting for storage' >&2\nexec sleep 2")
+        .with_startup_timeout(Duration::from_secs(1));
+    let error = DaemonClient::connect_with_policy(
+        &home.config(),
+        &ConnectionPolicy::EnsureRunning(options),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, ClientError::DaemonLaunch { exit_status: None, detail, .. }
+        if detail == "startup timed out after 1s: waiting for storage")
+    );
 }
 
 #[tokio::test]

@@ -104,7 +104,7 @@ async fn main() -> Result<()> {
             let signals =
                 ShutdownSignals::install().context("failed to register SIGINT/SIGTERM handlers")?;
             let bridge = config.log_file().map(|_| LogBridge::default());
-            init_tracing(bridge.as_ref())?;
+            init_tracing(bridge.as_ref()).context("failed to initialize harnd tracing")?;
             let server = match bridge {
                 Some(bridge) => DaemonServer::start_with_log_bridge(&config, bridge).await,
                 None => DaemonServer::start(&config).await,

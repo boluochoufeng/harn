@@ -115,6 +115,7 @@ impl WorkbenchView {
                 DaemonConnectionState::Error(_) | DaemonConnectionState::Disconnected
             );
         let can_reconnect = self.daemon.can_quick_refresh();
+        let stopped = self.daemon.stopped_by_user(cx);
         let env_status_tag = if fixture {
             None
         } else if status.retry_label().is_some() {
@@ -162,7 +163,7 @@ impl WorkbenchView {
                         .retry_label()
                         .unwrap_or_else(|| report.headline.clone())
                 ),
-                DaemonConnectionState::Disconnected if self.daemon.stopped_by_user(cx) => {
+                DaemonConnectionState::Disconnected if stopped => {
                     "Local · Stopped by user".to_owned()
                 }
                 DaemonConnectionState::Disconnected => "Local · Disconnected".to_owned(),
@@ -230,7 +231,11 @@ impl WorkbenchView {
                 el.child(
                     h_flex()
                         .id("sidebar-env-reconnect")
-                        .aria_label("Reconnect")
+                        .aria_label(if stopped {
+                            "Start Local Daemon"
+                        } else {
+                            "Reconnect"
+                        })
                         .test_support()
                         .flex_shrink_0()
                         .h(px(20.))
@@ -251,11 +256,16 @@ impl WorkbenchView {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if can_reconnect {
+                            if !can_reconnect {
+                                return;
+                            }
+                            if stopped {
+                                this.daemon.start_local_daemon(cx);
+                            } else {
                                 this.refresh_daemon_status(cx);
                             }
                         }))
-                        .child("Reconnect"),
+                        .child(if stopped { "Start" } else { "Reconnect" }),
                 )
             })
             .when(!fixture && !is_offline && !is_reconnecting, |el| {

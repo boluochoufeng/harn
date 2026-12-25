@@ -71,6 +71,12 @@ impl LaunchEnvMode {
 pub(crate) struct LaunchEnvCache(Arc<Mutex<Option<LaunchEnvironment>>>);
 
 impl LaunchEnvCache {
+    /// Supplies a cached launch environment without changing the test process environment.
+    #[cfg(test)]
+    pub(crate) fn seeded(env: LaunchEnvironment) -> Self {
+        Self(Arc::new(Mutex::new(Some(env))))
+    }
+
     /// Restores the diagnostic source on Dock reopen without waiting on a running probe.
     pub(crate) fn source(&self) -> Option<LaunchEnvSource> {
         self.0

@@ -66,6 +66,102 @@ fn shutdown_result(req: RpcRequest) -> RpcResponse {
 }
 
 #[gpui_kit::test]
+fn local_reconnect_retries_launch_until_the_user_stops_the_daemon(cx: &mut TestAppContext) {
+    use crate::env::{LaunchEnvCache, LaunchEnvMode, LaunchEnvSource, LaunchEnvironment};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = TestHome::new();
+    let fake = home.0.data_dir().join("harnd");
+    fs::write(
+        &fake,
+        "#!/bin/sh\necho 'incompatible schema' >&2\nexit 42\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    cx.update(|cx| {
+        cx.default_global::<DesktopLifecycle>().launch_env =
+            LaunchEnvCache::seeded(LaunchEnvironment {
+                vars: [(
+                    harn_paths::ENV_HARN_DAEMON_BIN.into(),
+                    fake.display().to_string(),
+                )]
+                .into(),
+                source: LaunchEnvSource::Inherited,
+            });
+    });
+    let bootstrap = DaemonBootstrap::EnsureLocal {
+        config: home.config(),
+        launch_env: LaunchEnvMode::ProbeLoginShell,
+    };
+    let (view, mut vcx, _) = open_daemon_workbench(bootstrap, cx);
+    let wait_for_error = |vcx: &mut VisualTestContext, headline: &str| {
+        wait_until(vcx, WAIT_TIMEOUT, headline, |cx| {
+            cx.update(|_, cx| {
+                matches!(
+                    view.read(cx).daemon_state().connection(),
+                    DaemonConnectionState::Error(_)
+                )
+            })
+        });
+        vcx.update(|_, cx| {
+            let DaemonConnectionState::Error(report) = view.read(cx).daemon_state().connection()
+            else {
+                panic!("expected a connection error");
+            };
+            assert_eq!(report.headline, headline);
+            if headline == "Daemon launch failed" {
+                assert!(report.detail.contains("incompatible schema"), "{report:?}");
+            }
+        });
+    };
+    wait_for_error(&mut vcx, "Daemon launch failed");
+    for id in [
+        "live-reconnect",
+        "sidebar-env-reconnect",
+        "daemon-connect-btn",
+    ] {
+        if id == "daemon-connect-btn" {
+            click(&mut vcx, "sidebar-env-local");
+        }
+        let session = vcx.update(|_, cx| view.read(cx).daemon.scope().0);
+        click(&mut vcx, id);
+        vcx.update(|_, cx| assert_ne!(view.read(cx).daemon.scope().0, session, "{id}"));
+        wait_for_error(&mut vcx, "Daemon launch failed");
+    }
+
+    let path = home.0.socket_path();
+    let server = MockServerHandle::spawn(path.clone(), move |listener| async move {
+        let mut stream = accept_and_verify_desktop_hello(&listener).await;
+        ready(&mut stream).await;
+        let (rh, mut wh) = stream.split();
+        let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
+        let req = read_non_history(&mut reader, &mut wh).await.unwrap();
+        write_response(&mut wh, shutdown_result(req)).await;
+        fs::remove_file(path).unwrap();
+    });
+    click(&mut vcx, "daemon-connect-btn");
+    wait_until(&mut vcx, WAIT_TIMEOUT, "local reconnect", |cx| {
+        cx.update(|_, cx| view.read(cx).daemon.can_refresh())
+    });
+    click(&mut vcx, "daemon-stop-btn");
+    wait_until(&mut vcx, WAIT_TIMEOUT, "explicit stop", |cx| {
+        cx.update(|_, cx| view.read(cx).daemon.stopped_by_user(cx))
+    });
+    server.join();
+    click(&mut vcx, "daemon-connect-btn");
+    wait_for_error(&mut vcx, "Daemon socket not found");
+    vcx.update(|_, cx| assert!(cx.global::<DesktopLifecycle>().daemon_stopped_by_user));
+    dispatch_key(&mut vcx, "escape");
+    assert_eq!(
+        element_label(&mut vcx, "sidebar-env-reconnect"),
+        "Start Local Daemon"
+    );
+    click(&mut vcx, "sidebar-env-reconnect");
+    wait_for_error(&mut vcx, "Daemon launch failed");
+    vcx.update(|_, cx| assert!(!cx.global::<DesktopLifecycle>().daemon_stopped_by_user));
+}
+
+#[gpui_kit::test]
 fn busy_stop_retains_subscription_then_idle_stop_suppresses_reopen(cx: &mut TestAppContext) {
     let home = TestHome::new();
     let path = home.0.socket_path();

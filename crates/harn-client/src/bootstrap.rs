@@ -1,10 +1,13 @@
 //! Starts missing home-backed daemons and waits for accepted shutdowns to release their endpoints.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::ErrorKind;
-use std::os::unix::{fs::MetadataExt, process::CommandExt};
+use std::os::unix::fs::{FileExt as _, MetadataExt, OpenOptionsExt as _};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, fs, thread};
@@ -24,6 +27,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_POLL: Duration = Duration::from_millis(40);
 /// Allows a concurrent lock winner to bind after the losing child exits.
 const WINNER_GRACE: Duration = Duration::from_millis(1500);
+/// Limits startup diagnostics included in client errors, including the truncation marker.
+const MAX_LAUNCH_STDERR_BYTES: usize = 1024;
+/// Bounds retries for temporary names left occupied by another process.
+const STDERR_CREATE_ATTEMPTS: usize = 8;
 
 /// Determines whether a missing home endpoint may be started.
 #[derive(Clone, Debug)]
@@ -195,6 +202,10 @@ async fn launch(
             }
         })
         .map_err(spawn_error)?;
+    let (stderr, child_stderr) = launch_stderr().map_or_else(
+        || (None, Stdio::null()),
+        |(file, child)| (Some(file), Stdio::from(child)),
+    );
     let child = Command::new(&executable)
         .process_group(0)
         .arg("--data-dir")
@@ -211,7 +222,7 @@ async fn launch(
         .env_remove(ENV_HARN_HOME)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(child_stderr)
         .spawn()
         .map_err(spawn_error)?;
     handoff
@@ -238,13 +249,79 @@ async fn launch(
             Err(_) => break,
         }
     }
-    Err(match exited {
-        Some(status) => failed(status.code(), format!("daemon exited early ({status})")),
-        None => failed(
+    let (code, mut detail) = match exited {
+        Some(status) => (status.code(), format!("daemon exited early ({status})")),
+        None => (
             None,
             format!("startup timed out after {:?}", options.startup_timeout),
         ),
-    })
+    };
+    if let Some(message) = stderr.and_then(read_launch_stderr) {
+        detail.push_str(": ");
+        detail.push_str(&message);
+    }
+    Err(failed(code, detail))
+}
+
+fn launch_stderr() -> Option<(File, File)> {
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let dir = env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..STDERR_CREATE_ATTEMPTS {
+        let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("harn-launch-{pid}-{seq}"));
+        let file = match File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        // The child may outlive the client and must retain a writable stderr.
+        fs::remove_file(path).ok()?;
+        let child = file.try_clone().ok()?;
+        return Some((file, child));
+    }
+    None
+}
+
+fn read_launch_stderr(file: File) -> Option<String> {
+    // The child may still be writing at timeout and shares the cloned descriptor's offset.
+    let mut bytes = [0; MAX_LAUNCH_STDERR_BYTES + 1];
+    let mut len = 0;
+    while len < bytes.len() {
+        match file.read_at(&mut bytes[len..], len as u64) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let truncated = len > MAX_LAUNCH_STDERR_BYTES;
+    let bytes = &bytes[..len.min(MAX_LAUNCH_STDERR_BYTES)];
+    let mut text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    if truncated && text.ends_with(char::REPLACEMENT_CHARACTER) {
+        text.pop();
+    }
+    text.retain(|c| matches!(c, '\n' | '\t') || !c.is_control());
+    let mut message = text
+        .trim()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if message.is_empty() {
+        return None;
+    }
+    if truncated || message.len() > MAX_LAUNCH_STDERR_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_LAUNCH_STDERR_BYTES - '…'.len_utf8()));
+        message.push('…');
+    }
+    Some(message)
 }
 
 /// Limits filesystem checks while harnd drains connections and closes storage.
@@ -291,8 +368,21 @@ async fn wait_for_release(path: &Path, inode: (u64, u64)) -> std::io::Result<()>
 
 #[cfg(test)]
 mod tests {
-    //! Checks release detection for replaced endpoints and stale sockets.
+    //! Checks launch diagnostics and release detection for replaced endpoints and stale sockets.
     use super::*;
+
+    #[test]
+    fn bounded_stderr_read_preserves_the_child_write_offset() {
+        use std::io::Write as _;
+
+        let (file, mut child) = launch_stderr().unwrap();
+        let prefix = [b'x'; MAX_LAUNCH_STDERR_BYTES + 2];
+        child.write_all(&prefix).unwrap();
+        assert!(read_launch_stderr(file).unwrap().ends_with('…'));
+        child.write_all(b"!").unwrap();
+        assert_eq!(child.metadata().unwrap().len(), (prefix.len() + 1) as u64);
+    }
+
     struct SocketDir(PathBuf);
 
     impl Drop for SocketDir {

@@ -200,7 +200,9 @@ impl<V: 'static> DaemonController<V> {
                 Event::Stopped => {
                     self.status.apply_event(event);
                     match self.pending.take() {
-                        Some(LocalAction::Restart(previous)) => self.launch(Some(previous)),
+                        Some(LocalAction::Restart(previous)) => {
+                            self.launch(Some(previous));
+                        }
                         _ => cx.global_mut::<DesktopLifecycle>().daemon_stopped_by_user = true,
                     }
                     return true;
@@ -233,7 +235,7 @@ impl<V: 'static> DaemonController<V> {
         self.local()
             && matches!(
                 self.status.connection(),
-                DaemonConnectionState::Disconnected
+                DaemonConnectionState::Disconnected | DaemonConnectionState::Error(_)
             )
             && cx.global::<DesktopLifecycle>().daemon_stopped_by_user
     }
@@ -258,22 +260,27 @@ impl<V: 'static> DaemonController<V> {
         }
     }
 
-    fn launch(&mut self, previous: Option<harn_protocol::DaemonInstanceId>) {
-        if let (Some(bridge), Some(config)) = (&self.bridge, self.target.clone()) {
-            self.history_tasks.clear();
-            self.reconnect_task = None;
-            let (session, op) = self.status.begin_connect();
-            bridge.ensure_local(
-                session,
-                op,
-                config,
-                LocalLaunch {
-                    cache: self.cache.clone(),
-                    mode: self.launch_env,
-                    previous,
-                },
-            );
+    fn launch(&mut self, previous: Option<harn_protocol::DaemonInstanceId>) -> bool {
+        self.begin_connect(Some(LocalLaunch {
+            cache: self.cache.clone(),
+            mode: self.launch_env,
+            previous,
+        }))
+    }
+
+    fn begin_connect(&mut self, launch: Option<LocalLaunch>) -> bool {
+        let (Some(bridge), Some(config)) = (&self.bridge, self.target.clone()) else {
+            return false;
+        };
+        self.history_tasks.clear();
+        self.reconnect_task = None;
+        let (session, op) = self.status.begin_connect();
+        if let Some(launch) = launch {
+            bridge.ensure_local(session, op, config, launch);
+        } else {
+            bridge.connect(session, op, config);
         }
+        true
     }
 
     /// Requests idle shutdown while retaining the session on rejection.
@@ -339,27 +346,21 @@ impl<V: 'static> DaemonController<V> {
         self.status.set_retry_delay(delay);
     }
 
-    /// Initiates a fresh connect/reconnect attempt, returning `true` if state transitioned.
-    pub(crate) fn connect(&mut self) -> bool {
+    /// Allows manual retries to launch a missing local daemon unless the user stopped it.
+    pub(crate) fn connect(&mut self, cx: &gpui_kit::App) -> bool {
         if self.stopping() {
             return false;
         }
-        let Some(config) = self.target.clone() else {
-            return false;
-        };
-        let Some(bridge) = &self.bridge else {
-            return false;
-        };
-        self.history_tasks.clear();
-        self.reconnect_task = None;
-        let (session, op_id) = self.status.begin_connect();
-        bridge.connect(session, op_id, config);
-        true
+        if self.local() && !cx.global::<DesktopLifecycle>().daemon_stopped_by_user {
+            self.launch(None)
+        } else {
+            self.begin_connect(None)
+        }
     }
 
     /// Initiates a status refresh (or reconnect if currently disconnected/error), returning `true`
     /// if state transitioned.
-    pub(crate) fn refresh(&mut self) -> bool {
+    pub(crate) fn refresh(&mut self, cx: &gpui_kit::App) -> bool {
         if !self.can_quick_refresh() {
             return false;
         }
@@ -369,7 +370,7 @@ impl<V: 'static> DaemonController<V> {
             bridge.refresh(self.status.session, op);
             true
         } else {
-            self.connect()
+            self.connect(cx)
         }
     }
 
