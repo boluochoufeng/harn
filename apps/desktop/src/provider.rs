@@ -14,6 +14,17 @@ pub(crate) struct ProbeKey {
     pub(crate) model: Option<String>,
 }
 
+impl ProbeKey {
+    /// Targets the current account revision without narrowing discovery to a model.
+    pub(crate) fn account(instance: &harn_protocol::ProviderInstance) -> Self {
+        Self {
+            provider: instance.id.clone(),
+            revision: instance.revision,
+            model: None,
+        }
+    }
+}
+
 /// Identifies a probe within a session and projection owned by the caller.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeGeneration(u64);
@@ -65,9 +76,13 @@ impl Probes {
         Some(self.generation)
     }
 
-    /// Invalidates pending and completed observations when the session or projection changes.
-    pub(crate) fn reset(&mut self) {
-        self.states.clear();
+    /// Retires account and model probes when an account changes or disappears.
+    pub(crate) fn prune_stale_providers(&mut self, catalog: &crate::catalog::CatalogState) {
+        self.states.retain(|key, _| {
+            catalog
+                .provider(&key.provider)
+                .is_some_and(|p| p.revision == key.revision)
+        });
     }
 
     /// Accepts a reply only for the current generation and account.
@@ -135,7 +150,7 @@ mod tests {
                 .begin(key.clone(), ProbeFreshness::CachedOrProbe)
                 .is_none()
         );
-        probes.reset();
+        probes.prune_stale_providers(&Default::default());
         let next = probes
             .begin(key.clone(), ProbeFreshness::ForceRefresh)
             .unwrap();

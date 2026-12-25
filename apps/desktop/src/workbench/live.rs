@@ -448,25 +448,10 @@ impl WorkbenchView {
             } else {
                 body = body.child(self.new_canvas(palette, cx));
             }
+        } else if c.projects.is_empty() && status.synced {
+            body = body.child(self.onboarding(&c.provider_instances, palette, cx));
         } else if c.projects.is_empty() {
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .items_center()
-                    .px_6()
-                    .py_12()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("live-empty-projects")
-                            .test_support()
-                            .text_size(px(16.))
-                            .text_color(palette.fg)
-                            .font_semibold()
-                            .child("No local projects"),
-                    )
-                    .child(self.add_button("empty-add-project", cx)),
-            );
+            body = body.child(div().px_6().py_6().child("No local projects"));
         } else {
             body = body.child(div().px_6().py_6().child("No workspaces available."));
         }
@@ -733,5 +718,135 @@ impl WorkbenchView {
             });
         })
         .detach();
+    }
+}
+
+impl WorkbenchView {
+    fn onboarding(
+        &self,
+        instances: &[harn_protocol::ProviderInstance],
+        p: HarnPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::{
+            accounts::{Detection, card},
+            composing::button,
+        };
+        let project = card(p)
+            .id("onboarding-project-card")
+            .test_support()
+            .p_4()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_semibold()
+                            .text_size(px(15.))
+                            .child("Add a Project"),
+                    )
+                    .child(
+                        button("onboarding-add-project-btn", "+ Add Project", p)
+                            .bg(p.ink_bg)
+                            .text_color(p.ink_fg)
+                            .on_click(cx.listener(|this, _, w, cx| this.open_add_project(w, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(p.fg_2)
+                    .child("Choose a local folder to start working with its files and history."),
+            );
+        let empty = instances.is_empty();
+        let mut providers = card(p)
+            .id("onboarding-provider-card")
+            .test_support()
+            .p_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_size(px(15.))
+                            .child("Configure an Agent Provider"),
+                    )
+                    .child(div().flex_1())
+                    .when(empty, |el| {
+                        el.child(button("onboarding-refresh-btn", "Refresh", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.daemon.load_driver_discovery(true, cx);
+                                cx.notify()
+                            }),
+                        ))
+                    })
+                    .child(
+                        button(
+                            "onboarding-manage-btn",
+                            if empty {
+                                "Open Providers"
+                            } else {
+                                "Manage Providers"
+                            },
+                            p,
+                        )
+                        .bg(p.elevated_2)
+                        .on_click(cx.listener(|this, _, w, cx| this.manage_providers(w, cx))),
+                    ),
+            );
+        if empty {
+            providers = providers.children(
+                harn_protocol::driver_descriptors()
+                    .into_iter()
+                    .map(|d| self.driver_row(d, Detection::Onboarding, p, cx)),
+            );
+        } else {
+            for inst in instances {
+                providers = providers
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .pt_2()
+                            .child(div().flex_1().min_w_0().child(inst.settings.label.clone()))
+                            .child(self.attention(inst).badge(p)),
+                    )
+                    .children(self.account_help(inst, p, cx));
+            }
+        }
+        v_flex()
+            .id("live-onboarding")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .flex_shrink_0()
+                    .p_5()
+                    .gap_3()
+                    .text_color(p.fg)
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_semibold()
+                            .child("Welcome to Harn"),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.fg_muted)
+                            .child("Set up your project and agent in either order."),
+                    )
+                    .child(project)
+                    .child(providers),
+            )
+            .into_any_element()
     }
 }

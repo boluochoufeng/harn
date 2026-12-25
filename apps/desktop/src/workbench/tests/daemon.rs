@@ -189,6 +189,9 @@ fn empty_history(req: RpcRequest) -> RpcResponse {
 }
 
 fn discovery_response(req: &RpcRequest) -> Option<RpcResponse> {
+    if req.method == "provider.discover_drivers" {
+        return Some(RpcResponse::ok(req.id.clone(), json!([])));
+    }
     let params = req.params.as_ref()?;
     let result = match req.method.as_str() {
         "provider.probe_health" => {
@@ -292,6 +295,19 @@ async fn subscribe(
     reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
     writer: &mut tokio::net::unix::WriteHalf<'_>,
 ) -> RpcRequest {
+    subscribe_catalog(
+        reader,
+        writer,
+        json!({"projects":[],"workspaces":[],"threads":[],"provider_instances":[]}),
+    )
+    .await
+}
+
+async fn subscribe_catalog(
+    reader: &mut BoundedLineReader<BufReader<tokio::net::unix::ReadHalf<'_>>>,
+    writer: &mut tokio::net::unix::WriteHalf<'_>,
+    snapshot: serde_json::Value,
+) -> RpcRequest {
     let a = read_request(reader).await.unwrap();
     let b = read_request(reader).await.unwrap();
     let (status, sub) = if a.method == METHOD_SYSTEM_STATUS {
@@ -302,12 +318,7 @@ async fn subscribe(
     assert_eq!(status.method, METHOD_SYSTEM_STATUS);
     assert_eq!(sub.method, harn_protocol::METHOD_SYSTEM_SUBSCRIBE_EVENTS);
     assert_eq!(sub.params.unwrap()["after_seq"], json!(42));
-    push(
-        writer,
-        "catalog.snapshot",
-        json!({"projects":[],"workspaces":[],"threads":[],"provider_instances":[]}),
-    )
-    .await;
+    push(writer, "catalog.snapshot", snapshot).await;
     push(writer, "projection.snapshot_end", json!({})).await;
     write_response(
         writer,
@@ -441,7 +452,9 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
             json!({"needs_decision":3,"ready":5,"error":1}),
         )
         .await;
-        let st2 = read_request(&mut reader).await.expect("refresh status");
+        let st2 = read_non_history(&mut reader, &mut wh)
+            .await
+            .expect("refresh status");
         assert_eq!(st2.method, METHOD_SYSTEM_STATUS);
         write_response(
             &mut wh,
@@ -854,7 +867,9 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
             )
             .await;
 
-            let _st2 = read_request(&mut reader).await.expect("refresh status");
+            let _st2 = read_non_history(&mut reader, &mut wh)
+                .await
+                .expect("refresh status");
             drop(stream);
         }
 
@@ -968,7 +983,9 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
             ),
         )
         .await;
-        let st2 = read_request(&mut reader).await.expect("recovery status");
+        let st2 = read_non_history(&mut reader, &mut wh)
+            .await
+            .expect("recovery status");
         write_response(
             &mut wh,
             RpcResponse::ok(
@@ -1094,7 +1111,7 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
         )
         .await;
 
-        let st2 = read_request(&mut reader)
+        let st2 = read_non_history(&mut reader, &mut wh)
             .await
             .expect("sidebar refresh status");
         write_response(
@@ -1440,7 +1457,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
     vcx.update(|window, cx| {
         assert!(neutral(view.read(cx)).is_focused(window));
         assert_eq!(view.read(cx).layout.diff(), PanelVisibility::Collapsed);
-        assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        assert_eq!(window.find_all("live-onboarding").len(), 1);
         assert_eq!(window.find_all("quota-hud-card").len(), 1);
         assert_eq!(window.find("quota-hud-card").label(), Some("Providers · 0"));
         for id in [
@@ -1463,7 +1480,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
         vcx.update(|_, cx| !view.read(cx).daemon_state().synced)
     });
     vcx.update(|window, _| {
-        assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        assert!(window.find_all("live-onboarding").is_empty());
         assert!(window.find_all("project-row-repo").is_empty());
     });
     commit.send(()).unwrap();
@@ -1514,7 +1531,9 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
                 .clone()
         })
     };
-    assert_eq!(element_label(&mut vcx, "quota-hud-card"), "Codex · 1");
+    wait_until(&mut vcx, WAIT_TIMEOUT, "active account health", |vcx| {
+        element_label(vcx, "quota-hud-card") == "Codex · Healthy"
+    });
     vcx.update(|window, cx| window.click("tab-Review", cx));
     draw_frame(&mut vcx);
     assert_eq!(active_thread_summary(&mut vcx), "Review · ready");
@@ -1550,7 +1569,7 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
     });
     vcx.update(|window, cx| {
         assert!(window.find_all("tab-Review").is_empty());
-        assert_eq!(window.find_all("live-empty-projects").len(), 1);
+        assert_eq!(window.find_all("live-onboarding").len(), 1);
         view.update(cx, |wb, cx| wb.disconnect_daemon(cx));
     });
     server.join();

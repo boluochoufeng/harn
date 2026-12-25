@@ -26,7 +26,7 @@ use harn_protocol::{
     EventPayload, ProbeFreshness, PromptAttachment, ProviderInstanceId, ThreadId, TurnId,
     WorkspaceId,
 };
-use settings::{Choices, Configuration};
+use settings::{Choices, Configuration, DraftAccount};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -152,7 +152,18 @@ impl Editor {
         let Some(key) = self.active.clone() else {
             return;
         };
-        self.book.update(key, f);
+        self.book.update(key.clone(), f);
+        // Pin the displayed default on first input, before a push can replace it.
+        if let DraftKey::New(ws) = key
+            && self
+                .draft()
+                .is_some_and(|d| !d.text.is_empty() || !d.attachments.is_empty())
+            && let Some(id) = &self.config.account
+            && let Some(choice) = self.choices.get_mut(&ws)
+            && choice.account == DraftAccount::Unselected
+        {
+            choice.account = DraftAccount::Selected(id.clone());
+        }
         self.view.guard.on_draft_changed();
         self.recall = None;
         self.mention = None;
@@ -384,13 +395,13 @@ impl WorkbenchView {
             // Change events persist every edit, including attachment-only buffers.
             editor.follow_created = None;
             editor.active = dest;
+            editor.config = Configuration::default();
             editor.load(w, cx);
         }
     }
 
     /// Brings the input, capabilities and delivery state to the same frame.
     pub(super) fn sync_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.daemon.sync_discovery();
         self.sync_bands();
         self.sync_delivery(cx);
         self.switch_draft(w, cx);
@@ -497,27 +508,6 @@ impl WorkbenchView {
             ComposerAction::Select(selector) => {
                 if selector == Selector::Effort && self.editor().config.model_probe.is_some() {
                     return;
-                }
-                if selector == Selector::Model {
-                    let accounts = self
-                        .daemon
-                        .status()
-                        .catalog
-                        .iter()
-                        .flat_map(|c| &c.provider_instances)
-                        .map(|p| (p.id.clone(), p.revision))
-                        .collect::<Vec<_>>();
-                    for (provider, revision) in accounts {
-                        self.daemon.probe(
-                            ProbeKey {
-                                revision,
-                                provider,
-                                model: None,
-                            },
-                            ProbeFreshness::CachedOrProbe,
-                            cx,
-                        );
-                    }
                 }
                 if selector == Selector::Effort
                     && let Some(key) = self.editor().config.effort_retry.clone()
@@ -689,6 +679,14 @@ impl WorkbenchView {
             return true;
         }
         false
+    }
+
+    /// Keeps deferred menus below modal surfaces.
+    pub(super) fn close_composer_selector(&mut self) {
+        if let WorkbenchContent::Live { editor, .. } = &mut self.content {
+            editor.selector = None;
+            editor.escape = None;
+        }
     }
 
     /// Disarms any pending double-Escape Stop confirmation (for example when opening a Diff

@@ -1,5 +1,6 @@
 //! Coordinates workbench navigation, layout, focus and domain controllers.
 
+mod accounts;
 mod bindings;
 mod composing;
 mod interaction;
@@ -7,12 +8,11 @@ mod layout;
 mod lifecycle;
 mod live;
 mod navigation;
+mod quota_hud;
 mod review;
 mod settings;
 mod sidebar;
 mod stage_header;
-#[cfg(test)]
-mod tests;
 mod workers;
 
 use std::time::{Duration, Instant};
@@ -90,6 +90,8 @@ pub(crate) struct WorkbenchView {
     diff_is_overlay: bool,
     diff_return_focus: Option<(PaneId, FocusHandle)>,
     settings: settings::Settings,
+    quota_popover_open: bool,
+    quota_clock: Option<Task<()>>,
     content: WorkbenchContent,
     daemon: DaemonController<Self>,
     navigation: navigation::ReturnStack,
@@ -381,7 +383,7 @@ impl WorkbenchView {
         let (daemon, daemon_subs) = DaemonController::new(
             daemon_bootstrap,
             |this: &mut Self| &mut this.daemon,
-            Self::reconcile_navigation,
+            Self::reconcile_live_catalog,
             window,
             cx,
         );
@@ -399,6 +401,8 @@ impl WorkbenchView {
             diff_is_overlay: false,
             diff_return_focus: None,
             settings: settings::Settings::new(cx),
+            quota_popover_open: false,
+            quota_clock: None,
             daemon,
             navigation: Default::default(),
             workers: Default::default(),
@@ -901,6 +905,12 @@ impl WorkbenchView {
         }
     }
 
+    fn reconcile_live_catalog(&mut self) {
+        self.reconcile_navigation();
+        self.reconcile_draft_accounts();
+        self.reconcile_provider_settings();
+    }
+
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if crate::ui::composing(window, cx) || window.has_active_dialog(cx) || self.modal.is_some()
         {
@@ -908,6 +918,11 @@ impl WorkbenchView {
         }
         if self.settings_open() {
             self.dismiss_settings(window, cx);
+            return true;
+        }
+        if self.quota_popover_open {
+            self.quota_popover_open = false;
+            cx.notify();
             return true;
         }
         if self.escape_review(window, cx) {
@@ -1112,7 +1127,12 @@ impl Render for WorkbenchView {
         if matches!(&self.content, WorkbenchContent::Live { .. }) {
             self.sync_decisions(_window, cx);
             self.sync_review(cx);
+            self.daemon.sync_providers(cx);
             self.sync_editor(_window, cx);
+            self.sync_quota_clock(cx);
+            if self.batch_visible() || _window.has_active_dialog(cx) {
+                self.quota_popover_open = false;
+            }
         }
         let questions = self.has_questions();
         if let WorkbenchContent::Live { reader, editor, .. } = &mut self.content {
@@ -1455,6 +1475,7 @@ impl Render for WorkbenchView {
             .text_color(palette.fg)
             .child(split)
             .children(overlay_drawer)
+            .children(self.quota_popover(f32::from(_window.viewport_size().height), palette, cx))
             .children(self.render_batch_dialog(palette, cx))
             .children(self.render_settings(viewport_width, palette, cx))
     }
@@ -1473,3 +1494,6 @@ fn format_composer_placeholder(
         .map_or("main", |ws| ws.branch.as_str());
     format!("Ask {driver} in {branch}...")
 }
+
+#[cfg(test)]
+mod tests;

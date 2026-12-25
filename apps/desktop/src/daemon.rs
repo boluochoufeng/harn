@@ -5,7 +5,7 @@ mod coalesce;
 mod controller;
 mod state;
 
-pub(crate) use controller::{Brief, DaemonController};
+pub(crate) use controller::{Brief, DaemonController, DriverDiscoveryState, QuotaRefreshState};
 #[cfg(test)]
 pub(crate) use state::ProtocolVersionMismatchInfo;
 pub(crate) use state::{ConnectedSyncState, DaemonBootstrap, DaemonConnectionState};

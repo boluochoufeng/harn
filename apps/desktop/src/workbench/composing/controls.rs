@@ -3,6 +3,7 @@
 use super::*;
 use crate::conversation::{ComposerPresentation, attachment_meta};
 use crate::ui::HarnPalette;
+use crate::workbench::accounts::{self, ProviderGuidance};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, h_flex, input::Textarea, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,7 +18,10 @@ pub(in crate::workbench) fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     p: HarnPalette,
-) -> impl gpui_kit::StatefulInteractiveElement + gpui_kit::Styled + IntoElement {
+) -> impl gpui_kit::StatefulInteractiveElement
++ gpui_kit::Styled
++ IntoElement
++ gpui_kit::base::A11yDisabledExt {
     let text = label.into();
     h_flex()
         .id(id.into())
@@ -31,7 +35,7 @@ pub(in crate::workbench) fn button(
         .text_size(px(12.))
         .text_color(p.fg_2)
         .cursor_pointer()
-        .hover(move |s| s.bg(p.hover))
+        .hover(move |s| s.bg(p.hover).text_color(p.fg))
         .on_mouse_down(MouseButton::Left, |_, w, cx| {
             w.prevent_default();
             cx.stop_propagation()
@@ -204,6 +208,51 @@ impl WorkbenchView {
             .pt(px(40.))
             .pb_4()
             .child(header);
+        let panel = if c.provider_instances.is_empty() && s.synced {
+            let summary = match self.daemon.driver_discovery() {
+                crate::daemon::DriverDiscoveryState::Ready(drivers) => {
+                    let installed = drivers
+                        .iter()
+                        .filter(|d| {
+                            matches!(
+                                d.availability,
+                                harn_protocol::DriverAvailability::Available { .. }
+                            )
+                        })
+                        .map(|d| harn_protocol::driver_descriptor(d.driver_kind).display_name)
+                        .collect::<Vec<_>>();
+                    if installed.is_empty() {
+                        "No agent CLIs detected".into()
+                    } else {
+                        format!("Detected · {}", installed.join(", "))
+                    }
+                }
+                crate::daemon::DriverDiscoveryState::Error(e) => format!("Detection failed · {e}"),
+                _ => "Checking installed CLIs…".into(),
+            };
+            panel.child(
+                accounts::card(p)
+                    .id("new-canvas-add-provider")
+                    .test_support()
+                    .aria_label(summary.clone())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().text_color(p.fg).child(summary))
+                            .child(
+                                button("new-canvas-add-btn", "+ Add Provider", p)
+                                    .flex_shrink_0()
+                                    .bg(p.ink_bg)
+                                    .text_color(p.ink_fg)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.open_add_provider(None, w, cx)
+                                    })),
+                            ),
+                    ),
+            )
+        } else {
+            panel
+        };
         let mut row = h_flex().flex_wrap().gap_2();
         for (label, text) in starter.into_iter().chain([
             (
@@ -267,51 +316,88 @@ impl WorkbenchView {
             );
         }
         if let Some(warning) = &cfg.warning {
-            let mut line = h_flex()
+            use ProviderGuidance as G;
+            let message = warning.message();
+            let mut actions = h_flex().flex_wrap().gap_1();
+            if let Some(key) = warning.retry()
+                && state.synced
+            {
+                actions = actions.child(button("provider-retry", "Retry", p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.daemon
+                            .probe(key.clone(), ProbeFreshness::ForceRefresh, cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            if matches!(warning, G::NoProviders) {
+                actions = actions.child(
+                    button("provider-guidance-add-btn", "Add Provider", p).on_click(
+                        cx.listener(|this, _, w, cx| this.open_add_provider(None, w, cx)),
+                    ),
+                );
+            }
+            if matches!(warning, G::AccountRemoved { .. }) {
+                actions = actions.child(
+                    button("provider-guidance-choose-btn", "Choose Account", p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.editor_mut().selector = Some(Selector::Model);
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            if matches!(
+                warning,
+                G::AccountRemoved { .. }
+                    | G::Unauthenticated { .. }
+                    | G::DriverUnavailable { .. }
+                    | G::RateLimited { .. }
+            ) {
+                actions = actions.child(
+                    button(
+                        "provider-guidance-settings-btn",
+                        if matches!(warning, G::Unauthenticated { .. }) {
+                            "Manage"
+                        } else {
+                            "Open Providers"
+                        },
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.manage_providers(w, cx))),
+                );
+            }
+            let line = v_flex()
                 .id("provider-guidance")
                 .test_support()
-                .aria_label(warning.clone())
-                .gap_2()
+                .aria_label(message.clone())
                 .w_full()
+                .max_h(px(118.))
+                .overflow_y_scroll()
                 .rounded(px(8.))
-                .border_1()
-                .border_color(p.decision_bd)
                 .px_3()
                 .py_1()
-                .bg(p.decision_bg)
-                .text_color(p.decision_fg)
-                .child(div().flex_1().min_w_0().child(warning.clone()));
-            if let Some(provider) = cfg.account.clone()
-                && let Some(revision) = state
-                    .catalog
-                    .as_ref()
-                    .and_then(|c| c.provider(&provider))
-                    .map(|p| p.revision)
-                && state.synced
-                && !matches!(
-                    self.daemon.probe_state(&ProbeKey {
-                        revision,
-                        provider: provider.clone(),
-                        model: None
-                    }),
-                    crate::provider::ProbeState::Loading(_)
+                .gap_1()
+                .when(!matches!(warning, G::Checking), |el| {
+                    el.border_1()
+                        .border_color(p.decision_bd)
+                        .bg(p.decision_bg)
+                        .text_color(p.decision_fg)
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(message))
+                        .child(actions.flex_shrink_0())
+                        .flex_shrink_0(),
                 )
-            {
-                line = line.child(button("provider-retry", "Retry", p).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.daemon.probe(
-                            ProbeKey {
-                                revision,
-                                provider: provider.clone(),
-                                model: None,
-                            },
-                            ProbeFreshness::ForceRefresh,
-                            cx,
-                        );
-                        cx.notify();
-                    },
-                )));
-            }
+                .when_some(warning.command(), |el, cmd| {
+                    el.child(
+                        self.copy_line("provider-guidance-copy-btn".into(), cmd, p)
+                            .flex_shrink_0(),
+                    )
+                });
             header_stack = header_stack.child(line);
         }
         if let Some(message) = e.notices.get(key) {
@@ -376,7 +462,10 @@ impl WorkbenchView {
         if !attachments.is_empty() {
             header_stack = header_stack.child(self.chips(attachments, p, cx));
         }
-        if let Some(popover) = self.popover(p, cx) {
+        if !self.settings_open()
+            && !self.quota_popover_open
+            && let Some(popover) = self.popover(p, cx)
+        {
             header_stack = header_stack.child(popover);
         }
         shell = shell.child(

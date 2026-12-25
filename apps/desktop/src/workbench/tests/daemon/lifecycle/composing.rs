@@ -414,6 +414,9 @@ fn provider_guidance_and_narrow_editor_stay_actionable(cx: &mut TestAppContext) 
     d.ok(summary,json!({"workspace_id":"main","detail":"summary","scope":"working_tree","base_ref":"main","files":[],"total_additions":0,"total_deletions":0,"is_truncated":false}));
     d.change(json!({"kind":"provider_instance_removed","instance_id":"account"}));
     d.contains("provider-guidance", "No provider");
+    let req = d.request("provider.discover_drivers");
+    d.ok(req,json!([{"driver_kind":"codex","availability":{"state":"available","executable_path":"/bin/codex"}}]));
+    d.contains("new-canvas-add-provider", "Codex");
     d.cx.simulate_resize(size(px(820.), px(540.)));
     d.paste(["x"; 49].join("\n"));
     assert!(!d.has("chip-0"));

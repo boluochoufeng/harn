@@ -1,5 +1,4 @@
-//! Headless GPUI integration tests covering IME composition guards, Enter/Shift+Enter/repeat
-//! handling, atomic Undo/Redo, long CRLF paste clamping, and mixed CJK/emoji selection.
+//! Exercises fixture workbench interactions, IME composition, editing and selection.
 
 use gpui_kit::base::Root;
 use gpui_kit::component::input::{Backspace, Copy, Cut, Delete, Paste, Redo, SelectAll, Undo};
@@ -698,6 +697,22 @@ fn mixed_cjk_emoji_selection_copy_cut_grapheme_backspace_and_post_emoji_ime(
             0
         );
     });
+}
+
+#[gpui_kit::test]
+fn fixture_quota_card_does_not_open_live_accounts(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let (_, mut cx) = open_workbench(cx);
+    cx.update(|w, cx| {
+        assert_eq!(
+            w.find("quota-hud-card").label(),
+            Some("Codex (Local) · 42%")
+        );
+        w.click("quota-hud-card", cx);
+    });
+    draw_frame(&mut cx);
+    cx.update(|w, _| assert!(w.try_find("quota-hud-popover").is_none()));
 }
 
 #[gpui_kit::test]

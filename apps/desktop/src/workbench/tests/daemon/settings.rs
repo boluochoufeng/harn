@@ -74,7 +74,7 @@ fn busy_stop_retains_subscription_then_idle_stop_suppresses_reopen(cx: &mut Test
         ready(&mut stream).await;
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-        let req = read_request(&mut reader).await.unwrap();
+        let req = read_non_history(&mut reader, &mut wh).await.unwrap();
         assert_eq!(req.method, METHOD_SYSTEM_SHUTDOWN);
         let error = RpcErrorObject::from_kind(
             RpcErrorKind::DaemonBusy {
@@ -84,7 +84,7 @@ fn busy_stop_retains_subscription_then_idle_stop_suppresses_reopen(cx: &mut Test
             "busy",
         );
         write_response(&mut wh, RpcResponse::err(Some(req.id), error)).await;
-        let req = read_request(&mut reader).await.unwrap();
+        let req = read_non_history(&mut reader, &mut wh).await.unwrap();
         write_response(&mut wh, shutdown_result(req)).await;
         fs::remove_file(path).unwrap();
     });
@@ -145,7 +145,7 @@ fn restart(cx: &mut TestAppContext, replacement: &'static str) {
         ready(&mut stream).await;
         let (rh, mut wh) = stream.split();
         let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-        let req = read_request(&mut reader).await.unwrap();
+        let req = read_non_history(&mut reader, &mut wh).await.unwrap();
         fs::remove_file(&path).unwrap();
         let next = UnixListener::bind(&path).unwrap();
         write_response(&mut wh, shutdown_result(req)).await;

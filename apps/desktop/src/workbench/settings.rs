@@ -1,8 +1,21 @@
 //! Presents application settings above the complete workbench and owns modal focus.
 
 mod daemon;
+mod providers;
+mod workers;
+
+use super::accounts::{card, pill};
+use super::composing::button;
+use crate::{catalog::DaemonOpId, daemon::Operation};
+use harn_protocol::{
+    DriverKind, ProviderInstance, ProviderInstanceId, ProviderIsolation,
+    ProviderUpdateInstanceParams, RpcErrorData, RpcErrorKind, WorkerAccess, driver_descriptors,
+};
+use providers::{ProvidersView, RemoveProviderReview};
+use std::collections::HashMap;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,6 +46,10 @@ pub(super) struct Settings {
     pub(super) tab: Option<Tab>,
     previous: Option<FocusHandle>,
     confirm: Option<harn_protocol::DaemonInstanceId>,
+    providers: ProvidersView,
+    remove_review: Option<RemoveProviderReview>,
+    highlight: Option<ProviderInstanceId>,
+    worker_updates: HashMap<ProviderInstanceId, WorkerUpdate>,
 }
 
 impl Settings {
@@ -43,11 +60,32 @@ impl Settings {
             tab: None,
             previous: None,
             confirm: None,
+            providers: ProvidersView::List,
+            remove_review: None,
+            highlight: None,
+            worker_updates: HashMap::new(),
         }
     }
 }
 
 impl WorkbenchView {
+    /// Retires transient row actions when their account disappears.
+    pub(super) fn reconcile_provider_settings(&mut self) {
+        if let Some(c) = self.daemon.status().catalog.as_ref() {
+            self.settings
+                .worker_updates
+                .retain(|id, _| c.provider(id).is_some());
+            if self
+                .settings
+                .remove_review
+                .as_ref()
+                .is_some_and(|r| c.provider(&r.instance_id).is_none())
+            {
+                self.settings.remove_review = None;
+            }
+        }
+    }
+
     /// Blocks underlying workbench actions while settings owns keyboard focus.
     pub(super) fn settings_open(&self) -> bool {
         self.settings.tab.is_some()
@@ -78,9 +116,10 @@ impl WorkbenchView {
         {
             return;
         }
+        self.quota_popover_open = false;
+        self.close_composer_selector();
         if !self.settings_open() {
             self.cancel_navigation();
-            self.disarm_composer_stop();
             self.settings.previous = w.focused(cx);
         }
         self.settings.tab = Some(tab);
@@ -91,7 +130,17 @@ impl WorkbenchView {
 
     /// Consumes one Escape layer, starting with manual daemon replacement.
     pub(super) fn dismiss_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.confirm.take().is_some() {
+        if self.settings.confirm.take().is_some()
+            || (self.settings.tab == Some(Tab::Providers)
+                && self.settings.remove_review.take().is_some())
+        {
+            w.focus(&self.settings.focus, cx);
+            cx.notify();
+        } else if self.settings.tab == Some(Tab::Providers)
+            && !matches!(self.settings.providers, ProvidersView::List)
+        {
+            self.settings.providers = ProvidersView::List;
+            w.focus(&self.settings.focus, cx);
             cx.notify();
         } else {
             self.close_settings(w, cx);
@@ -100,6 +149,10 @@ impl WorkbenchView {
 
     fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.settings.tab = None;
+        self.settings.providers = ProvidersView::List;
+        self.settings.remove_review = None;
+        self.settings.highlight = None;
+        self.settings.worker_updates.clear();
         self.settings.confirm = None;
         if let Some(previous) = self
             .settings
@@ -116,12 +169,15 @@ impl WorkbenchView {
 
     /// Renders a centered frame with fixed navigation and independently scrolling content.
     pub(super) fn render_settings(
-        &self,
+        &mut self,
         width: f32,
         p: HarnPalette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let tab = self.settings.tab?;
+        if tab == Tab::Providers && matches!(self.settings.providers, ProvidersView::Add(_)) {
+            self.daemon.load_driver_discovery(false, cx);
+        }
         let compact = width < 880.;
         let status = self.daemon.status();
         let providers = status
@@ -211,11 +267,12 @@ impl WorkbenchView {
                         el.text_color(p.fg_2).hover(|s| s.bg(p.hover))
                     })
                     .on_click(cx.listener(move |this, _, w, cx| this.open_settings(section, w, cx)))
-                    .child(Icon::new(icon).size(px(15.)))
-                    .child(div().flex_1().child(label))
+                    .child(Icon::new(icon).size(px(15.)).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().truncate().child(label))
                     .when_some(count, |el, n| {
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(6.))
                                 .rounded_full()
                                 .bg(p.elevated_2)
@@ -224,8 +281,28 @@ impl WorkbenchView {
                                 .child(n.to_string()),
                         )
                     })
+                    .when(section == Tab::Providers, |el| {
+                        el.when_some(self.global_attention(p), |el, color| {
+                            el.child(
+                                div()
+                                    .id("settings-provider-attention")
+                                    .test_support()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(color),
+                            )
+                        })
+                    })
                     .when(section == Tab::Daemon, |el| {
-                        el.child(div().size(px(7.)).mr_1().rounded_full().bg(dot))
+                        el.child(
+                            div()
+                                .size(px(7.))
+                                .flex_shrink_0()
+                                .mr_1()
+                                .rounded_full()
+                                .bg(dot),
+                        )
                     }),
             );
         }
@@ -242,84 +319,22 @@ impl WorkbenchView {
         let body = match tab {
             Tab::General => self.general_settings(p, cx),
             Tab::Daemon => self.daemon_settings(p, cx),
-            Tab::Workers | Tab::Providers => {
-                let worker = tab == Tab::Workers;
-                let count = if worker { workers } else { providers.len() };
-                let caption = if worker {
-                    format!("{count} accounts enabled for worker dispatch")
-                } else {
-                    format!("{count} configured provider accounts")
-                };
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .child(div().text_color(p.fg_muted).child(caption))
-                    .children(
-                        providers
-                            .iter()
-                            .filter(|i| {
-                                !worker
-                                    || i.settings.worker_access
-                                        == harn_protocol::WorkerAccess::Enabled
-                            })
-                            .map(|i| {
-                                let isolation = if matches!(
-                                    i.isolation,
-                                    harn_protocol::ProviderIsolation::Managed { .. }
-                                ) {
-                                    "Isolated home"
-                                } else {
-                                    "Host default"
-                                };
-                                h_flex()
-                                    .w_full()
-                                    .gap_3()
-                                    .p_3()
-                                    .rounded_lg()
-                                    .bg(p.elevated)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .child(
-                                        Icon::new(IconName::Cpu)
-                                            .size(px(16.))
-                                            .text_color(p.fg_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .font_medium()
-                                            .child(i.settings.label.clone()),
-                                    )
-                                    .child(
-                                        div().font_family(self.fonts.mono.clone()).child(
-                                            harn_protocol::driver_descriptor(i.driver_kind)
-                                                .display_name,
-                                        ),
-                                    )
-                                    .child(div().text_color(p.fg_muted).child(isolation))
-                            }),
-                    )
-                    .when(count == 0, |el| {
-                        el.child(
-                            div()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(p.border)
-                                .p_4()
-                                .text_color(p.fg_2)
-                                .child(if !status.synced {
-                                    "Connect to harnd to view provider accounts."
-                                } else if worker {
-                                    "No providers accept worker assignments."
-                                } else {
-                                    "Add an account with harn provider add to start a thread."
-                                }),
-                        )
-                    })
-                    .into_any_element()
-            }
+            Tab::Workers => self.worker_settings(providers, p, cx),
+            Tab::Providers => self.provider_settings(providers, p, cx),
         };
+        let body =
+            if tab == Tab::Providers && !matches!(self.settings.providers, ProvidersView::List) {
+                body
+            } else {
+                div()
+                    .id(("settings-content", tab as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(div().p_5().w_full().child(body))
+                    .into_any_element()
+            };
         let panel = v_flex()
             .flex_1()
             .min_w_0()
@@ -348,15 +363,7 @@ impl WorkbenchView {
                             .child(Icon::new(IconName::X).size(px(16.))),
                     ),
             )
-            .child(
-                div()
-                    .id(("settings-content", tab as usize))
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .child(div().p_5().w_full().child(body)),
-            );
+            .child(body);
         Some(
             div()
                 .id("settings-overlay")
@@ -507,5 +514,70 @@ impl WorkbenchView {
                     })),
             )
             .into_any_element()
+    }
+}
+
+enum WorkerUpdate {
+    Saving(DaemonOpId),
+    Failed(String),
+}
+
+fn group(instances: &[ProviderInstance], kind: DriverKind) -> Vec<&ProviderInstance> {
+    let mut accounts = instances
+        .iter()
+        .filter(|i| i.driver_kind == kind)
+        .collect::<Vec<_>>();
+    accounts.sort_by_key(|i| !matches!(i.isolation, ProviderIsolation::HostDefault));
+    accounts
+}
+
+fn isolation(instance: &ProviderInstance) -> &'static str {
+    if matches!(instance.isolation, ProviderIsolation::HostDefault) {
+        "Host default"
+    } else {
+        "Isolated"
+    }
+}
+
+fn toggled(access: WorkerAccess) -> WorkerAccess {
+    if access == WorkerAccess::Enabled {
+        WorkerAccess::Disabled
+    } else {
+        WorkerAccess::Enabled
+    }
+}
+
+fn worker_toggle(
+    id: String,
+    access: WorkerAccess,
+    busy: bool,
+    p: HarnPalette,
+) -> impl gpui_kit::StatefulInteractiveElement + IntoElement + A11yDisabledExt {
+    let enabled = access == WorkerAccess::Enabled;
+    h_flex()
+        .id(id)
+        .test_support()
+        .aria_label(if enabled {
+            "Worker enabled"
+        } else {
+            "Worker disabled"
+        })
+        .aria_selected(enabled)
+        .w(px(34.))
+        .h(px(20.))
+        .rounded_full()
+        .px(px(3.))
+        .flex_shrink_0()
+        .bg(if enabled { p.ready } else { p.border_strong })
+        .when(enabled, |el| el.justify_end())
+        .when(!busy, |el| el.cursor_pointer())
+        .when(busy, |el| el.opacity(0.5))
+        .child(div().rounded_full().size(px(14.)).bg(p.canvas))
+}
+
+fn conflict(error: &harn_client::ClientError) -> Option<&ProviderInstance> {
+    match &error.rpc_error()?.data {
+        Some(RpcErrorData::Structured(RpcErrorKind::ProviderConflict { current })) => Some(current),
+        _ => None,
     }
 }

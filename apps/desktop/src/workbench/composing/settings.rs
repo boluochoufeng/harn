@@ -4,15 +4,30 @@ use super::*;
 use crate::composer::config::{Settings, new_provider, resolve_composer_config};
 use crate::provider::ProbeState;
 use harn_protocol::{
-    AuthStatus, DriverKind, ModelInfo, ProviderHealthStatus as Health,
-    ReasoningEffortCatalog as Efforts, RpcErrorData, RpcErrorKind,
+    DriverKind, ModelInfo, ProviderHealthStatus as Health, ReasoningEffortCatalog as Efforts,
 };
+
+use crate::workbench::accounts::ProviderGuidance;
+
+/// Keeps the user's destination even after its catalog entry disappears.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum DraftAccount {
+    #[default]
+    Unselected,
+    Selected(ProviderInstanceId),
+    Removed {
+        id: ProviderInstanceId,
+        label: Option<String>,
+    },
+}
 
 /// Retains explicit creation choices per workspace.
 #[derive(Default)]
 pub(super) struct Choices {
     /// Identifies the configured account.
-    pub(super) account: Option<ProviderInstanceId>,
+    pub(super) account: DraftAccount,
+    /// Retains the last visible name when the catalog drops an account.
+    pub(super) label: Option<String>,
     /// Identifies a native model when explicitly known.
     pub(super) model: Option<String>,
     /// Preserves the native permission identifier without assuming list order.
@@ -55,8 +70,8 @@ pub(super) struct Configuration {
     pub(super) effort_retry: Option<ProbeKey>,
     /// Requests capabilities for the active model without a session override.
     pub(super) model_probe: Option<ProbeKey>,
-    /// Reports a blocking account or model issue.
-    pub(super) warning: Option<String>,
+    /// Reports an account, model or quota warning.
+    pub(super) warning: Option<ProviderGuidance>,
     /// Requires a synced and launchable destination.
     pub(super) enabled: bool,
     /// Captures the identity for precise cancellation.
@@ -75,41 +90,6 @@ fn health(state: &ProbeState) -> Option<&Health> {
     match state {
         ProbeState::Ready(r) => Some(&r.health),
         _ => None,
-    }
-}
-
-fn issue(state: &ProbeState) -> Option<String> {
-    match health(state) {
-        Some(Health::Unavailable { error }) => {
-            let hint = match &error.data {
-                Some(RpcErrorData::Structured(RpcErrorKind::DriverUnavailable {
-                    install_hint,
-                })) => install_hint.as_deref(),
-                _ => None,
-            };
-            Some(format!(
-                "Unavailable · {} {}",
-                error.message,
-                hint.unwrap_or_default()
-            ))
-        }
-        Some(Health::Healthy {
-            auth: AuthStatus::Unauthenticated { guidance },
-            ..
-        }) => Some(format!(
-            "Login needed · {}",
-            match &guidance.action {
-                harn_protocol::AuthAction::OpenCli { command }
-                | harn_protocol::AuthAction::RunCommand { command } =>
-                    format!("{} · {command}", guidance.instructions),
-                _ => guidance.instructions.clone(),
-            }
-        )),
-        Some(Health::Healthy { .. }) => None,
-        _ => Some(match state {
-            ProbeState::Failed(e) => format!("Probe failed · {e}"),
-            _ => "Checking account…".into(),
-        }),
     }
 }
 
@@ -136,49 +116,87 @@ fn model_name(m: &ModelInfo) -> &str {
 }
 
 impl WorkbenchView {
-    /// Schedules missing capabilities and derives controls from the committed catalog.
-    pub(super) fn sync_settings(&mut self, ws: &WorkspaceId, cx: &mut Context<Self>) {
-        let Some(c) = self.daemon.status().catalog.as_ref() else {
+    /// Distinguishes a removed destination from an empty catalog.
+    pub(in crate::workbench) fn draft_account_removed(&self, ws: &WorkspaceId) -> bool {
+        self.editor()
+            .choices
+            .get(ws)
+            .is_some_and(|s| matches!(s.account, DraftAccount::Removed { .. }))
+    }
+
+    /// Resolves only unselected drafts through the catalog default.
+    pub(in crate::workbench) fn draft_provider(
+        &self,
+        ws: &WorkspaceId,
+    ) -> Option<&harn_protocol::ProviderInstance> {
+        let c = self.daemon.status().catalog.as_ref()?;
+        match self.editor().choices.get(ws).map(|s| &s.account) {
+            Some(DraftAccount::Selected(id)) => c.provider(id),
+            Some(DraftAccount::Removed { .. }) => None,
+            _ => new_provider(&c.provider_instances, None),
+        }
+    }
+
+    /// Reconciles inactive drafts as well as the currently visible workspace.
+    pub(in crate::workbench) fn reconcile_draft_accounts(&mut self) {
+        let state = self.daemon.status();
+        let Some(c) = state.catalog.as_ref().filter(|_| state.synced) else {
             return;
         };
-        let id = self.daemon.status().navigation.active_thread();
+        let WorkbenchContent::Live { editor, .. } = &mut self.content else {
+            return;
+        };
+        for choice in editor.choices.values_mut() {
+            if let DraftAccount::Selected(id) = &choice.account {
+                if let Some(instance) = c.provider(id) {
+                    choice.label = Some(instance.settings.label.clone());
+                } else {
+                    choice.account = DraftAccount::Removed {
+                        id: id.clone(),
+                        label: choice.label.take(),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Schedules missing capabilities and derives controls from the committed catalog.
+    pub(super) fn sync_settings(&mut self, ws: &WorkspaceId, cx: &mut Context<Self>) {
+        let state = self.daemon.status();
+        let Some(c) = state.catalog.as_ref() else {
+            return;
+        };
+        let id = state.navigation.active_thread();
         let account = if let Some(id) = id {
             c.thread(id).map(|t| t.provider_instance_id.clone())
         } else {
-            new_provider(
-                &c.provider_instances,
-                self.editor()
-                    .choices
-                    .get(ws)
-                    .and_then(|s| s.account.as_ref()),
-            )
-            .map(|p| p.id.clone())
+            self.draft_provider(ws).map(|p| p.id.clone())
         };
-        let revision = account
-            .as_ref()
-            .and_then(|id| c.provider(id))
-            .map(|p| p.revision);
         let needs_brief = id.is_none()
             || self.editor().draft().is_some_and(|d| {
                 editing::mention(&d.text, self.editor().view.input.read(cx).cursor()).is_some()
             });
+        if id.is_none()
+            && let Some(inst) = account.as_ref().and_then(|id| c.provider(id))
+        {
+            let label = inst.settings.label.clone();
+            let provider = inst.id.clone();
+            let editor = self.editor_mut();
+            let started = editor
+                .draft()
+                .is_some_and(|d| !d.text.is_empty() || !d.attachments.is_empty());
+            let choice = editor.choices.entry(ws.clone()).or_default();
+            choice.label = Some(label);
+            if started {
+                choice.account = DraftAccount::Selected(provider);
+            }
+        }
         if needs_brief
             && !self
                 .live_review()
                 .is_some_and(|review| review.fetching_working_tree(ws))
         {
             self.daemon.load_brief(ws.clone(), cx);
-        }
-        if let (Some(revision), Some(provider)) = (revision, &account) {
-            self.daemon.probe(
-                ProbeKey {
-                    revision,
-                    provider: provider.clone(),
-                    model: None,
-                },
-                ProbeFreshness::CachedOrProbe,
-                cx,
-            );
         }
         let config =
             self.configuration(ws, account, self.daemon.status().navigation.active_thread());
@@ -194,14 +212,7 @@ impl WorkbenchView {
         &self,
         ws: &WorkspaceId,
     ) -> Option<harn_protocol::ThreadCreateParams> {
-        let catalog = self.daemon.status().catalog.as_ref()?;
-        let provider = new_provider(
-            &catalog.provider_instances,
-            self.editor()
-                .choices
-                .get(ws)
-                .and_then(|s| s.account.as_ref()),
-        )?;
+        let provider = self.draft_provider(ws)?;
         let config = self.configuration(ws, Some(provider.id.clone()), None);
         Some(harn_protocol::ThreadCreateParams {
             workspace_id: ws.clone(),
@@ -237,23 +248,8 @@ impl WorkbenchView {
             .and_then(ThreadTimeline::context_percent);
         if self.editor().selector == Some(Selector::Model) {
             for p in &c.provider_instances {
-                let key = ProbeKey {
-                    revision: p.revision,
-                    provider: p.id.clone(),
-                    model: None,
-                };
-                let probe = self.daemon.probe_state(&key);
-                let suffix = if c
-                    .quotas
-                    .get(&p.id)
-                    .is_some_and(|q| q.state.is_rate_limited())
-                {
-                    " · Rate limited".to_owned()
-                } else if matches!(probe, ProbeState::Unknown) {
-                    String::new()
-                } else {
-                    issue(probe).map(|s| format!(" · {s}")).unwrap_or_default()
-                };
+                let probe = self.daemon.account_probe(p);
+                let suffix = self.attention(p).suffix();
                 if let Some(Health::Healthy { models, .. }) = health(probe)
                     && !models.is_empty()
                 {
@@ -272,20 +268,29 @@ impl WorkbenchView {
             }
         }
         let Some(p) = account.as_ref().and_then(|id| c.provider(id)) else {
-            cfg.model_label = account
-                .as_ref()
-                .map_or_else(|| "No provider".into(), |id| format!("{id} · Unavailable"));
-            cfg.warning = Some("No provider · Configure an account with harn provider add".into());
+            if thread.is_none()
+                && let Some(DraftAccount::Removed { label, .. }) =
+                    self.editor().choices.get(ws).map(|s| &s.account)
+            {
+                cfg.model_label = "Account removed".into();
+                cfg.warning = Some(ProviderGuidance::AccountRemoved {
+                    label: label.clone(),
+                });
+            } else {
+                cfg.model_label = "No provider".into();
+                cfg.warning = Some(ProviderGuidance::NoProviders);
+            }
             return cfg;
         };
         cfg.codex = p.driver_kind == DriverKind::Codex;
         cfg.account = account;
-        let base = self.daemon.probe_state(&ProbeKey {
-            revision: p.revision,
-            provider: p.id.clone(),
-            model: None,
-        });
-        cfg.warning = issue(base);
+        let base = self.daemon.account_probe(p);
+        cfg.warning = self.provider_guidance(p);
+        let probe_healthy = matches!(health(base), Some(Health::Healthy { .. }))
+            && !cfg
+                .warning
+                .as_ref()
+                .is_some_and(ProviderGuidance::blocks_submission);
         let (models, modes, default) = match health(base) {
             Some(Health::Healthy {
                 models,
@@ -319,7 +324,7 @@ impl WorkbenchView {
                 .find(|m| Some(m.id.as_str()) == resolved.model)
         });
         if let Some(id) = resolved.probe
-            && cfg.warning.is_none()
+            && probe_healthy
         {
             let key = ProbeKey {
                 revision: p.revision,
@@ -363,12 +368,16 @@ impl WorkbenchView {
             .or(resolved.model)
             .unwrap_or("Driver default");
         cfg.model_label = format!("{} · {model}", p.settings.label);
-        if resolved.unavailable && cfg.warning.is_none() {
+        if resolved.unavailable && probe_healthy {
             cfg.model_label.push_str(" · Unavailable");
-            cfg.warning = Some(format!(
-                "Configured model {} is unavailable",
-                t.and_then(|t| t.model_id.as_deref()).unwrap_or(model)
-            ));
+            cfg.warning = Some(ProviderGuidance::ProbeFailed {
+                provider: p.id.clone(),
+                revision: p.revision,
+                error: format!(
+                    "Configured model {} is unavailable",
+                    t.and_then(|t| t.model_id.as_deref()).unwrap_or(model)
+                ),
+            });
         }
         if c.quotas
             .get(&p.id)
@@ -376,8 +385,10 @@ impl WorkbenchView {
         {
             cfg.model_label.push_str(" · Rate limited");
         }
-        cfg.enabled =
-            cfg.warning.is_none() && t.is_none_or(|t| t.status.is_launchable()) && state.synced;
+        cfg.enabled = probe_healthy
+            && !resolved.unavailable
+            && t.is_none_or(|t| t.status.is_launchable())
+            && state.synced;
         cfg.permission_label = modes
             .iter()
             .find(|m| Some(m.id.as_str()) == resolved.permission)
@@ -406,6 +417,16 @@ impl WorkbenchView {
 
     /// Applies a local selection and returns focus to the draft.
     pub(super) fn pick(&mut self, pick: Pick, w: &mut Window, cx: &mut Context<Self>) {
+        let label = match &pick {
+            Pick::Model(id, _) => self
+                .daemon
+                .status()
+                .catalog
+                .as_ref()
+                .and_then(|c| c.provider(id))
+                .map(|p| p.settings.label.clone()),
+            _ => None,
+        };
         let e = self.editor_mut();
         match pick {
             Pick::Effort(id) => e.change(|d| d.effort = Some(id)),
@@ -416,10 +437,12 @@ impl WorkbenchView {
                 let choice = e.choices.entry(ws.clone()).or_default();
                 match other {
                     Pick::Model(account, model) => {
-                        if choice.account.as_ref() != Some(&account) {
+                        if !matches!(&choice.account, DraftAccount::Selected(id) if *id == account)
+                        {
                             choice.permission = None;
                         }
-                        choice.account = Some(account);
+                        choice.account = DraftAccount::Selected(account);
+                        choice.label = label;
                         choice.model = model;
                         e.change(|d| d.effort = None);
                     }

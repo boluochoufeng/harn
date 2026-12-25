@@ -1,7 +1,10 @@
 //! Owns daemon session tasks, reconnect timers and history requests on the UI thread.
 
-mod discovery;
-pub(crate) use discovery::Brief;
+mod provider_discovery;
+mod workspace_brief;
+use super::state::{ProjectionGen, SessionGen};
+pub(crate) use provider_discovery::{DriverDiscoveryState, QuotaRefreshState};
+pub(crate) use workspace_brief::Brief;
 
 use std::collections::HashMap;
 
@@ -53,7 +56,9 @@ type BridgePair = (DaemonBridge, mpsc::Receiver<DaemonEvent>);
 /// Encapsulated desktop controller managing `harnd` connection state and background Tokio bridge
 /// teardown.
 pub(crate) struct DaemonController<V> {
-    discovery: discovery::Discovery,
+    discovery_scope: (SessionGen, ProjectionGen),
+    providers: provider_discovery::ProviderDiscovery,
+    workspace_brief: workspace_brief::WorkspaceBrief,
     project: fn(&mut V) -> &mut Self,
     target: Option<ClientConfig>,
     status: DaemonStatusModel,
@@ -103,6 +108,7 @@ impl<V: 'static> DaemonController<V> {
                                     );
                                     let changed = project(view).apply_event(event, cx);
                                     if membership && changed {
+                                        project(view).providers_changed();
                                         reconcile(view);
                                     }
                                     changed
@@ -154,7 +160,9 @@ impl<V: 'static> DaemonController<V> {
 
         (
             Self {
-                discovery: Default::default(),
+                discovery_scope: Default::default(),
+                providers: Default::default(),
+                workspace_brief: Default::default(),
                 project,
                 target,
                 status,
@@ -169,6 +177,20 @@ impl<V: 'static> DaemonController<V> {
             },
             subscriptions,
         )
+    }
+
+    /// Pins dependent requests to a single committed projection.
+    pub(crate) fn scope(&self) -> (SessionGen, ProjectionGen) {
+        (self.status.session, self.status.projection)
+    }
+
+    /// Invalidates cached queries before resolving settings for a new projection.
+    fn sync_discovery(&mut self) {
+        if self.discovery_scope != self.scope() {
+            self.discovery_scope = self.scope();
+            self.providers = Default::default();
+            self.workspace_brief = Default::default();
+        }
     }
 
     fn apply_event(&mut self, event: DaemonEvent, cx: &mut Context<V>) -> bool {

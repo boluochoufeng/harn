@@ -4,6 +4,7 @@ mod annotations;
 mod composing;
 mod interaction;
 mod navigation;
+mod providers;
 mod reading;
 mod reconnect;
 mod review;
@@ -59,14 +60,13 @@ impl Desktop {
                 let mut stream = accept_and_verify_desktop_hello(&listener).await;
                 let (rh, mut wh) = stream.split();
                 let mut reader = BoundedLineReader::new(BufReader::new(rh), MAX_FRAME_BYTES);
-                let status = subscribe(&mut reader, &mut wh).await;
+                let status = subscribe_catalog(&mut reader, &mut wh, live_snapshot()).await;
                 write_response(
                     &mut wh,
                     RpcResponse::ok(status.id, json!(sample_status(0, FocusCounts::default()))),
                 )
                 .await;
-                push(&mut wh, "catalog.snapshot", live_snapshot()).await;
-                push(&mut wh, "projection.snapshot_end", json!({})).await;
+
                 tokio::select! {
                     () = async {
                         while let Some(req) = read_request(&mut reader).await {
@@ -476,7 +476,7 @@ fn project_removal_rechecks_differences_and_invalidates_force_on_push(cx: &mut T
     assert_eq!(req.params.as_ref().unwrap()["remove_mode"], "force");
     d.change(json!({"kind":"project_removed","project_id":"repo","removed_workspace_ids":["main","child"]}));
     d.closed();
-    d.click("empty-add-project");
+    d.click("onboarding-add-project-btn");
     d.ok(
         req,
         json!({"project_id":"repo","removed_workspace_ids":["main","child"]}),

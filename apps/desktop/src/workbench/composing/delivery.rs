@@ -136,7 +136,13 @@ impl WorkbenchView {
                 return SubmitMode::Disabled;
             }
         }
-        if writable && e.config.enabled {
+        if writable
+            && e.config.enabled
+            && e.config
+                .account
+                .as_ref()
+                .is_some_and(|id| s.catalog.as_ref().is_some_and(|c| c.provider(id).is_some()))
+        {
             SubmitMode::Send
         } else {
             SubmitMode::Disabled
