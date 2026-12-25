@@ -117,6 +117,7 @@ impl WorkbenchView {
 
     /// Supersedes outstanding navigation without consuming return history.
     pub(super) fn cancel_navigation(&mut self) {
+        self.quota_popover_open = false;
         self.cancel_restore();
         self.navigation.target = None;
         self.navigation.unavailable = None;

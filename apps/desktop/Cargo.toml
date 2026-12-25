@@ -20,6 +20,7 @@ dirs = "6"
 serde.workspace = true
 harn-paths = { path = "../../crates/harn-paths" }
 serde_json.workspace = true
+shell-words = "1.1.1"
 harn-client = { path = "../../crates/harn-client" }
 harn-protocol = { path = "../../crates/harn-protocol" }
 thiserror.workspace = true

@@ -60,6 +60,7 @@ impl WorkbenchView {
     /// Excludes modal and composition interactions from navigation.
     pub(super) fn can_navigate(&self, window: &mut Window, cx: &mut App) -> bool {
         !self.settings_open()
+            && !window.has_active_dialog(cx)
             && self.modal.is_none()
             && !self.batch_visible()
             && matches!(self.content, WorkbenchContent::Live { .. })
@@ -74,6 +75,7 @@ impl WorkbenchView {
     }
 
     fn present(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
+        self.quota_popover_open = false;
         let owner = cx.entity();
         let alert = matches!(form, Form::Remove(_));
         let session = self.daemon.status().session;

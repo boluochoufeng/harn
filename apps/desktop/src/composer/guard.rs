@@ -97,6 +97,7 @@ impl ComposerInputGuard {
 
     /// Returns the total number of accepted local submissions.
     #[must_use]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) const fn sent_count(&self) -> usize {
         self.sent_count
     }

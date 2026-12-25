@@ -8,6 +8,7 @@ actions!(
     [
         FindInThread,
         OpenPalette,
+        OpenWorkspaceInEditor,
         NextAttention,
         JumpBack,
         NewThread,
@@ -36,6 +37,10 @@ pub(crate) fn configure_app_bindings(cx: &mut App) {
         KeyBinding::new("cmd-f", FindInThread, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", FindInThread, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-o", OpenWorkspaceInEditor, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-o", OpenWorkspaceInEditor, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-k", OpenPalette, None),
         #[cfg(not(target_os = "macos"))]
@@ -106,6 +111,7 @@ pub(crate) fn configure_app_bindings(cx: &mut App) {
                 MenuItem::action("New Thread", NewThread),
                 MenuItem::action("New Workspace…", NewWorkspace),
                 MenuItem::action("Add Project…", AddProject),
+                MenuItem::action("Open Workspace in Editor", OpenWorkspaceInEditor),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
             ],

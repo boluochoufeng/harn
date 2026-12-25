@@ -128,11 +128,8 @@ enum CompositionShortcutAction {
 
 /// Classifies a keystroke reaching GPUI while the focused input has an active IME composition.
 ///
-/// Only window-level quit/close shortcuts and bare `Escape` (with optional `Shift`) remain allowed
-/// so the user can always exit the app or cancel composition via `unmark_text` if the IME did not
-/// consume `Escape`. Every other keystroke that escapes the platform IME while marked text is
-/// active is suppressed to avoid premature submit, layout teardown, or caret/buffer edits that
-/// desync Rust `ime_marked_range` from native `NSTextInputContext`.
+/// Window controls stay available and primary digits pass through to the guarded tab handler.
+/// Escape cancels composition first. Other keys could submit or desynchronize marked text.
 #[must_use]
 fn classify_shortcut_during_composition(
     key: &str,
@@ -142,7 +139,12 @@ fn classify_shortcut_during_composition(
     let key_lower = key.to_ascii_lowercase();
     let primary = modifiers.has_primary(platform);
 
-    if primary && !modifiers.alt && !modifiers.shift && matches!(key_lower.as_str(), "q" | "w") {
+    if primary
+        && !modifiers.alt
+        && !modifiers.shift
+        && (matches!(key_lower.as_str(), "q" | "w")
+            || (modifiers.control != modifiers.platform && matches!(key.as_bytes(), [b'1'..=b'9'])))
+    {
         return CompositionShortcutAction::Allow;
     }
     if !modifiers.platform && !modifiers.control && !modifiers.alt && key_lower == "escape" {
@@ -154,6 +156,7 @@ fn classify_shortcut_during_composition(
 
 #[cfg(test)]
 mod tests {
+    //! Checks dispatch of composition-safe shortcuts on each platform.
     use super::*;
     fn primary_mods(platform: ShortcutPlatform, shift: bool) -> ShortcutModifiers {
         match platform {
@@ -173,8 +176,7 @@ mod tests {
     #[test]
     fn classifies_composition_shortcuts_on_macos_and_other_platforms() {
         for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Other] {
-            // Allowed window/cancel controls.
-            for key in ["q", "Q", "w", "W"] {
+            for key in ["q", "Q", "w", "W", "1", "9"] {
                 assert_eq!(
                     classify_shortcut_during_composition(
                         key,
@@ -227,6 +229,8 @@ mod tests {
                 ("b", false),
                 ("l", false),
                 ("d", true),
+                ("o", true),
+                ("1", true),
                 ("t", true),
                 (",", false),
             ] {

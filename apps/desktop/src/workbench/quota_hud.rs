@@ -307,6 +307,7 @@ impl WorkbenchView {
     ) -> impl IntoElement {
         let settings_open = self.settings_open();
         let (title, metric, primary_pct, any_attention) = match &self.content {
+            #[cfg(any(debug_assertions, test))]
             WorkbenchContent::Fixture(_) => (
                 "Codex (Local)".to_owned(),
                 "42%".to_owned(),

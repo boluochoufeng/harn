@@ -14,10 +14,11 @@ pub(crate) use captured_patch::{
 };
 pub(crate) use cards::{InlineCardAction, InlineCardSnapshot, InlineEditorKey};
 pub(crate) use model::{
-    AddAnnotationCheck, DiffAnchorSide, DiffDocument, DiffFileData, DiffFileKey, DiffFileKind,
-    DiffHunkData, DiffLineData, DiffLineKind, DiffRevision, ResolvedAnnotationAnchor,
-    resolve_add_annotation_range, resolve_selection_snapshot,
+    AddAnnotationCheck, DiffAnchorSide, DiffDocument, DiffFileKey, DiffFileKind, DiffRevision,
+    ResolvedAnnotationAnchor, resolve_add_annotation_range, resolve_selection_snapshot,
 };
+#[cfg(any(debug_assertions, test))]
+pub(crate) use model::{DiffFileData, DiffHunkData, DiffLineData, DiffLineKind};
 #[cfg(test)]
 pub(crate) use model::{
     DiffSelectionKind, DiffSelectionSnapshot, INLINE_DIFF_MAX_LINES, SelectionEligibility,

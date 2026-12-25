@@ -6,12 +6,65 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::{fs, io};
 
+/// Selects how to open local files and workspaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ExternalEditorPreference {
+    /// Tries the user's environment before the system opener.
+    #[default]
+    Automatic,
+    /// Uses a known editor CLI.
+    Preset {
+        /// Chooses the editor and its line syntax.
+        preset: EditorPreset,
+    },
+    /// Parses an explicit program and argument template.
+    Custom {
+        /// Stores the exact user-entered command.
+        command: String,
+    },
+}
+
+/// Identifies bundled command conventions for supported editors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EditorPreset {
+    /// Invokes the Visual Studio Code CLI.
+    VsCode,
+    /// Invokes the Cursor CLI.
+    Cursor,
+    /// Invokes the Zed CLI.
+    Zed,
+}
+
+fn read_editor<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<ExternalEditorPreference, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    match serde_json::from_value(value) {
+        Ok(ExternalEditorPreference::Custom { command })
+            if crate::editor::validate_custom_command(&command).is_err() =>
+        {
+            tracing::warn!("Ignoring malformed custom editor command");
+            Ok(ExternalEditorPreference::Automatic)
+        }
+        Ok(pref) => Ok(pref),
+        Err(error) => {
+            tracing::warn!(%error, "Using automatic editor selection");
+            Ok(ExternalEditorPreference::Automatic)
+        }
+    }
+}
+
 /// Defines the defaults and persisted settings for live windows.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct DesktopPrefs {
     /// Selects both workbench and review colors.
     pub appearance: HarnAppearance,
+    /// Chooses the editor independently of daemon configuration.
+    #[serde(default, deserialize_with = "read_editor")]
+    pub external_editor: ExternalEditorPreference,
 }
 
 /// Disables persistence unless a user or isolated test path is configured.
@@ -94,6 +147,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_round_trips_and_recovers_independently() {
+        for external_editor in [
+            ExternalEditorPreference::Automatic,
+            ExternalEditorPreference::Preset {
+                preset: EditorPreset::VsCode,
+            },
+            ExternalEditorPreference::Preset {
+                preset: EditorPreset::Cursor,
+            },
+            ExternalEditorPreference::Preset {
+                preset: EditorPreset::Zed,
+            },
+            ExternalEditorPreference::Custom {
+                command: r#"code --goto "{path}:{line}""#.into(),
+            },
+        ] {
+            let prefs = DesktopPrefs {
+                appearance: HarnAppearance::Light,
+                external_editor,
+            };
+            let encoded = serde_json::to_vec(&prefs).unwrap();
+            let decoded: DesktopPrefs = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded.external_editor, prefs.external_editor);
+        }
+        for bad in [
+            None,
+            Some(serde_json::json!({"kind":"preset","preset":"unknown"})),
+            Some(serde_json::json!({"kind":"custom","command":42})),
+            Some(serde_json::json!({"kind":"custom","command":"code '"})),
+        ] {
+            let mut value = serde_json::json!({"appearance": HarnAppearance::Light});
+            if let Some(bad) = bad {
+                value["external_editor"] = bad;
+            }
+            let prefs: DesktopPrefs = serde_json::from_value(value).unwrap();
+            assert_eq!(prefs.appearance, HarnAppearance::Light);
+            assert_eq!(prefs.external_editor, ExternalEditorPreference::Automatic);
+        }
+    }
+
+    #[test]
     fn private_round_trip_and_recovery() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let path = dir.join("preferences.json");
@@ -102,6 +196,7 @@ mod tests {
         store
             .save(&DesktopPrefs {
                 appearance: HarnAppearance::Light,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(store.load().appearance, HarnAppearance::Light);

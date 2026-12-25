@@ -15,6 +15,7 @@ mod sidebar;
 mod stage_header;
 mod workers;
 
+#[cfg(any(debug_assertions, test))]
 use std::time::{Duration, Instant};
 
 use gpui_kit::Entity;
@@ -22,15 +23,15 @@ use gpui_kit::Entity;
 use gpui_kit::base::TextViewState;
 #[cfg(test)]
 use gpui_kit::component::diff::DiffState;
-use gpui_kit::component::input::{Enter as InputEnter, Escape as InputEscape, InputEvent};
+use gpui_kit::component::input::{Enter as InputEnter, Escape as InputEscape};
 #[cfg(test)]
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, ParentElement as _, Render, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px,
+    App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    KeyUpEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, div, px,
 };
 use harn_client::ClientConfig;
 use harn_protocol::ClientKind;
@@ -38,14 +39,17 @@ use harn_protocol::ClientKind;
 use tokio::sync::watch;
 
 pub(crate) use bindings::configure_app_bindings;
-use bindings::{CloseWindow, FocusComposer, ToggleDiff, ToggleSidebar, ToggleTheme};
 #[cfg(target_os = "macos")]
-pub(crate) use bindings::{OpenDaemonSettings, OpenGeneralSettings, OpenSettings};
+pub(crate) use bindings::{
+    AddProject, NewThread, OpenDaemonSettings, OpenGeneralSettings, OpenPalette, OpenSettings,
+};
+use bindings::{CloseWindow, FocusComposer, ToggleDiff, ToggleSidebar, ToggleTheme};
 use layout::{
     DiffPresentation, MAX_SIDEBAR_WIDTH_PX, MIN_DIFF_WIDTH_PX, MIN_SIDEBAR_WIDTH_PX,
     MIN_STAGE_WIDTH_PX, PaneId, WorkbenchLayout,
 };
 
+#[cfg(any(debug_assertions, test))]
 use crate::conversation::{
     ConversationAction, ConversationState, StageChrome, SubmitTrigger, render_stage,
     render_turn_row,
@@ -55,6 +59,7 @@ use crate::daemon::DaemonStatusModel;
 use crate::daemon::{DaemonBootstrap, DaemonController, DaemonErrorReport};
 #[cfg(test)]
 use crate::fixtures::DiffFixtureProfile;
+#[cfg(any(debug_assertions, test))]
 use crate::fixtures::{
     DEFAULT_BACKGROUND_DIFF_REFRESH_COUNT, ReplayEvent, ReplayScenario, ReplayTimingStats,
     SampleCatalog, SampleThread, StreamingReplayCursor, StreamingReplayScript, WorkbenchScenario,
@@ -62,17 +67,23 @@ use crate::fixtures::{
 };
 #[cfg(test)]
 use crate::review::DiffSelectionSnapshot;
+use crate::review::OpenIntent;
+#[cfg(any(debug_assertions, test))]
 use crate::review::{
-    DiffDocument, DiffPanelChrome, InlineCardAction, OpenIntent, ReviewPanelAction, ReviewState,
+    DiffDocument, DiffPanelChrome, InlineCardAction, ReviewPanelAction, ReviewState,
     render_diff_panel,
 };
 use crate::ui::{HarnAppearance, HarnFonts, HarnPalette, apply_harn_theme};
+#[cfg(any(debug_assertions, test))]
+use gpui_kit::{AnyElement, ClipboardItem, component::input::InputEvent};
 
 /// Historical turn count for the small control replay scenario.
+#[cfg(any(debug_assertions, test))]
 const SMALL_CONTROL_HISTORY_TURNS: usize = 6;
 
 /// Controls whether a replay scenario advances automatically on a timer or manually in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(debug_assertions, test))]
 enum ReplayDriver {
     /// Tests step events explicitly via [`WorkbenchView::step_replay`] or
     /// [`WorkbenchView::apply_replay_event`].
@@ -85,6 +96,7 @@ enum ReplayDriver {
 /// Top-level native workbench view mounted inside GPUI Kit's `Root`.
 pub(crate) struct WorkbenchView {
     appearance: HarnAppearance,
+    external_editor: crate::prefs::ExternalEditorPreference,
     fonts: HarnFonts,
     layout: WorkbenchLayout,
     diff_is_overlay: bool,
@@ -111,9 +123,11 @@ enum WorkbenchContent {
         reader: Box<crate::conversation::LiveReader>,
         review: Box<review::LiveReview>,
     },
+    #[cfg(any(debug_assertions, test))]
     Fixture(Box<Fixture>),
 }
 
+#[cfg(any(debug_assertions, test))]
 struct Fixture {
     catalog: SampleCatalog,
     active_workspace_id: String,
@@ -144,12 +158,13 @@ impl crate::DesktopLifecycle {
 impl WorkbenchView {
     /// Opens a local subscription unless an explicit offline scenario was selected.
     pub(crate) fn startup(
-        scenario: Option<WorkbenchScenario>,
+        scenario: crate::Startup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         match scenario {
-            Some(scenario) => Self::new_with_workbench_scenario(
+            #[cfg(any(debug_assertions, test))]
+            crate::Startup::Fixture(scenario) => Self::new_with_workbench_scenario(
                 scenario,
                 ReplayDriver::Auto {
                     interval: replay_interval_from_env(),
@@ -157,7 +172,11 @@ impl WorkbenchView {
                 window,
                 cx,
             ),
-            None => Self::new_with_daemon(
+            #[cfg(all(test, target_os = "macos"))]
+            crate::Startup::Disconnected => {
+                Self::new_with_daemon(DaemonBootstrap::Disabled, window, cx)
+            }
+            crate::Startup::Live => Self::new_with_daemon(
                 cx.default_global::<crate::DesktopLifecycle>()
                     .bootstrap(ClientConfig::resolve(None, ClientKind::Desktop)),
                 window,
@@ -166,12 +185,14 @@ impl WorkbenchView {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn fixture(&self) -> &Fixture {
         let WorkbenchContent::Fixture(f) = &self.content else {
             unreachable!("only fixture views register replay and composer callbacks")
         };
         f
     }
+    #[cfg(any(debug_assertions, test))]
     fn fixture_mut(&mut self) -> &mut Fixture {
         let WorkbenchContent::Fixture(f) = &mut self.content else {
             unreachable!("only fixture views register replay and composer callbacks")
@@ -196,8 +217,11 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (editor, input) = composing::Editor::new(window, cx);
-        let initial_palette =
-            HarnPalette::for_appearance(cx.default_global::<crate::DesktopLifecycle>().appearance);
+        let initial_palette = HarnPalette::for_appearance(
+            cx.default_global::<crate::DesktopLifecycle>()
+                .prefs
+                .appearance,
+        );
         let (review, review_sub) = review::LiveReview::new(initial_palette, cx);
         let review_focus = review.view.focus_handle().clone();
         let review_focus_sub = cx.on_focus_in(&review_focus, window, |this, _, cx| {
@@ -246,6 +270,7 @@ impl WorkbenchView {
         )
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn new_with_workbench_scenario(
         scenario: WorkbenchScenario,
         driver: ReplayDriver,
@@ -271,8 +296,11 @@ impl WorkbenchView {
             .thread(&active_thread_id)
             .map_or(0, |thread| thread.turns.len());
 
-        let initial_palette =
-            HarnPalette::for_appearance(cx.default_global::<crate::DesktopLifecycle>().appearance);
+        let initial_palette = HarnPalette::for_appearance(
+            cx.default_global::<crate::DesktopLifecycle>()
+                .prefs
+                .appearance,
+        );
 
         let (review, review_sub) = ReviewState::new(
             catalog.diff.clone(),
@@ -395,7 +423,12 @@ impl WorkbenchView {
             cx.notify();
         }));
         Self {
-            appearance: cx.global::<crate::DesktopLifecycle>().appearance,
+            appearance: cx.global::<crate::DesktopLifecycle>().prefs.appearance,
+            external_editor: cx
+                .global::<crate::DesktopLifecycle>()
+                .prefs
+                .external_editor
+                .clone(),
             fonts: HarnFonts::global(cx),
             layout: WorkbenchLayout::new(),
             diff_is_overlay: false,
@@ -414,7 +447,10 @@ impl WorkbenchView {
             _subscriptions: subscriptions,
         }
     }
+}
 
+#[cfg(any(debug_assertions, test))]
+impl WorkbenchView {
     fn start_diff_refresh_timer(
         &mut self,
         interval: Duration,
@@ -537,7 +573,9 @@ impl WorkbenchView {
         }
         !finished
     }
+}
 
+impl WorkbenchView {
     /// Returns the virtualized reading stage scroller entity.
     #[cfg(test)]
     fn stage_scroller(&self) -> &Entity<MessageScrollerState> {
@@ -644,6 +682,7 @@ impl WorkbenchView {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn cancel_replay(&mut self) {
         let fixture = self.fixture_mut();
         fixture.replay_task = None;
@@ -652,38 +691,34 @@ impl WorkbenchView {
     }
 
     fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let WorkbenchContent::Live {
-            neutral_stage_focus,
-            editor,
-            ..
-        } = &self.content
-        {
-            if self.has_questions() {
-                window.focus(neutral_stage_focus, cx);
-                cx.notify();
-                return;
+        match &self.content {
+            WorkbenchContent::Live {
+                neutral_stage_focus,
+                editor,
+                ..
+            } => {
+                if !self.has_questions()
+                    && self.daemon.status().navigation.active_workspace.is_some()
+                {
+                    self.layout.set_focused_pane(PaneId::Composer);
+                    window.focus(&editor.view.input.focus_handle(cx), cx);
+                } else {
+                    self.layout.set_focused_pane(PaneId::Stage);
+                    window.focus(neutral_stage_focus, cx);
+                }
             }
-            if self.daemon.status().navigation.active_workspace.is_some() {
+            #[cfg(any(debug_assertions, test))]
+            WorkbenchContent::Fixture(f) => {
                 self.layout.set_focused_pane(PaneId::Composer);
-                window.focus(&editor.view.input.focus_handle(cx), cx);
-            } else {
-                self.layout.set_focused_pane(PaneId::Stage);
-                window.focus(neutral_stage_focus, cx);
+                window.focus(&f.conversation.composer().focus_handle(cx), cx);
             }
-            cx.notify();
-            return;
         }
-        self.layout.set_focused_pane(PaneId::Composer);
-        let focus_handle = self.fixture().conversation.composer().focus_handle(cx);
-        window.focus(&focus_handle, cx);
         cx.notify();
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn open_diff_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(&self.content, WorkbenchContent::Live { .. }) {
-            self.open_live_diff_with_intent(OpenIntent::Review, window, cx);
-            return;
-        }
+        self.quota_popover_open = false;
         let _ = self.layout.open_diff();
         self.layout.set_focused_pane(PaneId::Diff);
         let focus_handle = self.review_state().diff_state().focus_handle(cx);
@@ -692,6 +727,7 @@ impl WorkbenchView {
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quota_popover_open = false;
         let sidebar_had_focus = self.sidebar_focus.contains_focused(window, cx);
         let return_target = self.layout.toggle_sidebar();
         if !self.layout.sidebar().is_visible()
@@ -713,6 +749,7 @@ impl WorkbenchView {
     }
 
     fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quota_popover_open = false;
         if !self.layout.diff().is_visible()
             && matches!(&self.content, WorkbenchContent::Live { .. })
         {
@@ -753,21 +790,48 @@ impl WorkbenchView {
 
     fn set_appearance(&mut self, appearance: HarnAppearance, cx: &mut Context<Self>) {
         self.appearance = appearance;
-        let lifecycle = cx.global_mut::<crate::DesktopLifecycle>();
-        lifecycle.appearance = appearance;
-        if matches!(self.content, WorkbenchContent::Live { .. })
-            && let Err(error) = lifecycle
-                .prefs_store
-                .save(&crate::prefs::DesktopPrefs { appearance })
-        {
-            tracing::warn!(%error,"Failed to save desktop preferences");
-        }
+        cx.global_mut::<crate::DesktopLifecycle>().prefs.appearance = appearance;
+        self.save_preferences(cx);
         apply_harn_theme(self.appearance, cx);
         let palette = HarnPalette::for_appearance(self.appearance);
         self.review_state().apply_palette(palette, cx);
         cx.notify();
     }
 
+    fn save_preferences(&self, cx: &App) {
+        let lifecycle = cx.global::<crate::DesktopLifecycle>();
+        if matches!(self.content, WorkbenchContent::Live { .. })
+            && let Err(error) = lifecycle.prefs_store.save(&lifecycle.prefs)
+        {
+            tracing::warn!(%error,"Failed to save desktop preferences");
+        }
+    }
+
+    fn open_in_editor(
+        &mut self,
+        target: crate::editor::OpenTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quota_popover_open {
+            self.quota_popover_open = false;
+            cx.notify();
+        }
+        let pref = self.external_editor.clone();
+        let cache = cx.global::<crate::DesktopLifecycle>().launch_env.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = crate::editor::launch(pref, target, cache).await {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    window.push_notification(error.to_string(), cx)
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+impl WorkbenchView {
     fn toggle_turn_work(&mut self, turn_id: &str, cx: &mut Context<Self>) {
         let fixture = self.fixture_mut();
         let active_thread = fixture.catalog.thread(&fixture.active_thread_id);
@@ -823,6 +887,7 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.quota_popover_open = false;
         if self.fixture().active_workspace_id == workspace_id {
             return;
         }
@@ -842,6 +907,7 @@ impl WorkbenchView {
     }
 
     fn select_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.quota_popover_open = false;
         if self.fixture().active_thread_id == thread_id {
             return;
         }
@@ -904,7 +970,9 @@ impl WorkbenchView {
             }
         }
     }
+}
 
+impl WorkbenchView {
     fn reconcile_live_catalog(&mut self) {
         self.reconcile_navigation();
         self.reconcile_draft_accounts();
@@ -928,6 +996,7 @@ impl WorkbenchView {
         if self.escape_review(window, cx) {
             return true;
         }
+        #[cfg(any(debug_assertions, test))]
         if let WorkbenchContent::Fixture(fixture) = &mut self.content
             && fixture.review.escape_focused_inline_editor(window, cx)
         {
@@ -962,6 +1031,7 @@ impl WorkbenchView {
         false
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn handle_review_panel_action(
         &mut self,
         action: ReviewPanelAction,
@@ -990,7 +1060,8 @@ impl WorkbenchView {
             ReviewPanelAction::InlineCard(card_action) => {
                 self.handle_fixture_inline_card_action(card_action, window, cx);
             }
-            ReviewPanelAction::ToggleScopeMenu
+            ReviewPanelAction::OpenInEditor { .. }
+            | ReviewPanelAction::ToggleScopeMenu
             | ReviewPanelAction::SelectScope(_)
             | ReviewPanelAction::ClearTurnFilter
             | ReviewPanelAction::DismissTargetBanner
@@ -998,7 +1069,10 @@ impl WorkbenchView {
             | ReviewPanelAction::ViewTargetCurrentFile => {}
         }
     }
+}
 
+#[cfg(any(debug_assertions, test))]
+impl WorkbenchView {
     fn handle_fixture_inline_card_action(
         &mut self,
         action: InlineCardAction,
@@ -1077,6 +1151,7 @@ impl WorkbenchView {
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(any(debug_assertions, test))]
         let mono_font = self.fonts.mono.clone();
         let fixture = self.fixture_mut();
         let Some(turn) = fixture
@@ -1122,6 +1197,7 @@ impl Render for WorkbenchView {
         } else if !self.diff_is_overlay {
             self.enter_diff_overlay(_window, cx);
         }
+        #[cfg(any(debug_assertions, test))]
         let mono_font = self.fonts.mono.clone();
 
         if matches!(&self.content, WorkbenchContent::Live { .. }) {
@@ -1209,6 +1285,7 @@ impl Render for WorkbenchView {
                         neutral_stage_focus,
                         ..
                     } => self.render_live_stage(neutral_stage_focus, palette, cx),
+                    #[cfg(any(debug_assertions, test))]
                     WorkbenchContent::Fixture(f) => {
                         let chrome = StageChrome {
                             header: self.render_stage_header(palette, cx),
@@ -1233,6 +1310,7 @@ impl Render for WorkbenchView {
             max_budget_px,
         } = diff_presentation
         {
+            #[cfg(any(debug_assertions, test))]
             let fixture_chrome = DiffPanelChrome::fixture();
             split = split.child(
                 resizable_panel()
@@ -1243,6 +1321,7 @@ impl Render for WorkbenchView {
                         WorkbenchContent::Live { .. } => {
                             self.render_live_diff(diff_presentation, palette, cx)
                         }
+                        #[cfg(any(debug_assertions, test))]
                         WorkbenchContent::Fixture(f) => render_diff_panel(
                             &f.review,
                             &fixture_chrome,
@@ -1258,12 +1337,16 @@ impl Render for WorkbenchView {
         }
 
         let overlay_drawer = if let DiffPresentation::Overlay { width_px } = diff_presentation {
-            let mut fixture_chrome = DiffPanelChrome::fixture();
-            fixture_chrome.is_overlay = true;
+            #[cfg(any(debug_assertions, test))]
+            let fixture_chrome = DiffPanelChrome {
+                is_overlay: true,
+                ..DiffPanelChrome::fixture()
+            };
             let drawer_panel = match &self.content {
                 WorkbenchContent::Live { .. } => {
                     self.render_live_diff(diff_presentation, palette, cx)
                 }
+                #[cfg(any(debug_assertions, test))]
                 WorkbenchContent::Fixture(f) => render_diff_panel(
                     &f.review,
                     &fixture_chrome,
@@ -1331,13 +1414,18 @@ impl Render for WorkbenchView {
                 }),
             )
             .on_action(cx.listener(|this, _: &bindings::JumpBack, window, cx| {
-                if !window.has_focused_input(cx) {
+                if !window.has_focused_input(cx) && this.can_navigate(window, cx) {
                     this.jump_back(window, cx);
                 } else {
                     cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &bindings::NewThread, w, cx| this.new_thread(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &bindings::OpenWorkspaceInEditor, window, cx| {
+                    this.open_workspace_in_editor(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &bindings::NewWorkspace, window, cx| {
                 this.new_workspace(window, cx)
             }))
@@ -1357,6 +1445,7 @@ impl Render for WorkbenchView {
                     WorkbenchContent::Live { editor, .. } => {
                         editor.view.input.focus_handle(cx).is_focused(window)
                     }
+                    #[cfg(any(debug_assertions, test))]
                     WorkbenchContent::Fixture(f) => f
                         .conversation
                         .composer()
@@ -1405,7 +1494,7 @@ impl Render for WorkbenchView {
                     );
                     return;
                 }
-                if matches!(this.content, WorkbenchContent::Fixture(_))
+                if !matches!(this.content, WorkbenchContent::Live { .. })
                     || this.daemon.status().navigation.active_workspace.is_some()
                 {
                     this.focus_composer(window, cx);
@@ -1446,11 +1535,10 @@ impl Render for WorkbenchView {
                     mods.control && !mods.platform
                 };
                 if primary
-                    && !this.settings_open()
-                    && !this.batch_visible()
                     && !mods.alt
                     && !mods.shift
                     && let Ok(index @ 1..=9) = key.key.parse::<usize>()
+                    && this.can_navigate(window, cx)
                 {
                     this.select_tab(index - 1, window, cx);
                     cx.stop_propagation();
@@ -1463,6 +1551,7 @@ impl Render for WorkbenchView {
                 if event.keystroke.key.eq_ignore_ascii_case("enter") {
                     let guard = match &mut this.content {
                         WorkbenchContent::Live { editor, .. } => &mut editor.view.guard,
+                        #[cfg(any(debug_assertions, test))]
                         WorkbenchContent::Fixture(f) => f.conversation.input_guard_mut(),
                     };
                     guard.on_enter_key_up();
@@ -1481,6 +1570,7 @@ impl Render for WorkbenchView {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 fn format_composer_placeholder(
     catalog: &SampleCatalog,
     workspace_id: &str,

@@ -248,6 +248,7 @@ impl DiffHunkData {
     /// Builds a hunk from ordered `(kind, content)` entries and derives 1-based `old_line` /
     /// `new_line` numbers automatically.
     #[must_use]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn from_entries(
         old_start: u32,
         new_start: u32,
@@ -295,13 +296,7 @@ impl DiffHunkData {
     }
 
     /// Attaches an explicit hunk fingerprint to this hunk.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used in diff target fixtures and structured diff builders"
-        )
-    )]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
         self.hunk_fingerprint = fingerprint.into();
@@ -401,6 +396,7 @@ pub(crate) struct DiffFileData {
 impl DiffFileData {
     /// Constructs a textual file entry and computes `additions`/`deletions` directly from `hunks`.
     #[must_use]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn new_from_hunks(
         status: DiffFileKind,
         old_path: Option<String>,
@@ -534,6 +530,7 @@ impl DiffDocument {
     /// Creates a new snapshot with the supplied `revision` and ordered `files`, assigning
     /// collision-free viewer identities across the full file list.
     #[must_use]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn new(revision: DiffRevision, files: Vec<DiffFileData>) -> Self {
         Self::with_meta(revision, None, files)
     }

@@ -54,6 +54,7 @@ pub(super) struct Editor {
     pub(super) view: ComposerView,
     bands: HashMap<ThreadId, band::QueueBand>,
     follow_created: Option<ThreadId>,
+    new_thread_on_sync: Option<SessionGen>,
     active: Option<DraftKey>,
     book: DraftBook,
     choices: HashMap<WorkspaceId, Choices>,
@@ -91,6 +92,7 @@ impl Editor {
                 view: ComposerView::new(input),
                 bands: HashMap::new(),
                 follow_created: None,
+                new_thread_on_sync: None,
                 active: None,
                 book: Default::default(),
                 choices: Default::default(),
@@ -370,15 +372,16 @@ impl WorkbenchView {
 
     /// Opens a local draft without allocating a thread.
     pub(super) fn new_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open()
-            || self.modal.is_some()
-            || self.batch_visible()
-            || w.has_active_dialog(cx)
-            || crate::ui::composing(w, cx)
-        {
+        if !self.can_navigate(w, cx) {
             return;
         }
-        let Some(id) = self.daemon.status().navigation.active_workspace.clone() else {
+        let status = self.daemon.status();
+        let Some(id) = status.navigation.active_workspace.clone() else {
+            // A native menu reopen can dispatch before the first catalog has arrived.
+            self.editor_mut().new_thread_on_sync =
+                status.catalog.is_none().then_some(status.session);
+            self.quota_popover_open = false;
+            cx.notify();
             return;
         };
         self.reset_navigation();
@@ -390,8 +393,9 @@ impl WorkbenchView {
 
     fn switch_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let dest = self.destination();
-        let editor = self.editor_mut();
-        if editor.active != dest {
+        if self.editor().active != dest {
+            self.quota_popover_open = false;
+            let editor = self.editor_mut();
             // Change events persist every edit, including attachment-only buffers.
             editor.follow_created = None;
             editor.active = dest;
@@ -402,6 +406,12 @@ impl WorkbenchView {
 
     /// Brings the input, capabilities and delivery state to the same frame.
     pub(super) fn sync_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.daemon.status().synced
+            && let Some(session) = self.editor_mut().new_thread_on_sync.take()
+            && session == self.daemon.status().session
+        {
+            self.new_thread(w, cx);
+        }
         self.sync_bands();
         self.sync_delivery(cx);
         self.switch_draft(w, cx);

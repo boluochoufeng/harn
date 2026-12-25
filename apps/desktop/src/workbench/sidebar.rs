@@ -1,18 +1,21 @@
 //! Left spatial sidebar mirroring Harn Web's `SpatialSidebar` and `QuotaHud`.
 
+#[cfg(any(debug_assertions, test))]
+use gpui_kit::AnyElement;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName, IconNamed, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    WindowControlArea, div, px,
+    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WindowControlArea,
+    div, px,
 };
 
 use super::{WorkbenchContent, WorkbenchView};
 use crate::daemon::{ConnectedSyncState, DaemonConnectionState};
+#[cfg(any(debug_assertions, test))]
 use crate::fixtures::{SampleWorkspace, SampleWorkspaceKind};
 use crate::ui::{
     HarnAppearance, HarnPalette, PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, ThreadBadgeState,
@@ -20,6 +23,7 @@ use crate::ui::{
 };
 
 /// Visual cap on nested child worktree indentation inside the 260px sidebar.
+#[cfg(any(debug_assertions, test))]
 const MAX_FIXTURE_DEPTH: usize = 3;
 
 /// Supplies the spatial tree row independently of the navigation source.
@@ -48,7 +52,6 @@ impl WorkbenchView {
         palette: HarnPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let fixture = matches!(self.content, WorkbenchContent::Fixture(_));
         v_flex()
             .id("harn-sidebar")
             .track_focus(&self.sidebar_focus)
@@ -72,34 +75,37 @@ impl WorkbenchView {
                     .overflow_y_scrollbar()
                     .px_2()
                     .py_2p5()
-                    .child(self.render_env_header(fixture, palette, cx))
-                    .child(if fixture {
-                        self.fixture_rows(palette, cx)
-                    } else {
-                        let empty_projects = self
-                            .daemon
-                            .status()
-                            .catalog
-                            .as_ref()
-                            .is_some_and(|c| c.projects.is_empty());
-                        v_flex()
-                            .w_full()
-                            .child(self.live_rows(palette, cx))
-                            .when(empty_projects && self.daemon.status().synced, |el| {
-                                el.child(self.add_button("sidebar-empty-add-project", cx))
-                            })
-                            .into_any_element()
+                    .child(self.render_env_header(palette, cx))
+                    .child(match &self.content {
+                        #[cfg(any(debug_assertions, test))]
+                        WorkbenchContent::Fixture(_) => self.fixture_rows(palette, cx),
+                        WorkbenchContent::Live { .. } => {
+                            let empty_projects = self
+                                .daemon
+                                .status()
+                                .catalog
+                                .as_ref()
+                                .is_some_and(|c| c.projects.is_empty());
+                            v_flex()
+                                .w_full()
+                                .child(self.live_rows(palette, cx))
+                                .when(empty_projects && self.daemon.status().synced, |el| {
+                                    el.child(self.add_button("sidebar-empty-add-project", cx))
+                                })
+                                .into_any_element()
+                        }
                     }),
             )
             .child(self.render_quota_hud(palette, cx))
     }
 
-    fn render_env_header(
-        &self,
-        fixture: bool,
-        palette: HarnPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_env_header(&self, palette: HarnPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let fixture = !matches!(self.content, WorkbenchContent::Live { .. });
+        let environment_name = match &self.content {
+            #[cfg(any(debug_assertions, test))]
+            WorkbenchContent::Fixture(f) => f.catalog.environment_name.clone(),
+            WorkbenchContent::Live { .. } => "Local".to_owned(),
+        };
         let status = self.daemon.status();
         let connection = status.connection();
         let is_reconnecting = !fixture && status.retry_label().is_some();
@@ -122,7 +128,7 @@ impl WorkbenchView {
             }
         };
         let env_aria = if fixture {
-            format!("Local daemon · {}", self.fixture().catalog.environment_name)
+            format!("Local daemon · {environment_name}")
         } else {
             match connection {
                 DaemonConnectionState::Connected { snapshot, sync } => match sync {
@@ -163,7 +169,7 @@ impl WorkbenchView {
             }
         };
 
-        h_flex()
+        let header = h_flex()
             .mb(px(4.))
             .px(px(6.))
             .gap(px(4.))
@@ -198,11 +204,7 @@ impl WorkbenchView {
                             .text_size(px(12.))
                             .font_medium()
                             .text_color(palette.fg_muted)
-                            .child(if fixture {
-                                self.fixture().catalog.environment_name.clone()
-                            } else {
-                                "Local".to_owned()
-                            }),
+                            .child(environment_name),
                     )
                     .when_some(env_status_tag, |el, (tag, color)| {
                         el.child(
@@ -214,15 +216,17 @@ impl WorkbenchView {
                                 .child(tag),
                         )
                     }),
-            )
-            .when(fixture, |el| {
-                el.child(micro_icon_button(
-                    "env-add-project",
-                    IconName::Plus,
-                    palette,
-                ))
-            })
-            .when(!fixture && (is_offline || is_reconnecting), |el| {
+            );
+        #[cfg(any(debug_assertions, test))]
+        let header = header.when(fixture, |el| {
+            el.child(micro_icon_button(
+                "env-add-project",
+                IconName::Plus,
+                palette,
+            ))
+        });
+        header
+            .when(is_offline || is_reconnecting, |el| {
                 el.child(
                     h_flex()
                         .id("sidebar-env-reconnect")
@@ -270,6 +274,7 @@ impl WorkbenchView {
             })
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn fixture_rows(&self, palette: HarnPalette, cx: &mut Context<Self>) -> AnyElement {
         let workspaces = self.fixture().catalog.workspaces.clone();
         let project_collapsed = self.fixture().project_collapsed;
@@ -374,48 +379,49 @@ impl WorkbenchView {
             ),
         );
 
-        bar.child(
-            h_flex()
-                .gap(px(1.))
-                .child(
-                    icon_action_button("sidebar-search", IconName::Search, palette).when(
-                        matches!(self.content, WorkbenchContent::Live { .. }),
-                        |btn| {
-                            btn.on_click(cx.listener(|this, _, window, cx| {
-                                this.open_palette(window, cx);
-                            }))
-                        },
-                    ),
-                )
-                .child(
-                    icon_action_button(
-                        "sidebar-theme-toggle",
-                        match self.appearance {
-                            HarnAppearance::Dark => IconName::Sun,
-                            HarnAppearance::Light => IconName::Moon,
-                        },
-                        palette,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_theme(cx);
-                    })),
-                )
-                .when(matches!(self.content, WorkbenchContent::Fixture(_)), |el| {
-                    el.child(icon_action_button(
-                        "sidebar-new-thread",
-                        LucideIcon::SquarePen,
-                        palette,
-                    ))
-                })
-                .child(
-                    icon_action_button("sidebar-collapse-btn", IconName::PanelLeftClose, palette)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_sidebar(window, cx);
-                        })),
+        let controls = h_flex()
+            .gap(px(1.))
+            .child(
+                icon_action_button("sidebar-search", IconName::Search, palette).when(
+                    matches!(self.content, WorkbenchContent::Live { .. }),
+                    |btn| {
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            this.open_palette(window, cx);
+                        }))
+                    },
                 ),
-        )
+            )
+            .child(
+                icon_action_button(
+                    "sidebar-theme-toggle",
+                    match self.appearance {
+                        HarnAppearance::Dark => IconName::Sun,
+                        HarnAppearance::Light => IconName::Moon,
+                    },
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_theme(cx);
+                })),
+            );
+        #[cfg(any(debug_assertions, test))]
+        let controls = controls.when(matches!(self.content, WorkbenchContent::Fixture(_)), |el| {
+            el.child(icon_action_button(
+                "sidebar-new-thread",
+                LucideIcon::SquarePen,
+                palette,
+            ))
+        });
+        bar.child(controls.child(
+            icon_action_button("sidebar-collapse-btn", IconName::PanelLeftClose, palette).on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_sidebar(window, cx);
+                }),
+            ),
+        ))
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn render_workspace_row(
         &self,
         ws: SampleWorkspace,

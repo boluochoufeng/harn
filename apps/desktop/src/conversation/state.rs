@@ -6,7 +6,7 @@ use std::time::Instant;
 use gpui_kit::base::TextViewState;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
-use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window, px};
+use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
 
 use super::composer::ComposerView;
 use crate::composer::{ComposerInputGuard, SubmitTrigger};
@@ -15,29 +15,7 @@ use crate::fixtures::{
     SampleTurnStatus, SampleWorkStep,
 };
 
-/// Estimated height per unmeasured turn row (including inter-row spacing) for scrollbar sizing.
-const STAGE_ROW_ESTIMATE_HEIGHT_PX: f32 = 220.0;
-
-/// Uses a common estimate for unmeasured conversation rows.
-pub(super) fn new_scroller(count: usize, cx: &mut App) -> Entity<MessageScrollerState> {
-    cx.new(|cx| {
-        MessageScrollerState::new(count, cx)
-            .with_uniform_item_height(px(STAGE_ROW_ESTIMATE_HEIGHT_PX))
-    })
-}
-
-/// Materializes Markdown only when its virtual row is requested.
-pub(super) fn markdown_view<K: std::hash::Hash + Eq>(
-    views: &mut HashMap<K, Entity<TextViewState>>,
-    key: K,
-    source: &str,
-    cx: &mut App,
-) -> Entity<TextViewState> {
-    views
-        .entry(key)
-        .or_insert_with(|| cx.new(|cx| TextViewState::markdown(source, cx)))
-        .clone()
-}
+use super::scroll::{markdown_view, new_scroller};
 
 /// Encapsulated state for the center conversation reading stage and floating Composer input.
 pub(crate) struct ConversationState {

@@ -5,24 +5,30 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
+#[cfg(any(debug_assertions, test))]
+use gpui_kit::component::diff::DiffLineRange;
 use gpui_kit::component::diff::{
-    DiffEvent, DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide as KitDiffSide,
-    DiffState,
+    DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide as KitDiffSide, DiffState,
 };
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, HighlightStyle,
     SharedString, Subscription, Window,
 };
+#[cfg(any(debug_assertions, test))]
 use harn_protocol::{DiffScope, ExpectedAnchor, WorkspaceId};
 
-use super::cards::{InlineCardAction, InlineCardSnapshot, InlineEditorKey};
+#[cfg(any(debug_assertions, test))]
+use super::cards::InlineCardSnapshot;
+use super::cards::{InlineCardAction, InlineEditorKey};
+#[cfg(any(debug_assertions, test))]
+use super::model::{AddAnnotationCheck, ResolvedAnnotationAnchor, resolve_add_annotation_range};
 use super::model::{
-    AddAnnotationCheck, DiffAnchorSide, DiffDocument, DiffFileKey, DiffSelectionSnapshot,
-    ResolvedAnnotationAnchor, SelectionIneligibleReason, ViewerPath, resolve_add_annotation_range,
-    resolve_selection_snapshot,
+    DiffAnchorSide, DiffDocument, DiffFileKey, DiffSelectionSnapshot, SelectionIneligibleReason,
+    ViewerPath, resolve_selection_snapshot,
 };
 use super::panel::{DiffFileMeta, build_diff_file_meta};
+#[cfg(any(debug_assertions, test))]
 use super::target::{DiffLineTarget, TargetResolution, resolve_diff_target};
 use crate::ui::{HarnPalette, highlight_code_4hue};
 
@@ -34,6 +40,7 @@ struct InlineEditorEntry {
 
 /// Stored inline review note rendered beneath its anchored diff line when conservatively verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(debug_assertions, test))]
 pub(crate) struct InlineNoteRecord {
     /// Stable note identifier.
     pub(crate) id: String,
@@ -63,6 +70,7 @@ pub(crate) struct InlineNoteRecord {
 
 /// Active unsaved inline draft anchored beneath a diff line.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(debug_assertions, test))]
 pub(crate) struct InlineDraftRecord {
     /// Monotonic draft identifier backing [`InlineEditorKey::NewDraft`].
     pub(crate) id: u64,
@@ -100,9 +108,13 @@ pub(crate) struct ReviewState {
     selection_notice: Option<SelectionIneligibleReason>,
     collapsed_keys: HashSet<DiffFileKey>,
     focus_handle: FocusHandle,
+    #[cfg(any(debug_assertions, test))]
     next_draft_id: u64,
+    #[cfg(any(debug_assertions, test))]
     next_note_id: u64,
+    #[cfg(any(debug_assertions, test))]
     notes: Vec<InlineNoteRecord>,
+    #[cfg(any(debug_assertions, test))]
     drafts: Vec<InlineDraftRecord>,
     editors: HashMap<InlineEditorKey, InlineEditorEntry>,
     target_highlight: Option<ActiveTargetHighlight>,
@@ -189,9 +201,13 @@ impl ReviewState {
                 selection_notice: None,
                 collapsed_keys: HashSet::new(),
                 focus_handle,
+                #[cfg(any(debug_assertions, test))]
                 next_draft_id: 0,
+                #[cfg(any(debug_assertions, test))]
                 next_note_id: 0,
+                #[cfg(any(debug_assertions, test))]
                 notes: Vec::new(),
+                #[cfg(any(debug_assertions, test))]
                 drafts: Vec::new(),
                 editors: HashMap::new(),
                 target_highlight: None,
@@ -232,6 +248,7 @@ impl ReviewState {
 
         // Re-resolve saved notes and drafts conservatively against the replacement document while
         // preserving persistent editor entities and unsaved text.
+        #[cfg(any(debug_assertions, test))]
         self.remap_inline_entries_after_document_update();
 
         let collapsed_viewer_paths: Vec<SharedString> = self
@@ -410,6 +427,7 @@ impl ReviewState {
 
     /// Validates a native `Diff::on_add_annotation` callback and opens an inline draft editor when
     /// eligible; records an inline notice when blocked by an ineligible selection.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn handle_add_annotation<V: 'static>(
         &mut self,
         clicked_range: &DiffLineRange,
@@ -440,6 +458,7 @@ impl ReviewState {
 
     /// Opens a persistent inline new-note draft beneath `anchor.end_line` without calling
     /// `DiffState::set_files`.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn open_inline_draft<V: 'static>(
         &mut self,
         anchor: ResolvedAnnotationAnchor,
@@ -464,19 +483,14 @@ impl ReviewState {
     }
 
     /// Adds a saved inline review note directly without calling `DiffState::set_files`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "seeds inline review notes into the inspector card list"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn insert_inline_note(&mut self, note: InlineNoteRecord) {
         self.notes.push(note);
     }
 
     /// Opens inline edit mode for an existing saved note, preserving its persistent `TextareaState`
     /// in the editor pool.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn start_inline_edit<V: 'static>(
         &mut self,
         note_id: &str,
@@ -505,6 +519,7 @@ impl ReviewState {
 
     /// Commits a local inline draft or edit session, validating non-empty body and returning focus
     /// to `diff_state` without invoking `DiffState::set_files`.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn save_inline_editor(
         &mut self,
         key: &InlineEditorKey,
@@ -576,6 +591,7 @@ impl ReviewState {
         cx: &mut App,
     ) -> bool {
         let removed_editor = self.editors.remove(key).is_some();
+        #[cfg(any(debug_assertions, test))]
         let removed_draft = if let InlineEditorKey::NewDraft(draft_id) = key {
             let before = self.drafts.len();
             self.drafts.retain(|d| d.id != *draft_id);
@@ -583,6 +599,8 @@ impl ReviewState {
         } else {
             false
         };
+        #[cfg(not(any(debug_assertions, test)))]
+        let removed_draft = false;
         if removed_editor || removed_draft {
             window.focus(&self.diff_state.focus_handle(cx), cx);
             true
@@ -592,6 +610,7 @@ impl ReviewState {
     }
 
     /// Removes a saved inline note and any open editor attached to it.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn delete_inline_note(&mut self, note_id: &str) -> bool {
         let before = self.notes.len();
         self.notes.retain(|note| note.id != note_id);
@@ -625,6 +644,7 @@ impl ReviewState {
 
     /// Cancels only the currently focused inline editor (never touching hidden or unfocused drafts)
     /// and returns focus to `diff_state`.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn escape_focused_inline_editor(
         &mut self,
         window: &mut Window,
@@ -639,6 +659,7 @@ impl ReviewState {
     /// Builds immutable [`InlineCardSnapshot`]s for mounted notes and drafts before `Diff::render`
     /// so `render_annotation` never creates entities or reads mutable state during painting.
     #[must_use]
+    #[cfg(any(debug_assertions, test))]
     pub(super) fn inline_card_snapshots(&self) -> Vec<InlineCardSnapshot> {
         let mut cards = Vec::with_capacity(self.notes.len() + self.drafts.len());
         for note in self.notes.iter().filter(|note| note.mounted) {
@@ -750,7 +771,6 @@ impl ReviewState {
     }
 
     /// Returns the latest resolved dual-side Diff selection snapshot, if any.
-    #[cfg(test)]
     #[must_use]
     pub(crate) const fn selection(&self) -> Option<&DiffSelectionSnapshot> {
         self.selection.as_ref()
@@ -843,6 +863,7 @@ impl ReviewState {
     /// Uniquely confirmed matches relocate their mounted viewer coordinates; unconfirmed or
     /// ambiguous entries are withheld (`mounted = false` / `stale = true`) without losing text or
     /// persistent editor entities.
+    #[cfg(any(debug_assertions, test))]
     fn remap_inline_entries_after_document_update(&mut self) {
         let workspace_id = self.document.meta.as_ref().map_or_else(
             || WorkspaceId::try_new("fixture").expect("literal fixture workspace id is valid"),

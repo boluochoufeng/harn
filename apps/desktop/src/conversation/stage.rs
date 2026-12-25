@@ -6,13 +6,12 @@ use super::turn::render_turn;
 use crate::composer::SubmitTrigger;
 use crate::fixtures::{SampleThread, SampleTurn};
 use crate::ui::HarnPalette;
-use gpui_kit::base::{ElementExt as _, TextViewState};
-use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::base::TextViewState;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StyleRefinement, Styled as _, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
 /// Interactive action emitted from the center conversation reading stage, turns, or composer.
@@ -63,7 +62,7 @@ pub(crate) fn render_stage<V: 'static>(
     on_action: fn(&mut V, ConversationAction, &mut Window, &mut Context<V>),
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    let scroller = reading_scroller(
+    let scroller = super::reading_scroller(
         conversation.stage_scroller(),
         palette,
         render_row,
@@ -155,52 +154,5 @@ pub(crate) fn render_turn_row<V: 'static>(
             on_action,
             cx,
         )))
-        .into_any_element()
-}
-
-/// Shares virtualization, tail following and selection across conversation sources.
-pub(crate) fn reading_scroller<V: 'static>(
-    state: &Entity<gpui_kit::component::message_scroller::MessageScrollerState>,
-    palette: HarnPalette,
-    render_row: fn(&mut V, usize, HarnPalette, &mut Context<V>) -> AnyElement,
-    layout: super::ReadingLayout,
-    cx: &mut Context<V>,
-) -> AnyElement {
-    let weak_view = cx.entity().downgrade();
-    let list_style = StyleRefinement::default()
-        .pt(px(24.))
-        .pb(px(if layout.active { 0. } else { 24. }))
-        .pl(px(layout.gutter))
-        .pr(px(layout.gutter));
-
-    let scroller = MessageScroller::new(
-        "stage-reading-scroll",
-        state.clone(),
-        move |index, _window, cx| {
-            let Some(view) = weak_view.upgrade() else {
-                return div().into_any_element();
-            };
-            view.update(cx, |this, cx| render_row(this, index, palette, cx))
-        },
-    )
-    .jump_button(layout.show_jump_button())
-    .with_list_style(list_style)
-    .with_bottom_fade(palette.canvas)
-    .with_jump_button_label("Jump to latest")
-    .with_jump_button_renderer(move |button| {
-        button
-            .label("Jump to latest")
-            .px_3()
-            .h(px(30.))
-            .bg(palette.elevated)
-            .border_color(palette.border_strong)
-            .text_color(palette.fg)
-    })
-    .size_full();
-
-    div()
-        .size_full()
-        .child(scroller)
-        .contain_text_selection("stage-reading-selection")
         .into_any_element()
 }

@@ -475,6 +475,7 @@ impl WorkbenchView {
     pub(super) fn reader_mut(&mut self) -> Option<&mut LiveReader> {
         match &mut self.content {
             super::WorkbenchContent::Live { reader, .. } => Some(reader),
+            #[cfg(any(debug_assertions, test))]
             _ => None,
         }
     }

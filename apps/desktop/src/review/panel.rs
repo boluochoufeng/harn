@@ -19,7 +19,7 @@ use gpui_kit::{
 use harn_protocol::DiffScope;
 
 use super::cards::{InlineCardAction, InlineCardDispatch, InlineCardSnapshot, render_inline_card};
-use super::model::{DiffAnchorSide, DiffDocument};
+use super::model::{DiffAnchorSide, DiffDocument, DiffFileKey, DiffFileKind, DiffRevision};
 use super::state::ReviewState;
 use super::target::format_diff_scope_label;
 use crate::ui::{HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button};
@@ -27,6 +27,15 @@ use crate::ui::{HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button};
 /// Interactive action emitted from the right Diff inspector panel or its inline review cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReviewPanelAction {
+    /// Opens a non-deleted, unambiguous workspace file in the configured external editor.
+    OpenInEditor {
+        /// Identifies the rendered document.
+        revision: DiffRevision,
+        /// Binds the action to a business identity independent of the viewer path.
+        file_key: DiffFileKey,
+        /// Targets the first selected new-side line when present.
+        line: Option<u32>,
+    },
     /// Generate or reload the next Diff snapshot.
     Refresh,
     /// Collapse the Diff inspector panel.
@@ -98,6 +107,8 @@ pub(crate) struct TargetBannerDisplay {
 /// Mode-specific chrome metadata supplied to [`render_diff_panel`].
 #[derive(Debug, Clone)]
 pub(crate) struct DiffPanelChrome<'a> {
+    /// Enables local editor actions when a live workspace is present.
+    pub(crate) can_open_in_editor: bool,
     /// Active comparison scope.
     pub(crate) active_scope: DiffScope,
     /// Base ref label for `AgainstBase` (for example `"main"`).
@@ -129,11 +140,13 @@ pub(crate) struct DiffPanelChrome<'a> {
     pub(crate) is_overlay: bool,
 }
 
+#[cfg(any(debug_assertions, test))]
 impl DiffPanelChrome<'_> {
     /// Returns default chrome for offline fixture snapshots.
     #[must_use]
     pub(crate) const fn fixture() -> Self {
         Self {
+            can_open_in_editor: false,
             active_scope: DiffScope::WorkingTree,
             base_ref: None,
             scope_interactive: false,
@@ -155,6 +168,9 @@ impl DiffPanelChrome<'_> {
 /// Per-file display metadata preserved from [`DiffDocument`] and indexed by [`super::model::ViewerPath`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DiffFileMeta {
+    file_key: DiffFileKey,
+    revision: DiffRevision,
+    can_open_in_editor: bool,
     /// Real user-facing file path label (`old → new` on renames), free of virtual prefixes.
     pub(super) display_label: SharedString,
     /// Total added lines reported for the file.
@@ -175,6 +191,11 @@ pub(super) fn build_diff_file_meta(doc: &DiffDocument) -> Rc<HashMap<String, Dif
         map.insert(
             identity.primary_path.as_str().to_owned(),
             DiffFileMeta {
+                file_key: identity.file_key.clone(),
+                revision: doc.revision,
+                can_open_in_editor: !identity.ambiguous_key
+                    && file.status != DiffFileKind::Deleted
+                    && file.new_path.is_some(),
                 display_label: SharedString::from(file.header_label()),
                 additions: file.additions,
                 deletions: file.deletions,
@@ -209,6 +230,15 @@ pub(crate) fn render_diff_panel<V: 'static>(
     let header_mono = mono_font.clone();
     let card_mono = mono_font.clone();
     let banner_mono = mono_font.clone();
+    let owner = cx.weak_entity();
+    let can_open = chrome.can_open_in_editor;
+    let selected_line = review.selection().and_then(|selection| {
+        let line = selection
+            .lines
+            .iter()
+            .find_map(|l| l.new_line.filter(|n| *n > 0))?;
+        Some((selection.revision, selection.file_key.clone(), line))
+    });
     let header_meta = Rc::clone(review.file_meta());
     let notice_meta = Rc::clone(review.file_meta());
     let (total_add, total_del) = review.total_stats();
@@ -227,7 +257,10 @@ pub(crate) fn render_diff_panel<V: 'static>(
 
     let (header, footer, card_snapshots) = match live {
         Some(panel) => (Some(panel.header), Some(panel.footer), panel.cards),
+        #[cfg(any(debug_assertions, test))]
         None => (None, None, review.inline_card_snapshots()),
+        #[cfg(not(any(debug_assertions, test)))]
+        None => unreachable!("live panels always supply annotation controls"),
     };
     let diff_annotations: Vec<DiffAnnotation> = card_snapshots
         .iter()
@@ -462,12 +495,21 @@ pub(crate) fn render_diff_panel<V: 'static>(
                         })
                     })
                     .render_header(move |file, _window, _cx| {
-                        render_diff_file_header(
-                            file,
-                            header_meta.get(file.path().as_str()),
-                            palette,
-                            header_mono.clone(),
-                        )
+                        let meta = header_meta.get(file.path().as_str());
+                        let open = meta.filter(|m| can_open && m.can_open_in_editor).map(|m| {
+                            let line = selected_line.as_ref().and_then(|(revision, key, line)| {
+                                (*revision == m.revision && key == &m.file_key).then_some(*line)
+                            });
+                            render_open_button(
+                                file.path(),
+                                m,
+                                line,
+                                palette,
+                                owner.clone(),
+                                on_action,
+                            )
+                        });
+                        render_diff_file_header(file, meta, open, palette, header_mono.clone())
                     })
                     .notice(move |file, _window, _cx| {
                         render_diff_file_notice(
@@ -1007,9 +1049,53 @@ fn render_target_banner<V: 'static>(
     box_el.into_any_element()
 }
 
+fn render_open_button<V: 'static>(
+    path: &str,
+    meta: &DiffFileMeta,
+    line: Option<u32>,
+    palette: HarnPalette,
+    owner: gpui_kit::WeakEntity<V>,
+    on_action: fn(&mut V, ReviewPanelAction, &mut Window, &mut Context<V>),
+) -> AnyElement {
+    let action = ReviewPanelAction::OpenInEditor {
+        revision: meta.revision,
+        file_key: meta.file_key.clone(),
+        line,
+    };
+
+    let (id, label) = match line {
+        Some(n) => ("diff-open-selected-line".to_owned(), format!("Open L{n}")),
+        None => (format!("diff-open-file-{path}"), "Open".to_owned()),
+    };
+    h_flex()
+        .id(id)
+        .aria_label(label.clone())
+        .test_support()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(2.))
+        .rounded_md()
+        .cursor_pointer()
+        .text_size(px(11.))
+        .text_color(palette.fg_2)
+        .bg(palette.elevated_2)
+        .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = owner.update(cx, |view, cx| on_action(view, action.clone(), window, cx));
+        })
+        .child(label)
+        .into_any_element()
+}
+
 fn render_diff_file_header(
     file: &DiffFile,
     meta: Option<&DiffFileMeta>,
+    open: Option<AnyElement>,
     palette: HarnPalette,
     mono_font: SharedString,
 ) -> AnyElement {
@@ -1088,6 +1174,7 @@ fn render_diff_file_header(
                     ),
             )
         }))
+        .children(open)
         .into_any_element()
 }
 

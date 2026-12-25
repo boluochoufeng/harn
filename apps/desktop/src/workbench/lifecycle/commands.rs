@@ -22,6 +22,8 @@ use harn_protocol::{ProjectId, ThreadId, WorkspaceId};
 pub(super) enum PaletteCommand {
     Thread(ThreadId),
     Workspace(WorkspaceId),
+    /// Opens the local checkout even while daemon writes are unavailable.
+    OpenInEditor(WorkspaceId),
     Add,
     Create(ProjectId, Option<WorkspaceId>),
     Remove(Target),
@@ -52,6 +54,7 @@ impl PaletteCommand {
     fn label(&self) -> &'static str {
         match self {
             Self::Thread(_) | Self::Workspace(_) => "Jump to workspace",
+            Self::OpenInEditor(_) => "Open Workspace in Editor",
             Self::Add => "Add Project",
             Self::Create(_, None) => "New Workspace",
             Self::Create(_, Some(_)) => "Create Child Worktree",
@@ -74,7 +77,7 @@ impl PaletteCommand {
                     .is_none()
                     .then_some("Thread removed");
             }
-            Self::Workspace(id) => {
+            Self::Workspace(id) | Self::OpenInEditor(id) => {
                 return catalog
                     .and_then(|c| c.workspace(id))
                     .is_none()
@@ -191,6 +194,7 @@ impl Palette {
             actions.push(Create(project.clone(), None));
             if let Some(id) = workspace {
                 actions.push(Create(project.clone(), Some(id.clone())));
+                actions.push(OpenInEditor(id.clone()));
             }
             actions.push(Remove(Target::Project(project.clone())));
             if let Some(id) = workspace {
@@ -268,6 +272,11 @@ fn menu(
         };
         for cmd in &commands {
             let (label, disabled) = cmd.display(view.read(cx).daemon.status());
+            let label = if matches!(cmd, PaletteCommand::OpenInEditor(_)) && !disabled {
+                "Open in Editor".to_owned()
+            } else {
+                label
+            };
             let mut item = PopupMenuItem::new(label).disabled(disabled);
             if matches!(cmd, PaletteCommand::Remove(_)) {
                 item = item.danger();
@@ -315,6 +324,7 @@ impl WorkbenchView {
             cx.weak_entity(),
             vec![
                 PaletteCommand::Create(project.clone(), Some(id.clone())),
+                PaletteCommand::OpenInEditor(id.clone()),
                 PaletteCommand::Remove(Target::Workspace(id.clone())),
             ],
         )
@@ -331,13 +341,29 @@ impl WorkbenchView {
         )
     }
 
-    /// Opens the project registration dialog when the daemon catalog is synchronized.
+    /// Opens the active checkout by catalog identity without a daemon write.
+    pub(in crate::workbench) fn open_workspace_in_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, Some(id))) = project_context(self.daemon.status()) {
+            self.execute(PaletteCommand::OpenInEditor(id.clone()), window, cx);
+        } else if self.can_navigate(window, cx) && self.quota_popover_open {
+            self.quota_popover_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Allows the native menu to present the form while a reopened window synchronizes.
     pub(in crate::workbench) fn open_add_project(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.execute(PaletteCommand::Add, window, cx);
+        if self.can_navigate(window, cx) {
+            self.present(Form::Add(ProjectForm::new(window, cx)), window, cx);
+        }
     }
 
     /// Disables registration while the subscription is read-only.
@@ -448,9 +474,24 @@ impl WorkbenchView {
                 self.daemon.select_workspace(&id, cx);
                 self.focus_active_center(window, cx);
             }
-            PaletteCommand::Add => {
-                self.present(Form::Add(ProjectForm::new(window, cx)), window, cx)
+            PaletteCommand::OpenInEditor(id) => {
+                if let Some(ws) = self
+                    .daemon
+                    .status()
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.workspace(&id))
+                {
+                    self.open_in_editor(
+                        crate::editor::OpenTarget::Workspace {
+                            root: ws.path.as_str().into(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
             }
+            PaletteCommand::Add => self.open_add_project(window, cx),
             PaletteCommand::Create(project, parent) => self.present(
                 Form::Create(Create::new(
                     project,

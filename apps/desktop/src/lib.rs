@@ -5,7 +5,9 @@ mod composer;
 mod conversation;
 mod daemon;
 mod decision;
+mod editor;
 mod env;
+#[cfg(any(debug_assertions, test))]
 mod fixtures;
 mod prefs;
 mod provider;
@@ -13,6 +15,13 @@ mod queue;
 mod review;
 mod timeline;
 mod ui;
+#[cfg_attr(
+    not(any(debug_assertions, test)),
+    expect(
+        irrefutable_let_patterns,
+        reason = "live content guards become irrefutable when the fixture variant is compiled out"
+    )
+)]
 mod workbench;
 mod worker;
 
@@ -22,19 +31,30 @@ use gpui_kit::{
 };
 use tracing_subscriber::EnvFilter;
 
-use crate::ui::{HarnAppearance, HarnAssets, apply_harn_theme};
+#[cfg(all(test, target_os = "macos"))]
+use crate::ui::HarnAppearance;
+use crate::ui::{HarnAssets, apply_harn_theme};
 use crate::workbench::{WorkbenchView, configure_app_bindings};
 
 /// Keeps window-independent launch intent and appearance across Dock reopens.
 #[derive(Default)]
 struct DesktopLifecycle {
     prefs_store: prefs::PrefsStore,
-    appearance: HarnAppearance,
+    prefs: prefs::DesktopPrefs,
     daemon_stopped_by_user: bool,
     launch_env: env::LaunchEnvCache,
 }
 
 impl gpui_kit::Global for DesktopLifecycle {}
+
+#[derive(Clone, Copy)]
+enum Startup {
+    Live,
+    #[cfg(all(test, target_os = "macos"))]
+    Disconnected,
+    #[cfg(any(debug_assertions, test))]
+    Fixture(fixtures::WorkbenchScenario),
+}
 
 /// Initial logical window width in pixels.
 const INITIAL_WINDOW_WIDTH_PX: f32 = 1380.0;
@@ -60,7 +80,10 @@ pub struct StartupError(String);
 /// Returns [`StartupError`] when the selected fixture scenario is invalid.
 pub fn run() -> Result<(), StartupError> {
     init_tracing();
-    let scenario = fixtures::WorkbenchScenario::from_env()?;
+    #[cfg(any(debug_assertions, test))]
+    let scenario = fixtures::WorkbenchScenario::from_env()?.map_or(Startup::Live, Startup::Fixture);
+    #[cfg(not(any(debug_assertions, test)))]
+    let scenario = Startup::Live;
 
     let app = gpui_kit::application().with_assets(HarnAssets);
     #[cfg(target_os = "macos")]
@@ -74,7 +97,7 @@ pub fn run() -> Result<(), StartupError> {
     });
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        let prefs_store = if scenario.is_none() {
+        let prefs_store = if matches!(scenario, Startup::Live) {
             prefs::PrefsStore::system()
         } else {
             prefs::PrefsStore::default()
@@ -83,12 +106,12 @@ pub fn run() -> Result<(), StartupError> {
         apply_harn_theme(prefs.appearance, cx);
         cx.set_global(DesktopLifecycle {
             prefs_store,
-            appearance: prefs.appearance,
+            prefs,
             ..Default::default()
         });
         configure_app_bindings(cx);
         #[cfg(target_os = "macos")]
-        register_settings_reopen(scenario, cx);
+        register_menu_reopen(scenario, cx);
         #[cfg(not(target_os = "macos"))]
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
@@ -102,8 +125,8 @@ pub fn run() -> Result<(), StartupError> {
 }
 
 #[cfg(target_os = "macos")]
-fn register_settings_reopen(scenario: Option<fixtures::WorkbenchScenario>, cx: &mut App) {
-    fn register<A: gpui_kit::Action>(scenario: Option<fixtures::WorkbenchScenario>, cx: &mut App) {
+fn register_menu_reopen(scenario: Startup, cx: &mut App) {
+    fn register<A: gpui_kit::Action>(scenario: Startup, cx: &mut App) {
         cx.on_action(move |action: &A, cx| {
             if cx.windows().is_empty() {
                 open_workbench(scenario, Some(action.boxed_clone()), cx);
@@ -111,13 +134,16 @@ fn register_settings_reopen(scenario: Option<fixtures::WorkbenchScenario>, cx: &
         });
     }
 
+    register::<workbench::NewThread>(scenario, cx);
+    register::<workbench::AddProject>(scenario, cx);
+    register::<workbench::OpenPalette>(scenario, cx);
     register::<workbench::OpenSettings>(scenario, cx);
     register::<workbench::OpenGeneralSettings>(scenario, cx);
     register::<workbench::OpenDaemonSettings>(scenario, cx);
 }
 
 fn open_workbench(
-    scenario: Option<fixtures::WorkbenchScenario>,
+    scenario: Startup,
     initial_action: Option<Box<dyn gpui_kit::Action>>,
     cx: &mut App,
 ) {
@@ -160,20 +186,20 @@ fn init_tracing() {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    //! Exercises native Settings actions with no window to receive them.
+    //! Exercises native menu actions with no window to receive them.
 
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Action, TestAppContext};
 
     #[gpui_kit::test]
-    fn settings_actions_reopen_the_requested_section(cx: &mut TestAppContext) {
+    fn menu_actions_reopen_the_requested_surface(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(DesktopLifecycle::default());
             apply_harn_theme(HarnAppearance::Dark, cx);
             configure_app_bindings(cx);
-            register_settings_reopen(Some(fixtures::WorkbenchScenario::baseline()), cx);
+            register_menu_reopen(Startup::Disconnected, cx);
         });
         for (action, section) in [
             (
@@ -182,6 +208,9 @@ mod tests {
             ),
             (&workbench::OpenGeneralSettings, "settings-theme-light"),
             (&workbench::OpenDaemonSettings, "daemon-status-badge"),
+            (&workbench::OpenPalette, "command-palette"),
+            (&workbench::AddProject, "project-path"),
+            (&workbench::NewThread, "live-connection"),
         ] {
             cx.update(|cx| {
                 assert!(cx.windows().is_empty());

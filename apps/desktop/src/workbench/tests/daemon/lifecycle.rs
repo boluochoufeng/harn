@@ -2,6 +2,7 @@
 
 mod annotations;
 mod composing;
+mod editor;
 mod interaction;
 mod navigation;
 mod providers;
@@ -1767,7 +1768,7 @@ fn settings_narrow_window_arbitrates_navigation_and_persists_theme(cx: &mut Test
     d.cx.update(|_, cx| {
         let app = cx.global::<DesktopLifecycle>();
         assert_eq!(app.prefs_store.load().appearance, HarnAppearance::Light);
-        assert_eq!(app.appearance, HarnAppearance::Light);
+        assert_eq!(app.prefs.appearance, HarnAppearance::Light);
         assert_eq!(d.view.read(cx).appearance, HarnAppearance::Light);
     });
     d.primary("shift-t");

@@ -679,6 +679,7 @@ fn init_daemon_bootstrap(
     cache: &LaunchEnvCache,
 ) -> (Option<ClientConfig>, DaemonStatusModel, Option<BridgePair>) {
     let (config, auto_connect, launch) = match daemon {
+        #[cfg(any(debug_assertions, test))]
         DaemonBootstrap::Disabled => {
             return (
                 None,

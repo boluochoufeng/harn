@@ -9,6 +9,8 @@ mod writes;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use crate::editor::OpenTarget;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AnyElement, App, Context, Focusable as _, IntoElement as _, Task, Window};
 use harn_protocol::{
     AnnotationId, AnnotationStatus, DiffAnnotation, DiffDetail, DiffScope, WorkspaceDiffParams,
@@ -19,7 +21,7 @@ use super::layout::{DiffPresentation, PaneId, PanelVisibility};
 use super::{WorkbenchContent, WorkbenchView};
 use crate::daemon::{Brief, Operation, ProjectionGen, SessionGen};
 use crate::review::{
-    ActiveTargetHighlight, CollapseAction, DiffDocument, DiffFileKey, DiffJumpTarget,
+    ActiveTargetHighlight, CollapseAction, DiffDocument, DiffFileKey, DiffFileKind, DiffJumpTarget,
     DiffPanelChrome, DiffRevision, LiveReconcileState, NavIntentId, OpenIntent, PanelExposure,
     RequestPlan, RequestSeq, ReviewPanelAction, ReviewState, ReviewStore, SyncState,
     TargetBannerDisplay, TargetBannerKind, TargetResolution, TurnFilterDisplay, UnresolvedReason,
@@ -350,6 +352,7 @@ impl WorkbenchView {
     pub(super) fn live_review(&self) -> Option<&LiveReview> {
         match &self.content {
             WorkbenchContent::Live { review, .. } => Some(review),
+            #[cfg(any(debug_assertions, test))]
             WorkbenchContent::Fixture(_) => None,
         }
     }
@@ -358,6 +361,7 @@ impl WorkbenchView {
     pub(super) fn live_review_mut(&mut self) -> Option<&mut LiveReview> {
         match &mut self.content {
             WorkbenchContent::Live { review, .. } => Some(review),
+            #[cfg(any(debug_assertions, test))]
             WorkbenchContent::Fixture(_) => None,
         }
     }
@@ -366,6 +370,7 @@ impl WorkbenchView {
     pub(super) fn review_state(&self) -> &ReviewState {
         match &self.content {
             WorkbenchContent::Live { review, .. } => &review.view,
+            #[cfg(any(debug_assertions, test))]
             WorkbenchContent::Fixture(f) => &f.review,
         }
     }
@@ -374,6 +379,7 @@ impl WorkbenchView {
     pub(super) fn review_state_mut(&mut self) -> &mut ReviewState {
         match &mut self.content {
             WorkbenchContent::Live { review, .. } => &mut review.view,
+            #[cfg(any(debug_assertions, test))]
             WorkbenchContent::Fixture(f) => &mut f.review,
         }
     }
@@ -560,6 +566,7 @@ impl WorkbenchView {
         if self.live_review().is_none() {
             return;
         }
+        self.quota_popover_open = false;
         self.cancel_restore();
         let opened = self.layout.open_diff();
         if opened
@@ -660,8 +667,37 @@ impl WorkbenchView {
         self.open_live_diff_with_intent(OpenIntent::ReadOnlyNavigate, window, cx);
     }
 
-    /// Dispatches actions from the live Diff inspector header, scope menu, target banner, and
-    /// inline cards.
+    fn editor_file_target(
+        &self,
+        revision: DiffRevision,
+        key: &DiffFileKey,
+        line: Option<u32>,
+    ) -> Option<OpenTarget> {
+        let status = self.daemon.status();
+        let workspace = status.navigation.active_workspace.as_ref()?;
+        let review = self.live_review()?;
+        let document = review.view.document();
+        if review.active_workspace.as_ref() != Some(workspace)
+            || &document.meta.as_ref()?.workspace_id != workspace
+            || document.revision != revision
+        {
+            return None;
+        }
+        let index = document.unique_index_by_key(key)?;
+        let file = &document.files[index];
+        if document.viewer_identity(index)?.ambiguous_key || file.status == DiffFileKind::Deleted {
+            return None;
+        }
+        let rel_path = file.new_path.as_deref()?;
+        let checkout = status.catalog.as_ref()?.workspace(workspace)?;
+        Some(OpenTarget::File {
+            workspace_root: checkout.path.as_str().into(),
+            rel_path: rel_path.to_owned(),
+            line,
+        })
+    }
+
+    /// Dispatches actions from the live Diff inspector and its inline cards.
     pub(super) fn handle_live_review_action(
         &mut self,
         action: ReviewPanelAction,
@@ -672,6 +708,20 @@ impl WorkbenchView {
             return;
         }
         match action {
+            ReviewPanelAction::OpenInEditor {
+                revision,
+                file_key,
+                line,
+            } => {
+                if !self.can_navigate(window, cx) {
+                    return;
+                }
+                if let Some(target) = self.editor_file_target(revision, &file_key, line) {
+                    self.open_in_editor(target, window, cx);
+                } else {
+                    window.push_notification("This diff file is no longer available to open.", cx);
+                }
+            }
             ReviewPanelAction::Close => self.toggle_diff(window, cx),
             ReviewPanelAction::Refresh => {
                 if !self.daemon.status().synced {
@@ -914,6 +964,7 @@ impl WorkbenchView {
             _ => "No changes.".to_owned(),
         };
         let chrome = DiffPanelChrome {
+            can_open_in_editor: active_ws.is_some(),
             active_scope,
             base_ref: base_ref.as_deref(),
             scope_interactive: active_ws.is_some() && synced,
@@ -937,7 +988,7 @@ impl WorkbenchView {
             Some(self.annotation_panel(review, base_ref.as_deref(), palette, cx)),
             palette,
             self.fonts.mono.clone(),
-            Self::handle_review_panel_action,
+            Self::handle_live_review_action,
             cx,
         )
         .into_any_element()

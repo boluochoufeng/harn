@@ -101,6 +101,7 @@ impl ComposerView {
     }
 
     /// Prepares the exact input that passed the composition and repeat checks.
+    #[cfg(any(debug_assertions, test))]
     pub(super) fn accept(
         &self,
         trigger: SubmitTrigger,

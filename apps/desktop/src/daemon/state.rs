@@ -30,6 +30,7 @@ pub(crate) struct SessionGen(u64);
 #[derive(Debug)]
 pub(crate) enum DaemonBootstrap {
     /// Disables the background bridge and socket I/O for offline fixture sessions.
+    #[cfg(any(debug_assertions, test))]
     Disabled,
     /// Dials an existing endpoint without launching.
     ConnectOnly(ClientConfig),

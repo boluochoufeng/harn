@@ -17,16 +17,19 @@ use std::collections::HashMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    px,
 };
 
 use super::WorkbenchView;
 use crate::daemon::DaemonConnectionState;
+use crate::prefs::{EditorPreset, ExternalEditorPreference};
 use crate::ui::{HarnAppearance, HarnPalette};
 
 /// Selects the only mounted settings section.
@@ -45,6 +48,7 @@ pub(super) struct Settings {
     /// Holds the visible section or closes the overlay.
     pub(super) tab: Option<Tab>,
     previous: Option<FocusHandle>,
+    custom_editor: Option<(Entity<InputState>, Subscription)>,
     confirm: Option<harn_protocol::DaemonInstanceId>,
     providers: ProvidersView,
     remove_review: Option<RemoveProviderReview>,
@@ -59,6 +63,7 @@ impl Settings {
             focus: cx.focus_handle(),
             tab: None,
             previous: None,
+            custom_editor: None,
             confirm: None,
             providers: ProvidersView::List,
             remove_review: None,
@@ -122,15 +127,36 @@ impl WorkbenchView {
             self.cancel_navigation();
             self.settings.previous = w.focused(cx);
         }
+        if tab == Tab::General
+            && matches!(
+                self.external_editor,
+                ExternalEditorPreference::Custom { .. }
+            )
+        {
+            self.ensure_custom_editor(w, cx);
+        }
         self.settings.tab = Some(tab);
         self.settings.confirm = None;
         w.focus(&self.settings.focus, cx);
         cx.notify();
     }
 
-    /// Consumes one Escape layer, starting with manual daemon replacement.
+    /// Dismisses the active settings editor or confirmation before closing the modal.
     pub(super) fn dismiss_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.confirm.take().is_some()
+        if self.settings.tab == Some(Tab::General)
+            && let Some((input, _)) = &self.settings.custom_editor
+            && (input.focus_handle(cx).is_focused(w) || self.custom_editor_changed(input, cx))
+        {
+            self.settings.custom_editor = None;
+            if matches!(
+                self.external_editor,
+                ExternalEditorPreference::Custom { .. }
+            ) {
+                self.ensure_custom_editor(w, cx);
+            }
+            w.focus(&self.settings.focus, cx);
+            cx.notify();
+        } else if self.settings.confirm.take().is_some()
             || (self.settings.tab == Some(Tab::Providers)
                 && self.settings.remove_review.take().is_some())
         {
@@ -149,6 +175,7 @@ impl WorkbenchView {
 
     fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.settings.tab = None;
+        self.settings.custom_editor = None;
         self.settings.providers = ProvidersView::List;
         self.settings.remove_review = None;
         self.settings.highlight = None;
@@ -407,6 +434,168 @@ impl WorkbenchView {
         )
     }
 
+    fn custom_editor_changed(&self, input: &Entity<InputState>, cx: &App) -> bool {
+        match &self.external_editor {
+            ExternalEditorPreference::Custom { command } => {
+                input.read(cx).value().as_str() != command
+            }
+            _ => true,
+        }
+    }
+
+    fn ensure_custom_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.settings.custom_editor.get_or_insert_with(|| {
+            let command = match &self.external_editor {
+                ExternalEditorPreference::Custom { command } => command.clone(),
+                _ => String::new(),
+            };
+            let input = cx.new(|cx| {
+                InputState::new(w, cx)
+                    .default_value(command)
+                    .placeholder("code --goto {path}:{line}")
+            });
+            let sub = cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+            (input, sub)
+        });
+    }
+
+    fn set_editor(
+        &mut self,
+        preference: ExternalEditorPreference,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::ui::composing(w, cx) {
+            return;
+        }
+        if !matches!(preference, ExternalEditorPreference::Custom { .. }) {
+            self.settings.custom_editor = None;
+        }
+        w.focus(&self.settings.focus, cx);
+        cx.global_mut::<crate::DesktopLifecycle>()
+            .prefs
+            .external_editor = preference.clone();
+        self.external_editor = preference;
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
+    fn editor_settings(&self, p: HarnPalette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use ExternalEditorPreference::{Automatic, Custom, Preset};
+        let custom = self.settings.custom_editor.as_ref();
+        let mut choices = h_flex().w_full().gap_2().flex_wrap();
+        for (id, label, pref) in [
+            ("settings-editor-automatic", "Automatic", Some(Automatic)),
+            (
+                "settings-editor-vscode",
+                "VS Code",
+                Some(Preset {
+                    preset: EditorPreset::VsCode,
+                }),
+            ),
+            (
+                "settings-editor-cursor",
+                "Cursor",
+                Some(Preset {
+                    preset: EditorPreset::Cursor,
+                }),
+            ),
+            (
+                "settings-editor-zed",
+                "Zed",
+                Some(Preset {
+                    preset: EditorPreset::Zed,
+                }),
+            ),
+            ("settings-editor-custom", "Custom", None),
+        ] {
+            let selected = if custom.is_some() {
+                pref.is_none()
+            } else {
+                pref.as_ref() == Some(&self.external_editor)
+            };
+            choices = choices.child(
+                button(id, label, p)
+                    .border_1()
+                    .border_color(if selected { p.fg } else { p.border })
+                    .bg(if selected { p.elevated_2 } else { p.elevated })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if crate::ui::composing(w, cx) {
+                            return;
+                        }
+                        if let Some(pref) = pref.clone() {
+                            this.set_editor(pref, w, cx);
+                        } else {
+                            this.ensure_custom_editor(w, cx);
+                            if let Some((input, _)) = &this.settings.custom_editor {
+                                input.focus_handle(cx).focus(w, cx);
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let mut section = v_flex()
+            .mt_3()
+            .gap_2()
+            .child(div().font_semibold().child("External editor"))
+            .child(choices);
+        let caption =
+            |text: &'static str| div().text_size(px(12.)).text_color(p.fg_muted).child(text);
+        if let Some((input, _)) = custom {
+            let value = input.read(cx).value();
+            let error = crate::editor::validate_custom_command(&value).err();
+            let pref = Custom {
+                command: value.to_string(),
+            };
+            let enabled = error.is_none() && self.custom_editor_changed(input, cx);
+            section = section
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("settings-editor-custom-input")
+                                .test_support()
+                                .aria_label(value)
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(input).aria_label("Custom editor command")),
+                        )
+                        .child(
+                            button("settings-editor-custom-save", "Save", p)
+                                .bg(p.elevated_2)
+                                .when(!enabled, |el| el.opacity(0.45))
+                                .when(enabled, |el| {
+                                    el.on_click(cx.listener(move |this, _, w, cx| {
+                                        this.set_editor(pref.clone(), w, cx)
+                                    }))
+                                })
+                                .a11y_disabled(!enabled),
+                        ),
+                )
+                .child(caption(
+                    "Parsed directly without a shell. Optional placeholders: {path}, {line}.",
+                ))
+                .when_some(error, |el, error| {
+                    el.child(
+                        div()
+                            .id("settings-editor-custom-error")
+                            .test_support()
+                            .text_size(px(12.))
+                            .text_color(p.error)
+                            .child(error),
+                    )
+                });
+        } else if self.external_editor == Automatic {
+            section = section.child(caption(
+                "Uses $VISUAL, $EDITOR, or the system default application.",
+            ));
+        }
+        section
+    }
+
     fn general_settings(&self, p: HarnPalette, cx: &mut Context<Self>) -> AnyElement {
         let mut cards = h_flex().w_full().gap_3();
         for (appearance, id, label, desc, icon) in [
@@ -467,6 +656,7 @@ impl WorkbenchView {
             ("F", "Find in thread"),
             ("N", "New thread"),
             ("Shift+N", "New workspace"),
+            ("Shift+O", "Open workspace in editor"),
             ("1–9", "Switch thread tabs"),
             ("J", "Next thread needing attention"),
             ("[", "Jump back"),
@@ -482,6 +672,7 @@ impl WorkbenchView {
             .gap_3()
             .child(div().font_semibold().child("Appearance"))
             .child(cards)
+            .child(self.editor_settings(p, cx))
             .child(div().mt_3().font_semibold().child("Keyboard shortcuts"))
             .child(
                 v_flex()

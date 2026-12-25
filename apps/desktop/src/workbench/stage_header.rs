@@ -1,5 +1,6 @@
 //! Renders a shared tab strip and panel controls from lightweight thread metadata.
 
+#[cfg(any(debug_assertions, test))]
 use super::review::DiffHeaderStats;
 use super::{WorkbenchContent, WorkbenchView};
 use crate::catalog::Attention;
@@ -36,6 +37,7 @@ impl From<Attention> for ThreadBadgeState {
 
 enum TabId {
     Live(ThreadId),
+    #[cfg(any(debug_assertions, test))]
     Fixture(String),
 }
 struct Tab {
@@ -58,6 +60,7 @@ impl WorkbenchView {
         let is_fixture;
         let diff_stats;
         match &self.content {
+            #[cfg(any(debug_assertions, test))]
             WorkbenchContent::Fixture(f) => {
                 is_fixture = true;
                 let (additions, deletions) = f.review.total_stats();
@@ -136,6 +139,7 @@ impl WorkbenchView {
             .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
                 let id = match &tab.id {
                     TabId::Live(id) => id.as_str(),
+                    #[cfg(any(debug_assertions, test))]
                     TabId::Fixture(id) => id,
                 };
                 let label = format!(
@@ -146,6 +150,7 @@ impl WorkbenchView {
                 );
                 let menu = match &tab.id {
                     TabId::Live(id) => Some(Self::thread_menu(id, cx)),
+                    #[cfg(any(debug_assertions, test))]
                     _ => None,
                 };
                 let row = h_flex()
@@ -168,6 +173,7 @@ impl WorkbenchView {
                             this.daemon.select_thread(id, cx);
                             this.focus_active_center(window, cx);
                         }
+                        #[cfg(any(debug_assertions, test))]
                         TabId::Fixture(id) => {
                             window.focus(this.fixture().conversation.stage_focus(), cx);
                             this.select_thread(id, window, cx);
@@ -223,7 +229,7 @@ impl WorkbenchView {
                     None => row.into_any_element(),
                 }
             }));
-        h_flex()
+        let header = h_flex()
             .w_full()
             .h(px(PANE_HEADER_HEIGHT_PX))
             .flex_shrink_0()
@@ -286,98 +292,98 @@ impl WorkbenchView {
                         .accessibility_label("Thread actions")
                         .dropdown_menu(Self::thread_menu(id, cx)),
                 )
-            })
-            .when(is_fixture, |el| {
-                el.child(icon_action_button("stage-new-tab", IconName::Plus, palette))
-                    .child(icon_action_button(
-                        "stage-thread-actions",
-                        IconName::Ellipsis,
-                        palette,
-                    ))
-            })
-            .child(
-                h_flex()
-                    .id("stage-toggle-diff")
+            });
+        #[cfg(any(debug_assertions, test))]
+        let header = header.when(is_fixture, |el| {
+            el.child(icon_action_button("stage-new-tab", IconName::Plus, palette))
+                .child(icon_action_button(
+                    "stage-thread-actions",
+                    IconName::Ellipsis,
+                    palette,
+                ))
+        });
+        let header = header.child(
+            h_flex()
+                .id("stage-toggle-diff")
+                .test_support()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_2()
+                .gap(px(6.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(palette.border_strong)
+                .when(visible, |el| el.bg(palette.active))
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_diff(window, cx)))
+                .child(Icon::new(LucideIcon::FileDiff).size(px(13.)))
+                .child(div().text_size(px(12.)).font_medium().child("Diff"))
+                .when_some(diff_stats, |el, stats| {
+                    el.when(
+                        is_fixture || stats.additions > 0 || stats.deletions > 0,
+                        |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_1()
+                                    .font_family(self.fonts.mono.clone())
+                                    .text_size(px(11.5))
+                                    .child(
+                                        div()
+                                            .text_color(palette.diff_add_fg)
+                                            .child(format!("+{}", stats.additions)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(palette.diff_del_fg)
+                                            .child(format!("-{}", stats.deletions)),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(stats.is_truncated, |row| {
+                        row.child(
+                            div()
+                                .id("stage-diff-truncated")
+                                .test_support()
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .bg(palette.decision_bg)
+                                .text_size(px(10.))
+                                .text_color(palette.decision_fg)
+                                .child("Partial"),
+                        )
+                    })
+                    .when(stats.open_notes > 0, |row| {
+                        row.child(
+                            div()
+                                .id("stage-diff-notes")
+                                .test_support()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(palette.running_bg)
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(palette.running_fg)
+                                .child(stats.open_notes.to_string()),
+                        )
+                    })
+                }),
+        );
+        #[cfg(any(debug_assertions, test))]
+        let header = header.when(is_fixture, |el| {
+            el.child(
+                icon_action_button("stage-add-side-pane", IconName::Plus, palette)
                     .test_support()
-                    .flex_shrink_0()
-                    .h(px(28.))
-                    .px_2()
-                    .gap(px(6.))
-                    .rounded(px(7.))
                     .border_1()
                     .border_color(palette.border_strong)
-                    .when(visible, |el| el.bg(palette.active))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette.hover))
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_diff(window, cx)))
-                    .child(Icon::new(LucideIcon::FileDiff).size(px(13.)))
-                    .child(div().text_size(px(12.)).font_medium().child("Diff"))
-                    .when_some(diff_stats, |el, stats| {
-                        el.when(
-                            is_fixture || stats.additions > 0 || stats.deletions > 0,
-                            |row| {
-                                row.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .font_family(self.fonts.mono.clone())
-                                        .text_size(px(11.5))
-                                        .child(
-                                            div()
-                                                .text_color(palette.diff_add_fg)
-                                                .child(format!("+{}", stats.additions)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.diff_del_fg)
-                                                .child(format!("-{}", stats.deletions)),
-                                        ),
-                                )
-                            },
-                        )
-                        .when(stats.is_truncated, |row| {
-                            row.child(
-                                div()
-                                    .id("stage-diff-truncated")
-                                    .test_support()
-                                    .px(px(4.))
-                                    .rounded(px(4.))
-                                    .bg(palette.decision_bg)
-                                    .text_size(px(10.))
-                                    .text_color(palette.decision_fg)
-                                    .child("Partial"),
-                            )
-                        })
-                        .when(stats.open_notes > 0, |row| {
-                            row.child(
-                                div()
-                                    .id("stage-diff-notes")
-                                    .test_support()
-                                    .px(px(5.))
-                                    .rounded(px(4.))
-                                    .bg(palette.running_bg)
-                                    .font_family(self.fonts.mono.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(palette.running_fg)
-                                    .child(stats.open_notes.to_string()),
-                            )
-                        })
-                    }),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_diff_panel(window, cx))),
             )
-            .when(is_fixture, |el| {
-                el.child(
-                    icon_action_button("stage-add-side-pane", IconName::Plus, palette)
-                        .test_support()
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_diff_panel(window, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
+        });
+        header.into_any_element()
     }
 }

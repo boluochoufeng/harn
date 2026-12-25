@@ -9,7 +9,7 @@ use super::primitives::{
     format_clock_hm, format_duration_compact, format_tokens_compact, render_chevron,
     render_turn_footer_shell, render_work_rail_shell,
 };
-use super::state::{markdown_view, new_scroller};
+use super::scroll::{markdown_view, new_scroller};
 use super::work_rail::{Block, Rail};
 use crate::timeline::{
     ActiveBlock, BlockKey, LiveContent, LiveThreadStream, Outcome, ProjectedTurn, ThreadTimeline,
