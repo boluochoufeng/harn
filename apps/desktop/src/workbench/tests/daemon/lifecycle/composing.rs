@@ -597,7 +597,6 @@ fn stage_header_places_new_tab_and_thread_menu_beside_tabs_across_empty_and_over
 
     // 4. Empty workspace (0 tabs): (+) sits cleanly at the left edge without a stray gap, and (⋯) is hidden.
     d.click("stage-toggle-diff");
-    d.click("ws-toggle-main");
     d.click("ws-row-child");
     d.wait("new-canvas-hero");
     assert!(!d.has("thread-menu"));
@@ -623,8 +622,8 @@ fn stage_header_places_new_tab_and_thread_menu_beside_tabs_across_empty_and_over
     long_thr["workspace_id"] = json!("long-branch-ws");
     long_thr["title"] = json!("LongTab");
     d.change(json!({"kind":"thread_upserted","thread":long_thr}));
-    d.wait("sidebar-thread-LongTab");
-    d.click("sidebar-thread-LongTab");
+    d.wait("ws-row-long-branch-ws");
+    d.click("ws-row-long-branch-ws");
     d.wait("tab-LongTab");
     d.primary("b");
     d.wait("stage-breadcrumb");

@@ -79,7 +79,8 @@ impl TursoStore {
                     "SELECT p.id, p.environment_id, p.name, p.root_path, p.default_base_ref, \
                             p.shared_config_json, p.created_at_ms, p.updated_at_ms, w.id \
                      FROM projects p LEFT JOIN workspaces w \
-                         ON w.project_id = p.id AND w.vcs_kind = 'project_folder' \
+                         ON w.project_id = p.id \
+                        AND w.vcs_kind IN ('project_folder', 'plain_directory') \
                      WHERE p.id = ?1",
                     [Value::Text(project_id)],
                 )
@@ -110,7 +111,8 @@ impl TursoStore {
                         "SELECT p.id, p.environment_id, p.name, p.root_path, p.default_base_ref, \
                                 p.shared_config_json, p.created_at_ms, p.updated_at_ms, w.id \
                          FROM projects p LEFT JOIN workspaces w \
-                         ON w.project_id = p.id AND w.vcs_kind = 'project_folder' \
+                         ON w.project_id = p.id \
+                        AND w.vcs_kind IN ('project_folder', 'plain_directory') \
                          WHERE p.environment_id = ?1 \
                          ORDER BY p.created_at_ms ASC, p.id ASC",
                         [Value::Text(env_id)],
@@ -122,7 +124,8 @@ impl TursoStore {
                         "SELECT p.id, p.environment_id, p.name, p.root_path, p.default_base_ref, \
                                 p.shared_config_json, p.created_at_ms, p.updated_at_ms, w.id \
                          FROM projects p LEFT JOIN workspaces w \
-                         ON w.project_id = p.id AND w.vcs_kind = 'project_folder' \
+                         ON w.project_id = p.id \
+                        AND w.vcs_kind IN ('project_folder', 'plain_directory') \
                          ORDER BY p.created_at_ms ASC, p.id ASC",
                         (),
                     )

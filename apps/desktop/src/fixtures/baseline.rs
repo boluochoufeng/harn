@@ -13,7 +13,6 @@ use crate::ui::ThreadBadgeState;
 #[must_use]
 pub(super) fn build_baseline() -> SampleCatalog {
     SampleCatalog {
-        environment_name: "Local".to_owned(),
         project_name: "harn".to_owned(),
         workspaces: baseline_workspaces(),
         threads: baseline_threads(),

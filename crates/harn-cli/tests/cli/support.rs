@@ -71,6 +71,7 @@ pub(crate) async fn seed_base_entities(store: &dyn Store) -> (WorkspaceId, Provi
             },
             harn_store::NewRootWorkspace {
                 id: WorkspaceId::try_new("ws_root").expect("static root workspace id is valid"),
+                kind: harn_store::RootWorkspaceKind::GitRepository,
                 branch_or_change: "main".into(),
             },
         )

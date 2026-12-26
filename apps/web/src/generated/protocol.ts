@@ -3799,7 +3799,7 @@ commit: string, };
 /**
  * Version-control workspace backing mode (`workspaces.vcs_kind`).
  */
-export type VcsKind = "git_worktree" | "project_folder" | "jj_workspace";
+export type VcsKind = "git_worktree" | "project_folder" | "plain_directory" | "jj_workspace";
 
 /**
  * Objective VCS state facts captured for a workspace (used by Tab Hand Off and diagnostics).

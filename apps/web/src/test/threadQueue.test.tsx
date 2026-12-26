@@ -7,7 +7,7 @@ it("queues follow-ups from the keyboard, edits the FIFO and keeps stopped messag
   const transport = new MockTransport({ streamDelayMs: 60000 });
   const { unmount } = render(<App transport={transport} />);
   const button = (name: string) => screen.getByRole("button", { name });
-  fireEvent.click(await screen.findByText(/CLI Spec sync/i));
+  fireEvent.click(await screen.findByText("chore/docs"));
   const composer = await screen.findByPlaceholderText(/Ask Antigravity/i);
   fireEvent.change(composer, { target: { value: "First turn" } });
   fireEvent.keyDown(composer, { key: "Enter" });
@@ -64,7 +64,7 @@ it("preserves manual diff_note composer chips across queueing, editing, and disp
   const { container, unmount } = render(<App transport={transport} />);
   const button = (name: string | RegExp) => screen.getByRole("button", { name });
 
-  fireEvent.click(await screen.findByText(/CLI Spec sync/i));
+  fireEvent.click(await screen.findByText("chore/docs"));
   const composer = await screen.findByPlaceholderText(/Ask Antigravity/i);
 
   // Start a running turn so the subsequent manual diff_note message enters the FIFO queue.

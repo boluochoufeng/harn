@@ -7,11 +7,12 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import {
-  ArrowUpRight,
   ChevronDown,
   ChevronRight,
-  CornerDownRight,
+  Folder,
+  GitBranch,
   GitFork,
   Moon,
   MoreHorizontal,
@@ -21,54 +22,65 @@ import {
   SquarePen,
   Sun,
   Trash2,
-  Folder,
-  GitBranch,
 } from "lucide-react";
 import { StatusGlyph } from "@/components/ui/StatusGlyph";
 import { ESCAPE_LAYER_POPOVER, useEscapeLayer } from "@/hooks/useEscapeLayer";
-import { orderWorkspaceThreads } from "@/lib/workerThreads";
 import { getWorkspaceDisplayTitle, orderProjectWorkspaces } from "@/lib/workspaceTree";
 import { getWorkspaceAggregateStatus, useWorkbench } from "@/state/workbenchStore";
 import { QuotaHud } from "./QuotaHud";
 
 /** Cap visual indentation so deep child worktree chains stay legible in the 260px sidebar. */
 const MAX_VISUAL_TREE_DEPTH = 4;
-const BASE_ITEM_PADDING_PX = 10;
+/** Base left indent (px) so top-level workspaces sit cleanly beneath project titles. */
+const BASE_ITEM_PADDING_PX = 20;
+/** Additional left indent (px) per nested child worktree depth level. */
 const DEPTH_INDENT_STEP_PX = 14;
-const BASE_BRANCH_OFFSET_PX = 14;
-const WORKER_EXTRA_INDENT_PX = 10;
-const MENU_WIDTH_PX = 196;
+/** Horizontal offset (px) to align child L-connectors with parent 12px workspace icon centers. */
+const BASE_BRANCH_OFFSET_PX = 25;
+/** Viewport-clamped width (px) for the portaled workspace action menu. */
+const WS_MENU_WIDTH_PX = 188;
+/** Estimated height (px) for flipping the workspace action menu upward near the viewport bottom. */
+const WS_MENU_ESTIMATED_HEIGHT_PX = 84;
 
-type ThreadMenuState = {
-  threadId: string;
-  threadTitle: string;
-  mode: "popover" | "context";
+type WorkspaceMenuState = {
+  wsId: string;
+  projectId: string;
+  wsName: string;
+  isRoot: boolean;
   x: number;
   y: number;
   triggerEl: HTMLElement | null;
 };
 
-function SidebarThreadMenu({
+function computeWorkspaceMenuCoords(trigger: HTMLElement): { x: number; y: number } {
+  const rect = trigger.getBoundingClientRect();
+  const x = Math.max(8, Math.min(rect.right - WS_MENU_WIDTH_PX, window.innerWidth - WS_MENU_WIDTH_PX - 8));
+  const spaceBelow = window.innerHeight - rect.bottom;
+  const openUpward = spaceBelow < WS_MENU_ESTIMATED_HEIGHT_PX + 12 && rect.top > WS_MENU_ESTIMATED_HEIGHT_PX + 12;
+  const rawY = openUpward ? rect.top - WS_MENU_ESTIMATED_HEIGHT_PX - 4 : rect.bottom + 4;
+  const y = Math.max(8, Math.min(rawY, window.innerHeight - WS_MENU_ESTIMATED_HEIGHT_PX - 8));
+  return { x, y };
+}
+
+function SidebarWorkspaceMenu({
   menu,
   menuRef,
-  blocker,
   onClose,
-  onHandOff,
-  onDelete,
+  onCreateChild,
+  onRemoveWorkspace,
 }: {
-  menu: ThreadMenuState;
+  menu: WorkspaceMenuState;
   menuRef: RefObject<HTMLDivElement | null>;
-  blocker: string | null;
   onClose: (restoreFocus: boolean) => void;
-  onHandOff: () => void;
-  onDelete: () => void;
+  onCreateChild: () => void;
+  onRemoveWorkspace: () => void;
 }) {
   useEffect(() => {
     const first = menuRef.current?.querySelector<HTMLButtonElement>(
       'button[role="menuitem"]:not(:disabled)',
     );
     first?.focus();
-  }, [menu.threadId, menu.mode, menu.x, menu.y, menuRef]);
+  }, [menu.wsId, menu.x, menu.y, menuRef]);
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const items = Array.from(
@@ -96,20 +108,16 @@ function SidebarThreadMenu({
     }
   };
 
-  return (
+  return createPortal(
     <div
       ref={menuRef}
       role="menu"
-      aria-label={
-        menu.mode === "context"
-          ? "Sidebar thread actions"
-          : `Thread actions menu for ${menu.threadTitle}`
-      }
+      aria-label={`Workspace actions menu for ${menu.wsName}`}
       onKeyDown={onKeyDown}
-      className="fixed z-50 flex w-[196px] flex-col gap-0.5 rounded-[8px] p-1"
+      className="fixed z-50 flex w-[188px] flex-col gap-0.5 rounded-[8px] p-1"
       style={{
-        left: Math.max(8, Math.min(menu.x, window.innerWidth - MENU_WIDTH_PX - 16)),
-        top: Math.max(8, Math.min(menu.y, window.innerHeight - 116)),
+        left: menu.x,
+        top: menu.y,
         background: "var(--harn-canvas)",
         border: "1px solid var(--harn-border-strong)",
         boxShadow: "var(--harn-popover-shadow)",
@@ -118,83 +126,98 @@ function SidebarThreadMenu({
       <button
         type="button"
         role="menuitem"
-        onClick={onHandOff}
-        className="flex cursor-pointer items-center justify-between rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-hover)] focus:bg-[var(--harn-hover)] focus:outline-none"
+        onClick={onCreateChild}
+        className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-hover)] focus:bg-[var(--harn-hover)] focus:outline-none"
         style={{ color: "var(--harn-fg)" }}
       >
-        <span>Hand Off to another agent...</span>
-        <ArrowUpRight size={12} style={{ color: "var(--harn-fg-muted)" }} />
+        <GitFork size={12} />
+        <span>Create child worktree</span>
       </button>
-      <hr className="my-0.5 border-[var(--harn-border)]" />
-      <button
-        type="button"
-        role="menuitem"
-        title={blocker ?? undefined}
-        disabled={Boolean(blocker)}
-        onClick={onDelete}
-        className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] enabled:hover:bg-[var(--harn-error-bg)] enabled:focus:bg-[var(--harn-error-bg)] focus:outline-none disabled:cursor-default disabled:opacity-50"
-        style={{ color: "var(--harn-error-fg)" }}
-      >
-        <Trash2 size={12} />
-        <span>Delete thread...</span>
-      </button>
-    </div>
+      {menu.isRoot ? (
+        <div
+          role="menuitem"
+          aria-disabled="true"
+          className="px-2 py-1.5 text-[12.5px] text-[var(--harn-fg-muted)]"
+          title="Cannot remove the project root separately. Use Remove project on the project row."
+        >
+          Removed with project
+        </div>
+      ) : (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={onRemoveWorkspace}
+          className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-error-bg)] focus:bg-[var(--harn-error-bg)] focus:outline-none"
+          style={{ color: "var(--harn-error-fg)" }}
+        >
+          <Trash2 size={12} />
+          <span>Remove workspace</span>
+        </button>
+      )}
+    </div>,
+    document.body,
   );
 }
 
 export function SpatialSidebar() {
   const wb = useWorkbench();
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
-  const [wsMenuId, setWsMenuId] = useState<string | null>(null);
-  const [threadMenu, setThreadMenu] = useState<ThreadMenuState | null>(null);
+  const [wsMenu, setWsMenu] = useState<WorkspaceMenuState | null>(null);
 
   const wsMenuRef = useRef<HTMLDivElement | null>(null);
-  const wsTriggerRef = useRef<HTMLElement | null>(null);
-  const threadMenuRef = useRef<HTMLDivElement | null>(null);
+  const prevActiveWsIdRef = useRef<string | null>(wb.activeWorkspaceId);
+  const prevJumpNonceRef = useRef(wb.focusJumpNonce);
 
-  const closeMenus = useCallback((restoreFocus = false) => {
-    const returnEl = restoreFocus ? (threadMenu?.triggerEl ?? wsTriggerRef.current) : null;
-    setWsMenuId(null);
-    setThreadMenu(null);
-    wsTriggerRef.current = null;
-    if (returnEl && returnEl.isConnected) {
-      returnEl.focus();
-    }
-  }, [threadMenu]);
+  const closeMenus = useCallback(
+    (restoreFocus = false) => {
+      const returnEl = restoreFocus ? wsMenu?.triggerEl ?? null : null;
+      setWsMenu(null);
+      if (returnEl && returnEl.isConnected) {
+        returnEl.focus();
+      }
+    },
+    [wsMenu],
+  );
 
   const handleEscape = useCallback(() => closeMenus(true), [closeMenus]);
-  useEscapeLayer(Boolean(wsMenuId || threadMenu), ESCAPE_LAYER_POPOVER, handleEscape);
+  useEscapeLayer(Boolean(wsMenu), ESCAPE_LAYER_POPOVER, handleEscape);
+
+  // Auto-expand the destination project on workspace changes or explicit focus jumps (`Mod+J`).
+  useEffect(() => {
+    const workspaceChanged = prevActiveWsIdRef.current !== wb.activeWorkspaceId;
+    const jumped = prevJumpNonceRef.current !== wb.focusJumpNonce;
+    prevActiveWsIdRef.current = wb.activeWorkspaceId;
+    prevJumpNonceRef.current = wb.focusJumpNonce;
+    if (!wb.activeWorkspaceId || (!workspaceChanged && !jumped)) return;
+    const ws = wb.workspaces.find((w) => w.id === wb.activeWorkspaceId);
+    if (!ws) return;
+    setCollapsedProjects((current) =>
+      current[ws.project_id] ? { ...current, [ws.project_id]: false } : current,
+    );
+  }, [wb.activeWorkspaceId, wb.focusJumpNonce, wb.workspaces]);
 
   useEffect(() => {
-    if (!wsMenuId && !threadMenu) return;
+    if (!wsMenu) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (wsMenuRef.current?.contains(target) || wsTriggerRef.current?.contains(target)) {
-        return;
-      }
-      if (
-        threadMenuRef.current?.contains(target) ||
-        (threadMenu?.mode === "popover" && threadMenu.triggerEl?.contains(target))
-      ) {
+      if (wsMenuRef.current?.contains(target) || wsMenu.triggerEl?.contains(target)) {
         return;
       }
       closeMenus(false);
     };
     document.addEventListener("mousedown", onPointerDown);
     return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [wsMenuId, threadMenu, closeMenus]);
+  }, [wsMenu, closeMenus]);
 
-  // Dismiss any open sidebar menu when its target disappears, collapses, or goes read-only.
+  // Dismiss any open workspace menu when a modal opens or its target disappears, collapses, or goes read-only.
   useEffect(() => {
-    if (!wb.sidebarOpen) {
-      setWsMenuId(null);
-      setThreadMenu(null);
+    if (!wb.sidebarOpen || wb.activeModal) {
+      setWsMenu(null);
       return;
     }
-    if (wsMenuId) {
-      const ws = wb.workspaces.find((w) => w.id === wsMenuId);
+    if (wsMenu) {
+      const ws = wb.workspaces.find((w) => w.id === wsMenu.wsId);
       const proj = ws ? wb.projects.find((p) => p.id === ws.project_id) : null;
       const env = proj ? wb.environments.find((e) => e.id === proj.environment_id) : null;
       if (
@@ -204,40 +227,287 @@ export function SpatialSidebar() {
         wb.connectionState !== "connected" ||
         env?.status !== "online"
       ) {
-        setWsMenuId(null);
-      }
-    }
-    if (threadMenu) {
-      const thread = wb.threads.find((t) => t.id === threadMenu.threadId);
-      const ws = thread ? wb.workspaces.find((w) => w.id === thread.workspace_id) : null;
-      const proj = ws ? wb.projects.find((p) => p.id === ws.project_id) : null;
-      const env = proj ? wb.environments.find((e) => e.id === proj.environment_id) : null;
-      if (
-        !thread ||
-        !ws ||
-        !proj ||
-        collapsedProjects[proj.id] ||
-        collapsedWorkspaces[ws.id] ||
-        wb.connectionState !== "connected" ||
-        env?.status !== "online"
-      ) {
-        setThreadMenu(null);
+        const hadFocus = Boolean(wsMenuRef.current?.contains(document.activeElement));
+        closeMenus(hadFocus);
       }
     }
   }, [
     wb.sidebarOpen,
+    wb.activeModal,
     wb.connectionState,
     wb.environments,
     wb.projects,
     wb.workspaces,
-    wb.threads,
-    wsMenuId,
-    threadMenu,
+    wsMenu,
     collapsedProjects,
-    collapsedWorkspaces,
+    closeMenus,
   ]);
 
   if (!wb.sidebarOpen) return null;
+
+  const showEnvSections = wb.environments.length > 1;
+  const singleEnv = !showEnvSections ? (wb.environments[0] ?? null) : null;
+  const singleEnvConnecting = !showEnvSections && wb.connectionState === "connecting";
+  const singleEnvReconnecting =
+    !showEnvSections &&
+    wb.connectionState === "connected" &&
+    singleEnv?.status === "reconnecting";
+  const singleEnvError =
+    !showEnvSections &&
+    (wb.connectionState === "error" ||
+      (wb.connectionState === "connected" && singleEnv?.status === "disconnected"));
+  const singleEnvUnavailable = singleEnvConnecting || singleEnvReconnecting || singleEnvError;
+
+  const renderProjectGroup = (
+    proj: (typeof wb.projects)[number],
+    isEnvOffline: boolean,
+  ) => {
+    const collapsed = Boolean(collapsedProjects[proj.id]);
+    const projWorkspaces = wb.workspaces.filter((w) => w.project_id === proj.id);
+    const ordered = orderProjectWorkspaces(projWorkspaces);
+    const hasActiveWs = projWorkspaces.some((w) => w.id === wb.activeWorkspaceId);
+    const collapsedActive = collapsed && hasActiveWs;
+    const collapsedStatus = collapsed
+      ? getWorkspaceAggregateStatus(
+          wb.threads.filter((t) => projWorkspaces.some((w) => w.id === t.workspace_id)),
+        )
+      : null;
+
+    return (
+      <div key={proj.id} className="mb-2 space-y-0.5">
+        <div
+          className={`group flex items-center justify-between rounded-[6px] px-1.5 py-1 transition-[background-color] duration-150 ${
+            collapsedActive ? "" : "hover:bg-[var(--harn-hover)]"
+          }`}
+          style={{
+            background: collapsedActive ? "var(--harn-active)" : undefined,
+          }}
+        >
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            onClick={() => {
+              closeMenus(false);
+              setCollapsedProjects((prev) => ({
+                ...prev,
+                [proj.id]: !prev[proj.id],
+              }));
+            }}
+            className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[13px] font-semibold"
+            style={{ color: "var(--harn-fg)" }}
+          >
+            <span style={{ color: "var(--harn-fg-muted)" }}>
+              {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+            </span>
+            <span className="truncate">{proj.name}</span>
+          </button>
+
+          {collapsedStatus && collapsedStatus !== "idle" && (
+            <span className="mr-1 shrink-0">
+              <StatusGlyph state={collapsedStatus} />
+            </span>
+          )}
+
+          {!isEnvOffline && (
+            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+              <button
+                type="button"
+                onClick={() =>
+                  wb.setActiveModal({ kind: "new_workspace", projectId: proj.id })
+                }
+                aria-label={`New isolated workspace in ${proj.name}`}
+                title={`New isolated workspace in ${proj.name} (Mod+Shift+N)`}
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)]"
+                style={{ color: "var(--harn-fg-muted)" }}
+              >
+                <Plus size={11} />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  wb.setActiveModal({ kind: "remove_project", projectId: proj.id })
+                }
+                aria-label={`Remove project ${proj.name}`}
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] text-[var(--harn-fg-muted)] hover:bg-[var(--harn-error-bg)] hover:text-[var(--harn-error-fg)]"
+              >
+                <Trash2 size={11} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {!collapsed && ordered.length === 0 && !isEnvOffline && (
+          <button
+            type="button"
+            onClick={() =>
+              wb.setActiveModal({ kind: "new_workspace", projectId: proj.id })
+            }
+            className="ml-5 flex w-[calc(100%-20px)] cursor-pointer items-center gap-1.5 rounded-[6px] px-2 py-1 text-left text-[12px] hover:bg-[var(--harn-hover)]"
+            style={{ color: "var(--harn-fg-muted)" }}
+          >
+            <Plus size={11} />
+            <span>New isolated workspace...</span>
+          </button>
+        )}
+
+        {!collapsed &&
+          ordered.map(({ ws, depth }) => {
+            const wsThreads = wb.threads.filter((t) => t.workspace_id === ws.id);
+            const aggStatus = getWorkspaceAggregateStatus(wsThreads);
+            const isPlainFolder = ws.vcs_kind === "plain_directory";
+            const isRoot = ws.vcs_kind === "project_folder" || isPlainFolder;
+            const Icon = isPlainFolder ? Folder : GitBranch;
+            const isActiveWs = ws.id === wb.activeWorkspaceId;
+            const menuOpen = wsMenu?.wsId === ws.id;
+            const visualDepth = Math.min(depth, MAX_VISUAL_TREE_DEPTH);
+            const wsTitle = isRoot
+              ? ws.branch_or_change
+              : getWorkspaceDisplayTitle(ws);
+            const wsSubtitle = isRoot
+              ? null
+              : wsTitle !== ws.branch_or_change
+                ? ws.branch_or_change
+                : null;
+            const singleLine = !wsSubtitle;
+            const rowStyle: CSSProperties & { "--harn-branch-offset"?: string } = {
+              background: isActiveWs ? "var(--harn-active)" : undefined,
+              paddingLeft: `${BASE_ITEM_PADDING_PX + visualDepth * DEPTH_INDENT_STEP_PX}px`,
+              ...(depth > 0
+                ? {
+                    "--harn-branch-offset": `${BASE_BRANCH_OFFSET_PX + (visualDepth - 1) * DEPTH_INDENT_STEP_PX}px`,
+                  }
+                : {}),
+            };
+
+            return (
+              <div
+                key={ws.id}
+                data-tree-depth={depth}
+                data-workspace-kind={isRoot ? "project_folder" : "isolated"}
+                data-workspace-icon={isPlainFolder ? "folder" : "branch"}
+                className={`group relative flex items-center gap-1 rounded-[7px] pr-1.5 transition-[background-color] duration-150 ${
+                  isActiveWs ? "" : "hover:bg-[var(--harn-hover)]"
+                } ${depth > 0 ? "harn-child-branch" : ""} ${
+                  singleLine ? "" : "harn-child-branch-multiline"
+                }`}
+                style={rowStyle}
+              >
+                <button
+                  type="button"
+                  disabled={isEnvOffline}
+                  aria-current={isActiveWs ? "true" : undefined}
+                  title={isRoot ? `${ws.path} (root)` : ws.path}
+                  onClick={() => wb.selectWorkspace(ws.id)}
+                  className={`flex min-w-0 flex-1 cursor-pointer justify-between gap-2 text-left disabled:cursor-not-allowed ${
+                    singleLine ? "items-center py-[5px]" : "items-start py-1.5"
+                  }`}
+                >
+                  <span
+                    className={`flex min-w-0 flex-1 gap-1.5 ${
+                      singleLine ? "items-center" : "items-start"
+                    }`}
+                  >
+                    <Icon
+                      aria-hidden="true"
+                      size={12}
+                      className={`shrink-0 ${singleLine ? "" : "mt-[3px]"}`}
+                      style={{
+                        color: isActiveWs ? "var(--harn-fg-2)" : "var(--harn-fg-muted)",
+                      }}
+                    />
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span
+                        className={`truncate text-[12.5px] font-medium ${
+                          singleLine ? "harn-mono" : ""
+                        }`}
+                        style={{
+                          color: isActiveWs ? "var(--harn-fg)" : "var(--harn-fg-2)",
+                        }}
+                      >
+                        {wsTitle}
+                      </span>
+                      {wsSubtitle && (
+                        <span
+                          className="harn-mono truncate text-[11px]"
+                          style={{ color: "var(--harn-fg-muted)" }}
+                        >
+                          {wsSubtitle}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+
+                  <span
+                    className={`flex shrink-0 items-center gap-1.5 ${
+                      singleLine ? "" : "mt-0.5"
+                    }`}
+                  >
+                    {isRoot && (
+                      <span
+                        className="harn-mono rounded-[4px] px-[5px] py-[1px] text-[10px] leading-none"
+                        style={{
+                          background: "var(--harn-elevated)",
+                          border: "1px solid var(--harn-border)",
+                          color: "var(--harn-fg-muted)",
+                        }}
+                      >
+                        root
+                      </span>
+                    )}
+                    {wsThreads.length > 1 && (
+                      <span
+                        aria-label={`${wsThreads.length} threads`}
+                        className="harn-mono text-[10.5px] leading-none"
+                        style={{ color: "var(--harn-fg-muted)" }}
+                      >
+                        {wsThreads.length}
+                      </span>
+                    )}
+                    <span className="shrink-0">
+                      <StatusGlyph state={aggStatus} />
+                    </span>
+                  </span>
+                </button>
+
+                {!isEnvOffline && (
+                  <button
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (menuOpen) {
+                        closeMenus(true);
+                      } else {
+                        const { x, y } = computeWorkspaceMenuCoords(e.currentTarget);
+                        setWsMenu({
+                          wsId: ws.id,
+                          projectId: ws.project_id,
+                          wsName: ws.name,
+                          isRoot,
+                          x,
+                          y,
+                          triggerEl: e.currentTarget,
+                        });
+                      }
+                    }}
+                    aria-label={`Workspace actions for ${ws.name}`}
+                    className={`${
+                      menuOpen
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                    } inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-opacity duration-150 hover:bg-[var(--harn-hover)]`}
+                    style={{ color: "var(--harn-fg-2)" }}
+                  >
+                    <MoreHorizontal size={13} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+      </div>
+    );
+  };
 
   return (
     <aside
@@ -310,544 +580,274 @@ export function SpatialSidebar() {
       <div
         className="harn-scroll flex-1 overflow-y-auto px-2 py-2.5"
         onScroll={() => {
-          if (wsMenuId || threadMenu) closeMenus(false);
+          if (wsMenu) {
+            const hadFocus = Boolean(wsMenuRef.current?.contains(document.activeElement));
+            closeMenus(hadFocus);
+          }
         }}
       >
-        {wb.environments.map((env) => {
-          const isReconnecting = env.status === "reconnecting";
-          const isDisconnected = env.status === "disconnected";
-          const isOffline = isReconnecting || isDisconnected;
-          const envProjects = wb.projects.filter((p) => p.environment_id === env.id);
+        {showEnvSections ? (
+          wb.environments.map((env) => {
+            const isReconnecting = env.status === "reconnecting";
+            const isDisconnected = env.status === "disconnected";
+            const isOffline = isReconnecting || isDisconnected;
+            const envProjects = wb.projects.filter((p) => p.environment_id === env.id);
 
-          return (
-            <section
-              key={env.id}
-              aria-label={`Environment ${env.label}`}
-              className="mb-3.5"
-              style={{ opacity: isOffline ? 0.62 : 1 }}
-            >
-              <div className="mb-1 flex items-center justify-between px-1.5">
-                <button
-                  type="button"
-                  onClick={() => env.kind === "ssh" && wb.setActiveModal({ kind: "ssh_hub" })}
-                  className={`inline-flex min-w-0 items-center gap-1.5 text-[12px] font-medium ${
-                    env.kind === "ssh" ? "cursor-pointer hover:underline" : "cursor-default"
-                  }`}
-                  style={{ color: "var(--harn-fg-muted)" }}
+            return (
+              <section
+                key={env.id}
+                aria-label={`Environment ${env.label}`}
+                className="mb-3.5"
+              >
+                <div className="mb-1 flex items-center justify-between px-1.5">
+                  <button
+                    type="button"
+                    onClick={() => env.kind === "ssh" && wb.setActiveModal({ kind: "ssh_hub" })}
+                    className={`inline-flex min-w-0 items-center gap-1.5 text-[12px] font-medium ${
+                      env.kind === "ssh" ? "cursor-pointer hover:underline" : "cursor-default"
+                    }`}
+                    style={{ color: "var(--harn-fg-muted)" }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{
+                        background: isDisconnected
+                          ? "var(--harn-error)"
+                          : isReconnecting
+                            ? "var(--harn-decision)"
+                            : "var(--harn-ready)",
+                      }}
+                    />
+                    <span className={env.kind === "ssh" ? "harn-mono truncate" : "truncate"}>
+                      {env.label}
+                    </span>
+                    {isOffline && (
+                      <span
+                        className="text-[11px]"
+                        style={{
+                          color: isDisconnected
+                            ? "var(--harn-error-fg)"
+                            : "var(--harn-decision-fg)",
+                        }}
+                      >
+                        {isDisconnected ? "offline" : "reconnecting"}
+                      </span>
+                    )}
+                  </button>
+
+                  {isOffline ? (
+                    <button
+                      type="button"
+                      onClick={() => void wb.setEnvironmentStatus(env.id, "online")}
+                      className="h-5 cursor-pointer rounded-[5px] px-1.5 text-[11px] font-medium"
+                      style={{
+                        background: "var(--harn-decision-bg)",
+                        border: "1px solid var(--harn-decision-bd)",
+                        color: "var(--harn-decision-fg)",
+                      }}
+                    >
+                      Reconnect
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        wb.setActiveModal({ kind: "add_project", environmentId: env.id })
+                      }
+                      title={`Add project to ${env.label}`}
+                      aria-label={`Add project to ${env.label}`}
+                      className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] transition-[background-color,color] duration-150 hover:bg-[var(--harn-hover)]"
+                      style={{ color: "var(--harn-fg-muted)" }}
+                    >
+                      <Plus size={13} />
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ opacity: isOffline ? 0.62 : 1 }}>
+                  {wb.booted && !isOffline && envProjects.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        wb.setActiveModal({ kind: "add_project", environmentId: env.id })
+                      }
+                      className="mb-1 flex w-full cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--harn-hover)]"
+                      style={{ color: "var(--harn-fg-muted)" }}
+                    >
+                      <Plus size={12} />
+                      <span>Add project...</span>
+                    </button>
+                  )}
+
+                  {envProjects.map((proj) => renderProjectGroup(proj, isOffline))}
+                </div>
+              </section>
+            );
+          })
+        ) : (
+          <section aria-label="Projects" className="mb-2">
+            {singleEnvUnavailable && (
+              <div
+                role="status"
+                aria-label={
+                  singleEnvConnecting
+                    ? "Daemon connecting"
+                    : singleEnvReconnecting
+                      ? "Daemon reconnecting"
+                      : "Daemon offline"
+                }
+                className="mb-2 flex items-center justify-between gap-2 rounded-[6px] px-2 py-1"
+                style={{
+                  background: singleEnvConnecting
+                    ? "var(--harn-elevated)"
+                    : singleEnvError
+                      ? "var(--harn-error-bg)"
+                      : "var(--harn-decision-bg)",
+                  border: `1px solid ${
+                    singleEnvConnecting
+                      ? "var(--harn-border)"
+                      : singleEnvError
+                        ? "var(--harn-error-bd)"
+                        : "var(--harn-decision-bd)"
+                  }`,
+                }}
+              >
+                <span
+                  className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium"
+                  style={{
+                    color: singleEnvConnecting
+                      ? "var(--harn-fg-2)"
+                      : singleEnvError
+                        ? "var(--harn-error-fg)"
+                        : "var(--harn-decision-fg)",
+                  }}
                 >
                   <span
                     className="h-1.5 w-1.5 shrink-0 rounded-full"
                     style={{
-                      background: isDisconnected
-                        ? "var(--harn-error)"
-                        : isReconnecting
-                          ? "var(--harn-decision)"
-                          : "var(--harn-ready)",
+                      background: singleEnvConnecting
+                        ? "var(--harn-running)"
+                        : singleEnvError
+                          ? "var(--harn-error)"
+                          : "var(--harn-decision)",
                     }}
                   />
-                  <span className={env.kind === "ssh" ? "harn-mono truncate" : "truncate"}>
-                    {env.label}
+                  <span className="truncate">
+                    {singleEnvConnecting
+                      ? "Connecting…"
+                      : singleEnvReconnecting
+                        ? "Reconnecting…"
+                        : "Daemon offline"}
                   </span>
-                  {isOffline && (
-                    <span
-                      className="text-[11px]"
-                      style={{
-                        color: isDisconnected ? "var(--harn-error-fg)" : "var(--harn-decision-fg)",
-                      }}
-                    >
-                      {isDisconnected ? "offline" : "reconnecting"}
-                    </span>
-                  )}
-                </button>
-
-                {isOffline ? (
+                </span>
+                {!singleEnvConnecting && (
                   <button
                     type="button"
-                    onClick={() => void wb.setEnvironmentStatus(env.id, "online")}
-                    className="h-5 cursor-pointer rounded-[5px] px-1.5 text-[11px] font-medium"
+                    onClick={() => {
+                      if (singleEnv) {
+                        void wb.setEnvironmentStatus(singleEnv.id, "online");
+                      } else {
+                        wb.retryConnection();
+                      }
+                    }}
+                    className="h-5 shrink-0 cursor-pointer rounded-[5px] px-1.5 text-[11px] font-medium hover:bg-[var(--harn-hover)]"
                     style={{
-                      background: "var(--harn-decision-bg)",
-                      border: "1px solid var(--harn-decision-bd)",
-                      color: "var(--harn-decision-fg)",
+                      background: "var(--harn-canvas)",
+                      border: "1px solid var(--harn-border-strong)",
+                      color: "var(--harn-fg)",
                     }}
                   >
                     Reconnect
                   </button>
-                ) : (
+                )}
+              </div>
+            )}
+
+            <div className="mb-1 flex items-center justify-between px-1.5">
+              <span
+                className="text-[11.5px] font-medium"
+                style={{ color: "var(--harn-fg-muted)" }}
+              >
+                Projects
+              </span>
+              {!singleEnvUnavailable && singleEnv && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    wb.setActiveModal({ kind: "add_project", environmentId: singleEnv.id })
+                  }
+                  title="Add project"
+                  aria-label="New project"
+                  className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] transition-[background-color,color] duration-150 hover:bg-[var(--harn-hover)]"
+                  style={{ color: "var(--harn-fg-muted)" }}
+                >
+                  <Plus size={13} />
+                </button>
+              )}
+            </div>
+
+            <div style={{ opacity: singleEnvUnavailable ? 0.62 : 1 }}>
+              {wb.booted &&
+                !singleEnvUnavailable &&
+                singleEnv &&
+                wb.projects.filter((p) => p.environment_id === singleEnv.id).length === 0 && (
                   <button
                     type="button"
                     onClick={() =>
-                      wb.setActiveModal({ kind: "add_project", environmentId: env.id })
+                      wb.setActiveModal({ kind: "add_project", environmentId: singleEnv.id })
                     }
-                    title={`Add project to ${env.label}`}
-                    aria-label={`Add project to ${env.label}`}
-                    className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] transition-[background-color,color] duration-150 hover:bg-[var(--harn-hover)]"
+                    className="mb-1 flex w-full cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--harn-hover)]"
                     style={{ color: "var(--harn-fg-muted)" }}
                   >
-                    <Plus size={13} />
+                    <Plus size={12} />
+                    <span>Add project...</span>
                   </button>
                 )}
-              </div>
 
-              {wb.booted && !isOffline && envProjects.length === 0 && (
-                <button
-                  type="button"
-                  onClick={() => wb.setActiveModal({ kind: "add_project", environmentId: env.id })}
-                  className="mb-1 flex w-full cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--harn-hover)]"
-                  style={{ color: "var(--harn-fg-muted)" }}
-                >
-                  <Plus size={12} />
-                  <span>Add project...</span>
-                </button>
-              )}
+              {(singleEnv
+                ? wb.projects.filter((p) => p.environment_id === singleEnv.id)
+                : wb.projects
+              ).map((proj) => renderProjectGroup(proj, singleEnvUnavailable))}
+            </div>
+          </section>
+        )}
 
-              {envProjects.map((proj) => {
-                const collapsed = Boolean(collapsedProjects[proj.id]);
-                const ordered = orderProjectWorkspaces(
-                  wb.workspaces.filter((w) => w.project_id === proj.id),
-                );
-                return (
-                  <div key={proj.id} className="mb-1.5">
-                    <div className="group flex items-center justify-between rounded-[6px] px-1.5 py-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          closeMenus(false);
-                          setCollapsedProjects((prev) => ({
-                            ...prev,
-                            [proj.id]: !prev[proj.id],
-                          }));
-                        }}
-                        className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left text-[13px] font-semibold"
-                        style={{ color: "var(--harn-fg)" }}
-                      >
-                        <span style={{ color: "var(--harn-fg-muted)" }}>
-                          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        </span>
-                        <span className="truncate">{proj.name}</span>
-                      </button>
-
-                      {!isOffline && (
-                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              wb.setActiveModal({ kind: "new_workspace", projectId: proj.id })
-                            }
-                            aria-label={`New isolated workspace in ${proj.name}`}
-                            title={`New isolated workspace in ${proj.name} (Mod+Shift+N)`}
-                            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)]"
-                            style={{ color: "var(--harn-fg-muted)" }}
-                          >
-                            <Plus size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              wb.setActiveModal({ kind: "remove_project", projectId: proj.id })
-                            }
-                            aria-label={`Remove project ${proj.name}`}
-                            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] text-[var(--harn-fg-muted)] hover:bg-[var(--harn-error-bg)] hover:text-[var(--harn-error-fg)]"
-                          >
-                            <Trash2 size={11} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {!collapsed && ordered.length === 0 && !isOffline && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          wb.setActiveModal({ kind: "new_workspace", projectId: proj.id })
-                        }
-                        className="ml-2.5 flex w-[calc(100%-10px)] cursor-pointer items-center gap-1.5 rounded-[6px] px-2 py-1 text-left text-[12px] hover:bg-[var(--harn-hover)]"
-                        style={{ color: "var(--harn-fg-muted)" }}
-                      >
-                        <Plus size={11} />
-                        <span>New isolated workspace...</span>
-                      </button>
-                    )}
-
-                    {!collapsed &&
-                      ordered.map(({ ws, depth }) => {
-                        const wsThreads = wb.threads.filter((t) => t.workspace_id === ws.id);
-                        const orderedThreads = orderWorkspaceThreads(wsThreads);
-                        const userThreadIds = new Set(
-                          wsThreads.filter((t) => t.role.kind === "user").map((t) => t.id),
-                        );
-                        const aggStatus = getWorkspaceAggregateStatus(wsThreads);
-                        const isRoot = ws.vcs_kind === "project_folder";
-                        const Icon = isRoot ? Folder : GitBranch;
-                        const isActiveWs = ws.id === wb.activeWorkspaceId;
-                        const wsCollapsed =
-                          orderedThreads.length > 0 && Boolean(collapsedWorkspaces[ws.id]);
-                        const highlightWs =
-                          isActiveWs &&
-                          (wb.composingNewThread || !wb.activeThread || wsCollapsed);
-                        const showWsStatus = orderedThreads.length === 0 || wsCollapsed;
-                        const menuOpen = wsMenuId === ws.id;
-                        const visualDepth = Math.min(depth, MAX_VISUAL_TREE_DEPTH);
-                        const wsDisplayTitle = getWorkspaceDisplayTitle(ws);
-                        const wsSubtitle = isRoot
-                          ? `${ws.branch_or_change} · Project folder`
-                          : wsDisplayTitle !== ws.branch_or_change
-                            ? ws.branch_or_change
-                            : null;
-                        const rowStyle: CSSProperties & { "--harn-branch-offset"?: string } = {
-                          background: highlightWs ? "var(--harn-active)" : "transparent",
-                          paddingLeft: `${BASE_ITEM_PADDING_PX + visualDepth * DEPTH_INDENT_STEP_PX}px`,
-                          ...(depth > 0
-                            ? {
-                                "--harn-branch-offset": `${BASE_BRANCH_OFFSET_PX + (visualDepth - 1) * DEPTH_INDENT_STEP_PX}px`,
-                              }
-                            : {}),
-                        };
-
-                        return (
-                          <div key={ws.id} className="mb-0.5">
-                            <div
-                              data-tree-depth={depth}
-                              data-workspace-kind={isRoot ? "project_folder" : "isolated"}
-                              className={`group relative flex items-center rounded-[7px] pr-2 transition-[background-color] duration-150 ${
-                                depth > 0 ? "harn-child-branch" : ""
-                              }`}
-                              style={rowStyle}
-                            >
-                              {orderedThreads.length > 0 && (
-                                <button
-                                  type="button"
-                                  aria-expanded={!wsCollapsed}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    closeMenus(false);
-                                    setCollapsedWorkspaces((prev) => ({
-                                      ...prev,
-                                      [ws.id]: !prev[ws.id],
-                                    }));
-                                  }}
-                                  aria-label={
-                                    wsCollapsed
-                                      ? `Expand threads for ${wsDisplayTitle}`
-                                      : `Collapse threads for ${wsDisplayTitle}`
-                                  }
-                                  className="mr-0.5 inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)]"
-                                  style={{ color: "var(--harn-fg-muted)" }}
-                                >
-                                  {wsCollapsed ? (
-                                    <ChevronRight size={12} />
-                                  ) : (
-                                    <ChevronDown size={12} />
-                                  )}
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                disabled={isOffline}
-                                onClick={() => wb.selectWorkspace(ws.id)}
-                                className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left disabled:cursor-not-allowed ${
-                                  wsSubtitle ? "py-1.5" : "py-1.25"
-                                }`}
-                              >
-                                <div className="flex min-w-0 flex-col gap-0.5">
-                                  <span
-                                    className="inline-flex min-w-0 items-center gap-1"
-                                    style={{
-                                      color: highlightWs ? "var(--harn-fg)" : "var(--harn-fg-2)",
-                                    }}
-                                  >
-                                    <Icon
-                                      aria-hidden="true"
-                                      size={12}
-                                      className="shrink-0 text-[var(--harn-fg-muted)]"
-                                    />
-                                    <span
-                                      className={
-                                        wsSubtitle
-                                          ? "truncate text-[13px] font-medium"
-                                          : "harn-mono truncate text-[12.5px] font-medium"
-                                      }
-                                    >
-                                      {wsDisplayTitle}
-                                    </span>
-                                  </span>
-                                  {wsSubtitle && (
-                                    <span
-                                      className="harn-mono truncate text-[11.5px]"
-                                      style={{ color: "var(--harn-fg-muted)" }}
-                                    >
-                                      {wsSubtitle}
-                                    </span>
-                                  )}
-                                </div>
-
-                                <span className="flex shrink-0 items-center gap-1.5">
-                                  {wsCollapsed && (
-                                    <span
-                                      aria-label={`${orderedThreads.length} ${orderedThreads.length === 1 ? "thread" : "threads"}`}
-                                      className="harn-mono rounded-[4px] px-1.5 py-0.5 text-[10.5px] leading-none"
-                                      style={{
-                                        background: "var(--harn-elevated)",
-                                        border: "1px solid var(--harn-border)",
-                                        color: "var(--harn-fg-muted)",
-                                      }}
-                                    >
-                                      {orderedThreads.length}
-                                    </span>
-                                  )}
-                                  {showWsStatus && (
-                                    <span
-                                      className={`shrink-0 ${
-                                        !isOffline
-                                          ? menuOpen
-                                            ? "hidden"
-                                            : "group-hover:hidden group-focus-within:hidden"
-                                          : ""
-                                      }`}
-                                    >
-                                      <StatusGlyph state={aggStatus} />
-                                    </span>
-                                  )}
-                                </span>
-                              </button>
-
-                              {!isOffline && (
-                                <button
-                                  type="button"
-                                  aria-haspopup="menu"
-                                  aria-expanded={menuOpen}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setThreadMenu(null);
-                                    if (menuOpen) {
-                                      wsTriggerRef.current = null;
-                                      setWsMenuId(null);
-                                    } else {
-                                      wsTriggerRef.current = e.currentTarget;
-                                      setWsMenuId(ws.id);
-                                    }
-                                  }}
-                                  aria-label={`Workspace actions for ${ws.name}`}
-                                  className={`${
-                                    menuOpen
-                                      ? "inline-flex"
-                                      : "hidden group-hover:inline-flex group-focus-within:inline-flex"
-                                  } h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[5px] hover:bg-[var(--harn-hover)]`}
-                                  style={{ color: "var(--harn-fg-2)" }}
-                                >
-                                  <MoreHorizontal size={14} />
-                                </button>
-                              )}
-
-                              {!isOffline && menuOpen && (
-                                <div
-                                  ref={wsMenuRef}
-                                  className="absolute right-2 top-9 z-40 flex w-[188px] flex-col gap-0.5 rounded-[8px] p-1"
-                                  style={{
-                                    background: "var(--harn-canvas)",
-                                    border: "1px solid var(--harn-border-strong)",
-                                    boxShadow: "var(--harn-popover-shadow)",
-                                  }}
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      closeMenus(false);
-                                      wb.setActiveModal({
-                                        kind: "new_workspace",
-                                        projectId: ws.project_id,
-                                        parentWorkspaceId: ws.id,
-                                      });
-                                    }}
-                                    className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-hover)]"
-                                    style={{ color: "var(--harn-fg)" }}
-                                  >
-                                    <GitFork size={12} />
-                                    <span>Create child worktree</span>
-                                  </button>
-                                  {isRoot ? (
-                                    <div
-                                      aria-disabled="true"
-                                      className="px-2 py-1.5 text-[12.5px] text-[var(--harn-fg-muted)]"
-                                      title="Cannot remove the project folder separately. Use Remove project on the project row."
-                                    >
-                                      Removed with project
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        closeMenus(false);
-                                        wb.setActiveModal({
-                                          kind: "remove_workspace",
-                                          workspaceId: ws.id,
-                                        });
-                                      }}
-                                      className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-error-bg)]"
-                                      style={{ color: "var(--harn-error-fg)" }}
-                                    >
-                                      <Trash2 size={12} />
-                                      <span>Remove workspace</span>
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-
-                            {!wsCollapsed &&
-                              orderedThreads.map((t) => {
-                                const isChildWorker =
-                                  t.role.kind === "worker" &&
-                                  Boolean(t.parent_thread_id && userThreadIds.has(t.parent_thread_id));
-                                const isThreadActive =
-                                  !wb.composingNewThread &&
-                                  isActiveWs &&
-                                  wb.activeThread?.id === t.id;
-                                const threadTitle = t.title.trim() || "Untitled thread";
-                                const threadDepth = Math.min(visualDepth + 1, MAX_VISUAL_TREE_DEPTH);
-                                const threadPaddingLeft =
-                                  BASE_ITEM_PADDING_PX +
-                                  threadDepth * DEPTH_INDENT_STEP_PX +
-                                  (isChildWorker ? WORKER_EXTRA_INDENT_PX : 0);
-                                const popoverOpen =
-                                  threadMenu?.mode === "popover" && threadMenu.threadId === t.id;
-
-                                return (
-                                  <div
-                                    key={t.id}
-                                    data-sidebar-thread-id={t.id}
-                                    onContextMenu={(e) => {
-                                      if (isOffline) return;
-                                      e.preventDefault();
-                                      setWsMenuId(null);
-                                      wsTriggerRef.current = null;
-                                      const rowButton = e.currentTarget.querySelector<HTMLElement>(
-                                        "button",
-                                      );
-                                      setThreadMenu({
-                                        threadId: t.id,
-                                        threadTitle,
-                                        mode: "context",
-                                        x: e.clientX,
-                                        y: e.clientY + 4,
-                                        triggerEl: rowButton,
-                                      });
-                                    }}
-                                    className={`group/thread relative mt-0.5 flex items-center rounded-[6px] pr-2 transition-[background-color] duration-150 ${
-                                      isThreadActive
-                                        ? "bg-[var(--harn-active)]"
-                                        : "hover:bg-[var(--harn-hover)]"
-                                    }`}
-                                    style={{
-                                      paddingLeft: `${threadPaddingLeft}px`,
-                                    }}
-                                  >
-                                    <button
-                                      type="button"
-                                      disabled={isOffline}
-                                      onClick={() => wb.selectThread(t.workspace_id, t.id)}
-                                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1 text-left disabled:cursor-not-allowed"
-                                    >
-                                      {isChildWorker && (
-                                        <CornerDownRight
-                                          aria-hidden="true"
-                                          size={11}
-                                          className="shrink-0 text-[var(--harn-fg-muted)]"
-                                        />
-                                      )}
-                                      <span className="shrink-0">
-                                        <StatusGlyph state={t.status.state} />
-                                      </span>
-                                      <span
-                                        className={`truncate text-[12.5px] ${
-                                          isThreadActive ? "font-medium" : ""
-                                        }`}
-                                        style={{
-                                          color: isThreadActive
-                                            ? "var(--harn-fg)"
-                                            : "var(--harn-fg-2)",
-                                        }}
-                                      >
-                                        {threadTitle}
-                                      </span>
-                                    </button>
-
-                                    {!isOffline && (
-                                      <button
-                                        type="button"
-                                        aria-haspopup="menu"
-                                        aria-expanded={popoverOpen}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setWsMenuId(null);
-                                          wsTriggerRef.current = null;
-                                          if (popoverOpen) {
-                                            setThreadMenu(null);
-                                          } else {
-                                            const rect = e.currentTarget.getBoundingClientRect();
-                                            setThreadMenu({
-                                              threadId: t.id,
-                                              threadTitle,
-                                              mode: "popover",
-                                              x: rect.right - MENU_WIDTH_PX,
-                                              y: rect.bottom + 4,
-                                              triggerEl: e.currentTarget,
-                                            });
-                                          }
-                                        }}
-                                        aria-label={`Thread actions for ${threadTitle}`}
-                                        className={`${
-                                          popoverOpen
-                                            ? "inline-flex"
-                                            : "hidden group-hover/thread:inline-flex group-focus-within/thread:inline-flex"
-                                        } h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] hover:bg-[var(--harn-hover)]`}
-                                        style={{ color: "var(--harn-fg-2)" }}
-                                      >
-                                        <MoreHorizontal size={13} />
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                          </div>
-                        );
-                      })}
-                  </div>
-                );
-              })}
-            </section>
-          );
-        })}
-
-        <button
-          type="button"
-          onClick={() => wb.setActiveModal({ kind: "ssh_hub" })}
-          className="mt-1 flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 py-1.5 text-[12.5px] transition-[background-color,color] duration-150 hover:bg-[var(--harn-hover)]"
-          style={{ color: "var(--harn-fg-muted)" }}
-        >
-          <Server size={13} />
-          <span>Connect SSH host...</span>
-        </button>
+        {showEnvSections && (
+          <button
+            type="button"
+            onClick={() => wb.setActiveModal({ kind: "ssh_hub" })}
+            className="mt-1 flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 py-1.5 text-[12.5px] transition-[background-color,color] duration-150 hover:bg-[var(--harn-hover)]"
+            style={{ color: "var(--harn-fg-muted)" }}
+          >
+            <Server size={13} />
+            <span>Connect SSH host...</span>
+          </button>
+        )}
       </div>
 
       <QuotaHud />
 
-      {threadMenu && (
-        <SidebarThreadMenu
-          menu={threadMenu}
-          menuRef={threadMenuRef}
-          blocker={wb.getThreadDeleteState(threadMenu.threadId).blocker}
+      {wsMenu && !wb.activeModal && (
+        <SidebarWorkspaceMenu
+          menu={wsMenu}
+          menuRef={wsMenuRef}
           onClose={closeMenus}
-          onHandOff={() => {
-            const targetId = threadMenu.threadId;
+          onCreateChild={() => {
+            const { projectId, wsId } = wsMenu;
             closeMenus(false);
-            wb.setActiveModal({ kind: "hand_off", threadId: targetId });
+            wb.setActiveModal({
+              kind: "new_workspace",
+              projectId,
+              parentWorkspaceId: wsId,
+            });
           }}
-          onDelete={() => {
-            const targetId = threadMenu.threadId;
+          onRemoveWorkspace={() => {
+            const { wsId } = wsMenu;
             closeMenus(false);
-            wb.setActiveModal({ kind: "delete_thread", threadId: targetId });
+            wb.setActiveModal({
+              kind: "remove_workspace",
+              workspaceId: wsId,
+            });
           }}
         />
       )}

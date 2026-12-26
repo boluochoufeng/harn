@@ -18,7 +18,9 @@ use harn_protocol::{
     WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceId, WorkspaceListParams,
     WorkspaceListResult, WorkspaceRemoveParams, WorkspaceRemoveResult,
 };
-use harn_store::{NewProject, NewRootWorkspace, NewWorkspace, ProjectRecord, WorkspaceRecord};
+use harn_store::{
+    NewProject, NewRootWorkspace, NewWorkspace, ProjectRecord, RootWorkspaceKind, WorkspaceRecord,
+};
 use harn_vcs::{
     ChildWorktreeSpec, CreatedWorkspace, NewWorktreeSpec, VcsError, WorktreeBranch, WorktreeLock,
     WorktreePreflightTarget,
@@ -291,16 +293,21 @@ impl DaemonRuntime {
             }
         };
 
-        let branch_or_change = match self.vcs.current_branch(&canonical_root).await {
-            Ok(Some(branch)) => branch,
-            Ok(None) => DETACHED_HEAD_LABEL.to_owned(),
-            Err(VcsError::NotARepository { .. } | VcsError::BareRepository { .. }) => {
-                LOCAL_DIRECTORY_LABEL.to_owned()
-            }
+        let (root_kind, branch_or_change) = match self.vcs.current_branch(&canonical_root).await {
+            Ok(Some(branch)) => (RootWorkspaceKind::GitRepository, branch),
+            Ok(None) => (
+                RootWorkspaceKind::GitRepository,
+                DETACHED_HEAD_LABEL.to_owned(),
+            ),
+            Err(VcsError::NotARepository { .. } | VcsError::BareRepository { .. }) => (
+                RootWorkspaceKind::PlainDirectory,
+                LOCAL_DIRECTORY_LABEL.to_owned(),
+            ),
             Err(err) => return Err(map_vcs_error(&err)),
         };
         let root = NewRootWorkspace {
             id: next_workspace_id(),
+            kind: root_kind,
             branch_or_change,
         };
         let new = NewProject {

@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     project_id          TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     parent_workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
     name                TEXT NOT NULL,
-    vcs_kind            TEXT NOT NULL CHECK (vcs_kind IN ('project_folder', 'git_worktree', 'jj_workspace')),
+    vcs_kind            TEXT NOT NULL CHECK (vcs_kind IN ('project_folder', 'plain_directory', 'git_worktree', 'jj_workspace')),
     path                TEXT NOT NULL,
     branch_or_change    TEXT NOT NULL,
     base_ref            TEXT NOT NULL,
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     sort_order          INTEGER NOT NULL DEFAULT 0,
     created_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL,
-    CHECK (vcs_kind != 'project_folder' OR parent_workspace_id IS NULL),
+    CHECK (vcs_kind NOT IN ('project_folder', 'plain_directory') OR parent_workspace_id IS NULL),
     UNIQUE (project_id, path)
 ) STRICT;
 
@@ -242,7 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_threads_provider ON threads(provider_instance_id)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_instances_driver_label
     ON provider_instances(driver_kind, label COLLATE NOCASE);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_project_root
-    ON workspaces(project_id) WHERE vcs_kind = 'project_folder';
+    ON workspaces(project_id) WHERE vcs_kind IN ('project_folder', 'plain_directory');
 CREATE INDEX IF NOT EXISTS idx_workspaces_project ON workspaces(project_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_workspaces_parent  ON workspaces(parent_workspace_id);
 CREATE INDEX IF NOT EXISTS idx_threads_workspace  ON threads(workspace_id, created_at_ms);

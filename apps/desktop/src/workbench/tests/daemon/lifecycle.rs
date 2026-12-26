@@ -794,72 +794,164 @@ fn menu_buttons_and_context_menus_preserve_selection_and_focus(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn sidebar_threads_support_cross_workspace_select_collapse_and_deletion(cx: &mut TestAppContext) {
+fn sidebar_uses_two_level_workspace_tree_and_updates_counts_with_tab_actions(
+    cx: &mut TestAppContext,
+) {
     let mut d = Desktop::open(cx);
-    d.wait("sidebar-thread-Build");
-    d.wait("sidebar-thread-Review");
+    d.wait("ws-row-main");
+    d.wait("ws-row-child");
 
-    // Add a thread inside the inactive child worktree so we can exercise cross-workspace actions.
+    // 1. Sidebar stays strictly 2-level (Projects -> Workspaces) without Env or Thread rows.
+    assert!(!d.has("sidebar-daemon-status"));
+    assert!(!d.has("sidebar-thread-Build"));
+    assert!(!d.has("sidebar-thread-Review"));
+    assert_eq!(
+        element_label(&mut d.cx, "ws-row-main"),
+        "main · root · 2 threads · Ready"
+    );
+    assert_eq!(element_label(&mut d.cx, "ws-icon-main"), "branch");
+    assert_eq!(element_label(&mut d.cx, "ws-row-child"), "child · Idle");
+    assert_eq!(element_label(&mut d.cx, "ws-icon-child"), "branch");
+
+    // 2. Named child worktree keeps L-connector centered on the first-line icon (not the subtitle).
+    let mut named_ws = workspace("named");
+    named_ws["parent_workspace_id"] = json!("main");
+    named_ws["name"] = json!("Fix pool leak");
+    named_ws["branch_or_change"] = json!("harn-62a5000000");
+    d.change(json!({"kind":"workspace_upserted","workspace":named_ws}));
+    d.wait("ws-row-named");
+    assert_eq!(
+        element_label(&mut d.cx, "ws-row-named"),
+        "Fix pool leak · harn-62a5000000 · Idle"
+    );
+    assert_eq!(element_label(&mut d.cx, "ws-icon-named"), "branch");
+    for (conn_id, icon_id) in [
+        ("ws-connector-child", "ws-icon-child"),
+        ("ws-connector-named", "ws-icon-named"),
+    ] {
+        d.cx.update(|w, _| {
+            let conn = w.find(conn_id).bounds();
+            let icon = w.find(icon_id).bounds();
+            let icon_center_y = icon.origin.y + icon.size.height / 2.;
+            let delta = (conn.bottom() - icon_center_y).abs();
+            assert!(
+                delta <= px(3.),
+                "{conn_id} bottom ({:?}) should align with {icon_id} center ({:?})",
+                conn.bottom(),
+                icon_center_y
+            );
+        });
+    }
+
+    // 3. Git root checked out on branch literally named `local` keeps `branch` icon;
+    //    only `plain_directory` roots receive the `folder` icon.
+    d.change(json!({
+        "kind": "project_upserted",
+        "project": {
+            "id": "git-local-proj",
+            "environment_id": "local",
+            "name": "git-on-local",
+            "root_workspace_id": "ws-git-local",
+            "root_path": "/tmp/git-on-local",
+            "default_base_ref": "main",
+            "created_at_ms": 2,
+            "updated_at_ms": 2
+        }
+    }));
+    d.change(json!({
+        "kind": "workspace_upserted",
+        "workspace": {
+            "id": "ws-git-local",
+            "project_id": "git-local-proj",
+            "name": "git-on-local",
+            "vcs_kind": "project_folder",
+            "path": "/tmp/git-on-local",
+            "branch_or_change": "local",
+            "base_ref": "main",
+            "sort_order": 0,
+            "created_at_ms": 2,
+            "updated_at_ms": 2
+        }
+    }));
+    d.change(json!({
+        "kind": "project_upserted",
+        "project": {
+            "id": "plain-proj",
+            "environment_id": "local",
+            "name": "notes",
+            "root_workspace_id": "ws-plain",
+            "root_path": "/tmp/notes",
+            "default_base_ref": "main",
+            "created_at_ms": 3,
+            "updated_at_ms": 3
+        }
+    }));
+    d.change(json!({
+        "kind": "workspace_upserted",
+        "workspace": {
+            "id": "ws-plain",
+            "project_id": "plain-proj",
+            "name": "notes",
+            "vcs_kind": "plain_directory",
+            "path": "/tmp/notes",
+            "branch_or_change": "local",
+            "base_ref": "main",
+            "sort_order": 0,
+            "created_at_ms": 3,
+            "updated_at_ms": 3
+        }
+    }));
+    d.wait("ws-row-ws-git-local");
+    d.wait("ws-row-ws-plain");
+    assert_eq!(
+        element_label(&mut d.cx, "ws-row-ws-git-local"),
+        "local · root · Idle"
+    );
+    assert_eq!(element_label(&mut d.cx, "ws-icon-ws-git-local"), "branch");
+    assert_eq!(
+        element_label(&mut d.cx, "ws-row-ws-plain"),
+        "local · root · Idle"
+    );
+    assert_eq!(element_label(&mut d.cx, "ws-icon-ws-plain"), "folder");
+
+    // 4. Collapsing a project hides its rows, and Mod+J jumping into it re-expands it.
+    d.click("project-row-repo");
+    assert!(!d.has("ws-row-main"));
+    d.click("ws-row-ws-plain");
+    d.primary("j");
+    d.wait("ws-row-main");
+    d.wait("ws-row-child");
+
     let mut child_thread = live_snapshot()["threads"][0].clone();
     child_thread["id"] = json!("ChildTask");
     child_thread["workspace_id"] = json!("child");
     child_thread["title"] = json!("ChildTask");
     d.change(json!({"kind":"thread_upserted","thread":child_thread}));
-    d.wait("sidebar-thread-ChildTask");
+    d.contains("ws-row-child", "child · Ready");
 
-    // 1. Clicking a thread row under an inactive workspace switches both workspace and thread.
-    d.click("sidebar-thread-ChildTask");
+    // 5. Clicking a workspace row switches context and activates its thread tab in the stage header.
+    d.click("ws-row-child");
     d.active_thread("ChildTask");
-    d.cx.update(|_, cx| {
-        assert_eq!(
-            d.view
-                .read(cx)
-                .daemon_state()
-                .navigation
-                .active_workspace
-                .as_ref()
-                .map(|id| id.as_str()),
-            Some("child")
-        );
-    });
+    assert!(!d.has("sidebar-thread-ChildTask"));
 
-    // 2. Deleting a thread inside an inactive workspace via its sidebar hover menu preserves selection.
-    d.click("sidebar-thread-menu-Review");
-    assert!(d.has("popup-menu"));
-    d.key("down");
-    d.key("enter");
-    d.active_thread("ChildTask");
-    d.click("form-confirm");
-    let req = d.request("thread.delete");
-    assert_eq!(req.params.as_ref().unwrap()["thread_id"], "Review");
-    d.ok(req, json!({"deleted":true}));
-    d.change(json!({"kind":"thread_removed","thread_id":"Review","workspace_id":"main","detached_child_ids":[]}));
-    d.closed();
-    assert!(!d.has("sidebar-thread-Review"));
-    d.active_thread("ChildTask");
-
-    // 3. Collapsing and expanding a workspace toggles its sidebar thread rows without switching selection.
-    d.click("ws-toggle-main");
-    assert!(!d.has("sidebar-thread-Build"));
-    assert!(element_label(&mut d.cx, "ws-row-main").contains("1 thread"));
-    d.active_thread("ChildTask");
-    d.click("ws-toggle-main");
-    d.wait("sidebar-thread-Build");
-    assert!(!element_label(&mut d.cx, "ws-row-main").contains("1 thread"));
-
-    // 4. Right-clicking a sidebar thread row opens the delete flow directly.
-    d.cx.update(|w, cx| w.right_click("sidebar-thread-Build", cx));
+    // 6. Switching back to root and deleting one thread drops the >1 count from the workspace label.
+    d.click("ws-row-main");
+    d.wait("tab-Review");
+    d.cx.update(|w, cx| w.right_click("tab-Review", cx));
     draw_frame(&mut d.cx);
     assert!(d.has("popup-menu"));
     d.key("down");
     d.key("enter");
     d.click("form-confirm");
     let req = d.request("thread.delete");
-    assert_eq!(req.params.as_ref().unwrap()["thread_id"], "Build");
+    assert_eq!(req.params.as_ref().unwrap()["thread_id"], "Review");
     d.ok(req, json!({"deleted":true}));
-    d.change(json!({"kind":"thread_removed","thread_id":"Build","workspace_id":"main","detached_child_ids":[]}));
+    d.change(json!({"kind":"thread_removed","thread_id":"Review","workspace_id":"main","detached_child_ids":[]}));
     d.closed();
-    assert!(!d.has("sidebar-thread-Build"));
+    assert_eq!(
+        element_label(&mut d.cx, "ws-row-main"),
+        "main · root · Ready"
+    );
 }
 
 #[gpui_kit::test]

@@ -1,22 +1,23 @@
 //! Presents committed local workspaces, thread metadata and read-only connection states.
 
-use super::sidebar::{ThreadRow, WorkspaceRow, WorkspaceThreads};
+use super::sidebar::{MAX_VISUAL_TREE_DEPTH, WorkspaceRow, WorkspaceRowKind};
 use super::{PaneId, WorkbenchView};
 use crate::conversation::{LiveReader, ReadingAction, Visibility};
 use crate::daemon::DaemonConnectionState;
 use crate::daemon::{HistoryMode, Operation};
-use crate::ui::{HarnPalette, render_spinning_icon};
+use crate::ui::{HarnPalette, render_spinning_icon, render_status_glyph};
 use gpui_kit::Focusable as _;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::component::{
-    WindowExt as _,
-    input::{InputEvent, InputState},
-};
-use gpui_kit::component::{
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     menu::{ContextMenuExt as _, DropdownMenu as _},
+};
+use gpui_kit::component::{
+    WindowExt as _,
+    input::{InputEvent, InputState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,9 +28,6 @@ use gpui_kit::{
 use gpui_kit::{AppContext as _, ClipboardItem, Window};
 use harn_protocol::{MarkReadMode, ThreadMarkReadParams};
 
-/// Keeps live titles readable without truncating logical tree depth.
-const MAX_DEPTH: usize = 4;
-
 impl WorkbenchView {
     pub(super) fn live_rows(&self, palette: HarnPalette, cx: &mut Context<Self>) -> AnyElement {
         let status = self.daemon.status();
@@ -37,22 +35,45 @@ impl WorkbenchView {
             return div().into_any_element();
         };
         let nav = &status.navigation;
-        let mut list = v_flex().w_full().gap_1();
+        let mut list = v_flex().w_full().gap(px(8.));
         for p in &c.projects {
             let collapsed = nav.collapsed_projects.contains(&p.id);
             let project = p.id.clone();
-            list = list.child(
+            let project_group = SharedString::from(format!("project-row-group-{project}"));
+            let has_active_ws = nav
+                .active_workspace
+                .as_ref()
+                .and_then(|active| c.workspace(active))
+                .is_some_and(|ws| ws.project_id == p.id);
+            let collapsed_active = collapsed && has_active_ws;
+            let collapsed_attention = collapsed.then(|| {
+                c.workspaces
+                    .iter()
+                    .filter(|w| w.project_id == p.id)
+                    .map(|w| c.attention(&w.id))
+                    .min_by_key(|a| match a {
+                        crate::catalog::Attention::NeedsDecision => 0,
+                        crate::catalog::Attention::Error => 1,
+                        crate::catalog::Attention::Running => 2,
+                        crate::catalog::Attention::Ready => 3,
+                        crate::catalog::Attention::Idle => 4,
+                    })
+                    .unwrap_or(crate::catalog::Attention::Idle)
+            });
+            let mut section = v_flex().w_full().gap(px(2.)).child(
                 h_flex()
                     .id(SharedString::from(format!("project-row-{project}")))
+                    .group(project_group.clone())
                     .aria_label(p.name.clone())
                     .test_support()
                     .w_full()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .py(px(4.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette.hover))
+                    .when(collapsed_active, |s| s.bg(palette.active))
+                    .when(!collapsed_active, |s| s.hover(|s| s.bg(palette.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let set = &mut this.daemon.navigation_mut().collapsed_projects;
                         if !set.remove(&project) {
@@ -66,7 +87,7 @@ impl WorkbenchView {
                         } else {
                             IconName::ChevronDown
                         })
-                        .size(px(13.))
+                        .size(px(12.))
                         .text_color(palette.fg_muted),
                     )
                     .child(
@@ -74,123 +95,86 @@ impl WorkbenchView {
                             .truncate()
                             .text_size(px(13.))
                             .font_semibold()
+                            .text_color(palette.fg)
                             .flex_1()
                             .min_w_0()
                             .child(p.name.clone()),
                     )
-                    .child(Self::project_menu(&p.id, cx)),
+                    .when_some(collapsed_attention, |el, attention| {
+                        el.when(attention != crate::catalog::Attention::Idle, |el| {
+                            el.child(render_status_glyph(attention.into(), palette))
+                        })
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .opacity(0.45)
+                            .group_hover(project_group, |s| s.opacity(1.))
+                            .child(Self::project_menu(&p.id, cx)),
+                    ),
             );
-            if collapsed {
-                continue;
-            }
-            for (w, depth) in c.tree(&p.id) {
-                let id = w.id.clone();
-                let workspace_tabs = c.tabs(&id);
-                let ws_collapsed =
-                    !workspace_tabs.is_empty() && nav.collapsed_workspaces.contains(&id);
-                let threads = if workspace_tabs.is_empty() {
-                    WorkspaceThreads::Empty
-                } else if ws_collapsed {
-                    WorkspaceThreads::Collapsed {
-                        count: workspace_tabs.len(),
-                        toggle: id.clone(),
-                    }
-                } else {
-                    WorkspaceThreads::Expanded {
-                        toggle: Some(id.clone()),
-                    }
-                };
-                let is_active_ws = nav.active_workspace.as_ref() == Some(&id);
-                let active_thread = nav.active_thread();
-                let visual_depth = depth.min(MAX_DEPTH);
-                let row = WorkspaceRow {
-                    id: id.as_str(),
-                    title: c.title(w),
-                    branch: &w.branch_or_change,
-                    is_root: c.is_root(w),
-                    threads,
-                    visual_depth,
-                    selected: is_active_ws && (active_thread.is_none() || ws_collapsed),
-                    state: c.attention(&id).into(),
-                };
-                let row_group = SharedString::from(format!("ws-row-group-{id}"));
-                let click_ws_id = id.clone();
-                list = list.child(
-                    self.workspace_row(row, palette, cx)
-                        .test_support()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.reset_navigation();
-                            this.daemon.select_workspace(&click_ws_id, cx);
-
-                            this.layout.set_focused_pane(PaneId::Sidebar);
-                            window.focus(&this.sidebar_focus, cx);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .opacity(0.)
-                                .group_hover(row_group, |s| s.opacity(1.))
-                                .child(
-                                    Button::new(format!("workspace-menu-{}", w.id))
-                                        .compact()
-                                        .ghost()
-                                        .icon(IconName::Ellipsis)
-                                        .accessibility_label("Workspace actions")
-                                        .dropdown_menu(Self::workspace_menu(&p.id, &w.id, cx)),
-                                ),
+            if !collapsed {
+                for (w, depth) in c.tree(&p.id) {
+                    let id = w.id.clone();
+                    let thread_count = c.threads.iter().filter(|t| t.workspace_id == id).count();
+                    let is_active_ws = nav.active_workspace.as_ref() == Some(&id);
+                    let visual_depth = depth.min(MAX_VISUAL_TREE_DEPTH);
+                    let kind = match WorkspaceRowKind::from_vcs_kind(w.vcs_kind) {
+                        WorkspaceRowKind::Worktree if c.is_root(w) => WorkspaceRowKind::RootGit,
+                        other => other,
+                    };
+                    let (title, subtitle) = if kind.is_root() {
+                        (w.branch_or_change.as_str(), None)
+                    } else {
+                        let display = c.title(w);
+                        (
+                            display,
+                            (display != w.branch_or_change).then_some(w.branch_or_change.as_str()),
                         )
-                        .context_menu(Self::workspace_menu(&p.id, &w.id, cx)),
-                );
-                if !ws_collapsed {
-                    for (t, nested) in workspace_tabs {
-                        let tid = t.id.clone();
-                        let ws_id = id.clone();
-                        let title = if t.title.trim().is_empty() {
-                            "Untitled thread"
-                        } else {
-                            t.title.as_str()
-                        };
-                        let thread_group =
-                            SharedString::from(format!("sidebar-thread-group-{tid}"));
-                        let thread_row = ThreadRow {
-                            id: tid.as_str(),
-                            title,
-                            workspace_depth: visual_depth,
-                            nested,
-                            selected: is_active_ws && active_thread == Some(&tid),
-                            state: crate::catalog::Attention::from(&t.status).into(),
-                        };
-                        let click_tid = tid.clone();
-                        list = list.child(
-                            self.sidebar_thread_row(thread_row, palette)
-                                .test_support()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.reset_navigation();
-                                    this.daemon.select_workspace_thread(&ws_id, &click_tid, cx);
-                                    this.focus_active_center(window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .opacity(0.)
-                                        .group_hover(thread_group, |s| s.opacity(1.))
-                                        .child(
-                                            Button::new(format!("sidebar-thread-menu-{tid}"))
-                                                .compact()
-                                                .ghost()
-                                                .icon(IconName::Ellipsis)
-                                                .accessibility_label(format!(
-                                                    "Thread actions for {title}"
-                                                ))
-                                                .dropdown_menu(Self::thread_menu(&tid, cx)),
-                                        ),
-                                )
-                                .context_menu(Self::thread_menu(&tid, cx)),
-                        );
-                    }
+                    };
+                    let row = WorkspaceRow {
+                        id: id.as_str(),
+                        title,
+                        subtitle,
+                        kind,
+                        visual_depth,
+                        thread_count,
+                        selected: is_active_ws,
+                        state: c.attention(&id).into(),
+                    };
+                    let row_group = SharedString::from(format!("ws-row-group-{id}"));
+                    let click_ws_id = id.clone();
+                    section = section.child(
+                        self.workspace_row(row, palette)
+                            .test_support()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reset_navigation();
+                                this.daemon.select_workspace(&click_ws_id, cx);
+
+                                this.layout.set_focused_pane(PaneId::Sidebar);
+                                window.focus(&this.sidebar_focus, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .opacity(if is_active_ws { 0.55 } else { 0.35 })
+                                    .group_hover(row_group, |s| s.opacity(1.))
+                                    .child(
+                                        Button::new(format!("workspace-menu-{}", w.id))
+                                            .xsmall()
+                                            .compact()
+                                            .ghost()
+                                            .icon(IconName::Ellipsis)
+                                            .accessibility_label("Workspace actions")
+                                            .dropdown_menu(Self::workspace_menu(&p.id, &w.id, cx)),
+                                    ),
+                            )
+                            .context_menu(Self::workspace_menu(&p.id, &w.id, cx)),
+                    );
                 }
             }
+            list = list.child(section);
         }
         list.into_any_element()
     }

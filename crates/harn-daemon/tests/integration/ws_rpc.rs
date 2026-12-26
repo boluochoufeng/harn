@@ -384,6 +384,7 @@ async fn ws_rpc_roundtrip_live_event_push_and_graceful_shutdown() {
             },
             harn_store::NewRootWorkspace {
                 id: workspace_id.clone(),
+                kind: harn_store::RootWorkspaceKind::GitRepository,
                 branch_or_change: "main".into(),
             },
         )

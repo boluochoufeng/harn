@@ -110,15 +110,17 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     render(<App transport={transport} />);
 
     await waitFor(() => {
-      expect(screen.getByText(/CLI Spec sync/i)).toBeInTheDocument();
+      expect(screen.getByText("chore/docs")).toBeInTheDocument();
     });
 
     const readBranchOrder = () =>
       Array.from(
-        document.querySelectorAll('aside[aria-label="Spatial Sidebar"] section button span.harn-mono.truncate'),
+        document.querySelectorAll(
+          'aside[aria-label="Spatial Sidebar"] [data-workspace-kind] span.harn-mono.truncate',
+        ),
       )
-        .map((el) => el.textContent?.split(" · ")[0])
-        .filter((txt) => txt && txt !== "ssh:dev-box");
+        .map((el) => el.textContent)
+        .filter((txt) => Boolean(txt));
 
     const beforeOrder = readBranchOrder();
     expect(beforeOrder).toEqual([
@@ -130,7 +132,7 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
       "feat/billing",
     ]);
 
-    fireEvent.click(screen.getByText(/CLI Spec sync/i));
+    fireEvent.click(within(screen.getByLabelText("Spatial Sidebar")).getByText("chore/docs"));
 
     await waitFor(() => {
       expect(screen.getByText(/Updated the README CLI section/i)).toBeInTheDocument();
@@ -164,16 +166,18 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
       expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
     });
 
-    expect(document.querySelector('[data-workspace-kind="project_folder"]')).toHaveTextContent(
-      "Project folder",
-    );
+    const rootRow = document.querySelector('[data-workspace-kind="project_folder"]')!;
+    expect(rootRow).toHaveTextContent("main");
+    expect(rootRow).toHaveTextContent("root");
+    expect(rootRow).not.toHaveTextContent("Project folder");
+    expect(rootRow).toHaveAttribute("data-workspace-icon", "branch");
     expect(screen.getByRole("button", { name: "Remove project harn" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
     expect(screen.getByText("Removed with project")).toHaveAttribute("aria-disabled", "true");
-    expect(screen.queryByRole("button", { name: "Remove workspace" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Remove workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/auth" }));
-    expect(screen.getByRole("button", { name: "Create child worktree" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove workspace" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Create child worktree" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Remove workspace" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
     expect(within(screen.getByRole("dialog")).queryByRole("tab")).toBeNull();
@@ -261,7 +265,7 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     transport.close();
   });
 
-  it("expands thread rows under workspaces in the sidebar and supports collapse, cross-workspace select, and sidebar deletion", async () => {
+  it("renders a 2-level Orca workspace sidebar without thread rows, keeps portaled menu accessible on scroll, auto-expands collapsed projects on jump, and closes remote menus on disconnect", async () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
     render(<App transport={transport} />);
 
@@ -269,80 +273,120 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     const sidebarScope = within(sidebar);
 
     await waitFor(() => {
-      expect(sidebarScope.getByText("CLI Spec sync")).toBeInTheDocument();
+      expect(sidebarScope.getByText("chore/docs")).toBeInTheDocument();
     });
 
-    // Cross-workspace thread selection via sidebar thread row.
-    fireEvent.click(sidebarScope.getByText("CLI Spec sync").closest("button")!);
+    // Sidebar stays strictly 2-level (Projects -> Workspaces) with no nested thread rows.
+    expect(sidebar.querySelector("[data-sidebar-thread-id]")).toBeNull();
+    expect(sidebarScope.queryByText("CLI Spec sync")).not.toBeInTheDocument();
+
+    // Multi-thread count badge sits specifically on `feat/auth` (2 threads), while active row carries `aria-current`.
+    const authBtn = sidebarScope.getByText("feat/auth").closest("button")!;
+    expect(authBtn).toHaveAttribute("aria-current", "true");
+    expect(within(authBtn).getByLabelText("2 threads")).toBeInTheDocument();
+
+    // Portaled workspace menu opens outside the scroll container, supports Arrow/Escape, and restores focus on scroll.
+    const authMenuBtn = sidebarScope.getByRole("button", {
+      name: "Workspace actions for feat/auth",
+    });
+    fireEvent.click(authMenuBtn);
+    const wsMenu = await screen.findByRole("menu", {
+      name: "Workspace actions menu for feat/auth",
+    });
+    expect(sidebar.contains(wsMenu)).toBe(false);
+    const createChildItem = within(wsMenu).getByRole("menuitem", { name: "Create child worktree" });
+    const removeWsItem = within(wsMenu).getByRole("menuitem", { name: "Remove workspace" });
+    expect(document.activeElement).toBe(createChildItem);
+    fireEvent.keyDown(wsMenu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(removeWsItem);
+    fireEvent.scroll(sidebar.querySelector(".harn-scroll")!);
+    expect(
+      screen.queryByRole("menu", { name: "Workspace actions menu for feat/auth" }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(authMenuBtn);
+
+    // Opening a modal via keyboard shortcut dismisses the portaled workspace menu cleanly.
+    fireEvent.click(authMenuBtn);
+    expect(
+      await screen.findByRole("menu", { name: "Workspace actions menu for feat/auth" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      expect(
+        screen.queryByRole("menu", { name: "Workspace actions menu for feat/auth" }),
+      ).not.toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Same-workspace Mod+J focus jump expands its collapsed project (parity with Desktop).
+    fireEvent.click(screen.getByRole("button", { name: /Diff Review/i }));
+    const harnToggleInit = sidebarScope.getByRole("button", { name: "harn" });
+    fireEvent.click(harnToggleInit);
+    expect(harnToggleInit).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    await waitFor(() => {
+      expect(harnToggleInit).toHaveAttribute("aria-expanded", "true");
+    });
+
+    // Selecting a workspace row activates its thread tab in the stage header.
+    fireEvent.click(sidebarScope.getByText("chore/docs"));
     await waitFor(() => {
       expect(screen.getByText(/Updated the README CLI section/i)).toBeInTheDocument();
     });
 
-    // Workspace collapse hides child thread rows, dismisses any open context menu, and shows a count badge.
-    const docsRow = sidebar.querySelector('[data-sidebar-thread-id="thr_chore_docs"]')!;
-    fireEvent.contextMenu(docsRow);
-    expect(await screen.findByRole("menu", { name: "Sidebar thread actions" })).toBeInTheDocument();
-    const collapseDocs = sidebarScope.getByRole("button", { name: "Collapse threads for chore/docs" });
-    fireEvent.mouseDown(collapseDocs);
-    fireEvent.click(collapseDocs);
-    expect(screen.queryByRole("menu", { name: "Sidebar thread actions" })).not.toBeInTheDocument();
-    expect(sidebarScope.queryByText("CLI Spec sync")).not.toBeInTheDocument();
-    expect(sidebarScope.getByLabelText("1 thread")).toBeInTheDocument();
-    fireEvent.click(sidebarScope.getByRole("button", { name: "Expand threads for chore/docs" }));
-    expect(sidebarScope.getByText("CLI Spec sync")).toBeInTheDocument();
-
-    // Switch back to feat/auth -> OAuth PKCE so CLI Spec sync is in an INACTIVE workspace.
-    fireEvent.click(sidebarScope.getByText("OAuth PKCE").closest("button")!);
+    // Collapsing a project exposes aria-expanded=false, and jumping via Mod+J auto-expands the destination project.
+    const harnToggle = sidebarScope.getByRole("button", { name: "harn" });
+    fireEvent.click(harnToggle);
+    expect(harnToggle).toHaveAttribute("aria-expanded", "false");
+    expect(sidebarScope.queryByText("feat/auth")).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
     await waitFor(() => {
-      expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
+      expect(harnToggle).toHaveAttribute("aria-expanded", "true");
+      expect(sidebarScope.getByText("feat/auth").closest("button")).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
     });
 
-    // Opening sidebar thread popover focuses its first menuitem and Escape restores focus to the trigger.
-    const docsMenuTrigger = sidebarScope.getByRole("button", {
-      name: "Thread actions for CLI Spec sync",
-    });
-    fireEvent.mouseDown(docsMenuTrigger);
-    fireEvent.click(docsMenuTrigger);
-    const popoverMenu = await screen.findByRole("menu", {
-      name: "Thread actions menu for CLI Spec sync",
-    });
-    expect(popoverMenu.contains(document.activeElement)).toBe(true);
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    // Running thread deletion stays blocked via StageHeader tab context menu.
+    const runningTab = screen.getByRole("button", { name: /Diff Review/i });
+    fireEvent.contextMenu(runningTab);
+    const runningTabMenu = await screen.findByRole("menu", { name: "Thread tab actions" });
     expect(
-      screen.queryByRole("menu", { name: "Thread actions menu for CLI Spec sync" }),
-    ).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(docsMenuTrigger);
+      within(runningTabMenu).getByRole("menuitem", { name: "Delete thread..." }),
+    ).toBeDisabled();
+    fireEvent.keyDown(window, { key: "Escape" });
 
-    // Delete inactive thread CLI Spec sync via sidebar popover without losing active OAuth PKCE.
-    fireEvent.mouseDown(docsMenuTrigger);
-    fireEvent.click(docsMenuTrigger);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete thread..." }));
+    // Deleting an idle thread from the stage header tab context menu works cleanly.
+    fireEvent.click(sidebarScope.getByText("chore/docs"));
+    await waitFor(() => {
+      expect(screen.getByText(/Updated the README CLI section/i)).toBeInTheDocument();
+    });
+    const tab = screen.getByRole("button", { name: /CLI Spec sync/i });
+    fireEvent.contextMenu(tab);
+    const tabMenu = await screen.findByRole("menu", { name: "Thread tab actions" });
+    fireEvent.click(within(tabMenu).getByRole("menuitem", { name: "Delete thread..." }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("heading", { name: "Delete thread" })).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete thread" }));
-
     await waitFor(() => {
-      expect(sidebarScope.queryByText("CLI Spec sync")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /CLI Spec sync/i })).not.toBeInTheDocument();
     });
-    expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
 
-    // Right-clicking a running sidebar thread row exposes a blocked (disabled) Delete thread item.
-    const runningRow = sidebar.querySelector('[data-sidebar-thread-id="thr_auth_agy"]')!;
-    fireEvent.contextMenu(runningRow);
-    const contextMenu = await screen.findByRole("menu", { name: "Sidebar thread actions" });
-    expect(
-      within(contextMenu).getByRole("menuitem", { name: "Delete thread..." }),
-    ).toBeDisabled();
-
-    // Disconnecting a remote environment immediately closes its open sidebar menu.
-    const sshRow = sidebar.querySelector('[data-sidebar-thread-id="thr_billing_oom"]')!;
-    fireEvent.contextMenu(sshRow);
-    expect(await screen.findByRole("menu", { name: "Sidebar thread actions" })).toBeInTheDocument();
+    // Disconnecting a remote environment immediately closes its open portaled workspace menu.
+    fireEvent.click(
+      sidebarScope.getByRole("button", { name: "Workspace actions for feat/billing" }),
+    );
+    expect(screen.getByRole("menuitem", { name: "Remove workspace" })).toBeInTheDocument();
     fireEvent.click(sidebarScope.getByRole("button", { name: "ssh:dev-box" }));
     const sshDialog = await screen.findByRole("dialog");
     fireEvent.click(within(sshDialog).getByRole("button", { name: /Disconnect/i }));
     await waitFor(() => {
-      expect(screen.queryByRole("menu", { name: "Sidebar thread actions" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Remove workspace" })).not.toBeInTheDocument();
     });
 
     transport.close();

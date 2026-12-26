@@ -193,6 +193,7 @@ async fn delete_project_cascades_parent_child_workspaces_threads_and_events() {
             },
             harn_store::NewRootWorkspace {
                 id: other_ws.clone(),
+                kind: harn_store::RootWorkspaceKind::GitRepository,
                 branch_or_change: "main".into(),
             },
         )
@@ -405,6 +406,7 @@ async fn project_root_is_atomic_unique_protected_and_required() {
     };
     let root = |id| harn_store::NewRootWorkspace {
         id,
+        kind: harn_store::RootWorkspaceKind::GitRepository,
         branch_or_change: "local".into(),
     };
     assert!(matches!(

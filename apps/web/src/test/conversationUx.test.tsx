@@ -1148,8 +1148,8 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       expect(screen.getByText(/Allow command execution\?/i)).toBeInTheDocument();
     });
 
-    // Switch to `CLI Spec sync` (ready), start a draft, then Mod+J jumps to needs_decision without focusing Allow once.
-    fireEvent.click(screen.getByText(/CLI Spec sync/i));
+    // Switch to `chore/docs` (`CLI Spec sync`, ready), start a draft, then Mod+J jumps to needs_decision without focusing Allow once.
+    fireEvent.click(within(screen.getByLabelText("Spatial Sidebar")).getByText("chore/docs"));
     await waitFor(() => {
       expect(screen.getByText(/Updated the README CLI section/i)).toBeInTheDocument();
     });

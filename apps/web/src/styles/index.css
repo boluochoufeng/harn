@@ -467,13 +467,17 @@
 .harn-child-branch::before {
   content: "";
   position: absolute;
-  left: var(--harn-branch-offset, 14px);
-  top: -2px;
-  bottom: 18px;
-  width: 8px;
+  left: var(--harn-branch-offset, 25px);
+  top: -4px;
+  height: 18px;
+  width: 9px;
   border-left: 1px solid var(--harn-border-strong);
   border-bottom: 1px solid var(--harn-border-strong);
   border-bottom-left-radius: 4px;
+}
+
+.harn-child-branch.harn-child-branch-multiline::before {
+  height: 19px;
 }
 
 /* Resizable split divider */

@@ -559,6 +559,14 @@ impl<V: 'static> DaemonController<V> {
     ) {
         if let Some(c) = self.status.catalog.as_deref() {
             change(c, &mut self.status.navigation);
+            if let Some(active) = &self.status.navigation.active_workspace
+                && let Some(workspace) = c.workspace(active)
+            {
+                self.status
+                    .navigation
+                    .collapsed_projects
+                    .remove(&workspace.project_id);
+            }
             self.sync_history(cx);
         }
     }
@@ -570,6 +578,12 @@ impl<V: 'static> DaemonController<V> {
         cx: &mut Context<V>,
     ) {
         if let Some(catalog) = &self.status.catalog {
+            if let Some(workspace) = catalog.workspace(id) {
+                self.status
+                    .navigation
+                    .collapsed_projects
+                    .remove(&workspace.project_id);
+            }
             self.status.navigation.select_workspace(catalog, id);
             self.sync_history(cx);
         }
@@ -579,21 +593,6 @@ impl<V: 'static> DaemonController<V> {
     pub(crate) fn select_thread(&mut self, id: &harn_protocol::ThreadId, cx: &mut Context<V>) {
         if let Some(thread) = self.status.catalog.as_ref().and_then(|c| c.thread(id))
             && Some(&thread.workspace_id) == self.status.navigation.active_workspace.as_ref()
-        {
-            self.status.navigation.select_thread(thread);
-            self.sync_history(cx);
-        }
-    }
-
-    /// Switches directly to a sidebar thread across workspaces when it still belongs to the row.
-    pub(crate) fn select_workspace_thread(
-        &mut self,
-        workspace: &harn_protocol::WorkspaceId,
-        id: &harn_protocol::ThreadId,
-        cx: &mut Context<V>,
-    ) {
-        if let Some(thread) = self.status.catalog.as_ref().and_then(|c| c.thread(id))
-            && &thread.workspace_id == workspace
         {
             self.status.navigation.select_thread(thread);
             self.sync_history(cx);

@@ -64,17 +64,25 @@ impl FromStr for DriverKind {
 pub enum VcsKind {
     /// Dedicated Git worktree checkout.
     GitWorktree,
-    /// Original project directory, preserved on removal.
+    /// Original Git project directory, preserved on removal.
     ProjectFolder,
+    /// Original non-Git project directory, preserved on removal.
+    PlainDirectory,
     /// Jujutsu (`jj`) workspace.
     JjWorkspace,
 }
 
 impl VcsKind {
-    /// Returns whether the workspace is the protected project root.
+    /// Returns whether the workspace is the protected project root (Git or plain directory).
     #[must_use]
     pub const fn is_project_folder(self) -> bool {
-        matches!(self, Self::ProjectFolder)
+        matches!(self, Self::ProjectFolder | Self::PlainDirectory)
+    }
+
+    /// Returns whether the workspace is a non-Git project root directory.
+    #[must_use]
+    pub const fn is_plain_directory(self) -> bool {
+        matches!(self, Self::PlainDirectory)
     }
 
     /// Returns `true` when Harn owns and manages this workspace's checkout directory on disk.
@@ -82,7 +90,7 @@ impl VcsKind {
     pub const fn is_managed_worktree(self) -> bool {
         match self {
             Self::GitWorktree => true,
-            Self::ProjectFolder | Self::JjWorkspace => false,
+            Self::ProjectFolder | Self::PlainDirectory | Self::JjWorkspace => false,
         }
     }
 
@@ -92,6 +100,7 @@ impl VcsKind {
         match self {
             Self::GitWorktree => "git_worktree",
             Self::ProjectFolder => "project_folder",
+            Self::PlainDirectory => "plain_directory",
             Self::JjWorkspace => "jj_workspace",
         }
     }
@@ -110,6 +119,7 @@ impl FromStr for VcsKind {
         match s {
             "git_worktree" => Ok(Self::GitWorktree),
             "project_folder" => Ok(Self::ProjectFolder),
+            "plain_directory" => Ok(Self::PlainDirectory),
             "jj_workspace" => Ok(Self::JjWorkspace),
             other => Err(ParseKindError::new("VcsKind", other)),
         }

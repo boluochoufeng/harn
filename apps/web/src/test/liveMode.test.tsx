@@ -150,6 +150,7 @@ class FakeGate1LiveTransport implements RpcTransport {
   private nextWorkspaceRemoveError: HarnRpcError | null = null;
   private nextProjectRemoveError: HarnRpcError | null = null;
   private nextAnnotationUpdateError: HarnRpcError | null = null;
+  private deferredHelloGate: Promise<void> | null = null;
   private deferredSendGate: Promise<void> | null = null;
   private deferredCreateWorkspaceGate: Promise<void> | null = null;
   private deferredProjectAddGate: Promise<void> | null = null;
@@ -252,6 +253,10 @@ class FakeGate1LiveTransport implements RpcTransport {
 
   setFailNextSend(fail: boolean): void {
     this.failNextSendMessage = fail;
+  }
+
+  deferNextHello(gate: Promise<void>): void {
+    this.deferredHelloGate = gate;
   }
 
   deferNextSend(gate: Promise<void>): void {
@@ -504,6 +509,9 @@ class FakeGate1LiveTransport implements RpcTransport {
 
     switch (method) {
       case METHOD_SYSTEM_HELLO: {
+        const gate = this.deferredHelloGate;
+        this.deferredHelloGate = null;
+        if (gate) await gate;
         if (this.failHelloCount > 0) {
           this.failHelloCount -= 1;
           throw new HarnRpcError({
@@ -605,12 +613,13 @@ class FakeGate1LiveTransport implements RpcTransport {
           params: { kind: "project_upserted", project: { ...project } },
         });
         const directory = this.virtualDirs.find((d) => d.path === p.root_path);
+        const isPlainDirectory = directory ? !directory.isGitRepo : false;
         const workspace: Workspace = {
           id: project.root_workspace_id,
           project_id: project.id,
           parent_workspace_id: null,
           name: project.name,
-          vcs_kind: "project_folder",
+          vcs_kind: isPlainDirectory ? "plain_directory" : "project_folder",
           path: p.root_path,
           branch_or_change: directory?.branch ?? "local",
           base_ref: project.default_base_ref,
@@ -2005,19 +2014,48 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
   it("handles daemon-offline state with retry, onboards empty DB, locks existing-thread config, preserves failed drafts, and degrades Gate 2-4 controls", async () => {
     const transport = new FakeGate1LiveTransport({ failHelloCount: 1 });
+    let releaseInitialHello!: () => void;
+    transport.deferNextHello(
+      new Promise<void>((resolve) => {
+        releaseInitialHello = resolve;
+      }),
+    );
     render(<App transport={transport} />);
+    const sidebar = within(screen.getByLabelText("Spatial Sidebar"));
 
-    // First attempt fails -> shows offline alert and Retry button
+    // Initial startup handshake shows Connecting banner with Projects header and no Reconnect button
+    expect(sidebar.getByText("Connecting…")).toBeInTheDocument();
+    expect(sidebar.getByText("Projects")).toBeInTheDocument();
+    expect(sidebar.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+
+    // First attempt fails -> shows offline alert, sidebar Daemon offline banner, and Reconnect button
+    releaseInitialHello();
     await waitFor(() => {
       expect(screen.getByText(/Local harnd daemon is unreachable/i)).toBeInTheDocument();
     });
+    expect(sidebar.getByText("Daemon offline")).toBeInTheDocument();
+    expect(sidebar.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
 
-    // Retry connects cleanly to empty DB and synthesizes Local environment
-    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    // Retrying while handshake is in flight switches sidebar banner to Connecting… and hides Reconnect
+    let releaseRetryHello!: () => void;
+    transport.deferNextHello(
+      new Promise<void>((resolve) => {
+        releaseRetryHello = resolve;
+      }),
+    );
+    fireEvent.click(sidebar.getByRole("button", { name: "Reconnect" }));
+    expect(sidebar.getByText("Connecting…")).toBeInTheDocument();
+    expect(sidebar.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+
+    // Completing retry connects cleanly to empty DB and clears the daemon banner
+    releaseRetryHello();
     await waitFor(() => {
       expect(screen.getByText(/Connected to local harnd 0\.1\.0/i)).toBeInTheDocument();
     });
-    expect(screen.getByLabelText("Environment Local")).toBeInTheDocument();
+    expect(sidebar.queryByText("Connecting…")).not.toBeInTheDocument();
+    expect(sidebar.queryByText("Daemon offline")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Projects")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Environment Local")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
     const pathInput = screen.getByPlaceholderText("/absolute/path/to/project");
@@ -2330,7 +2368,11 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     await act(() => result.current.addProject("local", "/repo"));
     expect(result.current.activeWorkspace?.base_ref).toBe("main");
     const sidebar = screen.getByLabelText("Spatial Sidebar");
-    expect(within(sidebar).getByText("feature/review · Project folder")).toBeInTheDocument();
+    const rootRow = sidebar.querySelector('[data-workspace-kind="project_folder"]')!;
+    expect(rootRow).toHaveTextContent("feature/review");
+    expect(rootRow).toHaveTextContent("root");
+    expect(rootRow).toHaveAttribute("data-workspace-icon", "branch");
+    expect(within(sidebar).queryByText(/Project folder/i)).not.toBeInTheDocument();
 
     act(() => result.current.toggleSidebar());
     const showSidebar = screen.getByRole("button", { name: "Show sidebar" });
@@ -2368,18 +2410,65 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       title: "Later conversation",
       created_at_ms: now + 1,
     };
+    const gitOnLocalProject: Project = {
+      ...project,
+      id: "prj_git_local",
+      root_workspace_id: "ws_git_local",
+      name: "git-on-local",
+      root_path: "/tmp/git-on-local",
+    };
+    const gitOnLocalWs: Workspace = {
+      ...workspace,
+      id: "ws_git_local",
+      project_id: gitOnLocalProject.id,
+      name: gitOnLocalProject.name,
+      vcs_kind: "project_folder",
+      branch_or_change: "local",
+      path: gitOnLocalProject.root_path,
+    };
+    const plainProject: Project = {
+      ...project,
+      id: "prj_plain",
+      root_workspace_id: "ws_plain",
+      name: "notes",
+      root_path: "/tmp/notes",
+    };
+    const plainWs: Workspace = {
+      ...workspace,
+      id: "ws_plain",
+      project_id: plainProject.id,
+      name: plainProject.name,
+      vcs_kind: "plain_directory",
+      branch_or_change: "local",
+      path: plainProject.root_path,
+    };
     const transport = new FakeGate1LiveTransport({
-      projects: [project],
-      workspaces: [workspace, linked],
+      projects: [project, gitOnLocalProject, plainProject],
+      workspaces: [workspace, linked, gitOnLocalWs, plainWs],
       instances: [instance],
       threads: [second, first, { ...first, id: "third", workspace_id: linked.id }],
     });
     render(<App transport={transport} />);
-    const sidebar = within(await screen.findByLabelText("Spatial Sidebar"));
+    const sidebarEl = await screen.findByLabelText("Spatial Sidebar");
+    const sidebar = within(sidebarEl);
     await waitFor(() => {
-      expect(sidebar.getAllByText(workspace.name).length).toBeGreaterThanOrEqual(2);
+      expect(sidebar.getByText(project.name)).toBeInTheDocument();
     });
-    expect(sidebar.getAllByText("First conversation")).toHaveLength(2);
+    expect(sidebar.getAllByText(project.name)).toHaveLength(1);
+    expect(sidebar.getByText(workspace.branch_or_change)).toBeInTheDocument();
+    expect(sidebar.getByLabelText("2 threads")).toBeInTheDocument();
+    expect(sidebar.queryByText("First conversation")).not.toBeInTheDocument();
+
+    // Git root on branch `local` renders the branch icon; only `plain_directory` uses the folder icon.
+    const gitLocalRow = sidebarEl
+      .querySelector('button[title="/tmp/git-on-local (root)"]')!
+      .closest("[data-workspace-icon]")!;
+    const plainRow = sidebarEl
+      .querySelector('button[title="/tmp/notes (root)"]')!
+      .closest("[data-workspace-icon]")!;
+    expect(gitLocalRow).toHaveAttribute("data-workspace-icon", "branch");
+    expect(plainRow).toHaveAttribute("data-workspace-icon", "folder");
+
     act(() =>
       transport.pushCatalogChanged({
         kind: "thread_upserted",
@@ -2393,16 +2482,20 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         },
       }),
     );
-    for (const status of [
-      { state: "running", turn_id: "turn" },
-      { state: "error", code: "rate_limited", message: "quota" },
-      { state: "idle" },
+    const rootBtn = () => sidebar.getByText(workspace.branch_or_change).closest("button")!;
+    for (const [status, expectedGlyph] of [
+      [{ state: "running", turn_id: "turn" }, "running"],
+      [{ state: "error", code: "rate_limited", message: "quota" }, "error"],
+      [{ state: "idle" }, "idle"],
     ] as const) {
       act(() => transport.pushThreadStatus(second.id, status));
-      expect(sidebar.getAllByText(workspace.name).length).toBeGreaterThanOrEqual(2);
+      expect(sidebar.getAllByText(project.name)).toHaveLength(1);
+      expect(sidebar.getByText(workspace.branch_or_change)).toBeInTheDocument();
       expect(sidebar.getByText(linked.name)).toBeInTheDocument();
-      expect(sidebar.getAllByText(first.title)).toHaveLength(2);
-      expect(sidebar.getByText("Worker conversation")).toBeInTheDocument();
+      expect(sidebar.getByText(linked.branch_or_change)).toBeInTheDocument();
+      expect(sidebar.getByLabelText("3 threads")).toBeInTheDocument();
+      expect(within(rootBtn()).getByLabelText(expectedGlyph)).toBeInTheDocument();
+      expect(sidebar.queryByText("Worker conversation")).not.toBeInTheDocument();
     }
   });
 
@@ -2531,7 +2624,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         fireEvent.click(await screen.findByRole("button", { name: "Remove project harn" }));
       else {
         fireEvent.click(await screen.findByRole("button", { name: "Workspace actions for topic" }));
-        fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+        fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
         fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/ }));
       }
       const dialog = screen.getByRole("dialog");
@@ -2721,10 +2814,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     // 3. Open live-mode workspace "..." menu -> both Create child worktree and Remove workspace are available in B2b
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for Parent Feature" }));
-    expect(screen.getByRole("button", { name: "Create child worktree" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove workspace" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Create child worktree" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Remove workspace" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Create child worktree" }));
     expect(
       screen.getByRole("dialog", { name: "Create child worktree from feat/parent" }),
     ).toBeInTheDocument();
@@ -2755,7 +2848,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     // 4. Create 3rd-level grandchild worktree from feat/child -> all 3 levels render in sidebar
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
-    fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Create child worktree" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
     );
@@ -2884,7 +2977,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
     expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
 
     releaseDeferred();
@@ -2897,7 +2990,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     // 3. Opening a child-worktree modal and pressing Mod+Shift+N remounts with clean top-level state
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
-    fireEvent.click(screen.getByRole("button", { name: "Create child worktree" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Create child worktree" }));
     expect(
       screen.getByRole("dialog", { name: "Create child worktree from main" }),
     ).toBeInTheDocument();
@@ -3012,7 +3105,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     expect(transport.projectAddParams[0]?.root_path).toBe("/home/demo/Code/Rust/picked-repo");
 
-    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
     fireEvent.click(screen.getByRole("button", { name: "Browse" }));
     await waitFor(() => {
       expect(screen.getByRole("region", { name: "Directory browser" })).toBeInTheDocument();
@@ -3701,7 +3794,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for harn" }));
     expect(screen.getByText("Removed with project")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Remove workspace" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Remove workspace" })).toBeNull();
     // 2. Clean git_worktree: generic error surfaces visibly; retry succeeds in safe mode with submit lock
     transport.failNextWorkspaceRemove(
       new HarnRpcError({
@@ -3710,7 +3803,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/clean" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent("fatal: worktree is locked");
@@ -3733,7 +3826,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // 3. Multi-level parent removal with keep_children: lists both child and grandchild, triggers -32010 dirty_workspace,
     // switching policy resets checkbox confirmation, force keep_children promotes child to depth 0 while keeping grandchild at depth 1.
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
     expect(screen.getByText(/Child workspaces \(2\)/i)).toBeInTheDocument();
     expect(screen.getByText(/feat\/child, feat\/grandchild/i)).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /Detach children/i })).toBeChecked();
@@ -3795,7 +3888,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
 
     // 4. Cascade remove_children on feat/child (with grandchild) removes both and falls back to docs-site workspace
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
     fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     await waitFor(() => {
@@ -4030,7 +4123,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
 
     // 1. Select ws_parent, then focus-jump (Mod+J) to error thread on ws_child so prevJumpOrigin points to ws_parent.
-    fireEvent.click(screen.getByText("Parent Ready Thread"));
+    fireEvent.click(within(screen.getByLabelText("Spatial Sidebar")).getByText("feat/parent"));
     await waitFor(() => {
       expect(screen.getByText("Parent prompt")).toBeInTheDocument();
     });
@@ -4042,7 +4135,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     // Remove ws_parent with keep_children -> pushed `catalog.changed (workspaces_removed)` removes
     // ws_parent, detaches ws_child to depth 0, keeps ws_child active, and clears stale prevJumpOrigin.
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     await waitFor(() => expect(transport.workspaceRemoveParams.at(-1)?.remove_mode).toBe("safe"));
 
@@ -4068,7 +4161,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expectWorkspaceBrief("feat/child");
 
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/child" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
 
     fireEvent.click(screen.getByRole("radio", { name: /Remove all descendants/i }));
     let releaseCascade!: () => void;
@@ -4087,7 +4180,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/grandchild" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
     expect(
       screen.getByRole("dialog", { name: "Remove workspace feat/grandchild" }),
     ).toBeInTheDocument();
@@ -4123,10 +4216,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     );
     act(() => transport.pushCatalogChanged({ kind: "workspace_upserted", workspace: wsParent }));
     fireEvent.click(screen.getByRole("button", { name: "Workspace actions for feat/parent" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove workspace" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove workspace" }));
     fireEvent.keyDown(window, { key: "Escape" });
-    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
     expect(screen.getByRole("dialog", { name: "Add project to Local" })).toBeInTheDocument();
 
     releaseRemoval();
@@ -4158,7 +4251,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       project_id: project.id,
       parent_workspace_id: null,
       name: "scratch-local",
-      vcs_kind: "project_folder",
+      vcs_kind: "plain_directory",
       path: "/tmp/plain-folder",
       branch_or_change: "local",
       base_ref: "main",
@@ -4598,8 +4691,12 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
 
     // 8. Non-Git workspace renders calm inline error with Retry instead of crashing
-    const sidebar = within(screen.getByLabelText("Spatial Sidebar"));
-    fireEvent.click(sidebar.getByText("scratch-local"));
+    const sidebarEl = screen.getByLabelText("Spatial Sidebar");
+    const sidebar = within(sidebarEl);
+    const plainFolderRow = sidebarEl.querySelector('[data-workspace-icon="folder"]')!;
+    expect(plainFolderRow).toHaveTextContent("local");
+    expect(plainFolderRow).toHaveTextContent("root");
+    fireEvent.click(sidebar.getByText("local"));
     await waitFor(() => {
       expect(
         screen.getByText(/is not a Git repository or worktree root/i),
@@ -4607,7 +4704,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
 
     // 9. Per-workspace draft isolation + fast workspace-switch race guard (stale ws_1 diff must NOT overwrite ws_2)
-    fireEvent.click(sidebar.getByText("Busy Runner"));
+    fireEvent.click(sidebar.getByText("main"));
     await waitFor(() => {
       expect(screen.getByText("src/lib.rs")).toBeInTheDocument();
     });
@@ -4626,7 +4723,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     );
     // Start a slow refresh on ws_1, then immediately switch to ws_2
     fireEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
-    fireEvent.click(sidebar.getByText("WS2 Thread"));
+    fireEvent.click(sidebar.getByText("feat/ws-two"));
     await waitFor(() => {
       expect(screen.getByText("src/ws2_only.rs")).toBeInTheDocument();
     });
@@ -4932,7 +5029,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save note" }));
 
     const sidebar = within(screen.getByLabelText("Spatial Sidebar"));
-    fireEvent.click(sidebar.getByText("Other WS Thread"));
+    fireEvent.click(sidebar.getByText("feat/other"));
     await waitFor(() => {
       expect(screen.getByText("src/other.rs")).toBeInTheDocument();
     });
@@ -4944,7 +5041,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         releaseReturnList = resolve;
       }),
     );
-    fireEvent.click(sidebar.getByText("Main Thread"));
+    fireEvent.click(sidebar.getByText("main"));
 
     // Release slow mutation first, then the newer return annotation.list (exact serial daemon order)
     releaseCreate();
@@ -5050,7 +5147,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     fireEvent.click(send2Dialog.getByRole("button", { name: /Main Thread/i }));
 
     // Immediately switch to ws_2 while send_batch is in flight
-    fireEvent.click(sidebar.getByText("Other WS Thread"));
+    fireEvent.click(sidebar.getByText("feat/other"));
     await waitFor(() => {
       expect(screen.getByText("src/other.rs")).toBeInTheDocument();
     });
@@ -7051,7 +7148,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument(),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Add project to Local" }));
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
     fireEvent.change(screen.getByPlaceholderText("/absolute/path/to/project"), {
       target: { value: "/home/demo/Code/Rust/picked-repo" },
     });
@@ -7071,9 +7168,7 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(listCalls()).toEqual([]);
 
     fireEvent.click(
-      within(screen.getByLabelText("Spatial Sidebar"))
-        .getByText("Pending decision thread")
-        .closest("button")!,
+      within(screen.getByLabelText("Spatial Sidebar")).getByText("main").closest("button")!,
     );
     expect(
       await screen.findByPlaceholderText("Resolve the pending decision above to continue..."),

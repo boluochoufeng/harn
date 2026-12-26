@@ -36,7 +36,8 @@ fn open_local(
             status.synced && !status.is_busy()
         })
     });
-    click(&mut cx, "sidebar-env-local");
+    click(&mut cx, "quota-settings-btn");
+    click(&mut cx, "settings-tab-daemon");
     assert_eq!(
         element_label(&mut cx, "daemon-row-environment"),
         "Inherited"
@@ -117,11 +118,11 @@ fn local_reconnect_retries_launch_until_the_user_stops_the_daemon(cx: &mut TestA
     wait_for_error(&mut vcx, "Daemon launch failed");
     for id in [
         "live-reconnect",
-        "sidebar-env-reconnect",
+        "sidebar-daemon-reconnect",
         "daemon-connect-btn",
     ] {
         if id == "daemon-connect-btn" {
-            click(&mut vcx, "sidebar-env-local");
+            click(&mut vcx, "sidebar-daemon-status");
         }
         let session = vcx.update(|_, cx| view.read(cx).daemon.scope().0);
         click(&mut vcx, id);
@@ -153,10 +154,10 @@ fn local_reconnect_retries_launch_until_the_user_stops_the_daemon(cx: &mut TestA
     vcx.update(|_, cx| assert!(cx.global::<DesktopLifecycle>().daemon_stopped_by_user));
     dispatch_key(&mut vcx, "escape");
     assert_eq!(
-        element_label(&mut vcx, "sidebar-env-reconnect"),
+        element_label(&mut vcx, "sidebar-daemon-reconnect"),
         "Start Local Daemon"
     );
-    click(&mut vcx, "sidebar-env-reconnect");
+    click(&mut vcx, "sidebar-daemon-reconnect");
     wait_for_error(&mut vcx, "Daemon launch failed");
     vcx.update(|_, cx| assert!(!cx.global::<DesktopLifecycle>().daemon_stopped_by_user));
 }

@@ -86,7 +86,16 @@ macro_rules! assert_id_behavior {
 fn only_git_worktrees_have_managed_checkout_directories() {
     assert!(VcsKind::GitWorktree.is_managed_worktree());
     assert!(!VcsKind::ProjectFolder.is_managed_worktree());
+    assert!(!VcsKind::PlainDirectory.is_managed_worktree());
     assert!(!VcsKind::JjWorkspace.is_managed_worktree());
+    assert!(VcsKind::ProjectFolder.is_project_folder());
+    assert!(VcsKind::PlainDirectory.is_project_folder());
+    assert!(!VcsKind::ProjectFolder.is_plain_directory());
+    assert!(VcsKind::PlainDirectory.is_plain_directory());
+    assert_eq!(
+        VcsKind::PlainDirectory.as_str().parse::<VcsKind>().unwrap(),
+        VcsKind::PlainDirectory
+    );
 }
 
 #[test]

@@ -497,10 +497,9 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         })
     });
 
-    assert_eq!(
-        element_label(&mut visual_cx, "sidebar-env-local"),
-        "Local · harnd v0.1.0-test · macos/aarch64 · 2 active"
-    );
+    visual_cx.update(|window, _| {
+        assert!(window.find_all("sidebar-daemon-status").is_empty());
+    });
     assert_eq!(
         element_label(&mut visual_cx, "quota-hud-card"),
         "Providers · 0"
@@ -604,10 +603,9 @@ fn connects_with_desktop_kind_renders_snapshot_and_reuses_socket_on_refresh(
         element_label(&mut visual_cx, "daemon-row-focus-counts"),
         "needs_decision=0 ready=4 error=1"
     );
-    assert_eq!(
-        element_label(&mut visual_cx, "sidebar-env-local"),
-        "Local · harnd v0.1.0-test · macos/aarch64 · 5 active"
-    );
+    visual_cx.update(|window, _| {
+        assert!(window.find_all("sidebar-daemon-status").is_empty());
+    });
 
     let _ = done_tx.send(());
     server.join();
@@ -636,7 +634,9 @@ fn surfaces_missing_socket_error_and_keeps_ui_responsive(cx: &mut TestAppContext
         },
     );
 
-    assert!(element_label(&mut visual_cx, "sidebar-env-local").contains("Daemon socket not found"));
+    assert!(
+        element_label(&mut visual_cx, "sidebar-daemon-status").contains("Daemon socket not found")
+    );
 
     let check_actions = |vcx: &mut VisualTestContext| {
         assert_eq!(element_label(vcx, "live-diagnostics"), "Daemon Status");
@@ -734,7 +734,7 @@ fn surfaces_protocol_version_mismatch_details(cx: &mut TestAppContext) {
     );
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-env-local", cx);
+        window.click("sidebar-daemon-status", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -827,7 +827,7 @@ fn stays_responsive_while_rpc_is_pending_and_surfaces_timeout(cx: &mut TestAppCo
     );
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-env-local", cx);
+        window.click("sidebar-daemon-status", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -914,7 +914,11 @@ fn surfaces_unexpected_eof_on_refresh_and_recovers_on_reconnect(cx: &mut TestApp
     });
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-env-local", cx);
+        window.click("quota-settings-btn", cx);
+    });
+    draw_frame(&mut visual_cx);
+    visual_cx.update(|window, cx| {
+        window.click("settings-tab-daemon", cx);
     });
     draw_frame(&mut visual_cx);
     visual_cx.update(|window, cx| {
@@ -1022,7 +1026,7 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
     });
 
     visual_cx.update(|window, cx| {
-        window.click("sidebar-env-local", cx);
+        window.click("sidebar-daemon-status", cx);
     });
     draw_frame(&mut visual_cx);
     assert_eq!(
@@ -1061,10 +1065,9 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
         },
     );
     assert_eq!(accept_count.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        element_label(&mut visual_cx, "sidebar-env-local"),
-        "Local · harnd v0.1.0-test · macos/aarch64 · 3 active"
-    );
+    visual_cx.update(|window, _| {
+        assert!(window.find_all("sidebar-daemon-status").is_empty());
+    });
 
     let _ = done_tx.send(());
     server.join();
@@ -1074,12 +1077,12 @@ fn server_rpc_error_recovers_cleanly_on_sidebar_refresh(cx: &mut TestAppContext)
 fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     cx: &mut TestAppContext,
 ) {
-    // 1. Clicking a disabled `sidebar-env-reconnect` must neither toggle the page nor steal focus.
+    // 1. Clicking a disabled `sidebar-daemon-reconnect` must neither toggle the page nor steal focus.
     {
         let (view, mut visual_cx, _window) = open_daemon_workbench(DaemonBootstrap::Disabled, cx);
         visual_cx.update(|window, cx| {
             assert!(neutral(view.read(cx)).is_focused(window));
-            window.click("sidebar-env-reconnect", cx);
+            window.click("sidebar-daemon-reconnect", cx);
         });
         draw_frame(&mut visual_cx);
         visual_cx.update(|window, cx| {
@@ -1213,8 +1216,8 @@ fn daemon_status_keyboard_focus_sidebar_refresh_and_disconnect_behave_cleanly(
     );
     dispatch_key(&mut visual_cx, "escape");
     assert_eq!(
-        element_label(&mut visual_cx, "sidebar-env-local"),
-        "Local · Disconnected"
+        element_label(&mut visual_cx, "sidebar-daemon-status"),
+        "Daemon · Disconnected"
     );
 
     let _ = done_tx.send(());
@@ -1491,18 +1494,13 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
     assert!(element_label(&mut vcx, "tab-Review").contains("Worker"));
     assert_eq!(
         element_label(&mut vcx, "ws-row-main"),
-        "main · main · Project folder · Ready"
-    );
-    assert_eq!(
-        element_label(&mut vcx, "sidebar-thread-Build"),
-        "Build · Ready"
-    );
-    assert_eq!(
-        element_label(&mut vcx, "sidebar-thread-Review"),
-        "Review · Ready · Worker"
+        "main · root · 2 threads · Ready"
     );
     assert_eq!(element_label(&mut vcx, "ws-row-child"), "child · Idle");
     vcx.update(|window, _| {
+        assert!(window.find_all("sidebar-daemon-status").is_empty());
+        assert!(window.find_all("sidebar-thread-Build").is_empty());
+        assert!(window.find_all("sidebar-thread-Review").is_empty());
         assert!(window.find_all("ws-connector-main").is_empty());
         assert_eq!(window.find_all("ws-connector-child").len(), 1);
         assert!(window.find_all("tab-provider-0").is_empty());

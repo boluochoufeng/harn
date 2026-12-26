@@ -622,7 +622,7 @@ export class MockTransport implements RpcTransport {
           });
         }
 
-        if (target.vcs_kind === "project_folder") {
+        if (target.vcs_kind === "project_folder" || target.vcs_kind === "plain_directory") {
           throw new HarnRpcError({
             code: RPC_CODE_INVALID_PARAMS,
             message: "Remove the project to remove its project folder",
@@ -1934,7 +1934,7 @@ export class MockTransport implements RpcTransport {
       project_id: project.id,
       parent_workspace_id: null,
       name: project.name,
-      vcs_kind: "project_folder",
+      vcs_kind: mockGitRepo(project.root_path) ? "project_folder" : "plain_directory",
       path: project.root_path,
       branch_or_change: mockGitRepo(project.root_path) ? "main" : "local",
       base_ref: project.default_base_ref,

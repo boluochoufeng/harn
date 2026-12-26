@@ -147,7 +147,7 @@ async fn exec_create_project_with_root_workspace(
                 project_id: project.id.clone(),
                 parent_workspace_id: None,
                 name: project.name.clone(),
-                vcs_kind: harn_protocol::VcsKind::ProjectFolder,
+                vcs_kind: root.kind.into_vcs_kind(),
                 path: project.root_path.clone(),
                 branch_or_change: root.branch_or_change,
                 base_ref: project.default_base_ref.clone(),
@@ -262,7 +262,7 @@ async fn exec_delete_workspace(
 ) -> Result<(), StoreError> {
     let affected = conn
         .execute(
-            "DELETE FROM workspaces WHERE id = ?1 AND vcs_kind <> 'project_folder'",
+            "DELETE FROM workspaces WHERE id = ?1 AND vcs_kind NOT IN ('project_folder', 'plain_directory')",
             [Value::Text(workspace_id.as_str().to_owned())],
         )
         .await

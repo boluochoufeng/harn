@@ -5,7 +5,7 @@ use crate::catalog::{Attention, Blocker};
 use crate::daemon::DaemonStatusModel;
 use crate::ui::{HarnPalette, render_status_glyph};
 use gpui_kit::component::{
-    Disableable as _, IconName, IndexPath, WindowExt as _,
+    Disableable as _, IconName, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     command::{Command, CommandItem, CommandState},
     h_flex,
@@ -301,6 +301,7 @@ impl WorkbenchView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         Button::new(format!("project-menu-{id}"))
+            .xsmall()
             .ghost()
             .compact()
             .icon(IconName::Ellipsis)

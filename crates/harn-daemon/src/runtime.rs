@@ -500,6 +500,7 @@ mod tests {
                 },
                 harn_store::NewRootWorkspace {
                     id: harn_protocol::WorkspaceId::try_new("ws_root").unwrap(),
+                    kind: harn_store::RootWorkspaceKind::GitRepository,
                     branch_or_change: "main".into(),
                 },
             )

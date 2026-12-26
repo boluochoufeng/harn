@@ -14,9 +14,9 @@ pub use models::{
     EnvironmentKind, EnvironmentRecord, LaunchReceipt, NewAnnotation, NewEvent, NewProject,
     NewProviderInstance, NewRootWorkspace, NewThread, NewWorkerBatch, NewWorkerRun, NewWorkspace,
     ProjectRecord, ProviderInstanceRecord, ProviderQuotaRecord, ReconciledBoot, ReconciledThread,
-    SettledBatch, StoredEvent, StoredWorkspaceEvent, ThreadRecord, ThreadTransitionCommit,
-    UpdateProviderInstance, WakeClaimMode, WorkerCommitEffect, WorkerDispatch, WorkerThreadTarget,
-    WorkspaceRecord,
+    RootWorkspaceKind, SettledBatch, StoredEvent, StoredWorkspaceEvent, ThreadRecord,
+    ThreadTransitionCommit, UpdateProviderInstance, WakeClaimMode, WorkerCommitEffect,
+    WorkerDispatch, WorkerThreadTarget, WorkspaceRecord,
 };
 pub use store::{BoxFuture, Store};
 pub use turso_store::TursoStore;

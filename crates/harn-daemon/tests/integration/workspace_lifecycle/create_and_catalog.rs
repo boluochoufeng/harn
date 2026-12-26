@@ -125,6 +125,7 @@ async fn project_root_uses_the_directory_branch_independently_of_the_project_bas
     let bare = temp.make_dir("bare.git");
     git_in(&bare, &["init", "--bare"]);
     let custom = init_git_repo(&temp.path("custom"), "topic");
+    let git_on_local = init_git_repo(&temp.path("git-on-local"), "local");
 
     let config = DaemonConfig::from_data_dir(temp.data_dir()).unwrap();
     let server = DaemonServer::start_with_drivers(&config, DriverRegistry::empty())
@@ -139,12 +140,13 @@ async fn project_root_uses_the_directory_branch_independently_of_the_project_bas
     assert_eq!(added.workspace.branch_or_change, "feature/review");
     assert_eq!(added.workspace.id, added.project.root_workspace_id);
     assert_eq!(added.workspace.vcs_kind, VcsKind::ProjectFolder);
-    for (path, expected) in [
-        (unborn, "develop"),
-        (detached, "detached HEAD"),
-        (plain, "local"),
-        (bare, "local"),
-        (custom, "topic"),
+    for (path, expected_branch, expected_kind) in [
+        (unborn, "develop", VcsKind::ProjectFolder),
+        (detached, "detached HEAD", VcsKind::ProjectFolder),
+        (plain, "local", VcsKind::PlainDirectory),
+        (bare, "local", VcsKind::PlainDirectory),
+        (custom, "topic", VcsKind::ProjectFolder),
+        (git_on_local, "local", VcsKind::ProjectFolder),
     ] {
         let added: ProjectAddResult = client
             .call(
@@ -152,7 +154,8 @@ async fn project_root_uses_the_directory_branch_independently_of_the_project_bas
                 Some(json!({"root_path": path, "default_base_ref": "main"})),
             )
             .await;
-        assert_eq!(added.workspace.branch_or_change, expected);
+        assert_eq!(added.workspace.branch_or_change, expected_branch);
+        assert_eq!(added.workspace.vcs_kind, expected_kind);
         assert_eq!(added.workspace.base_ref, "main");
     }
     drop(client);

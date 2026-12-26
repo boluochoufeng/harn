@@ -139,7 +139,7 @@ fn offline(d: &mut Desktop, peer: &Peer) {
     peer.drop_socket.send(()).unwrap();
     d.contains("live-connection", "Connection lost · Reconnecting (1/5)");
     assert!(!d.has("live-activity"));
-    d.contains("sidebar-env-local", "Reconnecting (1/5)");
+    d.contains("sidebar-daemon-status", "Reconnecting (1/5)");
     d.cx.run_until_parked();
 }
 fn tick(cx: &mut TestAppContext, d: &mut Desktop) {
@@ -344,7 +344,7 @@ fn incompatible_replacement_stops_retries_and_preserves_diagnostics(cx: &mut Tes
     offline(&mut d, &peer);
     tick(cx, &mut d);
     d.contains("live-connection", "Protocol incompatible");
-    d.contains("sidebar-env-local", "Protocol version mismatch");
+    d.contains("sidebar-daemon-status", "Protocol version mismatch");
     tick(cx, &mut d);
     assert_eq!(peer.accepts.load(Ordering::SeqCst), 2);
     assert!(d.has("live-reconnect") && !d.has("live-disconnect"));

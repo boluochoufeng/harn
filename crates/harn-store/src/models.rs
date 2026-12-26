@@ -97,16 +97,39 @@ pub struct NewProject {
     pub created_at_ms: i64,
 }
 
-/// Input specification for the unique [`VcsKind::ProjectFolder`] root workspace created
-/// atomically with a [`NewProject`].
+/// Backing VCS classification for the unique protected root workspace of a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RootWorkspaceKind {
+    /// Original Git repository checkout (`VcsKind::ProjectFolder`).
+    GitRepository,
+    /// Plain directory outside any Git working tree (`VcsKind::PlainDirectory`).
+    PlainDirectory,
+}
+
+impl RootWorkspaceKind {
+    /// Converts the root classification into its persisted [`VcsKind`] tag.
+    #[must_use]
+    pub const fn into_vcs_kind(self) -> VcsKind {
+        match self {
+            Self::GitRepository => VcsKind::ProjectFolder,
+            Self::PlainDirectory => VcsKind::PlainDirectory,
+        }
+    }
+}
+
+/// Input specification for the unique protected root workspace created atomically with a
+/// [`NewProject`].
 ///
 /// Fields matching the owning project (`project_id`, `name`, `path`, `base_ref`,
-/// `created_at_ms`) and fixed invariants (`parent_workspace_id = None`,
-/// `vcs_kind = VcsKind::ProjectFolder`, `sort_order = 0`) are populated by the store.
+/// `created_at_ms`) and fixed invariants (`parent_workspace_id = None`, `sort_order = 0`)
+/// are populated by the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewRootWorkspace {
     /// Unique workspace identifier for the project root workspace.
     pub id: WorkspaceId,
+    /// Distinguishes a Git repository root from a plain non-Git directory.
+    pub kind: RootWorkspaceKind,
     /// Initial detected branch name, `"detached HEAD"`, or `"local"` outside a Git repository.
     pub branch_or_change: String,
 }

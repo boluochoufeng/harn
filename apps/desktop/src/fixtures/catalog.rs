@@ -135,9 +135,7 @@ pub(crate) struct SampleThread {
 /// Self-contained local fixture catalog used without requiring `harnd` or live agents.
 #[derive(Debug, Clone)]
 pub(crate) struct SampleCatalog {
-    /// Environment heading shown in the spatial sidebar.
-    pub(crate) environment_name: String,
-    /// Project heading shown under the environment.
+    /// Project heading shown in the spatial sidebar.
     pub(crate) project_name: String,
     /// Ordered workspace tree rows.
     pub(crate) workspaces: Vec<SampleWorkspace>,
