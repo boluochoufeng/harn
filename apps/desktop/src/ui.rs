@@ -10,7 +10,8 @@ mod theme;
 
 pub(crate) use assets::HarnAssets;
 pub(crate) use chrome::{
-    PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, icon_action_button, render_status_glyph,
+    PANE_HEADER_HEIGHT_PX, TRAFFIC_LIGHT_INSET_PX, icon_action_button, render_brand_mark,
+    render_spinning_icon, render_status_glyph, spinning_icon_action_button,
 };
 #[cfg(any(debug_assertions, test))]
 pub(crate) use markdown::read_only_markdown;

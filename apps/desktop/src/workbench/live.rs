@@ -5,7 +5,7 @@ use super::{PaneId, WorkbenchView};
 use crate::conversation::{LiveReader, ReadingAction, Visibility};
 use crate::daemon::DaemonConnectionState;
 use crate::daemon::{HistoryMode, Operation};
-use crate::ui::HarnPalette;
+use crate::ui::{HarnPalette, render_spinning_icon};
 use gpui_kit::Focusable as _;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
@@ -255,14 +255,17 @@ impl WorkbenchView {
                     palette.error_bg,
                     palette.error_bd,
                     palette.error_fg,
-                    LucideIcon::TriangleAlert,
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .size(px(13.))
+                        .text_color(palette.error_fg)
+                        .into_any_element(),
                 )
             } else {
                 (
                     palette.decision_bg,
                     palette.decision_bd,
                     palette.decision_fg,
-                    LucideIcon::RefreshCw,
+                    render_spinning_icon(LucideIcon::RefreshCw, px(13.), palette.decision_fg),
                 )
             };
             stage = stage.child(
@@ -279,7 +282,7 @@ impl WorkbenchView {
                     .border_color(banner_bd)
                     .text_size(px(12.))
                     .text_color(banner_fg)
-                    .child(Icon::new(banner_icon).size(px(13.)).text_color(banner_fg))
+                    .child(banner_icon)
                     .child(div().flex_1().min_w_0().truncate().child(message))
                     .child(banner_button("live-diagnostics", "Daemon Status").on_click(
                         cx.listener(|this, _, window, cx| {

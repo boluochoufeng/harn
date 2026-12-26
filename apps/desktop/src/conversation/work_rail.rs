@@ -7,7 +7,7 @@ use super::{
     primitives::{
         ToolStepState, describe_command_action, format_clock_hm, format_duration_compact,
         format_tool_arguments, prompt_bubble_max_width, render_chevron, render_prompt_bubble,
-        summarize_tool_step, tool_icon_spec, tool_status_icon,
+        render_tool_status_icon, summarize_tool_step, tool_icon_spec,
     },
 };
 use crate::{
@@ -1048,7 +1048,6 @@ impl LiveReader {
             || !output.is_empty();
 
         let (step_icon, step_icon_color) = tool_icon_spec(summary.icon, p);
-        let (status_icon, status_icon_color) = tool_status_icon(step_state, p);
 
         let disclosure = Key::Tool(block.key.clone());
         let open = has_details && self.open(key, &disclosure, false);
@@ -1133,11 +1132,7 @@ impl LiveReader {
                                 .child(badge),
                         )
                     })
-                    .child(
-                        Icon::new(status_icon)
-                            .size(px(12.))
-                            .text_color(status_icon_color),
-                    ),
+                    .child(render_tool_status_icon(step_state, px(12.), p)),
             );
 
         let mut row = v_flex().w_full().gap(px(4.)).child(header);

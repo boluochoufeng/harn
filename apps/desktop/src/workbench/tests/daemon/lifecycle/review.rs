@@ -409,13 +409,16 @@ fn new_thread_and_header_share_working_tree_stats_across_out_of_order_results(
     let mut d = open(cx, vec![]);
     d.click("stage-new-tab");
     let summary = d.diff_request(TREE, "summary");
-    d.click("new-canvas-open-diff");
+    d.wait("new-canvas-hero");
+    assert!(!d.has("new-canvas-open-diff"));
+    d.click("stage-toggle-diff");
     let full = d.diff_request(TREE, "full");
     d.empty_notes("live");
     let mut partial = snapshot(TREE, 6);
     partial["is_truncated"] = json!(true);
     d.ok(full, partial);
     d.wait("stage-diff-truncated");
+    d.wait("new-canvas-open-diff");
     d.contains("workspace-summary", "2 changed files · Partial");
     d.ok(summary,json!({"workspace_id":"main","detail":"summary","scope":TREE,"base_ref":"main","files":[],"total_additions":0,"total_deletions":0,"is_truncated":false}));
     d.scope("diff-scope-against-base");
@@ -681,8 +684,9 @@ fn restoring_working_tree_on_the_draft_canvas_shares_one_full_fetch(cx: &mut Tes
     d.frames
         .send(RpcFrame::Response(discovery_response(&initial).unwrap()))
         .unwrap();
-    d.contains("workspace-summary", "clean");
-    d.click("new-canvas-open-diff");
+    d.wait("new-canvas-hero");
+    assert!(!d.has("workspace-summary") && !d.has("new-canvas-open-diff"));
+    d.click("stage-toggle-diff");
     d.full(TREE, 3);
     d.empty_notes("live");
     d.push("catalog.snapshot", live_snapshot());
@@ -693,6 +697,7 @@ fn restoring_working_tree_on_the_draft_canvas_shares_one_full_fetch(cx: &mut Tes
     d.full(TREE, 8);
     d.empty_notes("skip");
     answer_probe(&mut d);
+    d.wait("new-canvas-open-diff");
     d.contains("workspace-summary", "2 changed files");
     d.check_brief("full", 8);
     d.wire_barrier();

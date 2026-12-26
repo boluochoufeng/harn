@@ -45,16 +45,17 @@ Harn 是**多工作区 / 多 Agent 并行工程工作台**，而非通用聊天�
 
 ## 3. 开场与首次发送（[NewThreadCanvas.tsx](../../apps/web/src/components/stage/NewThreadCanvas.tsx)）
 
-取消居中通用欢迎页，改为落在首条 Turn 左边缘的紧凑 **Workspace Brief**：
+固定底部 `Composer`，上方阅读区垂直居中呈现极简的 **Codex 风格开场画布**（不渲染起手建议卡）：
 
 ```text
-harn / feat/auth                                      ssh dev-box
-Working tree · 3 changed files  +41 -8                Open Diff
+                      [ Harn ]
+                    Let's build
+           harn / feat/auth · Local
 
-Review these changes       Run project tests       Trace a symbol…
+   [ 3 changed files  +41 −8 · Open Diff ]   (仅存在改动或未发批注时显示)
 ```
 
-- **真实上下文感知**：展示当前分支/变更名、环境标识（本机或远程 host）与当前比较范围的真实统计；仅在确认有变更时提供 `Review these changes`，干净工作区则换为 `Map this repository`；有未发批注时显示 `Review N notes`。快捷意图仅填入可编辑草稿，绝不自动发送（*⏳ 当前 `Review N notes` 点击直接打开右侧 Diff 面板*）。下方按需显示三类 Provider 就绪提示条（未配置账号 / 驱动不可用 / 未登录）；无可用守护进程、断连重连或空库首次启动由 [StageEmptyStates.tsx](../../apps/web/src/components/stage/StageEmptyStates.tsx)（`StageConnectionBanners` / `StageOnboardingHero`）承接。
+- **极简居中 + 按需状态胶囊**：居中展示 44×44 圆角 Harn 徽标、`Let's build` 主标题及当前 `repo / branch · env` 上下文。干净工作区保持留白，不渲染多余状态行或起手提示卡；当存在未提交改动、截断 Diff、未发批注或 Diff 失败时，在副标题下方按需呈现紧凑圆角胶囊（含 `Open Diff` / `Review N notes` / `Retry`）。下方按需居中显示 Provider 就绪提示条（未配置账号 / 驱动不可用 / 未登录）；无可用守护进程、断连重连或空库首次启动由 [StageEmptyStates.tsx](../../apps/web/src/components/stage/StageEmptyStates.tsx)（`StageConnectionBanners` / `StageOnboardingHero`）承接。
 - **零白屏首轮过渡**：提交后下一帧 Brief 淡出（80ms；*⏳ 当前直接卸载*）、同一左边缘淡入本地待确认提问块（140ms）并在下方立刻出现活跃状态条（`Creating thread…` / `Sending…`），清空输入框并保留焦点。结合 [runtime/turn/launch.rs](../../crates/harn-daemon/src/runtime/turn/launch.rs) 人工直发先置 `running`、再启动会话并持久化 `user_message` + `turn_started`（队列出队路径则在单事务中原子提交 `running` + `user_message` + 队列变更）的生命周期：
   - 按 `turn_id` / `event_seq`（及可选客户端请求 ID；*⏳ 当前 `ThreadSendMessageParams` 无该字段*）原地对账防重复气泡；
   - 冷启动持久化前失败 → 保留并恢复草稿；持久化后启动失败 → 落为一条失败 Turn，绝不重复回填草稿。

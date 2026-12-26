@@ -6,7 +6,7 @@ use super::{
 };
 use crate::catalog::CatalogState;
 use crate::daemon::{DaemonStatusModel, Operation};
-use crate::ui::{HarnFonts, HarnPalette};
+use crate::ui::{HarnFonts, HarnPalette, render_spinning_icon};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{RadioGroup, StyledExt as _};
 use gpui_kit::component::{
@@ -256,21 +256,29 @@ impl Create {
         cx: &Context<Modal>,
     ) -> Option<impl IntoElement> {
         let message = self.preflight_message()?;
-        let (icon, fg, bg, border) = match &self.check {
+        let (icon_el, fg, bg, border) = match &self.check {
             None => (
-                LucideIcon::LoaderCircle,
+                render_spinning_icon(LucideIcon::LoaderCircle, px(14.), palette.fg_muted),
                 palette.fg_muted,
                 palette.elevated,
                 palette.border,
             ),
             Some(Ok(_)) => (
-                LucideIcon::TriangleAlert,
+                Icon::new(LucideIcon::TriangleAlert)
+                    .size(px(14.))
+                    .text_color(palette.decision_fg)
+                    .flex_shrink_0()
+                    .into_any_element(),
                 palette.decision_fg,
                 palette.decision_bg,
                 palette.decision_bd,
             ),
             Some(Err(_)) => (
-                LucideIcon::CircleAlert,
+                Icon::new(LucideIcon::CircleAlert)
+                    .size(px(14.))
+                    .text_color(palette.error_fg)
+                    .flex_shrink_0()
+                    .into_any_element(),
                 palette.error_fg,
                 palette.error_bg,
                 palette.error_bd,
@@ -295,7 +303,7 @@ impl Create {
                 .border_color(border)
                 .text_size(px(12.))
                 .text_color(fg)
-                .child(Icon::new(icon).size(px(14.)).text_color(fg).flex_shrink_0())
+                .child(icon_el)
                 .child(label)
                 .when(self.check.is_some(), |el| {
                     el.child(

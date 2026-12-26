@@ -252,10 +252,16 @@ impl Card<'_> {
                 .child(div().flex_1().min_w_0())
                 .when(running && !approval, |el| {
                     el.child(
-                        div()
+                        h_flex()
+                            .gap_1()
                             .text_color(p.running)
                             .text_size(px(12.))
-                            .child("● Running"),
+                            .child(render_spinning_icon(
+                                LucideIcon::LoaderCircle,
+                                px(12.),
+                                p.running,
+                            ))
+                            .child("Running"),
                     )
                 })
                 .child(self.link(

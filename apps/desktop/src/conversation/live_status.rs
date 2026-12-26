@@ -2,7 +2,7 @@
 
 use super::primitives::format_elapsed_sec;
 use crate::timeline::{ActiveTurnLiveState, Activity};
-use crate::ui::{HarnFonts, HarnPalette};
+use crate::ui::{HarnFonts, HarnPalette, render_spinning_icon};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, h_flex, message_scroller::MessageScrollerState};
@@ -280,13 +280,25 @@ impl Render for LiveStatusBar {
         if let (Some(progress), Some(p)) = (&self.progress, self.palette) {
             let is_decision = progress.decision.is_some();
             let effective = progress.effective_kind();
-            let (icon_name, icon_color) = match effective {
-                ActivityKind::NeedsDecision => (LucideIcon::ShieldAlert, p.decision_fg),
-                ActivityKind::RunningTools(_) => (LucideIcon::Terminal, p.running),
-                ActivityKind::Thinking => (LucideIcon::Brain, p.running),
-                ActivityKind::Writing | ActivityKind::Updating => (LucideIcon::PenLine, p.running),
+            let activity_icon = match effective {
+                ActivityKind::NeedsDecision => Icon::new(LucideIcon::ShieldAlert)
+                    .size(px(13.))
+                    .text_color(p.decision_fg)
+                    .into_any_element(),
+                ActivityKind::RunningTools(_) => Icon::new(LucideIcon::Terminal)
+                    .size(px(13.))
+                    .text_color(p.running)
+                    .into_any_element(),
+                ActivityKind::Thinking => Icon::new(LucideIcon::Brain)
+                    .size(px(13.))
+                    .text_color(p.running)
+                    .into_any_element(),
+                ActivityKind::Writing | ActivityKind::Updating => Icon::new(LucideIcon::PenLine)
+                    .size(px(13.))
+                    .text_color(p.running)
+                    .into_any_element(),
                 ActivityKind::Starting | ActivityKind::Waiting | ActivityKind::Compacting => {
-                    (LucideIcon::LoaderCircle, p.running)
+                    render_spinning_icon(LucideIcon::LoaderCircle, px(13.), p.running)
                 }
             };
             let label = progress.effective_label();
@@ -300,7 +312,7 @@ impl Render for LiveStatusBar {
                 .min_w_0()
                 .flex_1()
                 .gap_2()
-                .child(Icon::new(icon_name).size(px(13.)).text_color(icon_color))
+                .child(activity_icon)
                 .child(
                     div()
                         .truncate()

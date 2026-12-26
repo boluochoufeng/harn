@@ -5,7 +5,8 @@ import { MockTransport } from "@/rpc";
 
 function expectWorkspaceBrief(branch: string) {
   const brief = screen.getByRole("region", { name: "Workspace brief" });
-  expect(within(brief).getByRole("heading", { level: 1 })).toHaveTextContent(branch);
+  expect(within(brief).getByRole("heading", { level: 1 })).toHaveTextContent("Let's build");
+  expect(brief).toHaveTextContent(branch);
 }
 
 describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {

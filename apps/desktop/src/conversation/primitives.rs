@@ -13,7 +13,7 @@ use gpui_kit::{
 use harn_protocol::{CommandAction, FileChangeEntry, FileChangeKind, ToolCallInput, ToolCallKind};
 use std::collections::HashSet;
 
-use crate::ui::HarnPalette;
+use crate::ui::{HarnPalette, render_spinning_icon};
 
 /// Maximum bubble width matching Web `max-w-[80%]` inside the `760px` reading column.
 const PROMPT_BUBBLE_MAX_WIDTH_PX: f32 = 608.0;
@@ -134,16 +134,29 @@ pub(super) fn tool_icon_spec(kind: ToolIconKind, palette: HarnPalette) -> (Lucid
     }
 }
 
-/// Maps a [`ToolStepState`] to its Lucide status icon and semantic color.
+/// Renders the Lucide status icon for a [`ToolStepState`], spinning while running.
 #[must_use]
-pub(super) fn tool_status_icon(state: ToolStepState, palette: HarnPalette) -> (LucideIcon, Hsla) {
+pub(super) fn render_tool_status_icon(
+    state: ToolStepState,
+    icon_size: Pixels,
+    palette: HarnPalette,
+) -> AnyElement {
     match state {
-        ToolStepState::Running => (LucideIcon::LoaderCircle, palette.running),
-        ToolStepState::Completed => (LucideIcon::CircleCheck, palette.ready),
-        ToolStepState::Failed | ToolStepState::Declined => (LucideIcon::CircleX, palette.error),
-        ToolStepState::Cancelled | ToolStepState::Incomplete => {
-            (LucideIcon::CircleSlash, palette.fg_muted)
+        ToolStepState::Running => {
+            render_spinning_icon(LucideIcon::LoaderCircle, icon_size, palette.running)
         }
+        ToolStepState::Completed => Icon::new(LucideIcon::CircleCheck)
+            .size(icon_size)
+            .text_color(palette.ready)
+            .into_any_element(),
+        ToolStepState::Failed | ToolStepState::Declined => Icon::new(LucideIcon::CircleX)
+            .size(icon_size)
+            .text_color(palette.error)
+            .into_any_element(),
+        ToolStepState::Cancelled | ToolStepState::Incomplete => Icon::new(LucideIcon::CircleSlash)
+            .size(icon_size)
+            .text_color(palette.fg_muted)
+            .into_any_element(),
     }
 }
 

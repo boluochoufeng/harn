@@ -22,7 +22,9 @@ use super::cards::{InlineCardAction, InlineCardDispatch, InlineCardSnapshot, ren
 use super::model::{DiffAnchorSide, DiffDocument, DiffFileKey, DiffFileKind, DiffRevision};
 use super::state::ReviewState;
 use super::target::format_diff_scope_label;
-use crate::ui::{HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button};
+use crate::ui::{
+    HarnPalette, PANE_HEADER_HEIGHT_PX, icon_action_button, spinning_icon_action_button,
+};
 
 /// Interactive action emitted from the right Diff inspector panel or its inline review cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,8 +728,17 @@ fn render_diff_header<V: 'static>(
                 .flex_shrink_0()
                 .gap(px(2.))
                 .when(!chrome.no_workspace, |el| {
-                    el.child(
+                    let refresh_btn = if chrome.is_loading {
+                        spinning_icon_action_button(
+                            "diff-refresh-btn",
+                            LucideIcon::RefreshCw,
+                            palette,
+                        )
+                    } else {
                         icon_action_button("diff-refresh-btn", LucideIcon::RefreshCw, palette)
+                    };
+                    el.child(
+                        refresh_btn
                             .test_support()
                             // Prevent bubbling into `harn-diff-panel` so refreshing keeps focus in
                             // whichever pane the user was typing in.

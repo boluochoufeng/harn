@@ -117,7 +117,7 @@ function expectWorkspaceBrief(branch: string) {
   const briefs = screen.getAllByRole("region", { name: "Workspace brief" });
   const matched = briefs.some((brief) => {
     const heading = within(brief).queryByRole("heading", { level: 1 });
-    return Boolean(heading?.textContent?.includes(branch));
+    return Boolean(heading?.textContent?.includes("Let's build") && brief.textContent?.includes(branch));
   });
   expect(matched).toBe(true);
 }

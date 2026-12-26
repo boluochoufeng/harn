@@ -480,10 +480,6 @@ export function WorkspaceStage() {
             diffAdd={diffAdd}
             diffDel={diffDel}
             openNotesCount={openNotesCount}
-            onSelectPrompt={(prompt) => {
-              wb.setComposerDraft(prompt);
-              textareaRef.current?.focus();
-            }}
           />
         ) : null}
       </ReadingViewport>
@@ -615,7 +611,7 @@ function ReadingViewport({
         onWheel={handleWheel}
         className="harn-scroll harn-stage-gutter relative min-h-0 flex-1 overflow-y-auto py-6"
       >
-        <div ref={contentRef}>
+        <div ref={contentRef} className={children ? "flex min-h-full flex-col" : undefined}>
           {children ?? (
             <TimelineStream
               {...timeline}

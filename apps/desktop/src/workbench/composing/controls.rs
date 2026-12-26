@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::conversation::{ComposerPresentation, attachment_meta};
-use crate::ui::HarnPalette;
+use crate::ui::{HarnFonts, HarnPalette, render_brand_mark};
 use crate::workbench::accounts::{self, ProviderGuidance};
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, h_flex, input::Textarea, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,7 +45,7 @@ pub(in crate::workbench) fn button(
 }
 
 impl WorkbenchView {
-    /// Offers workspace-specific prompts without triggering a submission.
+    /// Renders the centered Codex-inspired empty workspace canvas above the fixed composer.
     pub(in crate::workbench) fn new_canvas(
         &self,
         p: HarnPalette,
@@ -63,152 +64,208 @@ impl WorkbenchView {
         else {
             return div().into_any_element();
         };
+        let mono_font = HarnFonts::global(cx).mono;
         let project = c
             .projects
             .iter()
             .find(|pr| pr.id == ws.project_id)
             .map_or(ws.name.as_str(), |pr| pr.name.as_str());
-        let (summary, diff_stats, starter) = match self.daemon.brief(&ws.id) {
-            None | Some(Brief::Loading) => {
-                ("Working tree · checking changes…".to_owned(), None, None)
-            }
-            Some(Brief::Error(e)) => (format!("Working tree · diff unavailable · {e}"), None, None),
-            Some(Brief::Ready(r)) if r.files.is_empty() && !r.is_truncated => (
-                "Working tree · clean".into(),
-                None,
-                Some((
-                    "Map this repository",
-                    "Map this repository and explain its main entry points.",
-                )),
-            ),
-            Some(Brief::Ready(r)) => {
-                let count = r.files.len();
-                let noun = if count == 1 { "file" } else { "files" };
-                let partial = if r.is_truncated {
-                    " · Partial results"
-                } else {
-                    ""
-                };
-                (
-                    format!("Working tree · {count} changed {noun}{partial}"),
-                    (r.total_additions > 0 || r.total_deletions > 0)
-                        .then_some((r.total_additions, r.total_deletions)),
-                    (!r.files.is_empty()).then_some((
-                        "Review these changes",
-                        "Review these changes for correctness and missing tests.",
-                    )),
-                )
-            }
-        };
         let id = ws.id.clone();
         let open_notes = self
             .live_working_tree_header_stats(&ws.id)
             .map_or(0, |stats| stats.open_notes);
-        let summary_row = h_flex()
-            .id("workspace-summary")
-            .test_support()
-            .aria_label(summary.clone())
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .text_size(px(12.5))
-            .text_color(p.fg_2)
-            .child(summary)
-            .when_some(diff_stats, |row, (add, del)| {
-                row.child(
+
+        let mut status_pills: Vec<AnyElement> = Vec::new();
+        match self.daemon.brief(&ws.id) {
+            Some(Brief::Ready(r)) if !r.files.is_empty() || r.is_truncated => {
+                let count = r.files.len();
+                let noun = if count == 1 { "file" } else { "files" };
+                let partial = if r.is_truncated { " · Partial" } else { "" };
+                let summary = format!("{count} changed {noun}{partial}");
+                let diff_stats = (r.total_additions > 0 || r.total_deletions > 0)
+                    .then_some((r.total_additions, r.total_deletions));
+                status_pills.push(
                     h_flex()
-                        .gap_1()
-                        .text_size(px(12.))
-                        .child(div().text_color(p.diff_add_fg).child(format!("+{add}")))
-                        .child(div().text_color(p.diff_del_fg).child(format!("−{del}"))),
-                )
-            })
-            .child(
-                button("new-canvas-open-diff", "Open Diff", p)
-                    .bg(p.elevated)
-                    .border_1()
-                    .border_color(p.border)
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.open_live_diff_with_intent(crate::review::OpenIntent::Review, w, cx);
-                    })),
-            )
-            .when(open_notes > 0, |row| {
-                let label = if open_notes == 1 {
-                    "Review 1 note".to_owned()
-                } else {
-                    format!("Review {open_notes} notes")
-                };
-                row.child(
-                    button("new-canvas-review-notes", label, p)
-                        .bg(p.running_bg)
+                        .id("new-canvas-open-diff")
+                        .test_support()
+                        .aria_label(format!("{summary} · Open Diff"))
+                        .h(px(30.))
+                        .px_3()
+                        .gap(px(6.))
+                        .rounded_full()
+                        .bg(p.elevated)
                         .border_1()
-                        .border_color(p.border_strong)
-                        .text_color(p.running_fg)
+                        .border_color(p.border)
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(p.hover).border_color(p.border_strong))
+                        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                            w.prevent_default();
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.open_live_diff_with_intent(
                                 crate::review::OpenIntent::Review,
                                 w,
                                 cx,
                             );
-                        })),
-                )
-            });
-        let mut header = v_flex()
+                        }))
+                        .child(
+                            Icon::new(LucideIcon::FileDiff)
+                                .size(px(12.5))
+                                .text_color(p.fg_muted),
+                        )
+                        .child(
+                            div()
+                                .id("workspace-summary")
+                                .test_support()
+                                .aria_label(summary.clone())
+                                .text_color(p.fg_2)
+                                .child(summary),
+                        )
+                        .when_some(diff_stats, |row, (add, del)| {
+                            row.child(
+                                h_flex()
+                                    .gap_1()
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(11.5))
+                                    .child(div().text_color(p.diff_add_fg).child(format!("+{add}")))
+                                    .child(
+                                        div().text_color(p.diff_del_fg).child(format!("−{del}")),
+                                    ),
+                            )
+                        })
+                        .child(div().text_color(p.fg_muted).child("·"))
+                        .child(div().font_medium().text_color(p.fg).child("Open Diff"))
+                        .into_any_element(),
+                );
+            }
+            Some(Brief::Error(e)) => {
+                let summary = format!("Diff unavailable · {e}");
+                let retry_id = id.clone();
+                status_pills.push(
+                    h_flex()
+                        .h(px(30.))
+                        .pl_3()
+                        .pr_1p5()
+                        .gap(px(6.))
+                        .rounded_full()
+                        .bg(p.elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .id("workspace-summary")
+                                .test_support()
+                                .aria_label(summary.clone())
+                                .text_color(p.fg_muted)
+                                .child(summary),
+                        )
+                        .child(
+                            button("retry-summary", "Retry", p)
+                                .rounded_full()
+                                .px_2()
+                                .py(px(2.))
+                                .text_color(p.fg)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.daemon.retry_brief(&retry_id);
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            None | Some(Brief::Loading) | Some(Brief::Ready(_)) => {}
+        }
+        if open_notes > 0 {
+            let label = if open_notes == 1 {
+                "Review 1 note".to_owned()
+            } else {
+                format!("Review {open_notes} notes")
+            };
+            status_pills.push(
+                button("new-canvas-review-notes", label, p)
+                    .h(px(30.))
+                    .px_3()
+                    .rounded_full()
+                    .bg(p.running_bg)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .font_medium()
+                    .text_color(p.running_fg)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.open_live_diff_with_intent(crate::review::OpenIntent::Review, w, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let context_label = format!("{project} / {} · Local", ws.branch_or_change);
+        let mut hero = v_flex()
+            .id("new-canvas-hero")
+            .test_support()
+            .aria_label(context_label)
             .w_full()
-            .gap(px(6.))
-            .pb_4()
-            .border_b_1()
-            .border_color(p.border)
+            .max_w(px(560.))
+            .items_center()
+            .gap(px(12.))
+            .child(render_brand_mark(p))
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .gap_2()
+                v_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .line_height(px(32.))
+                            .font_semibold()
+                            .text_color(p.fg)
+                            .child("Let's build"),
+                    )
                     .child(
                         h_flex()
-                            .gap(px(6.))
+                            .flex_wrap()
+                            .justify_center()
                             .items_baseline()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_semibold()
-                                    .text_color(p.fg)
-                                    .child(project.to_owned()),
-                            )
-                            .child(div().text_size(px(14.)).text_color(p.fg_muted).child("/"))
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .text_size(px(14.))
                                     .font_medium()
-                                    .text_color(p.fg)
+                                    .text_color(p.fg_2)
+                                    .child(project.to_owned()),
+                            )
+                            .child(div().text_size(px(13.5)).text_color(p.fg_muted).child("/"))
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_size(px(13.5))
+                                    .font_medium()
+                                    .text_color(p.fg_2)
                                     .child(ws.branch_or_change.clone()),
+                            )
+                            .child(div().text_size(px(12.5)).text_color(p.fg_muted).child("·"))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.fg_muted)
+                                    .child("Local"),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.fg_muted)
-                            .child("Local"),
                     ),
-            )
-            .child(summary_row);
-        if matches!(self.daemon.brief(&id), Some(Brief::Error(_))) {
-            header = header.child(button("retry-summary", "Retry summary", p).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.daemon.retry_brief(&id);
-                    cx.notify();
-                }),
-            ));
+            );
+        if !status_pills.is_empty() {
+            hero = hero.child(
+                h_flex()
+                    .mt_1()
+                    .flex_wrap()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .children(status_pills),
+            );
         }
-        let panel = v_flex()
-            .w_full()
-            .max_w(px(760.))
-            .gap_4()
-            .px(px(28.))
-            .pt(px(40.))
-            .pb_4()
-            .child(header);
-        let panel = if c.provider_instances.is_empty() && s.synced {
+        if c.provider_instances.is_empty() && s.synced {
             let summary = match self.daemon.driver_discovery() {
                 crate::daemon::DriverDiscoveryState::Ready(drivers) => {
                     let installed = drivers
@@ -230,11 +287,13 @@ impl WorkbenchView {
                 crate::daemon::DriverDiscoveryState::Error(e) => format!("Detection failed · {e}"),
                 _ => "Checking installed CLIs…".into(),
             };
-            panel.child(
+            hero = hero.child(
                 accounts::card(p)
                     .id("new-canvas-add-provider")
                     .test_support()
                     .aria_label(summary.clone())
+                    .mt_2()
+                    .max_w(px(460.))
                     .child(
                         h_flex()
                             .gap_2()
@@ -249,39 +308,27 @@ impl WorkbenchView {
                                     })),
                             ),
                     ),
-            )
-        } else {
-            panel
-        };
-        let mut row = h_flex().flex_wrap().gap_2();
-        for (label, text) in starter.into_iter().chain([
-            (
-                "Run project tests",
-                "Run project tests and summarize any failures.",
-            ),
-            ("Trace a symbol…", "Trace the definition and callers of "),
-        ]) {
-            row = row.child(
-                button(format!("starter-{label}"), label, p)
-                    .bg(p.elevated)
-                    .border_1()
-                    .border_color(p.border)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        let e = this.editor_mut();
-                        e.change(|d| d.text = text.into());
-                        e.load(w, cx);
-                        this.focus_composer(w, cx);
-                    })),
             );
         }
+
         v_flex()
             .id("live-empty-workspace")
             .test_support()
             .flex_1()
             .min_h_0()
+            .w_full()
             .overflow_y_scroll()
-            .items_center()
-            .child(panel.child(row))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_h_full()
+                    .items_center()
+                    .justify_center()
+                    .px(px(28.))
+                    .pt(px(24.))
+                    .pb(px(56.))
+                    .child(hero),
+            )
             .into_any_element()
     }
 

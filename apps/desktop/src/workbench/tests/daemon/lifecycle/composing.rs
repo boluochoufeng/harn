@@ -54,9 +54,26 @@ fn new_draft_stays_pinned_and_correlates_each_write(cx: &mut TestAppContext) {
     d.ready_editor();
     d.input("other draft");
     d.click("stage-new-tab");
-    d.wait("starter-Map this repository");
+    d.wait("new-canvas-hero");
+    assert!(!d.has("workspace-summary") && !d.has("new-canvas-open-diff"));
+    let (canvas_bounds, hero_bounds) = d.cx.update(|w, _| {
+        (
+            w.find("live-empty-workspace").bounds(),
+            w.find("new-canvas-hero").bounds(),
+        )
+    });
+    assert!(
+        hero_bounds.origin.y > canvas_bounds.origin.y + px(80.),
+        "hero should be vertically centered inside empty canvas, not pinned to top: \
+         canvas={canvas_bounds:?}, hero={hero_bounds:?}"
+    );
+    assert!(
+        (hero_bounds.center().x - canvas_bounds.center().x).abs() < px(2.),
+        "hero should be horizontally centered inside empty canvas: \
+         canvas={canvas_bounds:?}, hero={hero_bounds:?}"
+    );
     assert_eq!(d.text(), "");
-    d.click("starter-Run project tests");
+    d.input("Run project tests and summarize any failures.");
     assert!(d.text().starts_with("Run project tests"));
     assert!(d.requests.try_recv().is_err());
     d.key("enter");
@@ -207,7 +224,8 @@ fn model_probe_and_partial_summary_preserve_other_choices_and_utf8_mentions(
     );
     d.primary("n");
     let diff = d.request("workspace.diff");
-    d.contains("workspace-summary", "checking changes");
+    d.wait("new-canvas-hero");
+    assert!(!d.has("workspace-summary"));
     assert!(d.requests.try_recv().is_err());
     d.error(probe, RpcErrorKind::NotFound);
     d.wait("provider-retry");
@@ -235,12 +253,12 @@ fn model_probe_and_partial_summary_preserve_other_choices_and_utf8_mentions(
     d.contains("composer-effort", "High");
     d.error(diff, RpcErrorKind::NotFound);
     d.contains("workspace-summary", "unavailable");
-    assert!(!d.has("starter-Map this repository"));
+    assert!(!d.has("new-canvas-open-diff"));
     d.click("retry-summary");
     let diff = d.request("workspace.diff");
     d.ok(diff,json!({"workspace_id":"main","detail":"summary","scope":"working_tree","base_ref":"main","files":[{"status":"modified","new_path":"目录/测试.rs","additions":2,"deletions":1,"is_binary":false,"is_truncated":false,"hunks":[]}],"total_additions":2,"total_deletions":1,"is_truncated":true}));
     d.contains("workspace-summary", "Partial");
-    d.wait("starter-Review these changes");
+    d.wait("new-canvas-open-diff");
     d.primary("l");
     d.input("请看 @目录");
     d.wait("mention-0");

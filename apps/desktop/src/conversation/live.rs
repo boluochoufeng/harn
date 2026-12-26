@@ -15,7 +15,7 @@ use crate::timeline::{
     ActiveBlock, BlockKey, LiveContent, LiveThreadStream, Outcome, ProjectedTurn, ThreadTimeline,
     ThreadTimelineStore, TurnKey, TurnStart,
 };
-use crate::ui::{HarnFonts, HarnPalette};
+use crate::ui::{HarnFonts, HarnPalette, render_spinning_icon};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{StyledExt as _, TextViewState};
 use gpui_kit::component::{Icon, h_flex, message_scroller::MessageScrollerState, v_flex};
@@ -1143,22 +1143,33 @@ impl LiveReader {
                         && t.outcome.is_none();
                     let is_interrupted =
                         matches!(phase, harn_protocol::ContextCompactionPhase::Interrupted);
-                    let (icon, icon_color, label) = if is_active {
-                        (LucideIcon::LoaderCircle, p.running, "Compacting context")
+                    let (icon_el, label) = if is_active {
+                        (
+                            render_spinning_icon(LucideIcon::LoaderCircle, px(12.), p.running),
+                            "Compacting context",
+                        )
                     } else if is_interrupted {
                         (
-                            LucideIcon::CircleSlash,
-                            p.fg_muted,
+                            Icon::new(LucideIcon::CircleSlash)
+                                .size(px(12.))
+                                .text_color(p.fg_muted)
+                                .into_any_element(),
                             "Compaction interrupted",
                         )
                     } else {
-                        (LucideIcon::Minimize2, p.fg_muted, "Context compacted")
+                        (
+                            Icon::new(LucideIcon::Minimize2)
+                                .size(px(12.))
+                                .text_color(p.fg_muted)
+                                .into_any_element(),
+                            "Context compacted",
+                        )
                     };
                     h_flex()
                         .py(px(2.))
                         .gap(px(6.))
                         .text_size(px(12.))
-                        .child(Icon::new(icon).size(px(12.)).text_color(icon_color))
+                        .child(icon_el)
                         .child(
                             div()
                                 .font_medium()

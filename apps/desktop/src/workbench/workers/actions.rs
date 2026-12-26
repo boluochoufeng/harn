@@ -432,6 +432,13 @@ impl WorkbenchView {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
+                .when(summary.running_count > 0, |row| {
+                    row.child(render_spinning_icon(
+                        LucideIcon::LoaderCircle,
+                        px(13.),
+                        p.running,
+                    ))
+                })
                 .child(div().flex_1().min_w(px(170.)).font_medium().child(label))
                 .children(self.worker_actions(t, None, &summary, p, cx));
             content = content

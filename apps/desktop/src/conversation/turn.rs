@@ -11,8 +11,8 @@ use gpui_kit::{
 
 use super::primitives::{
     EditBadgeKind, ToolIconKind, ToolStepState, prompt_bubble_max_width, render_chevron,
-    render_diff_stat_pair, render_edit_badge, render_prompt_bubble, render_turn_footer_shell,
-    render_work_rail_shell, reported_edits_card_shell, tool_icon_spec, tool_status_icon,
+    render_diff_stat_pair, render_edit_badge, render_prompt_bubble, render_tool_status_icon,
+    render_turn_footer_shell, render_work_rail_shell, reported_edits_card_shell, tool_icon_spec,
 };
 use super::stage::ConversationAction;
 use super::state::ConversationState;
@@ -166,7 +166,6 @@ fn render_work_rail<V: 'static>(
                         SampleStepStatus::Running => ToolStepState::Running,
                         SampleStepStatus::Completed => ToolStepState::Completed,
                     };
-                    let (status_icon, status_color) = tool_status_icon(step_state, palette);
                     let toggle_turn_id = turn_id.to_owned();
                     let toggle_step_id = step_id.clone();
 
@@ -225,11 +224,7 @@ fn render_work_rail<V: 'static>(
                                         .text_color(palette.fg_muted)
                                         .child(step.detail),
                                 )
-                                .child(
-                                    Icon::new(status_icon)
-                                        .size(px(12.))
-                                        .text_color(status_color),
-                                ),
+                                .child(render_tool_status_icon(step_state, px(12.), palette)),
                         )
                         .when_some(
                             step.output.filter(|_| output_expanded),

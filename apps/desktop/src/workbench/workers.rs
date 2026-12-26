@@ -9,9 +9,10 @@ use crate::{
     conversation::{DisclosureKey, LiveReader},
     daemon::{Operation, ProjectionGen, SessionGen},
     timeline::TurnKey,
-    ui::HarnPalette,
+    ui::{HarnPalette, render_spinning_icon},
     worker::{self, StopAllScope},
 };
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{

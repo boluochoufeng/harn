@@ -767,16 +767,16 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       expect(screen.getByRole("region", { name: "Workspace brief" })).toBeInTheDocument();
     });
 
-    // Dirty workspace offers "Review these changes" once workspace.diff loads (fills draft only, does not auto-send).
+    // Dirty workspace surfaces a compact status pill with Open Diff and omits starter prompt cards.
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Review these changes" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /1 changed file.*Open Diff/i })).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Review these changes" }));
+    expect(screen.queryByRole("button", { name: "Review these changes" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run project tests" })).toBeNull();
     const textarea = screen.getByPlaceholderText(/Ask Codex/i) as HTMLTextAreaElement;
-    expect(textarea.value).toMatch(/Review uncommitted changes/i);
     expect(transport.sentMessages).toHaveLength(0);
 
-    // Replace draft and press Enter (default send) while thread.create is delayed.
+    // Type draft and press Enter (default send) while thread.create is delayed.
     fireEvent.change(textarea, { target: { value: "Cold start optimistic prompt" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
 
@@ -1448,10 +1448,10 @@ describe("Phase 1 Conversation UX & Stage regressions", () => {
       releaseAlphaSend();
     });
 
-    // 2. Open new thread brief: diff error reports "diff unavailable" (never falsely "clean").
+    // 2. Open new thread brief: diff error reports "Diff unavailable" (never silently omitted as clean).
     fireEvent.click(screen.getByRole("button", { name: "New thread tab" }));
     await waitFor(() => {
-      expect(screen.getByText(/Working tree · diff unavailable/i)).toBeInTheDocument();
+      expect(screen.getByText(/Diff unavailable/i)).toBeInTheDocument();
     });
 
     // 3. Mod+J from new thread draft -> Mod+[ returns back to the new thread draft with text intact.

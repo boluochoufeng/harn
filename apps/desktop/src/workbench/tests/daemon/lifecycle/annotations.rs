@@ -442,7 +442,7 @@ fn empty_workspace_manual_chips_preserve_existing_draft_settings_and_anchor(
     d.click("composer-effort");
     d.click("choice-1");
     d.contains("composer-effort", "High");
-    d.click("new-canvas-open-diff");
+    d.click("stage-toggle-diff");
     let req = d.request("workspace.diff");
     let mut doc = review::snapshot(TREE, 2);
     doc["workspace_id"] = json!("child");

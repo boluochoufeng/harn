@@ -3,9 +3,34 @@ import { AlertTriangle, FileDiff, KeyRound, Terminal } from "lucide-react";
 import type { ProviderHealthStatus } from "@/generated/protocol";
 import { useWorkbench } from "@/state/workbenchStore";
 
-type StarterIntent =
-  | { label: string; draft: string }
-  | { label: string; onClick: () => void };
+function HarnBrandMark() {
+  return (
+    <div
+      aria-hidden="true"
+      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[12px]"
+      style={{
+        background: "var(--harn-elevated)",
+        border: "1px solid var(--harn-border-strong)",
+        color: "var(--harn-fg)",
+      }}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="20"
+        height="20"
+        viewBox="0 0 12 12"
+        fill="none"
+      >
+        <path
+          d="M2 2V10M10 2V10M2 6H10"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="square"
+        />
+      </svg>
+    </div>
+  );
+}
 
 export function NewThreadCanvas({
   effectiveHealth,
@@ -15,7 +40,6 @@ export function NewThreadCanvas({
   diffAdd,
   diffDel,
   openNotesCount,
-  onSelectPrompt,
 }: {
   effectiveHealth?: ProviderHealthStatus;
   isSelectedUnauth: boolean;
@@ -24,7 +48,6 @@ export function NewThreadCanvas({
   diffAdd: number;
   diffDel: number;
   openNotesCount: number;
-  onSelectPrompt: (prompt: string) => void;
 }) {
   const wb = useWorkbench();
   const hasProviders = wb.providerInstances.length > 0;
@@ -46,141 +69,137 @@ export function NewThreadCanvas({
   const repoLabel = activeProject?.name ?? activeWs?.name ?? "workspace";
   const branchLabel = activeWs?.branch_or_change ?? "workspace";
   const baseRefLabel = activeWs?.base_ref ?? "base";
-  const scopeLabel =
-    wb.diffScope === "against_base" ? `Against ${baseRefLabel}` : "Working tree";
+  const hasChanges = diffStatus === "ready" && diffFilesCount > 0;
+  const showStatusRow = hasChanges || diffStatus === "error" || openNotesCount > 0;
 
-  const starterIntents: StarterIntent[] = [];
-  if (openNotesCount > 0) {
-    starterIntents.push({
-      label: `Review ${openNotesCount} ${openNotesCount === 1 ? "note" : "notes"}`,
-      onClick: () => {
-        wb.setInspectorTab("diff");
-        wb.setInspectorOpen(true);
-      },
-    });
-  }
-  if (diffStatus === "ready" && diffFilesCount > 0) {
-    starterIntents.push({
-      label: "Review these changes",
-      draft:
-        wb.diffScope === "against_base"
-          ? `Review changes against ${baseRefLabel} in this worktree for edge cases and regressions.`
-          : "Review uncommitted changes in this worktree for edge cases and regressions.",
-    });
-  } else {
-    starterIntents.push({
-      label: "Map this repository",
-      draft: "Map the architecture, key entrypoints, and open TODOs in this repository.",
-    });
-  }
-  starterIntents.push(
-    {
-      label: "Run project tests",
-      draft: "Run the workspace test suite and verify error handling.",
-    },
-    {
-      label: "Trace a symbol…",
-      draft: "Trace how ",
-    },
-  );
+  const openDiff = () => {
+    wb.setInspectorTab("diff");
+    wb.setInspectorOpen(true);
+  };
 
   return (
     <section
       aria-label="Workspace brief"
-      className="harn-stage-col flex flex-col items-start pt-10 text-left"
+      className="harn-stage-col my-auto flex flex-col items-center pb-10 pt-6 text-center"
     >
-      {/* Workspace orientation row */}
-      <div
-        className="flex w-full flex-col gap-1.5 pb-4"
-        style={{ borderBottom: "1px solid var(--harn-border)" }}
-      >
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <div className="flex w-full max-w-[560px] flex-col items-center gap-3">
+        <HarnBrandMark />
+
+        <div className="flex flex-col items-center gap-1">
           <h1
-            className="m-0 flex items-baseline gap-1.5 text-[15px] font-semibold tracking-[-0.015em]"
+            className="m-0 text-[26px] leading-[32px] font-semibold tracking-[-0.025em]"
             style={{ color: "var(--harn-fg)" }}
           >
-            <span>{repoLabel}</span>
-            <span style={{ color: "var(--harn-fg-muted)" }}>/</span>
-            <span className="harn-mono text-[14px] font-medium">{branchLabel}</span>
+            Let&apos;s build
           </h1>
-          {activeEnv && (
+          <div className="flex flex-wrap items-baseline justify-center gap-1.5">
             <span
-              className="harn-mono text-[12px]"
-              style={{ color: "var(--harn-fg-muted)" }}
+              className="text-[14px] font-medium"
+              style={{ color: "var(--harn-fg-2)" }}
             >
-              {activeEnv.kind === "ssh"
-                ? `ssh ${activeEnv.sshAlias ?? activeEnv.label}`
-                : activeEnv.label}
+              {repoLabel}
             </span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
-          <div className="flex flex-wrap items-center gap-2" style={{ color: "var(--harn-fg-2)" }}>
-            <span>
-              {scopeLabel} ·{" "}
-              {diffStatus === "loading"
-                ? "checking changes…"
-                : diffStatus === "error"
-                  ? "diff unavailable"
-                  : diffFilesCount > 0
-                    ? `${diffFilesCount} changed ${diffFilesCount === 1 ? "file" : "files"}`
-                    : "clean"}
+            <span className="text-[13.5px]" style={{ color: "var(--harn-fg-muted)" }}>
+              /
             </span>
-            {diffStatus === "ready" && (diffAdd > 0 || diffDel > 0) && (
-              <span className="harn-mono text-[12px]">
-                <span style={{ color: "var(--harn-diff-add-fg)" }}>+{diffAdd}</span>{" "}
-                <span style={{ color: "var(--harn-diff-del-fg)" }}>-{diffDel}</span>
-              </span>
-            )}
-            {openNotesCount > 0 && (
-              <span className="harn-mono text-[12px]" style={{ color: "var(--harn-fg-muted)" }}>
-                · {openNotesCount} open {openNotesCount === 1 ? "note" : "notes"}
-              </span>
+            <span
+              className="harn-mono text-[13.5px] font-medium"
+              style={{ color: "var(--harn-fg-2)" }}
+            >
+              {branchLabel}
+            </span>
+            {activeEnv && (
+              <>
+                <span className="text-[12.5px]" style={{ color: "var(--harn-fg-muted)" }}>
+                  ·
+                </span>
+                <span
+                  className="harn-mono text-[12.5px]"
+                  style={{ color: "var(--harn-fg-muted)" }}
+                >
+                  {activeEnv.kind === "ssh"
+                    ? `ssh ${activeEnv.sshAlias ?? activeEnv.label}`
+                    : activeEnv.label}
+                </span>
+              </>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              wb.setInspectorTab("diff");
-              wb.setInspectorOpen(true);
-            }}
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[12px] font-medium transition-[background-color,color] duration-100 hover:bg-[var(--harn-hover)]"
-            style={{ color: "var(--harn-fg-2)" }}
-          >
-            <FileDiff size={12} />
-            <span>Open Diff</span>
-          </button>
         </div>
-      </div>
 
-      {/* Contextual starter intents (prefill draft or open review notes — never auto-sends) */}
-      <div className="mt-4 flex flex-wrap gap-2">
-        {starterIntents.map((intent) => (
-          <button
-            key={intent.label}
-            type="button"
-            onClick={() => ("onClick" in intent ? intent.onClick() : onSelectPrompt(intent.draft))}
-            className="cursor-pointer rounded-[8px] px-3 py-1.5 text-[12.5px] transition-[background-color,border-color,color] duration-100 hover:bg-[var(--harn-hover)]"
-            style={{
-              border: "1px solid var(--harn-border-strong)",
-              color: "var(--harn-fg-2)",
-            }}
-          >
-            {intent.label}
-          </button>
-        ))}
+        {showStatusRow && (
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+            {hasChanges && (
+              <button
+                type="button"
+                onClick={openDiff}
+                className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] transition-[background-color,border-color] duration-100 hover:bg-[var(--harn-hover)]"
+                style={{
+                  background: "var(--harn-elevated)",
+                  border: "1px solid var(--harn-border)",
+                  color: "var(--harn-fg-2)",
+                }}
+              >
+                <FileDiff size={12.5} style={{ color: "var(--harn-fg-muted)" }} />
+                <span>
+                  {wb.diffScope === "against_base" ? `Against ${baseRefLabel} · ` : ""}
+                  {diffFilesCount} changed {diffFilesCount === 1 ? "file" : "files"}
+                </span>
+                {(diffAdd > 0 || diffDel > 0) && (
+                  <span className="harn-mono text-[11.5px]">
+                    <span style={{ color: "var(--harn-diff-add-fg)" }}>+{diffAdd}</span>{" "}
+                    <span style={{ color: "var(--harn-diff-del-fg)" }}>−{diffDel}</span>
+                  </span>
+                )}
+                <span style={{ color: "var(--harn-fg-muted)" }}>·</span>
+                <span className="font-medium" style={{ color: "var(--harn-fg)" }}>
+                  Open Diff
+                </span>
+              </button>
+            )}
+
+            {diffStatus === "error" && (
+              <span
+                className="inline-flex h-[30px] items-center rounded-full px-3 text-[12px]"
+                style={{
+                  background: "var(--harn-elevated)",
+                  border: "1px solid var(--harn-border)",
+                  color: "var(--harn-fg-muted)",
+                }}
+              >
+                Diff unavailable
+              </span>
+            )}
+
+            {openNotesCount > 0 && (
+              <button
+                type="button"
+                onClick={openDiff}
+                className="inline-flex h-[30px] cursor-pointer items-center rounded-full px-3 text-[12px] font-medium transition-[background-color,border-color] duration-100"
+                style={{
+                  background: "var(--harn-running-bg)",
+                  border: "1px solid var(--harn-border-strong)",
+                  color: "var(--harn-running-fg)",
+                }}
+              >
+                Review {openNotesCount} {openNotesCount === 1 ? "note" : "notes"}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {wb.draftAccount.kind === "removed" && (
-        <div role="alert" className="mt-4 rounded-lg bg-[var(--harn-decision-bg)] p-3 text-[13px] text-[var(--harn-decision-fg)]">
-          The selected account was removed. Your draft is saved. Choose another account before sending.
+        <div
+          role="alert"
+          className="mt-5 w-full max-w-[480px] rounded-lg bg-[var(--harn-decision-bg)] p-3 text-left text-[13px] text-[var(--harn-decision-fg)]"
+        >
+          The selected account was removed. Your draft is saved. Choose another account before
+          sending.
         </div>
       )}
       {!hasProviders && (
         <div
-          className="mt-5 flex w-full max-w-[560px] flex-col items-start gap-2.5 rounded-[10px] p-3.5 text-left text-[12.5px]"
+          className="mt-5 flex w-full max-w-[480px] flex-col items-start gap-2.5 rounded-[10px] p-3.5 text-left text-[12.5px]"
           style={{
             background: "var(--harn-elevated)",
             border: "1px solid var(--harn-border-strong)",
@@ -205,7 +224,7 @@ export function NewThreadCanvas({
       {unavailableError && (
         <div
           role="alert"
-          className="mt-4 flex w-full max-w-[560px] flex-col items-start gap-1.5 rounded-[10px] p-3.5 text-left text-[12.5px]"
+          className="mt-4 flex w-full max-w-[480px] flex-col items-start gap-1.5 rounded-[10px] p-3.5 text-left text-[12.5px]"
           style={{
             background: "var(--harn-error-bg)",
             border: "1px solid var(--harn-error-bd)",
@@ -229,7 +248,7 @@ export function NewThreadCanvas({
         effectiveHealth?.state === "healthy" &&
         effectiveHealth.auth.state === "unauthenticated" && (
           <div
-            className="mt-4 flex w-full max-w-[560px] flex-col items-start gap-2 rounded-[10px] p-3.5 text-left text-[12.5px]"
+            className="mt-4 flex w-full max-w-[480px] flex-col items-start gap-2 rounded-[10px] p-3.5 text-left text-[12.5px]"
             style={{
               background: "var(--harn-decision-bg)",
               border: "1px solid var(--harn-decision-bd)",
