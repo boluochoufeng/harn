@@ -1,16 +1,20 @@
 //! Starts missing home-backed daemons and waits for accepted shutdowns to release their endpoints.
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileExt as _, MetadataExt, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
-use std::{env, fs, thread};
+use std::{env, fs, io, thread};
 
 use harn_paths::{
     ENV_HARN_DAEMON_BIN, ENV_HARN_HOME, ENV_HARN_SOCKET, HarnHome,
@@ -30,7 +34,9 @@ const WINNER_GRACE: Duration = Duration::from_millis(1500);
 /// Limits startup diagnostics included in client errors, including the truncation marker.
 const MAX_LAUNCH_STDERR_BYTES: usize = 1024;
 /// Bounds retries for temporary names left occupied by another process.
-const STDERR_CREATE_ATTEMPTS: usize = 8;
+const TEMP_CREATE_ATTEMPTS: usize = 8;
+/// Environment variables stripped from spawned daemons so CLI flags remain authoritative.
+const SCRUBBED_ENV_KEYS: [&str; 3] = ["HARN_WS_LISTEN", ENV_HARN_SOCKET, ENV_HARN_HOME];
 
 /// Determines whether a missing home endpoint may be started.
 #[derive(Clone, Debug)]
@@ -166,6 +172,123 @@ impl DaemonClient {
     }
 }
 
+struct LaunchSpec {
+    executable: PathBuf,
+    data_dir: PathBuf,
+    socket_path: PathBuf,
+    log_path: PathBuf,
+    launch_origin: LaunchOrigin,
+    env_overrides: BTreeMap<String, String>,
+    startup_timeout: Duration,
+}
+
+impl LaunchSpec {
+    fn command_args(&self) -> [OsString; 8] {
+        [
+            OsString::from("--data-dir"),
+            self.data_dir.as_os_str().to_owned(),
+            OsString::from("--socket"),
+            self.socket_path.as_os_str().to_owned(),
+            OsString::from("--log-file"),
+            self.log_path.as_os_str().to_owned(),
+            OsString::from("--launch-origin"),
+            OsString::from(self.launch_origin.to_string()),
+        ]
+    }
+}
+
+struct DirectDaemon {
+    status: mpsc::Receiver<io::Result<ExitStatus>>,
+    stderr: Option<File>,
+}
+
+impl DirectDaemon {
+    fn spawn(spec: &LaunchSpec) -> io::Result<Self> {
+        // Reserve a reaper before spawning so thread creation failure cannot orphan a child.
+        let (handoff, child_rx) = mpsc::channel::<Child>();
+        let (exit, status) = mpsc::channel();
+        thread::Builder::new()
+            .name("harn-daemon-reaper".into())
+            .spawn(move || {
+                if let Ok(mut child) = child_rx.recv() {
+                    let _ = exit.send(child.wait());
+                }
+            })?;
+        let (stderr, child_stderr) = launch_stderr().map_or_else(
+            || (None, Stdio::null()),
+            |(file, child)| (Some(file), Stdio::from(child)),
+        );
+        let mut command = Command::new(&spec.executable);
+        command
+            .process_group(0)
+            .args(spec.command_args())
+            .envs(&spec.env_overrides);
+        for key in SCRUBBED_ENV_KEYS {
+            command.env_remove(key);
+        }
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(child_stderr)
+            .spawn()?;
+        handoff
+            .send(child)
+            .expect("the reaper holds its receiver until handoff");
+        Ok(Self { status, stderr })
+    }
+
+    fn poll_exit(&self) -> io::Result<Option<ExitStatus>> {
+        match self.status.try_recv() {
+            Ok(result) => result.map(Some),
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => Ok(None),
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<File> {
+        self.stderr.take()
+    }
+}
+
+enum SpawnedDaemon {
+    Direct(DirectDaemon),
+    #[cfg(target_os = "macos")]
+    Launchd(macos::LaunchdDaemon),
+}
+
+impl SpawnedDaemon {
+    async fn spawn(spec: &LaunchSpec) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(daemon) = macos::LaunchdDaemon::try_spawn(spec).await {
+            return Ok(Self::Launchd(daemon));
+        }
+        DirectDaemon::spawn(spec).map(Self::Direct)
+    }
+
+    fn poll_exit(&self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Direct(daemon) => daemon.poll_exit(),
+            #[cfg(target_os = "macos")]
+            Self::Launchd(daemon) => daemon.poll_exit(),
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<File> {
+        match self {
+            Self::Direct(daemon) => daemon.take_stderr(),
+            #[cfg(target_os = "macos")]
+            Self::Launchd(daemon) => daemon.take_stderr(),
+        }
+    }
+
+    async fn finish(self) {
+        match self {
+            Self::Direct(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::Launchd(daemon) => daemon.finish().await,
+        }
+    }
+}
+
 async fn launch(
     config: &ClientConfig,
     home: &HarnHome,
@@ -190,52 +313,25 @@ async fn launch(
         exit_status,
         detail,
     };
-    let spawn_error = |e: std::io::Error| failed(None, e.to_string());
-    // Reserve a reaper before spawning so thread creation failure cannot orphan a child.
-    let (handoff, child_rx) = mpsc::channel::<Child>();
-    let (exit, status) = mpsc::channel();
-    thread::Builder::new()
-        .name("harn-daemon-reaper".into())
-        .spawn(move || {
-            if let Ok(mut child) = child_rx.recv() {
-                let _ = exit.send(child.wait());
-            }
-        })
-        .map_err(spawn_error)?;
-    let (stderr, child_stderr) = launch_stderr().map_or_else(
-        || (None, Stdio::null()),
-        |(file, child)| (Some(file), Stdio::from(child)),
-    );
-    let child = Command::new(&executable)
-        .process_group(0)
-        .arg("--data-dir")
-        .arg(home.data_dir())
-        .arg("--socket")
-        .arg(config.socket_path())
-        .arg("--log-file")
-        .arg(&log_path)
-        .arg("--launch-origin")
-        .arg(options.launch_origin.to_string())
-        .envs(&options.env_overrides)
-        .env_remove("HARN_WS_LISTEN")
-        .env_remove(ENV_HARN_SOCKET)
-        .env_remove(ENV_HARN_HOME)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(child_stderr)
-        .spawn()
-        .map_err(spawn_error)?;
-    handoff
-        .send(child)
-        .expect("the reaper holds its receiver until handoff");
+    let spawn_error = |e: io::Error| failed(None, e.to_string());
+    let spec = LaunchSpec {
+        executable: executable.clone(),
+        data_dir: home.data_dir().to_owned(),
+        socket_path: config.socket_path().to_owned(),
+        log_path: log_path.clone(),
+        launch_origin: options.launch_origin,
+        env_overrides: options.env_overrides.clone(),
+        startup_timeout: options.startup_timeout,
+    };
+    let mut spawned = SpawnedDaemon::spawn(&spec).await.map_err(spawn_error)?;
 
     let mut deadline = time::Instant::now() + options.startup_timeout;
     let mut exited = None;
     loop {
         if exited.is_none()
-            && let Ok(result) = status.try_recv()
+            && let Some(status) = spawned.poll_exit().map_err(spawn_error)?
         {
-            exited = Some(result.map_err(spawn_error)?);
+            exited = Some(status);
             deadline = deadline.min(time::Instant::now() + WINNER_GRACE);
         }
         if time::Instant::now() >= deadline {
@@ -245,7 +341,10 @@ async fn launch(
             Ok(Err(e)) if unavailable(&e) => {
                 time::sleep_until(deadline.min(time::Instant::now() + STARTUP_POLL)).await
             }
-            Ok(result) => return result,
+            Ok(result) => {
+                spawned.finish().await;
+                return result;
+            }
             Err(_) => break,
         }
     }
@@ -256,7 +355,9 @@ async fn launch(
             format!("startup timed out after {:?}", options.startup_timeout),
         ),
     };
-    if let Some(message) = stderr.and_then(read_launch_stderr) {
+    let message = spawned.take_stderr().and_then(read_launch_stderr);
+    spawned.finish().await;
+    if let Some(message) = message {
         detail.push_str(": ");
         detail.push_str(&message);
     }
@@ -267,7 +368,7 @@ fn launch_stderr() -> Option<(File, File)> {
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
     let dir = env::temp_dir();
     let pid = std::process::id();
-    for _ in 0..STDERR_CREATE_ATTEMPTS {
+    for _ in 0..TEMP_CREATE_ATTEMPTS {
         let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("harn-launch-{pid}-{seq}"));
         let file = match File::options()
