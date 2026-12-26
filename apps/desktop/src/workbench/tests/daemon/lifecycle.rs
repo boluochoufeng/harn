@@ -955,6 +955,175 @@ fn sidebar_uses_two_level_workspace_tree_and_updates_counts_with_tab_actions(
 }
 
 #[gpui_kit::test]
+fn project_plus_menu_starts_root_thread_and_blocks_worktree_for_plain_directories(
+    cx: &mut TestAppContext,
+) {
+    let mut d = Desktop::open(cx);
+    d.wait("ws-row-main");
+    d.wait("ws-row-child");
+
+    // Register a plain non-Git directory project alongside the Git project.
+    d.change(json!({
+        "kind": "project_upserted",
+        "project": {
+            "id": "plain-proj",
+            "environment_id": "local",
+            "name": "notes",
+            "root_workspace_id": "ws-plain",
+            "root_path": "/tmp/notes",
+            "default_base_ref": "main",
+            "created_at_ms": 3,
+            "updated_at_ms": 3
+        }
+    }));
+    d.change(json!({
+        "kind": "workspace_upserted",
+        "workspace": {
+            "id": "ws-plain",
+            "project_id": "plain-proj",
+            "name": "notes",
+            "vcs_kind": "plain_directory",
+            "path": "/tmp/notes",
+            "branch_or_change": "local",
+            "base_ref": "main",
+            "sort_order": 0,
+            "created_at_ms": 3,
+            "updated_at_ms": 3
+        }
+    }));
+    d.wait("ws-row-ws-plain");
+
+    // 1. From a linked worktree while the project is collapsed, project '+' -> New Thread
+    //    expands the project, targets the root workspace in draft mode, and focuses the composer.
+    d.click("ws-row-child");
+    d.cx.update(|_, cx| {
+        assert_eq!(
+            d.view
+                .read(cx)
+                .daemon_state()
+                .navigation
+                .active_workspace
+                .as_ref()
+                .map(WorkspaceId::as_str),
+            Some("child")
+        );
+    });
+    d.click("project-row-repo");
+    assert!(!d.has("ws-row-main"));
+    d.click("project-add-repo");
+    assert!(d.has("popup-menu"));
+    d.key("down");
+    d.key("enter");
+    d.wait("ws-row-main");
+    d.cx.update(|w, cx| {
+        let nav = &d.view.read(cx).daemon_state().navigation;
+        assert_eq!(
+            nav.active_workspace.as_ref().map(WorkspaceId::as_str),
+            Some("main")
+        );
+        assert!(nav.active_thread().is_none());
+        assert!(w.focused_input(cx).is_some());
+    });
+
+    // 2. Project '+' -> New Worktree still opens the isolated worktree dialog for Git projects.
+    d.click("project-add-repo");
+    assert!(d.has("popup-menu"));
+    d.key("down");
+    d.key("down");
+    d.key("enter");
+    assert_eq!(
+        d.request("workspace.preflight_create").params.unwrap()["project_id"],
+        "repo"
+    );
+    d.key("escape");
+    d.closed();
+
+    // 3. Navigating from a mounted blocking question via another project's '+' -> New Thread
+    //    unmounts the question dock, focuses the composer on the target root, and preserves the question draft on return.
+    d.click("ws-row-main");
+    d.click("tab-Build");
+    d.active_thread("Build");
+    d.ask(json!([{
+        "id": "confirm",
+        "question": "Proceed?",
+        "allow_other": true,
+        "allow_multiple": false,
+        "is_secret": false,
+        "required": true
+    }]));
+    assert!(d.has("question-dock"));
+    d.click("answer-0");
+    d.input("keep draft");
+    d.click("project-add-plain-proj");
+    assert!(d.has("popup-menu"));
+    d.key("down");
+    d.key("enter");
+    d.gone("question-dock");
+    d.cx.update(|w, cx| {
+        let nav = &d.view.read(cx).daemon_state().navigation;
+        assert_eq!(
+            nav.active_workspace.as_ref().map(WorkspaceId::as_str),
+            Some("ws-plain")
+        );
+        assert!(nav.active_thread().is_none());
+        assert!(w.focused_input(cx).is_some());
+    });
+    d.input("plain root draft");
+    assert_eq!(d.text(), "plain root draft");
+    d.click("ws-row-main");
+    d.wait("question-dock");
+    d.click("answer-0");
+    d.cx.update(|w, cx| {
+        assert_eq!(w.focused_input(cx).unwrap().value(cx), "keep draft");
+    });
+
+    // 4. Plan A on plain directory: Mod+Shift+N pushes a notification without opening Create;
+    //    project '+' and workspace '...' menus open and dismiss cleanly (disabled states verified in commands::tests).
+    d.click("ws-row-ws-plain");
+    d.cx.update(|_, cx| {
+        assert_eq!(
+            d.view
+                .read(cx)
+                .daemon_state()
+                .navigation
+                .active_workspace
+                .as_ref()
+                .map(WorkspaceId::as_str),
+            Some("ws-plain")
+        );
+    });
+    d.primary("shift-n");
+    draw_frame(&mut d.cx);
+    assert!(!d.has("create-summary"));
+    assert!(d.requests.try_recv().is_err());
+    d.cx.update(|w, cx| assert_eq!(w.notifications(cx).len(), 1));
+
+    d.click("project-add-plain-proj");
+    assert!(d.has("popup-menu"));
+    d.key("escape");
+    d.click("workspace-menu-ws-plain");
+    assert!(d.has("popup-menu"));
+    d.key("escape");
+    assert!(!d.has("create-summary"));
+    assert!(d.requests.try_recv().is_err());
+
+    // 5. From the plain project, clicking the Git project's '+' -> New Thread targets Git root (`main`).
+    d.click("project-add-repo");
+    assert!(d.has("popup-menu"));
+    d.key("down");
+    d.key("enter");
+    d.cx.update(|w, cx| {
+        let nav = &d.view.read(cx).daemon_state().navigation;
+        assert_eq!(
+            nav.active_workspace.as_ref().map(WorkspaceId::as_str),
+            Some("main")
+        );
+        assert!(nav.active_thread().is_none());
+        assert!(w.focused_input(cx).is_some());
+    });
+}
+
+#[gpui_kit::test]
 fn no_resurrection_or_stolen_selection_after_late_create(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
     for close in [true, false] {
@@ -1514,7 +1683,7 @@ fn project_actions_use_first_project_without_an_active_workspace(cx: &mut TestAp
         "repo"
     );
     d.key("escape");
-    d.command("new workspace");
+    d.command("new worktree");
     assert_eq!(
         d.request("workspace.preflight_create").params.unwrap()["project_id"],
         "repo"

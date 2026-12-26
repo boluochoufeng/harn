@@ -25,7 +25,12 @@ import {
 } from "lucide-react";
 import { StatusGlyph } from "@/components/ui/StatusGlyph";
 import { ESCAPE_LAYER_POPOVER, useEscapeLayer } from "@/hooks/useEscapeLayer";
-import { getWorkspaceDisplayTitle, orderProjectWorkspaces } from "@/lib/workspaceTree";
+import {
+  findProjectRootWorkspace,
+  getWorkspaceDisplayTitle,
+  isRootWorkspace,
+  orderProjectWorkspaces,
+} from "@/lib/workspaceTree";
 import { getWorkspaceAggregateStatus, useWorkbench } from "@/state/workbenchStore";
 import { QuotaHud } from "./QuotaHud";
 
@@ -38,83 +43,142 @@ const DEPTH_INDENT_STEP_PX = 14;
 /** Horizontal offset (px) to align child L-connectors with parent 12px workspace icon centers. */
 const BASE_BRANCH_OFFSET_PX = 25;
 /** Viewport-clamped width (px) for the portaled workspace action menu. */
-const WS_MENU_WIDTH_PX = 188;
+const WS_MENU_WIDTH_PX = 196;
 /** Estimated height (px) for flipping the workspace action menu upward near the viewport bottom. */
-const WS_MENU_ESTIMATED_HEIGHT_PX = 84;
+const WS_MENU_ESTIMATED_HEIGHT_PX = 92;
+/** Viewport-clamped width (px) for the portaled project create menu. */
+const PROJECT_MENU_WIDTH_PX = 236;
+/** Estimated height (px) for flipping the project create menu upward near the viewport bottom. */
+const PROJECT_MENU_ESTIMATED_HEIGHT_PX = 116;
 
 type WorkspaceMenuState = {
+  kind: "workspace";
   wsId: string;
-  projectId: string;
-  wsName: string;
-  isRoot: boolean;
   x: number;
   y: number;
   triggerEl: HTMLElement | null;
 };
 
-function computeWorkspaceMenuCoords(trigger: HTMLElement): { x: number; y: number } {
+type ProjectMenuState = {
+  kind: "project";
+  projectId: string;
+  x: number;
+  y: number;
+  triggerEl: HTMLElement | null;
+};
+
+type SidebarMenuState = WorkspaceMenuState | ProjectMenuState;
+
+type ResolvedProjectMenu = ProjectMenuState & {
+  projectName: string;
+  rootWorkspaceId: string | null;
+  rootLabel: string;
+  rootPath: string;
+  isPlainDirectory: boolean;
+};
+
+type ResolvedWorkspaceMenu = WorkspaceMenuState & {
+  projectId: string;
+  wsName: string;
+  isRoot: boolean;
+  isPlainDirectory: boolean;
+};
+
+function computeMenuCoords(
+  trigger: HTMLElement,
+  widthPx: number,
+  estimatedHeightPx: number,
+): { x: number; y: number } {
   const rect = trigger.getBoundingClientRect();
-  const x = Math.max(8, Math.min(rect.right - WS_MENU_WIDTH_PX, window.innerWidth - WS_MENU_WIDTH_PX - 8));
+  const x = Math.max(8, Math.min(rect.right - widthPx, window.innerWidth - widthPx - 8));
   const spaceBelow = window.innerHeight - rect.bottom;
-  const openUpward = spaceBelow < WS_MENU_ESTIMATED_HEIGHT_PX + 12 && rect.top > WS_MENU_ESTIMATED_HEIGHT_PX + 12;
-  const rawY = openUpward ? rect.top - WS_MENU_ESTIMATED_HEIGHT_PX - 4 : rect.bottom + 4;
-  const y = Math.max(8, Math.min(rawY, window.innerHeight - WS_MENU_ESTIMATED_HEIGHT_PX - 8));
+  const openUpward = spaceBelow < estimatedHeightPx + 12 && rect.top > estimatedHeightPx + 12;
+  const rawY = openUpward ? rect.top - estimatedHeightPx - 4 : rect.bottom + 4;
+  const y = Math.max(8, Math.min(rawY, window.innerHeight - estimatedHeightPx - 8));
   return { x, y };
 }
 
-function SidebarWorkspaceMenu({
+function handleMenuKeyDown(
+  e: ReactKeyboardEvent<HTMLDivElement>,
+  menuRef: RefObject<HTMLDivElement | null>,
+  onClose: (restoreFocus: boolean) => void,
+) {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    onClose(true);
+    return;
+  }
+  const items = Array.from(
+    menuRef.current?.querySelectorAll<HTMLButtonElement>(
+      'button[role="menuitem"]:not(:disabled)',
+    ) ?? [],
+  );
+  if (items.length === 0) return;
+  const current = items.indexOf(document.activeElement as HTMLButtonElement);
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    items[(current + 1) % items.length]?.focus();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(current <= 0 ? items.length : current) - 1]?.focus();
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    items[0]?.focus();
+  } else if (e.key === "End") {
+    e.preventDefault();
+    items[items.length - 1]?.focus();
+  }
+}
+
+function SidebarProjectMenu({
   menu,
   menuRef,
   onClose,
-  onCreateChild,
-  onRemoveWorkspace,
+  onNewThread,
+  onNewWorktree,
 }: {
-  menu: WorkspaceMenuState;
+  menu: ResolvedProjectMenu;
   menuRef: RefObject<HTMLDivElement | null>;
   onClose: (restoreFocus: boolean) => void;
-  onCreateChild: () => void;
-  onRemoveWorkspace: () => void;
+  onNewThread: () => void;
+  onNewWorktree: () => void;
 }) {
   useEffect(() => {
     const first = menuRef.current?.querySelector<HTMLButtonElement>(
       'button[role="menuitem"]:not(:disabled)',
     );
-    first?.focus();
-  }, [menu.wsId, menu.x, menu.y, menuRef]);
-
-  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>(
-        'button[role="menuitem"]:not(:disabled)',
-      ) ?? [],
-    );
-    if (items.length === 0) return;
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      items[(current + 1) % items.length]?.focus();
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      items[(current <= 0 ? items.length : current) - 1]?.focus();
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      items[0]?.focus();
-    } else if (e.key === "End") {
-      e.preventDefault();
-      items[items.length - 1]?.focus();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      onClose(true);
+    if (first) {
+      first.focus();
+    } else {
+      menuRef.current?.focus();
     }
-  };
+  }, [menu.projectId, menu.x, menu.y, menuRef]);
+
+  const rootSubtitle = !menu.rootWorkspaceId
+    ? "Project folder unavailable"
+    : menu.isPlainDirectory
+      ? "In project folder"
+      : `In project root · ${menu.rootLabel}`;
+  const worktreeDisabled = !menu.rootWorkspaceId || menu.isPlainDirectory;
+  const worktreeSubtitle = !menu.rootWorkspaceId
+    ? "Project folder unavailable"
+    : menu.isPlainDirectory
+      ? "Requires a Git repository"
+      : "Create isolated Git worktree";
+  const worktreeTitle = !menu.rootWorkspaceId
+    ? "Project folder unavailable"
+    : menu.isPlainDirectory
+      ? "Requires a Git repository"
+      : "Create an isolated Git worktree (Mod+Shift+N)";
 
   return createPortal(
     <div
       ref={menuRef}
+      tabIndex={-1}
       role="menu"
-      aria-label={`Workspace actions menu for ${menu.wsName}`}
-      onKeyDown={onKeyDown}
-      className="fixed z-50 flex w-[188px] flex-col gap-0.5 rounded-[8px] p-1"
+      aria-label={`New actions for ${menu.projectName}`}
+      onKeyDown={(e) => handleMenuKeyDown(e, menuRef, onClose)}
+      className="fixed z-50 flex w-[236px] flex-col gap-0.5 rounded-[8px] p-1 outline-none"
       style={{
         left: menu.x,
         top: menu.y,
@@ -126,12 +190,110 @@ function SidebarWorkspaceMenu({
       <button
         type="button"
         role="menuitem"
-        onClick={onCreateChild}
-        className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--harn-hover)] focus:bg-[var(--harn-hover)] focus:outline-none"
+        disabled={!menu.rootWorkspaceId}
+        title={menu.rootPath || undefined}
+        onClick={onNewThread}
+        className="flex cursor-pointer items-start gap-2 rounded-[5px] px-2 py-1.5 text-left enabled:hover:bg-[var(--harn-hover)] enabled:focus:bg-[var(--harn-hover)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
         style={{ color: "var(--harn-fg)" }}
       >
-        <GitFork size={12} />
-        <span>Create child worktree</span>
+        <SquarePen size={12} className="mt-[3px] shrink-0" style={{ color: "var(--harn-fg-2)" }} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-[12.5px] font-medium leading-tight">New thread</span>
+          <span
+            className="harn-mono truncate text-[11px] leading-tight"
+            style={{ color: "var(--harn-fg-muted)" }}
+          >
+            {rootSubtitle}
+          </span>
+        </span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        disabled={worktreeDisabled}
+        title={worktreeTitle}
+        onClick={onNewWorktree}
+        className="flex cursor-pointer items-start gap-2 rounded-[5px] px-2 py-1.5 text-left enabled:hover:bg-[var(--harn-hover)] enabled:focus:bg-[var(--harn-hover)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+        style={{ color: worktreeDisabled ? "var(--harn-fg-muted)" : "var(--harn-fg)" }}
+      >
+        <GitFork
+          size={12}
+          className="mt-[3px] shrink-0"
+          style={{ color: worktreeDisabled ? "var(--harn-fg-muted)" : "var(--harn-fg-2)" }}
+        />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-[12.5px] font-medium leading-tight">New worktree</span>
+          <span
+            className="truncate text-[11px] leading-tight"
+            style={{ color: "var(--harn-fg-muted)" }}
+          >
+            {worktreeSubtitle}
+          </span>
+        </span>
+      </button>
+    </div>,
+    document.body,
+  );
+}
+
+function SidebarWorkspaceMenu({
+  menu,
+  menuRef,
+  onClose,
+  onCreateChild,
+  onRemoveWorkspace,
+}: {
+  menu: ResolvedWorkspaceMenu;
+  menuRef: RefObject<HTMLDivElement | null>;
+  onClose: (restoreFocus: boolean) => void;
+  onCreateChild: () => void;
+  onRemoveWorkspace: () => void;
+}) {
+  useEffect(() => {
+    const first = menuRef.current?.querySelector<HTMLButtonElement>(
+      'button[role="menuitem"]:not(:disabled)',
+    );
+    if (first) {
+      first.focus();
+    } else {
+      menuRef.current?.focus();
+    }
+  }, [menu.wsId, menu.x, menu.y, menuRef]);
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      tabIndex={-1}
+      role="menu"
+      aria-label={`Workspace actions menu for ${menu.wsName}`}
+      onKeyDown={(e) => handleMenuKeyDown(e, menuRef, onClose)}
+      className="fixed z-50 flex w-[196px] flex-col gap-0.5 rounded-[8px] p-1 outline-none"
+      style={{
+        left: menu.x,
+        top: menu.y,
+        background: "var(--harn-canvas)",
+        border: "1px solid var(--harn-border-strong)",
+        boxShadow: "var(--harn-popover-shadow)",
+      }}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        disabled={menu.isPlainDirectory}
+        title={menu.isPlainDirectory ? "Requires a Git repository" : undefined}
+        onClick={onCreateChild}
+        className="flex cursor-pointer items-start gap-2 rounded-[5px] px-2 py-1.5 text-left text-[12.5px] enabled:hover:bg-[var(--harn-hover)] enabled:focus:bg-[var(--harn-hover)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+        style={{ color: menu.isPlainDirectory ? "var(--harn-fg-muted)" : "var(--harn-fg)" }}
+      >
+        <GitFork size={12} className="mt-[3px] shrink-0" />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="leading-tight">Create child worktree</span>
+          {menu.isPlainDirectory && (
+            <span className="text-[11px] leading-tight text-[var(--harn-fg-muted)]">
+              Requires a Git repository
+            </span>
+          )}
+        </span>
       </button>
       {menu.isRoot ? (
         <div
@@ -162,25 +324,25 @@ function SidebarWorkspaceMenu({
 export function SpatialSidebar() {
   const wb = useWorkbench();
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [wsMenu, setWsMenu] = useState<WorkspaceMenuState | null>(null);
+  const [menu, setMenu] = useState<SidebarMenuState | null>(null);
 
-  const wsMenuRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const prevActiveWsIdRef = useRef<string | null>(wb.activeWorkspaceId);
   const prevJumpNonceRef = useRef(wb.focusJumpNonce);
 
   const closeMenus = useCallback(
     (restoreFocus = false) => {
-      const returnEl = restoreFocus ? wsMenu?.triggerEl ?? null : null;
-      setWsMenu(null);
+      const returnEl = restoreFocus ? menu?.triggerEl ?? null : null;
+      setMenu(null);
       if (returnEl && returnEl.isConnected) {
         returnEl.focus();
       }
     },
-    [wsMenu],
+    [menu],
   );
 
   const handleEscape = useCallback(() => closeMenus(true), [closeMenus]);
-  useEscapeLayer(Boolean(wsMenu), ESCAPE_LAYER_POPOVER, handleEscape);
+  useEscapeLayer(Boolean(menu), ESCAPE_LAYER_POPOVER, handleEscape);
 
   // Auto-expand the destination project on workspace changes or explicit focus jumps (`Mod+J`).
   useEffect(() => {
@@ -197,27 +359,34 @@ export function SpatialSidebar() {
   }, [wb.activeWorkspaceId, wb.focusJumpNonce, wb.workspaces]);
 
   useEffect(() => {
-    if (!wsMenu) return;
+    if (!menu) return;
+    const isInsideMenuOrTrigger = (target: Node | null) =>
+      Boolean(target && (menuRef.current?.contains(target) || menu.triggerEl?.contains(target)));
     const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (wsMenuRef.current?.contains(target) || wsMenu.triggerEl?.contains(target)) {
-        return;
-      }
+      if (isInsideMenuOrTrigger(e.target as Node | null)) return;
+      closeMenus(false);
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (isInsideMenuOrTrigger(e.target as Node | null)) return;
       closeMenus(false);
     };
     document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [wsMenu, closeMenus]);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
+    };
+  }, [menu, closeMenus]);
 
-  // Dismiss any open workspace menu when a modal opens or its target disappears, collapses, or goes read-only.
+  // Dismiss any open sidebar menu when a modal opens or its target disappears, collapses, or goes read-only.
   useEffect(() => {
     if (!wb.sidebarOpen || wb.activeModal) {
-      setWsMenu(null);
+      setMenu(null);
       return;
     }
-    if (wsMenu) {
-      const ws = wb.workspaces.find((w) => w.id === wsMenu.wsId);
+    if (!menu) return;
+    if (menu.kind === "workspace") {
+      const ws = wb.workspaces.find((w) => w.id === menu.wsId);
       const proj = ws ? wb.projects.find((p) => p.id === ws.project_id) : null;
       const env = proj ? wb.environments.find((e) => e.id === proj.environment_id) : null;
       if (
@@ -227,9 +396,16 @@ export function SpatialSidebar() {
         wb.connectionState !== "connected" ||
         env?.status !== "online"
       ) {
-        const hadFocus = Boolean(wsMenuRef.current?.contains(document.activeElement));
+        const hadFocus = Boolean(menuRef.current?.contains(document.activeElement));
         closeMenus(hadFocus);
       }
+      return;
+    }
+    const proj = wb.projects.find((p) => p.id === menu.projectId);
+    const env = proj ? wb.environments.find((e) => e.id === proj.environment_id) : null;
+    if (!proj || wb.connectionState !== "connected" || env?.status !== "online") {
+      const hadFocus = Boolean(menuRef.current?.contains(document.activeElement));
+      closeMenus(hadFocus);
     }
   }, [
     wb.sidebarOpen,
@@ -238,7 +414,7 @@ export function SpatialSidebar() {
     wb.environments,
     wb.projects,
     wb.workspaces,
-    wsMenu,
+    menu,
     collapsedProjects,
     closeMenus,
   ]);
@@ -264,7 +440,8 @@ export function SpatialSidebar() {
   ) => {
     const collapsed = Boolean(collapsedProjects[proj.id]);
     const projWorkspaces = wb.workspaces.filter((w) => w.project_id === proj.id);
-    const ordered = orderProjectWorkspaces(projWorkspaces);
+    const ordered = orderProjectWorkspaces(projWorkspaces, proj.root_workspace_id);
+    const projectMenuOpen = menu?.kind === "project" && menu.projectId === proj.id;
     const hasActiveWs = projWorkspaces.some((w) => w.id === wb.activeWorkspaceId);
     const collapsedActive = collapsed && hasActiveWs;
     const collapsedStatus = collapsed
@@ -309,14 +486,38 @@ export function SpatialSidebar() {
           )}
 
           {!isEnvOffline && (
-            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+            <div
+              className={`flex shrink-0 items-center gap-0.5 transition-opacity duration-150 ${
+                projectMenuOpen
+                  ? "opacity-100"
+                  : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+              }`}
+            >
               <button
                 type="button"
-                onClick={() =>
-                  wb.setActiveModal({ kind: "new_workspace", projectId: proj.id })
-                }
-                aria-label={`New isolated workspace in ${proj.name}`}
-                title={`New isolated workspace in ${proj.name} (Mod+Shift+N)`}
+                aria-haspopup="menu"
+                aria-expanded={projectMenuOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (projectMenuOpen) {
+                    closeMenus(true);
+                  } else {
+                    const { x, y } = computeMenuCoords(
+                      e.currentTarget,
+                      PROJECT_MENU_WIDTH_PX,
+                      PROJECT_MENU_ESTIMATED_HEIGHT_PX,
+                    );
+                    setMenu({
+                      kind: "project",
+                      projectId: proj.id,
+                      x,
+                      y,
+                      triggerEl: e.currentTarget,
+                    });
+                  }
+                }}
+                aria-label={`New thread or worktree in ${proj.name}`}
+                title={`New in ${proj.name}`}
                 className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[4px] hover:bg-[var(--harn-hover)]"
                 style={{ color: "var(--harn-fg-muted)" }}
               >
@@ -355,10 +556,10 @@ export function SpatialSidebar() {
             const wsThreads = wb.threads.filter((t) => t.workspace_id === ws.id);
             const aggStatus = getWorkspaceAggregateStatus(wsThreads);
             const isPlainFolder = ws.vcs_kind === "plain_directory";
-            const isRoot = ws.vcs_kind === "project_folder" || isPlainFolder;
+            const isRoot = isRootWorkspace(ws, proj.root_workspace_id);
             const Icon = isPlainFolder ? Folder : GitBranch;
             const isActiveWs = ws.id === wb.activeWorkspaceId;
-            const menuOpen = wsMenu?.wsId === ws.id;
+            const menuOpen = menu?.kind === "workspace" && menu.wsId === ws.id;
             const visualDepth = Math.min(depth, MAX_VISUAL_TREE_DEPTH);
             const wsTitle = isRoot
               ? ws.branch_or_change
@@ -479,12 +680,14 @@ export function SpatialSidebar() {
                       if (menuOpen) {
                         closeMenus(true);
                       } else {
-                        const { x, y } = computeWorkspaceMenuCoords(e.currentTarget);
-                        setWsMenu({
+                        const { x, y } = computeMenuCoords(
+                          e.currentTarget,
+                          WS_MENU_WIDTH_PX,
+                          WS_MENU_ESTIMATED_HEIGHT_PX,
+                        );
+                        setMenu({
+                          kind: "workspace",
                           wsId: ws.id,
-                          projectId: ws.project_id,
-                          wsName: ws.name,
-                          isRoot,
                           x,
                           y,
                           triggerEl: e.currentTarget,
@@ -508,6 +711,35 @@ export function SpatialSidebar() {
       </div>
     );
   };
+
+  const resolvedProjectMenu: ResolvedProjectMenu | null = (() => {
+    if (menu?.kind !== "project" || wb.activeModal) return null;
+    const proj = wb.projects.find((p) => p.id === menu.projectId);
+    if (!proj) return null;
+    const rootWs = findProjectRootWorkspace(proj, wb.workspaces);
+    return {
+      ...menu,
+      projectName: proj.name,
+      rootWorkspaceId: rootWs?.id ?? null,
+      rootLabel: rootWs?.branch_or_change ?? "local",
+      rootPath: rootWs?.path ?? proj.root_path,
+      isPlainDirectory: rootWs?.vcs_kind === "plain_directory",
+    };
+  })();
+
+  const resolvedWorkspaceMenu: ResolvedWorkspaceMenu | null = (() => {
+    if (menu?.kind !== "workspace" || wb.activeModal) return null;
+    const ws = wb.workspaces.find((w) => w.id === menu.wsId);
+    if (!ws) return null;
+    const proj = wb.projects.find((p) => p.id === ws.project_id);
+    return {
+      ...menu,
+      projectId: ws.project_id,
+      wsName: ws.name,
+      isRoot: isRootWorkspace(ws, proj?.root_workspace_id),
+      isPlainDirectory: ws.vcs_kind === "plain_directory",
+    };
+  })();
 
   return (
     <aside
@@ -580,8 +812,8 @@ export function SpatialSidebar() {
       <div
         className="harn-scroll flex-1 overflow-y-auto px-2 py-2.5"
         onScroll={() => {
-          if (wsMenu) {
-            const hadFocus = Boolean(wsMenuRef.current?.contains(document.activeElement));
+          if (menu) {
+            const hadFocus = Boolean(menuRef.current?.contains(document.activeElement));
             closeMenus(hadFocus);
           }
         }}
@@ -827,13 +1059,37 @@ export function SpatialSidebar() {
 
       <QuotaHud />
 
-      {wsMenu && !wb.activeModal && (
+      {resolvedProjectMenu && (
+        <SidebarProjectMenu
+          menu={resolvedProjectMenu}
+          menuRef={menuRef}
+          onClose={closeMenus}
+          onNewThread={() => {
+            const { projectId, rootWorkspaceId } = resolvedProjectMenu;
+            closeMenus(false);
+            if (!rootWorkspaceId) return;
+            setCollapsedProjects((prev) =>
+              prev[projectId] ? { ...prev, [projectId]: false } : prev,
+            );
+            wb.startNewThreadDraftInWorkspace(rootWorkspaceId);
+          }}
+          onNewWorktree={() => {
+            const { projectId, rootWorkspaceId, isPlainDirectory } = resolvedProjectMenu;
+            if (!rootWorkspaceId || isPlainDirectory) return;
+            closeMenus(false);
+            wb.setActiveModal({ kind: "new_workspace", projectId });
+          }}
+        />
+      )}
+
+      {resolvedWorkspaceMenu && (
         <SidebarWorkspaceMenu
-          menu={wsMenu}
-          menuRef={wsMenuRef}
+          menu={resolvedWorkspaceMenu}
+          menuRef={menuRef}
           onClose={closeMenus}
           onCreateChild={() => {
-            const { projectId, wsId } = wsMenu;
+            const { projectId, wsId, isPlainDirectory } = resolvedWorkspaceMenu;
+            if (isPlainDirectory) return;
             closeMenus(false);
             wb.setActiveModal({
               kind: "new_workspace",
@@ -842,7 +1098,7 @@ export function SpatialSidebar() {
             });
           }}
           onRemoveWorkspace={() => {
-            const { wsId } = wsMenu;
+            const { wsId } = resolvedWorkspaceMenu;
             closeMenus(false);
             wb.setActiveModal({
               kind: "remove_workspace",

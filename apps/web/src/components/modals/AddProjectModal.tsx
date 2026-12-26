@@ -109,8 +109,9 @@ export function AddProjectModal({
               </div>
             )}
             <div className="mt-1 text-[11.5px]" style={{ color: "var(--harn-fg-muted)" }}>
-              Must be an existing directory on the harnd host. Opens directly as the project folder;
-              use <code className="harn-mono">+</code> anytime to create isolated Git worktrees.
+              Must be an existing directory on the harnd host. Opens directly in the project
+              directory; use <code className="harn-mono">+</code> anytime to start a new thread
+              there or create an isolated Git worktree.
             </div>
           </div>
 

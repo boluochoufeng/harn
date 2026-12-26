@@ -109,7 +109,7 @@ pub(crate) fn configure_app_bindings(cx: &mut App) {
             "File",
             vec![
                 MenuItem::action("New Thread", NewThread),
-                MenuItem::action("New Workspace…", NewWorkspace),
+                MenuItem::action("New Worktree…", NewWorkspace),
                 MenuItem::action("Add Project…", AddProject),
                 MenuItem::action("Open Workspace in Editor", OpenWorkspaceInEditor),
                 MenuItem::separator(),

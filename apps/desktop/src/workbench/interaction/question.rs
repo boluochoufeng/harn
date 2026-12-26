@@ -251,6 +251,8 @@ impl WorkbenchView {
             || crate::ui::composing(w, cx)
             || dock.session.collapsed
             || self.submitting(&m.key)
+            || self.sidebar_focus.contains_focused(w, cx)
+            || (w.focused(cx).is_some() && !self.root_focus.contains_focused(w, cx))
             || (w.has_focused_input(cx) && !dock.focused(w, cx))
         {
             return false;

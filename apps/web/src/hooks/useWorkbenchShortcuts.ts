@@ -5,6 +5,7 @@ import {
   ESCAPE_LAYER_POPOVER,
   useEscapeLayer,
 } from "@/hooks/useEscapeLayer";
+import { findProjectRootWorkspace } from "@/lib/workspaceTree";
 import { orderWorkspaceThreads } from "@/lib/workerThreads";
 import { useWorkbench } from "@/state/workbenchStore";
 
@@ -79,6 +80,19 @@ export function useWorkbenchShortcuts(): void {
         event.preventDefault();
         const projectId = wb.activeWorkspace?.project_id ?? wb.projects[0]?.id;
         if (projectId) {
+          const project = wb.projects.find((p) => p.id === projectId);
+          const env = project
+            ? wb.environments.find((e) => e.id === project.environment_id)
+            : undefined;
+          if (wb.connectionState !== "connected" || env?.status !== "online") {
+            wb.notify("Reconnect before creating a worktree");
+            return;
+          }
+          const rootWs = project ? findProjectRootWorkspace(project, wb.workspaces) : null;
+          if (rootWs?.vcs_kind === "plain_directory") {
+            wb.notify("Worktrees require a Git repository");
+            return;
+          }
           wb.setActiveModal({ kind: "new_workspace", projectId });
         }
         return;

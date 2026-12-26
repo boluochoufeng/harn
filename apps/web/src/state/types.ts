@@ -229,8 +229,9 @@ export interface WorkbenchContextValue {
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
   quotasById: Record<ProviderInstanceId, ProviderQuota>;
-  draftAccount: DraftAccount;
-  selectDraftAccount: (id: ProviderInstanceId) => void;
+  draftChoices: DraftChoices;
+  selectDraftAccount: (id: ProviderInstanceId, modelId?: string) => void;
+  selectDraftPermissionMode: (modeId: string) => void;
   workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   probeModel: (
@@ -286,6 +287,7 @@ export interface WorkbenchContextValue {
   visualTurnKeys: Record<string, string>;
   loadedThreadIds: ReadonlySet<ThreadId>;
   focusJumpNonce: number;
+  composerFocusNonce: number;
   pendingScrollRestore: PendingScrollRestore | null;
   activeModal: ActiveModal;
   quotaPopoverOpen: boolean;
@@ -299,6 +301,7 @@ export interface WorkbenchContextValue {
     opts?: { fromFocusJump?: boolean },
   ) => void;
   startNewThreadDraft: () => void;
+  startNewThreadDraftInWorkspace: (workspaceId: WorkspaceId) => void;
   startNewThreadDraftWith: (prefill: {
     text?: string;
     chips?: PromptAttachmentDraft[];
@@ -450,3 +453,15 @@ export type DraftAccount =
   | { kind: "unselected" }
   | { kind: "selected"; id: ProviderInstanceId }
   | { kind: "removed"; id: ProviderInstanceId };
+
+export interface DraftChoices {
+  account: DraftAccount;
+  modelId: string | null;
+  permissionMode: string | null;
+}
+
+export const EMPTY_DRAFT_CHOICES: DraftChoices = {
+  account: { kind: "unselected" },
+  modelId: null,
+  permissionMode: null,
+};

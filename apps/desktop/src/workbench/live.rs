@@ -106,12 +106,15 @@ impl WorkbenchView {
                         })
                     })
                     .child(
-                        div()
+                        h_flex()
                             .flex_shrink_0()
+                            .gap(px(2.))
                             .opacity(0.45)
                             .group_hover(project_group, |s| s.opacity(1.))
+                            .child(Self::project_create_menu(&p.id, &p.name, cx))
                             .child(Self::project_menu(&p.id, cx)),
-                    ),
+                    )
+                    .context_menu(Self::project_context_menu(&p.id, cx)),
             );
             if !collapsed {
                 for (w, depth) in c.tree(&p.id) {

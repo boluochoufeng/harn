@@ -188,7 +188,7 @@ export function NewThreadCanvas({
         )}
       </div>
 
-      {wb.draftAccount.kind === "removed" && (
+      {wb.draftChoices.account.kind === "removed" && (
         <div
           role="alert"
           className="mt-5 w-full max-w-[480px] rounded-lg bg-[var(--harn-decision-bg)] p-3 text-left text-[13px] text-[var(--harn-decision-fg)]"

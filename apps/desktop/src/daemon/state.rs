@@ -306,6 +306,12 @@ pub(crate) struct DaemonStatusModel {
 }
 
 impl DaemonStatusModel {
+    /// Creates a disconnected model for unit tests without widening production constructors.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self::new_with_target(None, DaemonConnectionState::Disconnected)
+    }
+
     /// Creates a disconnected model without starting I/O.
     pub(super) fn new_with_target(
         target_socket: Option<PathBuf>,

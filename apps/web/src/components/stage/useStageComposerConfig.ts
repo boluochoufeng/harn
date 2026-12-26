@@ -14,20 +14,16 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
   const activeThread = isComposingNew ? null : wb.activeThread;
   const activeThreadId = activeThread?.id ?? null;
   const [effortChoice, setEffortChoice] = useState<{ value: string } | null>(null);
-  const { draftAccount, selectDraftAccount: setNewDraftProviderId } = wb;
+  const { draftChoices, selectDraftAccount, selectDraftPermissionMode } = wb;
+  const draftAccount = draftChoices.account;
   const newDraftProviderId = draftAccount.kind === "selected" ? draftAccount.id : "";
-  const [modelChoice, setModelChoice] = useState<{ providerId: string; modelId: string } | null>(null);
-  const newDraftModelId = modelChoice?.providerId === newDraftProviderId ? modelChoice.modelId : "";
-  const [draftModeOverride, setDraftModeOverride] = useState<{
-    providerId: string;
-    modeId: string;
-  } | null>(null);
+  const newDraftModelId = draftAccount.kind === "selected" ? (draftChoices.modelId ?? "") : "";
 
   useEffect(() => {
     if (!isComposingNew || draftAccount.kind === "removed") return;
     const first = wb.providerInstances[0];
-    if (draftAccount.kind === "unselected" && first) setNewDraftProviderId(first.id);
-  }, [isComposingNew, draftAccount, setNewDraftProviderId, wb.providerInstances]);
+    if (draftAccount.kind === "unselected" && first) selectDraftAccount(first.id);
+  }, [isComposingNew, draftAccount, selectDraftAccount, wb.providerInstances]);
 
   const effectiveProviderId = isComposingNew
     ? newDraftProviderId
@@ -107,9 +103,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
       ? undefined
       : effectiveEffort;
   const explicitDraftMode =
-    draftModeOverride && draftModeOverride.providerId === effectiveProviderId
-      ? draftModeOverride.modeId
-      : undefined;
+    draftAccount.kind === "selected" ? (draftChoices.permissionMode ?? undefined) : undefined;
   const resolvedDefaultMode =
     effectiveHealth?.state === "healthy" ? effectiveHealth.default_permission_mode ?? undefined : undefined;
   const effectiveModeId = isComposingNew
@@ -139,11 +133,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
       const prov = wb.providerInstances.find((p) => p.id === providerId);
 
       if (isComposingNew) {
-        setNewDraftProviderId(providerId);
-        setModelChoice({ providerId, modelId });
-        setDraftModeOverride((current) =>
-          current && current.providerId === providerId ? current : null,
-        );
+        selectDraftAccount(providerId, modelId);
       } else if (activeThread) {
         if (!wb.hasExtensions) {
           notify(
@@ -169,6 +159,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
       wb.providerInstances,
       wb.hasExtensions,
       isComposingNew,
+      selectDraftAccount,
       activeThread,
       effectiveProvider,
       notify,
@@ -181,7 +172,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
     (modeId: string) => {
       if (isComposingNew) {
         if (effectiveProviderId) {
-          setDraftModeOverride({ providerId: effectiveProviderId, modeId });
+          selectDraftPermissionMode(modeId);
         }
       } else if (activeThread) {
         if (!wb.hasExtensions) {
@@ -196,6 +187,7 @@ export function useStageComposerConfig(wb: WorkbenchContextValue) {
     [
       isComposingNew,
       effectiveProviderId,
+      selectDraftPermissionMode,
       activeThread,
       wb.hasExtensions,
       notify,

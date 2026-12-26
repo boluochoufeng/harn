@@ -655,7 +655,7 @@ impl WorkbenchView {
             (",", "Toggle Settings"),
             ("F", "Find in thread"),
             ("N", "New thread"),
-            ("Shift+N", "New workspace"),
+            ("Shift+N", "New worktree"),
             ("Shift+O", "Open workspace in editor"),
             ("1–9", "Switch thread tabs"),
             ("J", "Next thread needing attention"),

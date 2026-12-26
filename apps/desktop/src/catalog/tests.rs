@@ -742,3 +742,40 @@ fn quota_projection_commits_with_its_catalog_and_survives_settings_edits() {
     live.apply(Update::Quota(quota));
     assert!(live.quotas.is_empty());
 }
+
+#[test]
+fn tree_pins_root_workspace_first_and_resolves_root_workspace() {
+    let mut c = catalog();
+    let project: harn_protocol::ProjectId = "project".parse().unwrap();
+
+    // Give a linked worktree lower sort_order and earlier creation time than the root.
+    let mut early = ws("early", None);
+    early.sort_order = -10;
+    early.created_at_ms = 0;
+    c.workspaces.push(early);
+    if let Some(root) = c.workspaces.iter_mut().find(|w| w.id.as_str() == "root") {
+        root.vcs_kind = VcsKind::ProjectFolder;
+        root.sort_order = 5;
+        root.created_at_ms = 100;
+        // Even a malformed parent pointer must not demote the root workspace.
+        root.parent_workspace_id = Some("branch".parse().unwrap());
+    }
+
+    let order: Vec<&str> = c
+        .tree(&project)
+        .into_iter()
+        .map(|(w, _)| w.id.as_str())
+        .collect();
+    assert_eq!(order[0], "root");
+    assert_eq!(
+        c.root_workspace(&project).map(|w| w.id.as_str()),
+        Some("root")
+    );
+
+    // Fallback resolves by root vcs_kind if root_workspace_id ever points elsewhere.
+    c.projects[0].root_workspace_id = "missing".parse().unwrap();
+    assert_eq!(
+        c.root_workspace(&project).map(|w| w.id.as_str()),
+        Some("root")
+    );
+}

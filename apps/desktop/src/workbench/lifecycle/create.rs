@@ -124,7 +124,7 @@ impl Create {
             None => catalog
                 .and_then(|c| c.projects.iter().find(|p| p.id == self.project))
                 .map_or_else(
-                    || "New Workspace".into(),
+                    || "New Worktree".into(),
                     |p| format!("New isolated workspace in {}", p.name),
                 ),
         }

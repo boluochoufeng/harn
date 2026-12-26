@@ -119,23 +119,25 @@ import {
   threadDraftKey,
   ThreadStreamStore,
 } from "./threadStreamStore";
-import type {
-  ActiveModal,
-  AnswerQuestionResult,
-  PromptAttachmentDraft,
-  ConnectionState,
-  CreateDiffAnnotationInput,
-  DiffReviewOrigin,
-  DiffReviewState,
-  JumpOrigin,
-  OpenDiffReviewRequest,
-  PendingScrollRestore,
-  PendingTurnJump,
-  PendingTurnSend,
-  SendAnnotationsBatchInput,
-  ShellLogLine,
-  ThemeMode,
-  UpdateDiffAnnotationInput,
+import {
+  EMPTY_DRAFT_CHOICES,
+  type ActiveModal,
+  type AnswerQuestionResult,
+  type PromptAttachmentDraft,
+  type ConnectionState,
+  type CreateDiffAnnotationInput,
+  type DiffReviewOrigin,
+  type DiffReviewState,
+  type DraftChoices,
+  type JumpOrigin,
+  type OpenDiffReviewRequest,
+  type PendingScrollRestore,
+  type PendingTurnJump,
+  type PendingTurnSend,
+  type SendAnnotationsBatchInput,
+  type ShellLogLine,
+  type ThemeMode,
+  type UpdateDiffAnnotationInput,
 } from "./types";
 
 function synthesizeLocalEnvironment(
@@ -180,7 +182,7 @@ export interface WorkbenchSnapshot {
   workspaces: Workspace[];
   providerInstances: ProviderInstance[];
   quotasById: Record<ProviderInstanceId, ProviderQuota>;
-  draftAccount: import("./types").DraftAccount;
+  draftChoices: DraftChoices;
   workerBatches: Record<ThreadId, WorkerBatchSummary[]>;
   sessionModels: Record<ThreadId, ModelInfo | null>;
   providerHealthById: Record<ProviderInstanceId, ProviderInstanceHealth>;
@@ -212,6 +214,7 @@ export interface WorkbenchSnapshot {
   visualTurnKeys: Record<string, string>;
   loadedThreadIds: ReadonlySet<ThreadId>;
   focusJumpNonce: number;
+  composerFocusNonce: number;
   pendingScrollRestore: PendingScrollRestore | null;
   activeModal: ActiveModal;
   quotaPopoverOpen: boolean;
@@ -264,6 +267,7 @@ export class WorkbenchController {
   private composingNewThread = false;
   private prevJumpOrigin: JumpOrigin | null = null;
   private focusJumpNonce = 0;
+  private composerFocusNonce = 0;
   private pendingTurnJump: PendingTurnJump | null = null;
   private pendingScrollRestore: PendingScrollRestore | null = null;
   private turnJumpNonce = 0;
@@ -470,6 +474,20 @@ export class WorkbenchController {
       this.pendingTurnJump = null;
       this.diffStore.clearForNewThreadDraft();
       this.composingNewThread = true;
+      this.composerFocusNonce += 1;
+      this.scheduleEmit();
+    });
+  };
+
+  readonly startNewThreadDraftInWorkspace = (workspaceId: WorkspaceId): void => {
+    if (!this.catalog.workspaces.some((w) => w.id === workspaceId)) return;
+    this.batch(() => {
+      this.pendingTurnJump = null;
+      this.diffStore.clearForNewThreadDraft();
+      this.activeWorkspaceId = workspaceId;
+      this.composingNewThread = true;
+      this.composerFocusNonce += 1;
+      this.syncSelectionAndSideEffects();
       this.scheduleEmit();
     });
   };
@@ -485,6 +503,7 @@ export class WorkbenchController {
         this.threadStream.prefillDraft(newThreadDraftKey(this.activeWorkspaceId), prefill);
       }
       this.composingNewThread = true;
+      this.composerFocusNonce += 1;
       this.scheduleEmit();
     });
   };
@@ -1134,11 +1153,29 @@ export class WorkbenchController {
   readonly updateProviderAccount = (instance_id: ProviderInstanceId, expected_revision: number, settings: ProviderSettings) =>
     this.transport.call(METHOD_PROVIDER_UPDATE_INSTANCE, { instance_id, expected_revision, settings });
 
-  private readonly draftAccounts = new Map<string, import("./types").DraftAccount>();
+  private readonly draftChoicesByWs = new Map<WorkspaceId, DraftChoices>();
 
-  readonly selectDraftAccount = (id: ProviderInstanceId): void => {
+  readonly selectDraftAccount = (id: ProviderInstanceId, modelId?: string): void => {
     if (!this.activeWorkspaceId) return;
-    this.draftAccounts.set(this.activeWorkspaceId, { kind: "selected", id });
+    const prev = this.draftChoicesByWs.get(this.activeWorkspaceId);
+    const sameAccount = prev?.account.kind === "selected" && prev.account.id === id;
+    this.draftChoicesByWs.set(this.activeWorkspaceId, {
+      account: { kind: "selected", id },
+      modelId: modelId !== undefined ? modelId : sameAccount ? prev.modelId : null,
+      permissionMode: sameAccount ? prev.permissionMode : null,
+    });
+    this.scheduleEmit();
+  };
+
+  readonly selectDraftPermissionMode = (modeId: string): void => {
+    if (!this.activeWorkspaceId) return;
+    const prev = this.draftChoicesByWs.get(this.activeWorkspaceId);
+    if (!prev || prev.account.kind !== "selected") return;
+    if (prev.permissionMode === modeId) return;
+    this.draftChoicesByWs.set(this.activeWorkspaceId, {
+      ...prev,
+      permissionMode: modeId,
+    });
     this.scheduleEmit();
   };
 
@@ -1651,10 +1688,17 @@ export class WorkbenchController {
   }
 
   private cleanupRemovedSelection(removed: CatalogRemovals): void {
-    for (const [ws, account] of this.draftAccounts) {
-      if (removed.workspaceIds.has(ws)) this.draftAccounts.delete(ws);
-      else if (account.kind === "selected" && removed.providerInstanceIds.has(account.id)) {
-        this.draftAccounts.set(ws, { kind: "removed", id: account.id });
+    for (const [ws, choices] of this.draftChoicesByWs) {
+      if (removed.workspaceIds.has(ws)) this.draftChoicesByWs.delete(ws);
+      else if (
+        choices.account.kind === "selected" &&
+        removed.providerInstanceIds.has(choices.account.id)
+      ) {
+        this.draftChoicesByWs.set(ws, {
+          account: { kind: "removed", id: choices.account.id },
+          modelId: null,
+          permissionMode: null,
+        });
       }
     }
     const { projectIds, workspaceIds, threadIds, preferredProjectId } = removed;
@@ -1884,7 +1928,8 @@ export class WorkbenchController {
       workspaces: this.catalog.workspaces,
       providerInstances: this.catalog.providerInstances,
       quotasById: this.catalog.quotasById,
-      draftAccount: this.draftAccounts.get(this.activeWorkspaceId ?? "") ?? { kind: "unselected" },
+      draftChoices:
+        this.draftChoicesByWs.get(this.activeWorkspaceId ?? "") ?? EMPTY_DRAFT_CHOICES,
       workerBatches: this.catalog.workerBatches,
       sessionModels: this.catalog.sessionModels,
       providerHealthById: this.healthStore.getHealthById(),
@@ -1914,6 +1959,7 @@ export class WorkbenchController {
       visualTurnKeys: stream.visualTurnKeys,
       loadedThreadIds: stream.loadedThreadIds,
       focusJumpNonce: this.focusJumpNonce,
+      composerFocusNonce: this.composerFocusNonce,
       pendingScrollRestore: this.pendingScrollRestore,
       activeModal: this.activeModal,
       quotaPopoverOpen: this.quotaPopoverOpen,

@@ -143,7 +143,7 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     transport.close();
   });
 
-  it("uses the picked folder name and blocks worktree creation in a plain mock directory", async () => {
+  it("uses the picked folder name, allows root threads, and disables worktree actions in a plain mock directory", async () => {
     const transport = new MockTransport({ streamDelayMs: 0 });
     render(<App transport={transport} />);
     fireEvent.click(await screen.findByRole("button", { name: "Add project to Local" }));
@@ -152,9 +152,18 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", { name: "Add project" }),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "New isolated workspace in tmp" }));
-    expect(await screen.findByText(/not a Git repository/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create workspace" })).toBeDisabled();
+    fireEvent.click(await screen.findByRole("button", { name: "New thread or worktree in tmp" }));
+    const newWorktree = screen.getByRole("menuitem", { name: /New worktree/i });
+    expect(newWorktree).toBeDisabled();
+    expect(newWorktree).toHaveTextContent("Requires a Git repository");
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    expectWorkspaceBrief("local");
+
+    fireEvent.click(screen.getByRole("button", { name: "Workspace actions for tmp" }));
+    const createChild = screen.getByRole("menuitem", { name: /Create child worktree/i });
+    expect(createChild).toBeDisabled();
+    expect(createChild).toHaveTextContent("Requires a Git repository");
+    expect(screen.getByText("Removed with project")).toHaveAttribute("aria-disabled", "true");
     transport.close();
   });
 
@@ -179,7 +188,8 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     expect(screen.getByRole("menuitem", { name: "Create child worktree" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Remove workspace" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    fireEvent.click(screen.getByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     expect(within(screen.getByRole("dialog")).queryByRole("tab")).toBeNull();
 
     // Conflict with existing branch -> Jump to workspace
@@ -200,7 +210,8 @@ describe("Harn Native Client Workbench UI flows (v4 + Scheme A)", () => {
     });
 
     // Creating a fresh worktree switches to it with NewThreadCanvas Workspace Brief
-    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    fireEvent.click(screen.getByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
     );

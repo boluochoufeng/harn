@@ -1,4 +1,27 @@
-import type { Workspace, WorkspaceId } from "@/generated/protocol";
+import type { Project, Workspace, WorkspaceId } from "@/generated/protocol";
+
+export function isRootWorkspace(ws: Workspace, rootWorkspaceId?: WorkspaceId): boolean {
+  return (
+    ws.vcs_kind === "project_folder" ||
+    ws.vcs_kind === "plain_directory" ||
+    (rootWorkspaceId !== undefined && ws.id === rootWorkspaceId)
+  );
+}
+
+export function findProjectRootWorkspace(
+  project: Pick<Project, "id" | "root_workspace_id">,
+  workspaces: readonly Workspace[],
+): Workspace | null {
+  return (
+    workspaces.find((w) => w.id === project.root_workspace_id) ??
+    workspaces.find(
+      (w) =>
+        w.project_id === project.id &&
+        (w.vcs_kind === "project_folder" || w.vcs_kind === "plain_directory"),
+    ) ??
+    null
+  );
+}
 
 /**
  * Collects all recursive descendants of `rootId` in breadth-first (parent-before-child) order,
@@ -41,9 +64,13 @@ export interface OrderedWorkspace {
   depth: number;
 }
 
-export function orderProjectWorkspaces(projectWorkspaces: Workspace[]): OrderedWorkspace[] {
+export function orderProjectWorkspaces(
+  projectWorkspaces: Workspace[],
+  rootWorkspaceId?: WorkspaceId,
+): OrderedWorkspace[] {
   const sorted = [...projectWorkspaces].sort(
     (a, b) =>
+      Number(isRootWorkspace(b, rootWorkspaceId)) - Number(isRootWorkspace(a, rootWorkspaceId)) ||
       a.sort_order - b.sort_order ||
       a.created_at_ms - b.created_at_ms ||
       a.id.localeCompare(b.id),
@@ -54,7 +81,12 @@ export function orderProjectWorkspaces(projectWorkspaces: Workspace[]): OrderedW
 
   for (const ws of sorted) {
     const parentId = ws.parent_workspace_id;
-    if (parentId && parentId !== ws.id && byId.has(parentId)) {
+    if (
+      !isRootWorkspace(ws, rootWorkspaceId) &&
+      parentId &&
+      parentId !== ws.id &&
+      byId.has(parentId)
+    ) {
       const list = childrenMap.get(parentId) ?? [];
       list.push(ws);
       childrenMap.set(parentId, list);

@@ -2499,6 +2499,279 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     }
   });
 
+  it("opens new root threads from project '+' across worktrees/projects, pins roots first, and disables worktrees for plain directories", async () => {
+    const { project, workspace, instance } = makeBaseSeed();
+    const now = workspace.created_at_ms;
+    // Give the linked worktree a lower sort_order and earlier timestamp to verify explicit root pinning.
+    const linked: Workspace = {
+      ...workspace,
+      id: "ws_linked",
+      vcs_kind: "git_worktree",
+      name: "feat/linked",
+      branch_or_change: "feat/linked",
+      path: "/tmp/harn-linked",
+      sort_order: -5,
+      created_at_ms: now - 1000,
+    };
+    const plainProject: Project = {
+      ...project,
+      id: "prj_plain",
+      root_workspace_id: "ws_plain",
+      name: "notes",
+      root_path: "/tmp/notes",
+      created_at_ms: now + 1,
+      updated_at_ms: now + 1,
+    };
+    const plainWs: Workspace = {
+      ...workspace,
+      id: "ws_plain",
+      project_id: plainProject.id,
+      name: plainProject.name,
+      vcs_kind: "plain_directory",
+      path: plainProject.root_path,
+      branch_or_change: "local",
+      sort_order: 0,
+      created_at_ms: now + 1,
+    };
+    const existingRootThread: Thread = {
+      id: "thr_root_existing",
+      workspace_id: workspace.id,
+      role: { kind: "user" },
+      hold_auto_wake: false,
+      parent_thread_id: null,
+      provider_instance_id: instance.id,
+      model_id: "gpt-5.4",
+      permission_mode: "read-only",
+      provider_session_id: null,
+      title: "Earlier root thread",
+      status: { state: "idle" },
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const linkedThread: Thread = {
+      ...existingRootThread,
+      id: "thr_linked",
+      workspace_id: linked.id,
+      title: "Linked thread",
+    };
+
+    const transport = new FakeGate1LiveTransport({
+      projects: [project, plainProject],
+      workspaces: [linked, workspace, plainWs],
+      instances: [instance],
+      threads: [existingRootThread, linkedThread],
+    });
+    render(<App transport={transport} />);
+
+    const sidebarEl = await screen.findByLabelText("Spatial Sidebar");
+    const sidebar = within(sidebarEl);
+
+    // 1. Root workspace is explicitly pinned at row 0 ahead of lower sort_order linked worktree.
+    const harnOrder = () =>
+      Array.from(sidebarEl.querySelectorAll<HTMLElement>("[data-tree-depth]")).map(
+        (el) => el.querySelector("span.truncate")?.textContent,
+      );
+    await waitFor(() => {
+      expect(harnOrder().slice(0, 2)).toEqual(["main", "feat/linked"]);
+    });
+
+    // 2. From a linked worktree while the project is collapsed, project '+' -> New thread
+    //    expands the project, switches directly to the root draft without fetching root history,
+    //    focuses the composer, and sends a thread in the root directory.
+    fireEvent.click(sidebar.getByText("feat/linked"));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Linked thread/ })).toBeInTheDocument();
+    });
+    fireEvent.click(sidebar.getByRole("button", { name: project.name }));
+    expect(sidebar.queryByText("feat/linked")).not.toBeInTheDocument();
+
+    const historyCallsBefore = transport.calls.filter((m) => m === METHOD_THREAD_EVENTS).length;
+    fireEvent.click(sidebar.getByRole("button", { name: `New thread or worktree in ${project.name}` }));
+    const projectMenu = screen.getByRole("menu", { name: `New actions for ${project.name}` });
+    expect(within(projectMenu).getByRole("menuitem", { name: /New thread/i })).toHaveTextContent(
+      "In project root · main",
+    );
+    expect(within(projectMenu).getByRole("menuitem", { name: /New worktree/i })).toBeEnabled();
+    fireEvent.click(within(projectMenu).getByRole("menuitem", { name: /New thread/i }));
+
+    expectWorkspaceBrief("main");
+    expect(sidebar.getByText("feat/linked")).toBeInTheDocument();
+    expect(transport.calls.filter((m) => m === METHOD_THREAD_EVENTS).length).toBe(
+      historyCallsBefore,
+    );
+    const composer = screen.getByPlaceholderText(/Ask Codex/i);
+    expect(composer).toHaveFocus();
+
+    fireEvent.change(composer, { target: { value: "Start in original repo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => {
+      expect(transport.threadCreateParams).toHaveLength(1);
+    });
+    expect(transport.threadCreateParams[0]?.workspace_id).toBe(workspace.id);
+    expect(harnOrder().slice(0, 2)).toEqual(["main", "feat/linked"]);
+
+    // 3. Even when the root workspace is already active and the project is collapsed, '+' -> New thread expands it.
+    fireEvent.click(sidebar.getByRole("button", { name: project.name }));
+    expect(sidebar.queryByText("main")).not.toBeInTheDocument();
+    fireEvent.click(sidebar.getByRole("button", { name: `New thread or worktree in ${project.name}` }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    expect(sidebar.getByText("main")).toBeInTheDocument();
+    expectWorkspaceBrief("main");
+
+    // 4. Plain non-Git directory: switching while already in draft mode re-focuses composer,
+    //    allows direct New thread in the plain directory, and disables worktree actions.
+    fireEvent.click(
+      sidebar.getByRole("button", { name: `New thread or worktree in ${plainProject.name}` }),
+    );
+    const plainMenu = screen.getByRole("menu", { name: `New actions for ${plainProject.name}` });
+    const plainNewWorktree = within(plainMenu).getByRole("menuitem", { name: /New worktree/i });
+    expect(plainNewWorktree).toBeDisabled();
+    expect(plainNewWorktree).toHaveTextContent("Requires a Git repository");
+    fireEvent.click(within(plainMenu).getByRole("menuitem", { name: /New thread/i }));
+
+    expectWorkspaceBrief("local");
+    const plainComposer = screen.getByPlaceholderText(/Ask Codex/i);
+    expect(plainComposer).toHaveFocus();
+
+    // Mod+Shift+N on a plain directory notifies instead of opening NewWorkspaceModal.
+    fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("Worktrees require a Git repository")).toBeInTheDocument();
+
+    // Workspace "..." menu disables Create child worktree on plain_directory.
+    fireEvent.click(sidebar.getByRole("button", { name: `Workspace actions for ${plainWs.name}` }));
+    const plainChildItem = screen.getByRole("menuitem", { name: /Create child worktree/i });
+    expect(plainChildItem).toBeDisabled();
+    expect(plainChildItem).toHaveTextContent("Requires a Git repository");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+
+    // Send a thread directly in the plain directory.
+    fireEvent.change(plainComposer, { target: { value: "Summarize notes folder" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => {
+      expect(transport.threadCreateParams).toHaveLength(2);
+    });
+    expect(transport.threadCreateParams[1]?.workspace_id).toBe(plainWs.id);
+
+    // 5. From the plain directory project, clicking Git project's '+' -> New thread targets Git root.
+    fireEvent.click(sidebar.getByRole("button", { name: `New thread or worktree in ${project.name}` }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    expectWorkspaceBrief("main");
+
+    // 6. Reopening the same project's '+' -> New thread while already composing refocuses the composer
+    //    and preserves unsent draft text.
+    const sameDraftComposer = screen.getByPlaceholderText(/Ask Codex/i);
+    fireEvent.change(sameDraftComposer, { target: { value: "Keep my root draft" } });
+    fireEvent.click(sidebar.getByRole("button", { name: `New thread or worktree in ${project.name}` }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    expect(sameDraftComposer).toHaveValue("Keep my root draft");
+    expect(sameDraftComposer).toHaveFocus();
+
+    // 7. Permission mode overrides stay isolated per workspace draft when switching across projects.
+    await waitFor(() =>
+      expect(screen.getByTitle("Driver-native permission modes")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTitle("Driver-native permission modes"));
+    fireEvent.click(screen.getByRole("button", { name: /Read-only/i }));
+    expect(screen.getByTitle("Driver-native permission modes")).toHaveTextContent("Read-only");
+
+    fireEvent.click(
+      sidebar.getByRole("button", { name: `New thread or worktree in ${plainProject.name}` }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Ask Codex/i), {
+      target: { value: "Plain project draft" },
+    });
+    fireEvent.click(screen.getByTitle("Driver-native permission modes"));
+    fireEvent.click(screen.getByRole("button", { name: /Workspace write/i }));
+    expect(screen.getByTitle("Driver-native permission modes")).toHaveTextContent("Workspace write");
+
+    // Returning to the Git project restores Read-only and sends with read-only (no leakage).
+    fireEvent.click(sidebar.getByRole("button", { name: `New thread or worktree in ${project.name}` }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    expect(screen.getByPlaceholderText(/Ask Codex/i)).toHaveValue("Keep my root draft");
+    expect(screen.getByTitle("Driver-native permission modes")).toHaveTextContent("Read-only");
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => {
+      expect(transport.threadCreateParams).toHaveLength(3);
+    });
+    expect(transport.threadCreateParams[2]).toMatchObject({
+      workspace_id: workspace.id,
+      permission_mode: "read-only",
+    });
+
+    // Returning to the plain project retains Workspace write and sends with workspace-write.
+    fireEvent.click(
+      sidebar.getByRole("button", { name: `New thread or worktree in ${plainProject.name}` }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /New thread/i }));
+    expect(screen.getByPlaceholderText(/Ask Codex/i)).toHaveValue("Plain project draft");
+    expect(screen.getByTitle("Driver-native permission modes")).toHaveTextContent("Workspace write");
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => {
+      expect(transport.threadCreateParams).toHaveLength(4);
+    });
+    expect(transport.threadCreateParams[3]).toMatchObject({
+      workspace_id: plainWs.id,
+      permission_mode: "workspace-write",
+    });
+
+    // 8. An open project menu updates live when workspace_upserted arrives after project_upserted.
+    const latePlainProj: Project = {
+      ...plainProject,
+      id: "prj_late_plain",
+      root_workspace_id: "ws_late_plain",
+      name: "late-notes",
+      root_path: "/tmp/late-notes",
+    };
+    act(() => {
+      transport.pushCatalogChanged({ kind: "project_upserted", project: latePlainProj });
+    });
+    fireEvent.click(
+      sidebar.getByRole("button", { name: `New thread or worktree in ${latePlainProj.name}` }),
+    );
+    const lateMenu = screen.getByRole("menu", { name: `New actions for ${latePlainProj.name}` });
+    expect(within(lateMenu).getByRole("menuitem", { name: /New thread/i })).toBeDisabled();
+    expect(within(lateMenu).getByRole("menuitem", { name: /New worktree/i })).toBeDisabled();
+
+    act(() => {
+      transport.pushCatalogChanged({
+        kind: "workspace_upserted",
+        workspace: {
+          ...plainWs,
+          id: latePlainProj.root_workspace_id,
+          project_id: latePlainProj.id,
+          name: latePlainProj.name,
+          path: latePlainProj.root_path,
+          vcs_kind: "plain_directory",
+        },
+      });
+    });
+    expect(within(lateMenu).getByRole("menuitem", { name: /New thread/i })).toBeEnabled();
+    expect(within(lateMenu).getByRole("menuitem", { name: /New thread/i })).toHaveTextContent(
+      "In project folder",
+    );
+    expect(within(lateMenu).getByRole("menuitem", { name: /New worktree/i })).toBeDisabled();
+    expect(within(lateMenu).getByRole("menuitem", { name: /New worktree/i })).toHaveTextContent(
+      "Requires a Git repository",
+    );
+
+    // 9. Moving keyboard focus outside an open sidebar menu (e.g. Mod+N focusing composer) dismisses it.
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(
+      screen.queryByRole("menu", { name: `New actions for ${latePlainProj.name}` }),
+    ).not.toBeInTheDocument();
+
+    // 10. While disconnected, Mod+Shift+N on a Git project notifies instead of opening NewWorkspaceModal.
+    fireEvent.click(sidebar.getByText("main"));
+    act(() => transport.simulateDisconnect("daemon disconnected"));
+    fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("Reconnect before creating a worktree")).toBeInTheDocument();
+  });
+
   it("isolates composer Enter during preflight and focuses zero-input creation when ready", async () => {
     const { project, workspace, instance } = makeBaseSeed();
     const transport = new FakeGate1LiveTransport({
@@ -2551,7 +2824,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       }),
     );
     render(<App transport={transport} />);
-    fireEvent.click(await screen.findByRole("button", { name: "New isolated workspace in harn" }));
+    fireEvent.click(await screen.findByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     const input = screen.getByLabelText("Base ref (optional)");
     input.focus();
@@ -2579,7 +2853,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       Promise.resolve({ kind: "base_ref_not_found", base_ref: "main" }),
     );
     render(<App transport={transport} />);
-    fireEvent.click(await screen.findByRole("button", { name: "New isolated workspace in harn" }));
+    fireEvent.click(await screen.findByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     const submit = screen.getByRole("button", { name: "Create workspace" });
     for (const message of [/not a Git repository/i, /has no commits yet/i]) {
       await screen.findByText(message);
@@ -2770,7 +3045,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       },
     ]);
 
-    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    fireEvent.click(screen.getByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     expect(screen.queryByLabelText("New branch name (optional)")).toBeNull();
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
@@ -2878,7 +3154,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     ]);
 
     // 5. Exception #9 (branch_in_use): external conflict shows path without Jump button; internal conflict (with trailing slash) jumps cleanly
-    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    fireEvent.click(screen.getByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
     );
@@ -2906,7 +3183,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       expectWorkspaceBrief("feat/parent");
     });
 
-    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    fireEvent.click(screen.getByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
     );
@@ -2945,7 +3223,8 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
 
     // 1. POSIX trailing space in conflict_path is preserved (no false Jump to main)
-    fireEvent.click(screen.getByTitle(/New isolated workspace in harn/i));
+    fireEvent.click(screen.getByRole("button", { name: "New thread or worktree in harn" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /New worktree/i }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Create workspace" })).toBeEnabled(),
     );
@@ -3207,12 +3486,15 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
         provider_instances: [{ ...instance, id: "other" }],
       });
       expect(controller.getSnapshot()).toMatchObject({
-        draftAccount: { kind: "removed", id: instance.id },
+        draftChoices: { account: { kind: "removed", id: instance.id }, modelId: null, permissionMode: null },
         composerDraft: "Review",
         composerChips: [{ label: "Selection" }],
       });
       controller.selectDraftAccount("other");
-      expect(controller.getSnapshot().draftAccount).toEqual({ kind: "selected", id: "other" });
+      expect(controller.getSnapshot().draftChoices.account).toEqual({
+        kind: "selected",
+        id: "other",
+      });
     } finally {
       controller.disconnect();
     }

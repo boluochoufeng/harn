@@ -116,7 +116,7 @@ export function WorkspaceStage() {
     if (wb.composingNewThread) {
       textareaRef.current?.focus();
     }
-  }, [wb.composingNewThread]);
+  }, [wb.composingNewThread, wb.activeWorkspaceId, wb.composerFocusNonce]);
 
   // Focus neutral landmark on Mod+J jump (spec §5.2: never auto-focus an approval button).
   useEffect(() => {

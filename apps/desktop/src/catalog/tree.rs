@@ -5,19 +5,20 @@ use harn_protocol::{ProjectId, Thread, ThreadRole, Workspace, WorkspaceId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 impl CatalogState {
-    /// Traverses sorted roots first, then any components trapped in parent cycles.
+    /// Traverses sorted roots first (with the project root pinned first), then any parent cycles.
     pub(crate) fn tree(&self, project: &ProjectId) -> Vec<(&Workspace, usize)> {
         let mut sorted: Vec<_> = self
             .workspaces
             .iter()
             .filter(|w| w.project_id == *project)
             .collect();
-        sorted.sort_by_key(|w| (w.sort_order, w.created_at_ms, &w.id));
+        sorted.sort_by_key(|w| (!self.is_root(w), w.sort_order, w.created_at_ms, &w.id));
         let ids: HashSet<_> = sorted.iter().map(|w| &w.id).collect();
         let mut children = HashMap::new();
         let mut roots = Vec::new();
         for &w in &sorted {
-            if let Some(parent) = &w.parent_workspace_id
+            if !self.is_root(w)
+                && let Some(parent) = &w.parent_workspace_id
                 && *parent != w.id
                 && ids.contains(parent)
             {
@@ -50,6 +51,16 @@ impl CatalogState {
                 .projects
                 .iter()
                 .any(|p| p.id == w.project_id && p.root_workspace_id == w.id)
+    }
+
+    /// Resolves the project's root workspace, falling back to a root-kind checkout in the project.
+    pub(crate) fn root_workspace(&self, project: &ProjectId) -> Option<&Workspace> {
+        let proj = self.projects.iter().find(|p| p.id == *project)?;
+        self.workspace(&proj.root_workspace_id).or_else(|| {
+            self.workspaces
+                .iter()
+                .find(|w| w.project_id == *project && w.vcs_kind.is_project_folder())
+        })
     }
 
     /// Derives the sidebar label from the workspace's own name, falling back to its branch.

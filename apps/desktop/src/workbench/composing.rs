@@ -384,8 +384,32 @@ impl WorkbenchView {
             cx.notify();
             return;
         };
+        self.new_thread_in_workspace(id, w, cx);
+    }
+
+    /// Opens a local draft targeting a specific workspace without allocating a thread.
+    pub(super) fn new_thread_in_workspace(
+        &mut self,
+        id: harn_protocol::WorkspaceId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_navigate(w, cx) {
+            return;
+        }
+        if self
+            .daemon
+            .status()
+            .catalog
+            .as_ref()
+            .and_then(|c| c.workspace(&id))
+            .is_none()
+        {
+            return;
+        }
         self.reset_navigation();
         self.daemon.navigate(|_, n| n.new_thread(id), cx);
+        self.sync_decisions(w, cx);
 
         self.switch_draft(w, cx);
         self.focus_composer(w, cx);

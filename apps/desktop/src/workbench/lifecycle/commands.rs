@@ -17,11 +17,16 @@ use gpui_kit::{
 };
 use harn_protocol::{ProjectId, ThreadId, WorkspaceId};
 
+/// Shared reason reported when worktree creation is requested for a non-Git plain directory.
+const REQUIRES_GIT_REASON: &str = "Requires a Git repository";
+
 #[derive(Clone, PartialEq)]
 /// Binds menu and palette actions to domain identities across projection updates.
 pub(super) enum PaletteCommand {
     Thread(ThreadId),
     Workspace(WorkspaceId),
+    /// Opens a new-thread draft targeting the project's root directory.
+    NewRootThread(ProjectId),
     /// Opens the local checkout even while daemon writes are unavailable.
     OpenInEditor(WorkspaceId),
     Add,
@@ -31,6 +36,22 @@ pub(super) enum PaletteCommand {
     Sidebar,
     Diff,
     Theme,
+}
+
+fn is_plain_directory_target(
+    catalog: Option<&crate::catalog::CatalogState>,
+    project: &ProjectId,
+    parent: Option<&WorkspaceId>,
+) -> bool {
+    let Some(catalog) = catalog else {
+        return false;
+    };
+    if let Some(ws) = parent.and_then(|id| catalog.workspace(id)) {
+        return ws.vcs_kind.is_plain_directory();
+    }
+    catalog
+        .root_workspace(project)
+        .is_some_and(|ws| ws.vcs_kind.is_plain_directory())
 }
 
 /// Explains the highest-priority thread deletion blocker.
@@ -54,9 +75,10 @@ impl PaletteCommand {
     fn label(&self) -> &'static str {
         match self {
             Self::Thread(_) | Self::Workspace(_) => "Jump to workspace",
+            Self::NewRootThread(_) => "New Thread (Project Root)",
             Self::OpenInEditor(_) => "Open Workspace in Editor",
             Self::Add => "Add Project",
-            Self::Create(_, None) => "New Workspace",
+            Self::Create(_, None) => "New Worktree",
             Self::Create(_, Some(_)) => "Create Child Worktree",
             Self::Remove(Target::Project(_)) => "Remove Project",
             Self::Remove(Target::Thread(_)) => "Delete Thread",
@@ -82,6 +104,12 @@ impl PaletteCommand {
                     .and_then(|c| c.workspace(id))
                     .is_none()
                     .then_some("Workspace removed");
+            }
+            Self::NewRootThread(id) => {
+                return catalog
+                    .and_then(|c| c.root_workspace(id))
+                    .is_none()
+                    .then_some("Project removed");
             }
             Self::Settings | Self::Sidebar | Self::Diff | Self::Theme => return None,
             Self::Remove(Target::Thread(id)) => {
@@ -112,6 +140,9 @@ impl PaletteCommand {
             }
             Self::Create(id, parent) if !Create::available(catalog, id, parent.as_ref()) => {
                 return Some("Project or parent unavailable");
+            }
+            Self::Create(id, parent) if is_plain_directory_target(catalog, id, parent.as_ref()) => {
+                return Some(REQUIRES_GIT_REASON);
             }
             _ => {}
         }
@@ -191,6 +222,7 @@ impl Palette {
             }
         }
         if let Some((project, workspace)) = project_context(status) {
+            actions.push(NewRootThread(project.clone()));
             actions.push(Create(project.clone(), None));
             if let Some(id) = workspace {
                 actions.push(Create(project.clone(), Some(id.clone())));
@@ -262,6 +294,29 @@ impl Palette {
     }
 }
 
+fn menu_item_label(cmd: &PaletteCommand, status: &DaemonStatusModel) -> (String, bool) {
+    let reason = cmd.blocked(status);
+    let disabled = reason.is_some();
+    let label = match (cmd, reason) {
+        (PaletteCommand::OpenInEditor(_), None) => "Open in Editor".to_owned(),
+        (PaletteCommand::NewRootThread(project), None) => {
+            match status
+                .catalog
+                .as_ref()
+                .and_then(|c| c.root_workspace(project))
+            {
+                Some(root) if root.vcs_kind.is_plain_directory() => {
+                    "New Thread (project folder)".to_owned()
+                }
+                Some(root) => format!("New Thread · {} (root)", root.branch_or_change),
+                None => "New Thread".to_owned(),
+            }
+        }
+        _ => cmd.display(status).0,
+    };
+    (label, disabled)
+}
+
 fn menu(
     owner: WeakEntity<WorkbenchView>,
     commands: Vec<PaletteCommand>,
@@ -271,12 +326,7 @@ fn menu(
             return menu;
         };
         for cmd in &commands {
-            let (label, disabled) = cmd.display(view.read(cx).daemon.status());
-            let label = if matches!(cmd, PaletteCommand::OpenInEditor(_)) && !disabled {
-                "Open in Editor".to_owned()
-            } else {
-                label
-            };
+            let (label, disabled) = menu_item_label(cmd, view.read(cx).daemon.status());
             let mut item = PopupMenuItem::new(label).disabled(disabled);
             if matches!(cmd, PaletteCommand::Remove(_)) {
                 item = item.danger();
@@ -295,6 +345,42 @@ fn menu(
 }
 
 impl WorkbenchView {
+    /// Offers quick thread-in-root and isolated worktree creation from a project row's `+` button.
+    pub(in crate::workbench) fn project_create_menu(
+        id: &ProjectId,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        Button::new(format!("project-add-{id}"))
+            .xsmall()
+            .ghost()
+            .compact()
+            .icon(IconName::Plus)
+            .accessibility_label(format!("New thread or worktree in {name}"))
+            .dropdown_menu(menu(
+                cx.weak_entity(),
+                vec![
+                    PaletteCommand::NewRootThread(id.clone()),
+                    PaletteCommand::Create(id.clone(), None),
+                ],
+            ))
+    }
+
+    /// Builds the project-level action menu shared by the overflow trigger and right-click menu.
+    pub(in crate::workbench) fn project_context_menu(
+        id: &ProjectId,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        menu(
+            cx.weak_entity(),
+            vec![
+                PaletteCommand::NewRootThread(id.clone()),
+                PaletteCommand::Create(id.clone(), None),
+                PaletteCommand::Remove(Target::Project(id.clone())),
+            ],
+        )
+    }
+
     /// Offers project-wide creation and removal without folding its tree.
     pub(in crate::workbench) fn project_menu(
         id: &ProjectId,
@@ -306,13 +392,7 @@ impl WorkbenchView {
             .compact()
             .icon(IconName::Ellipsis)
             .accessibility_label("Project actions")
-            .dropdown_menu(menu(
-                cx.weak_entity(),
-                vec![
-                    PaletteCommand::Create(id.clone(), None),
-                    PaletteCommand::Remove(Target::Project(id.clone())),
-                ],
-            ))
+            .dropdown_menu(Self::project_context_menu(id, cx))
     }
 
     /// Targets the clicked workspace independently of sidebar selection.
@@ -410,7 +490,12 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) {
         if let Some((project, _)) = project_context(self.daemon.status()) {
-            self.execute(PaletteCommand::Create(project.clone(), None), window, cx);
+            let cmd = PaletteCommand::Create(project.clone(), None);
+            if cmd.blocked(self.daemon.status()) == Some(REQUIRES_GIT_REASON) {
+                window.push_notification("Worktrees require a Git repository.", cx);
+                return;
+            }
+            self.execute(cmd, window, cx);
         }
     }
 
@@ -475,6 +560,18 @@ impl WorkbenchView {
                 self.daemon.select_workspace(&id, cx);
                 self.focus_active_center(window, cx);
             }
+            PaletteCommand::NewRootThread(project) => {
+                if let Some(root_id) = self
+                    .daemon
+                    .status()
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.root_workspace(&project))
+                    .map(|w| w.id.clone())
+                {
+                    self.new_thread_in_workspace(root_id, window, cx);
+                }
+            }
             PaletteCommand::OpenInEditor(id) => {
                 if let Some(ws) = self
                     .daemon
@@ -514,5 +611,141 @@ impl WorkbenchView {
             PaletteCommand::Diff => self.toggle_diff(window, cx),
             PaletteCommand::Theme => self.toggle_theme(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Projection;
+    use harn_protocol::{CatalogSnapshotNotification, Project, VcsKind, Workspace};
+
+    fn status_with_git_and_plain_projects(synced: bool) -> DaemonStatusModel {
+        let mut projection = Projection::default();
+        projection
+            .start(CatalogSnapshotNotification {
+                projects: vec![
+                    Project {
+                        id: "git-proj".parse().unwrap(),
+                        environment_id: "local".parse().unwrap(),
+                        name: "repo".into(),
+                        root_path: "/repo".into(),
+                        root_workspace_id: "ws-git".parse().unwrap(),
+                        default_base_ref: "main".into(),
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                    Project {
+                        id: "plain-proj".parse().unwrap(),
+                        environment_id: "local".parse().unwrap(),
+                        name: "notes".into(),
+                        root_path: "/tmp/notes".into(),
+                        root_workspace_id: "ws-plain".parse().unwrap(),
+                        default_base_ref: "main".into(),
+                        created_at_ms: 2,
+                        updated_at_ms: 2,
+                    },
+                ],
+                workspaces: vec![
+                    Workspace {
+                        id: "ws-git".parse().unwrap(),
+                        project_id: "git-proj".parse().unwrap(),
+                        parent_workspace_id: None,
+                        name: "repo".into(),
+                        vcs_kind: VcsKind::ProjectFolder,
+                        path: "/repo".into(),
+                        branch_or_change: "main".into(),
+                        base_ref: "main".into(),
+                        preview_port: None,
+                        memory_limit_mb: None,
+                        sort_order: 0,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                    Workspace {
+                        id: "ws-plain".parse().unwrap(),
+                        project_id: "plain-proj".parse().unwrap(),
+                        parent_workspace_id: None,
+                        name: "notes".into(),
+                        vcs_kind: VcsKind::PlainDirectory,
+                        path: "/tmp/notes".into(),
+                        branch_or_change: "local".into(),
+                        base_ref: "main".into(),
+                        preview_port: None,
+                        memory_limit_mb: None,
+                        sort_order: 0,
+                        created_at_ms: 2,
+                        updated_at_ms: 2,
+                    },
+                ],
+                threads: vec![],
+                provider_instances: vec![],
+            })
+            .unwrap();
+        let _ = projection.acknowledge();
+        let catalog = projection.end().unwrap().unwrap();
+        let mut status = DaemonStatusModel::disconnected();
+        status.synced = synced;
+        status.catalog = Some(catalog);
+        status
+    }
+
+    #[test]
+    fn command_blocking_and_menu_labels_enforce_plan_a_for_plain_directories() {
+        let status = status_with_git_and_plain_projects(true);
+        let git_proj: ProjectId = "git-proj".parse().unwrap();
+        let plain_proj: ProjectId = "plain-proj".parse().unwrap();
+        let ws_plain: WorkspaceId = "ws-plain".parse().unwrap();
+
+        assert_eq!(
+            menu_item_label(&PaletteCommand::NewRootThread(git_proj.clone()), &status),
+            ("New Thread · main (root)".into(), false)
+        );
+        assert_eq!(
+            menu_item_label(&PaletteCommand::Create(git_proj.clone(), None), &status),
+            ("New Worktree".into(), false)
+        );
+        assert_eq!(
+            PaletteCommand::Create(git_proj.clone(), None).display(&status),
+            ("New Worktree".into(), false)
+        );
+
+        assert_eq!(
+            menu_item_label(&PaletteCommand::NewRootThread(plain_proj.clone()), &status),
+            ("New Thread (project folder)".into(), false)
+        );
+        assert_eq!(
+            PaletteCommand::Create(plain_proj.clone(), None).blocked(&status),
+            Some(REQUIRES_GIT_REASON)
+        );
+        assert_eq!(
+            menu_item_label(&PaletteCommand::Create(plain_proj.clone(), None), &status),
+            ("New Worktree · Requires a Git repository".into(), true)
+        );
+        assert_eq!(
+            PaletteCommand::Create(plain_proj.clone(), Some(ws_plain.clone())).blocked(&status),
+            Some(REQUIRES_GIT_REASON)
+        );
+        assert_eq!(
+            menu_item_label(
+                &PaletteCommand::Create(plain_proj.clone(), Some(ws_plain)),
+                &status
+            ),
+            (
+                "Create Child Worktree · Requires a Git repository".into(),
+                true
+            )
+        );
+
+        // Offline keeps local root drafting enabled while blocking worktree creation.
+        let offline = status_with_git_and_plain_projects(false);
+        assert_eq!(
+            PaletteCommand::NewRootThread(git_proj.clone()).blocked(&offline),
+            None
+        );
+        assert_eq!(
+            PaletteCommand::Create(git_proj, None).blocked(&offline),
+            Some("Offline or synchronizing")
+        );
     }
 }
