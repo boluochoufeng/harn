@@ -11,7 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use crate::error::{PathContext, TaskError};
+use anyhow::{Context, Result};
+use thiserror::Error;
+use xshell::Shell;
+
+use crate::error::PathContext;
 
 /// Locates the workspace independently of the caller's working directory.
 pub(crate) fn repo_root() -> &'static Path {
@@ -25,35 +29,52 @@ pub(crate) fn cargo_bin() -> OsString {
     env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
-fn failed(cmd: &Command, status: ExitStatus, stderr: &[u8]) -> TaskError {
-    TaskError::Command {
+/// Runs workspace commands from the repository root without changing the host process.
+pub(crate) fn repo_shell() -> Result<Shell> {
+    let sh = Shell::new()?;
+    sh.change_dir(repo_root());
+    Ok(sh)
+}
+
+/// Identifies a nonzero exit separately from a failure to start the process.
+#[derive(Debug, Error)]
+#[error("{command} failed ({status}){diagnostics}")]
+pub(crate) struct CommandError {
+    command: String,
+    status: ExitStatus,
+    diagnostics: String,
+}
+
+fn check_status(cmd: &Command, status: ExitStatus, stderr: &[u8]) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let diagnostics = match stderr.trim() {
+        "" => String::new(),
+        message => format!("\n{message}"),
+    };
+    Err(CommandError {
         command: format!("{cmd:?}"),
         status,
-        stderr: String::from_utf8_lossy(stderr).trim().to_owned(),
+        diagnostics,
     }
+    .into())
 }
 
 /// Streams progress and diagnostics, failing on an unsuccessful exit.
-pub(crate) fn run_status(cmd: &mut Command) -> Result<(), TaskError> {
-    let status = cmd
-        .status()
-        .map_err(|err| TaskError::Io(format!("{cmd:?}"), err))?;
-    if !status.success() {
-        return Err(failed(cmd, status, &[]));
-    }
-    Ok(())
+pub(crate) fn run_status(cmd: impl Into<Command>) -> Result<()> {
+    // Command::status inherits stdin, while xshell's run closes it.
+    let mut cmd = cmd.into();
+    let status = cmd.status().with_context(|| format!("{cmd:?}"))?;
+    check_status(&cmd, status, &[])
 }
 
 /// Returns unmodified UTF-8 output, retaining stderr for failed commands.
-pub(crate) fn capture_stdout(cmd: &mut Command) -> Result<String, TaskError> {
-    let output = cmd
-        .output()
-        .map_err(|err| TaskError::Io(format!("{cmd:?}"), err))?;
-    if !output.status.success() {
-        return Err(failed(cmd, output.status, &output.stderr));
-    }
-    String::from_utf8(output.stdout)
-        .map_err(|err| TaskError::Validation(format!("{cmd:?} returned invalid UTF-8: {err}")))
+pub(crate) fn capture_stdout(cmd: &mut Command) -> Result<String> {
+    let output = cmd.output().with_context(|| format!("{cmd:?}"))?;
+    check_status(cmd, output.status, &output.stderr)?;
+    String::from_utf8(output.stdout).with_context(|| format!("{cmd:?} returned invalid UTF-8"))
 }
 
 /// Owns a private directory short enough for macOS Unix socket paths.
@@ -64,9 +85,7 @@ pub(crate) struct TempDir {
 
 impl TempDir {
     /// Keeps the directory alive for the task and finishes cleanup before returning.
-    pub(crate) fn with<T>(
-        task: impl FnOnce(&Self) -> Result<T, TaskError>,
-    ) -> Result<T, TaskError> {
+    pub(crate) fn with<T>(task: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         // The scope joins the worker outside Drop, including during unwinding.
         thread::scope(|scope| {
             let (cleanup, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
@@ -76,7 +95,7 @@ impl TempDir {
                         job();
                     }
                 })
-                .map_err(|err| TaskError::Io("starting temporary directory cleanup".into(), err))?;
+                .context("starting temporary directory cleanup")?;
             let dir = Self {
                 path: Self::create()?,
                 cleanup,
@@ -95,7 +114,7 @@ impl TempDir {
         let _ = self.cleanup.send(Box::new(job));
     }
 
-    fn create() -> Result<PathBuf, TaskError> {
+    fn create() -> Result<PathBuf> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -121,8 +140,30 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     //! Checks the scratch directory's lifetime and access mode.
-    use super::TempDir;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use super::{CommandError, TempDir, capture_stdout};
+
+    #[test]
+    fn only_unsuccessful_exits_are_retryable() {
+        let err =
+            capture_stdout(Command::new("sh").args(["-c", "echo failed >&2; exit 7"])).unwrap_err();
+        let failure = err.downcast_ref::<CommandError>().unwrap();
+        assert_eq!(failure.status.code(), Some(7));
+        assert!(err.to_string().ends_with("\nfailed"));
+
+        let err = capture_stdout(&mut Command::new("")).unwrap_err();
+        assert!(!err.is::<CommandError>());
+        let err = capture_stdout(Command::new("printf").arg(r"\377")).unwrap_err();
+        assert!(!err.is::<CommandError>());
+    }
+
+    #[test]
+    fn captured_output_preserves_trailing_newlines() {
+        let output = capture_stdout(Command::new("printf").arg("payload\n\n")).unwrap();
+        assert_eq!(output, "payload\n\n");
+    }
 
     #[test]
     fn private_scratch_directories_are_unique_and_removed() {
@@ -153,7 +194,7 @@ mod tests {
             let path = dir.path().to_owned();
             removed = Some(path.clone());
             dir.defer(move || assert!(path.is_dir()));
-            Err(super::TaskError::Validation("test failure".into()))
+            anyhow::bail!("test failure")
         });
         assert!(result.is_err());
         assert!(!removed.unwrap().exists());

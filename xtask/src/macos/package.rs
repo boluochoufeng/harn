@@ -8,9 +8,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use anyhow::{Context, Result, ensure};
+use xshell::{Shell, cmd};
+
 use super::{APP, CLI, DAEMON, DESKTOP, ICON, PAYLOAD_FILES, PLIST, archive_checksum};
-use crate::error::{PathContext, TaskError};
-use crate::process::{TempDir, capture_stdout, cargo_bin, repo_root, run_status};
+use crate::error::PathContext;
+use crate::process::{TempDir, capture_stdout, cargo_bin, repo_root, repo_shell, run_status};
 use crate::workspace;
 
 /// Supplies the development identity used by the bundle's preferences.
@@ -25,34 +28,33 @@ const EXECUTABLE_MODE: u32 = 0o755;
 const RESOURCE_MODE: u32 = 0o644;
 
 /// Produces a signed stage, redistributable zip and matching checksum sidecar.
-pub(crate) fn package_macos() -> Result<(), TaskError> {
-    if !cfg!(target_os = "macos") {
-        return Err(TaskError::Validation("packaging requires macOS".into()));
-    }
+pub(crate) fn package_macos() -> Result<()> {
+    ensure!(cfg!(target_os = "macos"), "packaging requires macOS");
     TempDir::with(|tmp| package(tmp.path()))
 }
 
-fn package(tmp: &Path) -> Result<(), TaskError> {
+fn package(tmp: &Path) -> Result<()> {
     let version = workspace::version()?;
     let arch = workspace::macos_arch()?;
     let bundle_id = match env::var("BUNDLE_ID") {
         Ok(id) => id,
         Err(env::VarError::NotPresent) => DEFAULT_BUNDLE_ID.into(),
-        Err(err) => return Err(TaskError::Validation(format!("invalid BUNDLE_ID: {err}"))),
+        Err(err) => return Err(err).context("invalid BUNDLE_ID"),
     };
     validate_bundle_id(&bundle_id)?;
-    let archive = std::path::absolute(workspace::archive_path(&version, arch))
-        .map_err(|err| TaskError::Io("resolving OUT_DIR".into(), err))?;
+    let archive =
+        std::path::absolute(workspace::archive_path(version, arch)).context("resolving OUT_DIR")?;
     let stage = archive.with_extension("");
     let sidecar = archive.with_added_extension("sha256");
     let assets = repo_root().join("apps/desktop/packaging/macos");
-    build()?;
+    let sh = repo_shell()?;
+    build(&sh)?;
     let icon = tmp.join("Harn.icns");
-    make_icon(&assets.join("Harn-1024.png"), &icon)?;
+    make_icon(&sh, &assets.join("Harn-1024.png"), &icon)?;
     if let Err(err) = fs::remove_dir_all(&stage)
         && err.kind() != io::ErrorKind::NotFound
     {
-        return Err(TaskError::Io(stage.display().to_string(), err));
+        return Err(err).at(&stage);
     }
     for dir in ["MacOS", "Resources"] {
         let path = stage.join(APP).join("Contents").join(dir);
@@ -72,7 +74,7 @@ fn package(tmp: &Path) -> Result<(), TaskError> {
         let source = assets.join(template);
         let rendered = fs::read_to_string(&source)
             .at(&source)?
-            .replace("@VERSION@", &version)
+            .replace("@VERSION@", version)
             .replace("@BUNDLE_ID@", &bundle_id)
             .replace("@ARCH@", arch);
         let path = stage.join(target);
@@ -80,7 +82,7 @@ fn package(tmp: &Path) -> Result<(), TaskError> {
         fs::set_permissions(&path, fs::Permissions::from_mode(RESOURCE_MODE)).at(&path)?;
     }
 
-    sign(&stage, tmp)?;
+    sign(&sh, &stage, tmp)?;
     let sums = capture_stdout(
         Command::new("shasum")
             .current_dir(&stage)
@@ -93,10 +95,10 @@ fn package(tmp: &Path) -> Result<(), TaskError> {
         if let Err(err) = fs::remove_file(path)
             && err.kind() != io::ErrorKind::NotFound
         {
-            return Err(TaskError::Io(path.display().to_string(), err));
+            return Err(err).at(path);
         }
     }
-    zip(&stage, &archive)?;
+    zip(&sh, &stage, &archive)?;
     fs::write(&sidecar, archive_checksum(&archive)?).at(&sidecar)?;
     println!("Staged directory: {}", stage.display());
     println!("Archive: {}", archive.display());
@@ -115,119 +117,78 @@ fn package(tmp: &Path) -> Result<(), TaskError> {
     Ok(())
 }
 
-fn validate_bundle_id(id: &str) -> Result<(), TaskError> {
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return Err(TaskError::Validation(
-            "BUNDLE_ID must match [A-Za-z0-9.-]+".into(),
-        ));
-    }
+fn validate_bundle_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
+        "BUNDLE_ID must match [A-Za-z0-9.-]+"
+    );
     Ok(())
 }
 
-fn build() -> Result<(), TaskError> {
-    let mut cmd = Command::new(cargo_bin());
-    cmd.current_dir(repo_root())
-        .args(["build", "--release", "--locked"]);
-    if env::var_os("CARGO_OFFLINE").as_deref() == Some(OsStr::new("1")) {
-        cmd.arg("--offline");
-    }
-    run_status(cmd.args([
-        "-p",
-        "harn-desktop",
-        "--bin",
-        "harn-desktop",
-        "-p",
-        "harn-daemon",
-        "--bin",
-        "harnd",
-        "-p",
-        "harn-cli",
-        "--bin",
-        "harn",
-    ]))
+fn build(sh: &Shell) -> Result<()> {
+    let cargo = cargo_bin();
+    let offline =
+        (env::var_os("CARGO_OFFLINE").as_deref() == Some(OsStr::new("1"))).then_some("--offline");
+    let build = cmd!(sh, "{cargo} build --release --locked {offline...}")
+        .args(["-p", "harn-desktop", "--bin", "harn-desktop"])
+        .args(["-p", "harn-daemon", "--bin", "harnd"])
+        .args(["-p", "harn-cli", "--bin", "harn"]);
+    run_status(build)
 }
 
-fn make_icon(source: &Path, output: &Path) -> Result<(), TaskError> {
+fn make_icon(sh: &Shell, source: &Path, output: &Path) -> Result<()> {
     let iconset = output.with_extension("iconset");
     fs::create_dir(&iconset).at(&iconset)?;
     for size in ICON_SIZES {
         for (scale, suffix) in [(1, ""), (2, "@2x")] {
             let pixels = (size * scale).to_string();
-            let name = format!("icon_{size}x{size}{suffix}.png");
-            capture_stdout(
-                Command::new("sips")
-                    .args(["-z", &pixels, &pixels])
-                    .arg(source)
-                    .arg("--out")
-                    .arg(iconset.join(name)),
-            )?;
+            let target = iconset.join(format!("icon_{size}x{size}{suffix}.png"));
+            cmd!(sh, "sips -z {pixels} {pixels} {source} --out {target}").read()?;
         }
     }
-    run_status(
-        Command::new("iconutil")
-            .args(["-c", "icns"])
-            .arg(iconset)
-            .arg("-o")
-            .arg(output),
-    )
+    run_status(cmd!(sh, "iconutil -c icns {iconset} -o {output}"))
 }
 
-fn install(source: &Path, target: &Path, mode: u32) -> Result<(), TaskError> {
-    fs::copy(source, target).map_err(|err| {
-        TaskError::Io(
-            format!("copy {} to {}", source.display(), target.display()),
-            err,
-        )
-    })?;
+fn install(source: &Path, target: &Path, mode: u32) -> Result<()> {
+    fs::copy(source, target)
+        .with_context(|| format!("copy {} to {}", source.display(), target.display()))?;
     fs::set_permissions(target, fs::Permissions::from_mode(mode)).at(target)
 }
 
-fn sign(stage: &Path, tmp: &Path) -> Result<(), TaskError> {
+fn sign(sh: &Shell, stage: &Path, tmp: &Path) -> Result<()> {
     let identity = env::var_os("SIGN_IDENTITY")
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| AD_HOC.into());
     // Sign nested code first so the app seal includes the final daemon signature.
     for target in [DAEMON, APP, CLI] {
-        let mut cmd = Command::new("codesign");
-        cmd.args(["--force", "--sign"]).arg(&identity);
+        let mut sign = cmd!(sh, "codesign --force --sign {identity}");
         if identity != AD_HOC {
-            cmd.args(["--options", "runtime", "--timestamp"]);
+            sign = sign.args(["--options", "runtime", "--timestamp"]);
         }
-        run_status(cmd.arg(stage.join(target)))?;
+        run_status(sign.arg(stage.join(target)))?;
     }
     if identity != AD_HOC
         && let Some(profile) = env::var_os("NOTARY_PROFILE").filter(|p| !p.is_empty())
     {
         let submission = tmp.join("submission.zip");
-        zip(stage, &submission)?;
-        run_status(
-            Command::new("xcrun")
-                .args(["notarytool", "submit"])
-                .arg(submission)
-                .arg("--keychain-profile")
-                .arg(profile)
-                .arg("--wait"),
-        )?;
-        run_status(
-            Command::new("xcrun")
-                .args(["stapler", "staple"])
-                .arg(stage.join(APP)),
-        )?;
+        zip(sh, stage, &submission)?;
+        run_status(cmd!(
+            sh,
+            "xcrun notarytool submit {submission} --keychain-profile {profile} --wait"
+        ))?;
+        run_status(cmd!(sh, "xcrun stapler staple").arg(stage.join(APP)))?;
     }
     Ok(())
 }
 
-fn zip(stage: &Path, archive: &Path) -> Result<(), TaskError> {
-    run_status(
-        Command::new("ditto")
-            .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
-            .arg(stage)
-            .arg(archive),
-    )
+fn zip(sh: &Shell, stage: &Path, archive: &Path) -> Result<()> {
+    run_status(cmd!(
+        sh,
+        "ditto -c -k --sequesterRsrc --keepParent {stage} {archive}"
+    ))
 }
 
 #[cfg(test)]

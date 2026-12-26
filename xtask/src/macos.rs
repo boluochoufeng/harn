@@ -6,7 +6,8 @@ mod verify;
 use std::path::Path;
 use std::process::Command;
 
-use crate::error::TaskError;
+use anyhow::Result;
+
 use crate::process::capture_stdout;
 
 pub(crate) use package::package_macos;
@@ -28,7 +29,7 @@ const CLI: &str = "harn";
 const PAYLOAD_FILES: [&str; 7] = [PLIST, DESKTOP, DAEMON, ICON, "LICENSE", "README.txt", CLI];
 
 /// Hashes only the basename so that the sidecar remains valid after moving the zip.
-fn archive_checksum(archive: &Path) -> Result<String, TaskError> {
+fn archive_checksum(archive: &Path) -> Result<String> {
     let parent = archive
         .parent()
         .expect("archive paths include a zip filename");

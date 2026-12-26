@@ -8,9 +8,11 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anyhow::{Result, bail, ensure};
+
 use super::{CLI, DAEMON, DESKTOP, GuiSmokeMode, extract};
-use crate::error::{PathContext, TaskError};
-use crate::process::{TempDir, capture_stdout, run_status};
+use crate::error::PathContext;
+use crate::process::{CommandError, TempDir, capture_stdout, run_status};
 
 /// Excludes developer tools and any host installation of Harn from smoke tests.
 const SMOKE_PATH: &str = "/usr/bin:/bin";
@@ -28,12 +30,7 @@ const SIGTERM: i32 = 15;
 const SIGTERM_EXIT: i32 = 128 + SIGTERM;
 
 /// Runs both launch paths and reaps cleanup processes before the scratch directory disappears.
-pub(super) fn run(
-    stage: &Path,
-    tmp: &TempDir,
-    version: &str,
-    mode: GuiSmokeMode,
-) -> Result<(), TaskError> {
+pub(super) fn run(stage: &Path, tmp: &TempDir, version: &str, mode: GuiSmokeMode) -> Result<()> {
     let home = tmp.path().join("u");
     fs::create_dir(&home).at(&home)?;
     SmokeGuard {
@@ -73,13 +70,11 @@ impl Drop for SmokeGuard<'_> {
 }
 
 impl SmokeGuard<'_> {
-    fn test(&mut self, version: &str, mode: GuiSmokeMode) -> Result<(), TaskError> {
+    fn test(&mut self, version: &str, mode: GuiSmokeMode) -> Result<()> {
         for (program, name) in [(DAEMON, "harnd"), (CLI, "harn")] {
             let output = capture_stdout(self.command(program).arg("--version"))?;
             if output.trim_end_matches('\n') != format!("{name} {version}") {
-                return Err(TaskError::Validation(format!(
-                    "expected {name} {version}, got {output:?}"
-                )));
+                bail!("expected {name} {version}, got {output:?}");
             }
         }
         println!("Testing standalone CLI and daemon");
@@ -87,9 +82,7 @@ impl SmokeGuard<'_> {
         self.wait_for_status("manual")?;
         self.stop_daemon()?;
         let status = self.wait_for_exit()?;
-        if !status.success() {
-            return Err(TaskError::Validation(format!("harnd exited with {status}")));
-        }
+        ensure!(status.success(), "harnd exited with {status}");
         if mode == GuiSmokeMode::Skip {
             println!("Skipping GUI smoke test");
             return Ok(());
@@ -100,35 +93,27 @@ impl SmokeGuard<'_> {
         self.launch(DESKTOP, "desktop.log")?;
         let status = self.wait_for_status("desktop")?;
         if !self.harn_home.join("logs/harnd.log").is_file() {
-            return Err(TaskError::Validation("missing daemon log".into()));
+            bail!("missing daemon log");
         }
         let instance = extract(&status, "daemon.instance_id", None)?;
         let pid = extract(&status, "daemon.pid", Some("integer"))?;
         if instance.is_empty() || pid.parse::<std::num::NonZeroU32>().is_err() {
-            return Err(TaskError::Validation(
-                "invalid desktop daemon identity".into(),
-            ));
+            bail!("invalid desktop daemon identity");
         }
         let desktop = self
             .child
             .as_ref()
             .expect("desktop remains owned until reaped");
-        run_status(
-            Command::new("/bin/kill")
-                .arg("-TERM")
-                .arg(desktop.id().to_string()),
-        )?;
+        let mut kill = Command::new("/bin/kill");
+        kill.arg("-TERM").arg(desktop.id().to_string());
+        run_status(kill)?;
         let exit = self.wait_for_exit()?;
         if !exit.success() && exit.signal() != Some(SIGTERM) && exit.code() != Some(SIGTERM_EXIT) {
-            return Err(TaskError::Validation(format!(
-                "unexpected desktop exit: {exit}"
-            )));
+            bail!("unexpected desktop exit: {exit}");
         }
         let after = self.status()?;
         if extract(&after, "daemon.instance_id", None)? != instance {
-            return Err(TaskError::Validation(
-                "daemon changed after desktop exit".into(),
-            ));
+            bail!("daemon changed after desktop exit");
         }
         self.stop_daemon()?;
         wait_for_daemon_exit(&pid)
@@ -150,7 +135,7 @@ impl SmokeGuard<'_> {
         cmd
     }
 
-    fn launch(&mut self, program: &str, log_name: &str) -> Result<(), TaskError> {
+    fn launch(&mut self, program: &str, log_name: &str) -> Result<()> {
         let path = self.tmp.path().join(log_name);
         let log = File::create(&path).at(&path)?;
         let child = self
@@ -167,19 +152,19 @@ impl SmokeGuard<'_> {
         self.harn_home.join("run/harnd.sock")
     }
 
-    fn status(&self) -> Result<PathBuf, TaskError> {
+    fn status(&self) -> Result<PathBuf> {
         let output = capture_stdout(self.command(CLI).args(["status", "--json"]))?;
         let path = self.tmp.path().join("status.json");
         fs::write(&path, output).at(&path)?;
         Ok(path)
     }
 
-    fn wait_for_status(&mut self, origin: &str) -> Result<PathBuf, TaskError> {
+    fn wait_for_status(&mut self, origin: &str) -> Result<PathBuf> {
         let deadline = Instant::now() + START_TIMEOUT;
         let status = loop {
             match self.status() {
                 Ok(path) => break path,
-                Err(err @ TaskError::Command { .. }) => {
+                Err(err) if err.is::<CommandError>() => {
                     let child = self
                         .child
                         .as_mut()
@@ -198,39 +183,33 @@ impl SmokeGuard<'_> {
             .file_type()
             .is_socket()
         {
-            return Err(TaskError::Validation(format!(
-                "missing isolated socket {}",
-                socket.display()
-            )));
+            bail!("missing isolated socket {}", socket.display());
         }
         let executable = PathBuf::from(extract(&status, "daemon.executable_path", None)?);
         let daemon = self.stage.join(DAEMON);
         let actual = fs::metadata(&executable).at(&executable)?;
         let expected = fs::metadata(&daemon).at(&daemon)?;
         if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
-            return Err(TaskError::Validation(format!(
-                "wrong daemon executable: {}",
-                executable.display()
-            )));
+            bail!("wrong daemon executable: {}", executable.display());
         }
         if extract(&status, "daemon.launch_origin", None)? != origin {
-            return Err(TaskError::Validation(format!("expected {origin} launch")));
+            bail!("expected {origin} launch");
         }
         Ok(status)
     }
 
-    fn stop_daemon(&self) -> Result<(), TaskError> {
-        run_status(self.command(CLI).args(["daemon", "stop"]))?;
+    fn stop_daemon(&self) -> Result<()> {
+        let mut stop = self.command(CLI);
+        stop.args(["daemon", "stop"]);
+        run_status(stop)?;
         let socket = self.socket();
         if socket.try_exists().at(&socket)? {
-            return Err(TaskError::Validation(
-                "daemon socket remains after stop".into(),
-            ));
+            bail!("daemon socket remains after stop");
         }
         Ok(())
     }
 
-    fn wait_for_exit(&mut self) -> Result<ExitStatus, TaskError> {
+    fn wait_for_exit(&mut self) -> Result<ExitStatus> {
         let deadline = Instant::now() + STOP_TIMEOUT;
         let child = self
             .child
@@ -242,17 +221,14 @@ impl SmokeGuard<'_> {
                 return Ok(status);
             }
             if Instant::now() >= deadline {
-                return Err(TaskError::Validation(format!(
-                    "process {} did not exit",
-                    child.id()
-                )));
+                bail!("process {} did not exit", child.id());
             }
             thread::sleep(STOP_INTERVAL);
         }
     }
 }
 
-fn wait_for_daemon_exit(pid: &str) -> Result<(), TaskError> {
+fn wait_for_daemon_exit(pid: &str) -> Result<()> {
     let deadline = Instant::now() + STOP_TIMEOUT;
     while Command::new("/bin/kill")
         .args(["-0", pid])
@@ -262,9 +238,7 @@ fn wait_for_daemon_exit(pid: &str) -> Result<(), TaskError> {
         .success()
     {
         if Instant::now() >= deadline {
-            return Err(TaskError::Validation(format!(
-                "harnd {pid} still running after stop"
-            )));
+            bail!("harnd {pid} still running after stop");
         }
         thread::sleep(STOP_INTERVAL);
     }

@@ -7,8 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::{Result, bail, ensure};
+use xshell::{Shell, cmd};
+
 use super::{APP, CLI, DAEMON, DESKTOP, PAYLOAD_FILES, PLIST, archive_checksum};
-use crate::error::{PathContext, TaskError};
+use crate::error::PathContext;
 use crate::isolation::{self, OfflineMode};
 use crate::process::{TempDir, capture_stdout, repo_root, run_status};
 use crate::workspace;
@@ -56,16 +59,14 @@ pub(crate) enum GuiSmokeMode {
 }
 
 /// Checks a staged release or extracts and verifies the host's default archive.
-pub(crate) fn verify_macos(smoke: GuiSmokeMode, input: Option<PathBuf>) -> Result<(), TaskError> {
-    if !cfg!(target_os = "macos") {
-        return Err(TaskError::Validation("verification requires macOS".into()));
-    }
+pub(crate) fn verify_macos(smoke: GuiSmokeMode, input: Option<PathBuf>) -> Result<()> {
+    ensure!(cfg!(target_os = "macos"), "verification requires macOS");
     let version = workspace::version()?;
     let arch = workspace::macos_arch()?;
-    let input = input.unwrap_or_else(|| workspace::archive_path(&version, arch));
+    let input = input.unwrap_or_else(|| workspace::archive_path(version, arch));
     TempDir::with(|tmp| {
         let stage = resolve_stage(&input, tmp.path())?;
-        verify(&stage, tmp, &version, arch, smoke)
+        verify(&stage, tmp, version, arch, smoke)
     })
 }
 
@@ -75,84 +76,66 @@ fn verify(
     version: &str,
     arch: &str,
     smoke: GuiSmokeMode,
-) -> Result<(), TaskError> {
+) -> Result<()> {
+    let sh = Shell::new()?;
     check_layout(stage)?;
-    check_plist(&stage.join(PLIST), version)?;
+    check_plist(&sh, &stage.join(PLIST), version)?;
     let desktop = stage.join(DESKTOP);
     scan_binary(&fs::read(&desktop).at(&desktop)?)?;
     for target in [DAEMON, APP, CLI] {
-        let mut cmd = Command::new("codesign");
-        cmd.arg("--verify");
-        if target == APP {
-            cmd.arg("--deep");
-        }
+        let deep = (target == APP).then_some("--deep");
         run_status(
-            cmd.args(["--strict", "--verbose=2"])
-                .arg(stage.join(target)),
+            cmd!(sh, "codesign --verify {deep...} --strict --verbose=2").arg(stage.join(target)),
         )?;
     }
     for target in [DESKTOP, DAEMON, CLI] {
         let binary = stage.join(target);
-        let actual = capture_stdout(Command::new("lipo").arg("-archs").arg(&binary))?;
-        if actual.trim() != arch {
-            return Err(TaskError::Validation(format!(
-                "expected {arch} only in {target}, found {}",
-                actual.trim()
-            )));
-        }
-        let links = capture_stdout(
-            Command::new("otool")
-                .env("LC_ALL", "C")
-                .arg("-L")
-                .arg(&binary),
-        )?;
+        let actual = cmd!(sh, "lipo -archs {binary}").read()?;
+        ensure!(
+            actual.trim() == arch,
+            "expected {arch} only in {target}, found {}",
+            actual.trim()
+        );
+        let links = cmd!(sh, "otool -L {binary}").env("LC_ALL", "C").read()?;
         check_libraries(target, &links)?;
     }
     let manifest = stage.join("SHA256SUMS");
     check_manifest(&fs::read_to_string(&manifest).at(&manifest)?)?;
-    run_status(
-        Command::new("shasum")
-            .current_dir(stage)
-            .args(["-a", "256", "-c", "SHA256SUMS"]),
-    )?;
+    {
+        let _dir = sh.push_dir(stage);
+        run_status(cmd!(sh, "shasum -a 256 -c SHA256SUMS"))?;
+    }
     isolation::check(repo_root(), OfflineMode::OfflineThenOnline)?;
     smoke::run(stage, tmp, version, smoke)?;
     println!("Verified Harn {version} ({arch})");
     Ok(())
 }
 
-fn resolve_stage(input: &Path, tmp: &Path) -> Result<PathBuf, TaskError> {
+fn resolve_stage(input: &Path, tmp: &Path) -> Result<PathBuf> {
     let kind = fs::symlink_metadata(input).at(input)?.file_type();
     if kind.is_dir() {
         return fs::canonicalize(input).at(input);
     }
     if !kind.is_file() || input.extension().is_none_or(|ext| ext != "zip") {
-        return Err(TaskError::Validation(format!(
+        bail!(
             "expected a staged directory or .zip file: {}",
             input.display()
-        )));
+        );
     }
     let archive = std::path::absolute(input).at(input)?;
     let sidecar = archive.with_added_extension("sha256");
     if sidecar.try_exists().at(&sidecar)?
         && fs::read(&sidecar).at(&sidecar)? != archive_checksum(&archive)?.as_bytes()
     {
-        return Err(TaskError::Validation(format!(
-            "archive checksum mismatch: {}",
-            sidecar.display()
-        )));
+        bail!("archive checksum mismatch: {}", sidecar.display());
     }
     let out = tmp.join("archive");
-    run_status(
-        Command::new("ditto")
-            .args(["-x", "-k"])
-            .arg(archive)
-            .arg(&out),
-    )?;
+    let sh = Shell::new()?;
+    run_status(cmd!(sh, "ditto -x -k {archive} {out}"))?;
     single_directory(&out)
 }
 
-fn single_directory(out: &Path) -> Result<PathBuf, TaskError> {
+fn single_directory(out: &Path) -> Result<PathBuf> {
     let mut entries = fs::read_dir(out).at(out)?;
     if let Some(entry) = entries.next().transpose().at(out)?
         && entries.next().transpose().at(out)?.is_none()
@@ -160,12 +143,10 @@ fn single_directory(out: &Path) -> Result<PathBuf, TaskError> {
     {
         return Ok(entry.path());
     }
-    Err(TaskError::Validation(
-        "expected one non-symlink top-level archive directory".into(),
-    ))
+    bail!("expected one non-symlink top-level archive directory")
 }
 
-fn check_layout(stage: &Path) -> Result<(), TaskError> {
+fn check_layout(stage: &Path) -> Result<()> {
     let expected: BTreeSet<_> = PAYLOAD_FILES
         .into_iter()
         .chain(DIRECTORIES)
@@ -177,14 +158,12 @@ fn check_layout(stage: &Path) -> Result<(), TaskError> {
     if actual != expected {
         let missing: Vec<_> = expected.difference(&actual).collect();
         let extra: Vec<_> = actual.difference(&expected).collect();
-        return Err(TaskError::Validation(format!(
-            "unexpected archive contents: missing {missing:?}, extra {extra:?}"
-        )));
+        bail!("unexpected archive contents: missing {missing:?}, extra {extra:?}");
     }
     Ok(())
 }
 
-fn walk(stage: &Path, relative: &Path, actual: &mut BTreeSet<PathBuf>) -> Result<(), TaskError> {
+fn walk(stage: &Path, relative: &Path, actual: &mut BTreeSet<PathBuf>) -> Result<()> {
     let dir = stage.join(relative);
     for entry in fs::read_dir(&dir).at(&dir)? {
         let entry = entry.at(&dir)?;
@@ -192,26 +171,20 @@ fn walk(stage: &Path, relative: &Path, actual: &mut BTreeSet<PathBuf>) -> Result
         let name = relative.join(entry.file_name());
         let kind = fs::symlink_metadata(&path).at(&path)?.file_type();
         if !kind.is_file() && !kind.is_dir() {
-            return Err(TaskError::Validation(format!(
-                "unexpected link or special file: {}",
-                name.display()
-            )));
+            bail!("unexpected link or special file: {}", name.display());
         }
         if kind.is_dir() && DIRECTORIES.iter().any(|dir| name == Path::new(dir)) {
             walk(stage, &name, actual)?;
         } else if kind.is_dir() {
-            return Err(TaskError::Validation(format!(
-                "unexpected directory: {}",
-                name.display()
-            )));
+            bail!("unexpected directory: {}", name.display());
         }
         actual.insert(name);
     }
     Ok(())
 }
 
-fn check_plist(path: &Path, version: &str) -> Result<(), TaskError> {
-    run_status(Command::new("plutil").arg("-lint").arg(path))?;
+fn check_plist(sh: &Shell, path: &Path, version: &str) -> Result<()> {
+    run_status(cmd!(sh, "plutil -lint {path}"))?;
     for (key, kind, expected) in [
         ("CFBundleExecutable", None, "harn-desktop"),
         ("CFBundleIconFile", None, "Harn"),
@@ -220,15 +193,13 @@ fn check_plist(path: &Path, version: &str) -> Result<(), TaskError> {
     ] {
         let actual = extract(path, key, kind)?;
         if actual != expected {
-            return Err(TaskError::Validation(format!(
-                "{key}: expected {expected:?}, found {actual:?}"
-            )));
+            bail!("{key}: expected {expected:?}, found {actual:?}");
         }
     }
     Ok(())
 }
 
-fn extract(path: &Path, key: &str, kind: Option<&str>) -> Result<String, TaskError> {
+fn extract(path: &Path, key: &str, kind: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("plutil");
     cmd.args(["-extract", key, "raw"]);
     if let Some(kind) = kind {
@@ -241,24 +212,22 @@ fn extract(path: &Path, key: &str, kind: Option<&str>) -> Result<String, TaskErr
     Ok(value)
 }
 
-fn scan_binary(bytes: &[u8]) -> Result<(), TaskError> {
+fn scan_binary(bytes: &[u8]) -> Result<()> {
     for marker in DEBUG_MARKERS {
         if bytes.windows(marker.len()).any(|window| window == marker) {
-            return Err(TaskError::Validation(format!(
+            bail!(
                 "desktop contains development marker {}",
                 String::from_utf8_lossy(marker)
-            )));
+            );
         }
     }
     Ok(())
 }
 
-fn check_libraries(target: &str, output: &str) -> Result<(), TaskError> {
+fn check_libraries(target: &str, output: &str) -> Result<()> {
     let mut lines = output.lines().skip(1).peekable();
     if lines.peek().is_none() {
-        return Err(TaskError::Validation(format!(
-            "no dynamic libraries found for {target}"
-        )));
+        bail!("no dynamic libraries found for {target}");
     }
     for line in lines {
         let path = line.trim().split(" (").next().unwrap_or_default();
@@ -266,9 +235,7 @@ fn check_libraries(target: &str, output: &str) -> Result<(), TaskError> {
             .iter()
             .any(|prefix| path.starts_with(prefix))
         {
-            return Err(TaskError::Validation(format!(
-                "non-system dependency in {target}: {path}"
-            )));
+            bail!("non-system dependency in {target}: {path}");
         }
         if target != DESKTOP
             && path.split('/').any(|part| {
@@ -276,15 +243,13 @@ fn check_libraries(target: &str, output: &str) -> Result<(), TaskError> {
                     .is_some_and(|name| GUI_FRAMEWORKS.contains(&name))
             })
         {
-            return Err(TaskError::Validation(format!(
-                "graphics dependency in {target}: {path}"
-            )));
+            bail!("graphics dependency in {target}: {path}");
         }
     }
     Ok(())
 }
 
-fn check_manifest(manifest: &str) -> Result<(), TaskError> {
+fn check_manifest(manifest: &str) -> Result<()> {
     // shasum -c skips malformed lines, so check every entry before invoking it.
     let mut lines = manifest.split_terminator('\n');
     for expected in PAYLOAD_FILES {
@@ -299,13 +264,11 @@ fn check_manifest(manifest: &str) -> Result<(), TaskError> {
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             });
         if !valid {
-            return Err(TaskError::Validation(format!(
-                "expected lowercase SHA-256 and two spaces before {expected} in SHA256SUMS"
-            )));
+            bail!("expected lowercase SHA-256 and two spaces before {expected} in SHA256SUMS");
         }
     }
     if lines.next().is_some() {
-        return Err(TaskError::Validation("extra lines in SHA256SUMS".into()));
+        bail!("extra lines in SHA256SUMS");
     }
     Ok(())
 }

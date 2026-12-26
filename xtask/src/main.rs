@@ -7,111 +7,136 @@ mod macos;
 mod process;
 mod workspace;
 
-use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Result;
+use clap::{CommandFactory, Parser, Subcommand};
+
 use dev::{BuildProfile, CheckScope};
-use error::TaskError;
 use isolation::OfflineMode;
 use macos::GuiSmokeMode;
 
-/// Lists the supported task syntax, including the desktop argument boundary.
-const HELP: &str = "Usage: cargo xtask <command>
+/// Runs Harn development, verification and release tasks.
+#[derive(Debug, Parser)]
+#[command(bin_name = "cargo xtask")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
 
-  desktop [--release] [-- <harn-desktop args...>]
-  package-macos
-  verify-macos [--skip-gui-smoke] [ARCHIVE_OR_STAGE_DIR]
-  check-isolation [--offline]
-  check [--rust-only | --web-only]
-  update-ts
-  help | --help | -h";
-
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
-    Help,
-    Desktop(BuildProfile, Vec<OsString>),
+    /// Builds the daemon and launches the desktop app.
+    Desktop {
+        /// Builds both binaries in release mode.
+        #[arg(long)]
+        release: bool,
+
+        /// Forwards arguments after -- to harn-desktop.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// Builds and signs the macOS distribution.
     PackageMacos,
-    VerifyMacos(GuiSmokeMode, Option<PathBuf>),
-    CheckIsolation(OfflineMode),
-    Check(CheckScope),
+    /// Verifies a macOS archive or staged distribution.
+    VerifyMacos {
+        /// Skips desktop launch but still tests the CLI and daemon.
+        #[arg(long)]
+        skip_gui_smoke: bool,
+
+        /// Defaults to the archive for the current version and architecture.
+        #[arg(value_name = "ARCHIVE_OR_STAGE_DIR")]
+        path: Option<PathBuf>,
+    },
+    /// Checks dependency isolation between the desktop and headless crates.
+    CheckIsolation {
+        /// Requires all dependencies to be cached locally.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Runs Rust and Web checks.
+    Check {
+        /// Skips the Web checks.
+        #[arg(long, conflicts_with = "web_only")]
+        rust_only: bool,
+
+        /// Skips the Rust checks.
+        #[arg(long)]
+        web_only: bool,
+    },
+    /// Regenerates TypeScript bindings from the protocol crate.
     UpdateTs,
 }
 
-fn parse(args: &[OsString]) -> Result<Command, TaskError> {
-    let Some((task, rest)) = args.split_first() else {
-        return Ok(Command::Help);
+fn run(cli: Cli) -> Result<()> {
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        return Ok(());
     };
-    let invalid =
-        || TaskError::Validation(format!("invalid command or arguments {args:?}\n{HELP}"));
-    match (task.to_str(), rest) {
-        (Some("help" | "--help" | "-h"), []) => Ok(Command::Help),
-        (Some("desktop"), args) => {
-            let (profile, args) = match args {
-                [flag, tail @ ..] if flag == "--release" => (BuildProfile::Release, tail),
-                _ => (BuildProfile::Debug, args),
-            };
-            match args {
-                [] => Ok(Command::Desktop(profile, Vec::new())),
-                [separator, tail @ ..] if separator == "--" => {
-                    Ok(Command::Desktop(profile, tail.to_vec()))
-                }
-                _ => Err(invalid()),
-            }
-        }
-        (Some("package-macos"), []) => Ok(Command::PackageMacos),
-        (Some("verify-macos"), args) => {
-            let mut smoke = GuiSmokeMode::Run;
-            let mut path = None;
-            for arg in args {
-                if arg == "--skip-gui-smoke" && smoke == GuiSmokeMode::Run {
-                    smoke = GuiSmokeMode::Skip;
-                } else if path.is_none()
-                    && !arg.is_empty()
-                    && !arg.as_encoded_bytes().starts_with(b"-")
-                {
-                    path = Some(PathBuf::from(arg));
-                } else {
-                    return Err(invalid());
-                }
-            }
-            Ok(Command::VerifyMacos(smoke, path))
-        }
-        (Some("check-isolation"), []) => Ok(Command::CheckIsolation(OfflineMode::Online)),
-        (Some("check-isolation"), [flag]) if flag == "--offline" => {
-            Ok(Command::CheckIsolation(OfflineMode::Offline))
-        }
-        (Some("check"), []) => Ok(Command::Check(CheckScope::All)),
-        (Some("check"), [flag]) if flag == "--rust-only" => {
-            Ok(Command::Check(CheckScope::RustOnly))
-        }
-        (Some("check"), [flag]) if flag == "--web-only" => Ok(Command::Check(CheckScope::WebOnly)),
-        (Some("update-ts"), []) => Ok(Command::UpdateTs),
-        _ => Err(invalid()),
-    }
-}
-
-fn run(command: Command) -> Result<(), TaskError> {
     match command {
-        Command::Help => {
-            println!("{HELP}");
-            Ok(())
+        Command::Desktop { release, args } => {
+            let profile = if release {
+                BuildProfile::Release
+            } else {
+                BuildProfile::Debug
+            };
+            dev::desktop(profile, &args)
         }
-        Command::Desktop(profile, args) => dev::desktop(profile, &args),
         Command::PackageMacos => macos::package_macos(),
-        Command::VerifyMacos(smoke, path) => macos::verify_macos(smoke, path),
-        Command::CheckIsolation(mode) => isolation::check(process::repo_root(), mode),
-        Command::Check(scope) => dev::check(scope),
+        Command::VerifyMacos {
+            skip_gui_smoke,
+            path,
+        } => {
+            let smoke = if skip_gui_smoke {
+                GuiSmokeMode::Skip
+            } else {
+                GuiSmokeMode::Run
+            };
+            macos::verify_macos(smoke, path)
+        }
+        Command::CheckIsolation { offline } => {
+            let mode = if offline {
+                OfflineMode::Offline
+            } else {
+                OfflineMode::Online
+            };
+            isolation::check(process::repo_root(), mode)
+        }
+        Command::Check {
+            rust_only,
+            web_only,
+        } => {
+            let scope = if rust_only {
+                CheckScope::RustOnly
+            } else if web_only {
+                CheckScope::WebOnly
+            } else {
+                CheckScope::All
+            };
+            dev::check(scope)
+        }
         Command::UpdateTs => dev::update_ts(),
     }
 }
 
 fn main() -> ExitCode {
-    match parse(&env::args_os().skip(1).collect::<Vec<_>>()).and_then(run) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return if err.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("xtask: {error}");
+            eprintln!("xtask: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -120,84 +145,109 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     //! Checks accepted command lines and rejects unconsumed arguments.
-    use super::{BuildProfile, CheckScope, Command, GuiSmokeMode, OfflineMode, TaskError, parse};
+    use std::os::unix::ffi::OsStringExt;
 
-    fn cli(input: &str) -> Result<Command, TaskError> {
-        parse(&input.split_whitespace().map(Into::into).collect::<Vec<_>>())
+    use super::{Cli, Command, OsString, Parser};
+
+    fn cli(input: &str) -> Result<Command, clap::Error> {
+        Cli::try_parse_from(std::iter::once("xtask").chain(input.split_whitespace()))
+            .map(|cli| cli.command.unwrap())
+    }
+
+    #[test]
+    fn help_is_successful_with_or_without_a_command() {
+        assert!(Cli::try_parse_from(["xtask"]).unwrap().command.is_none());
+        for input in ["help", "--help", "-h", "check --help", "help desktop"] {
+            assert_eq!(
+                cli(input).unwrap_err().kind(),
+                clap::error::ErrorKind::DisplayHelp
+            );
+        }
     }
 
     #[test]
     fn accepts_tasks_and_scopes() {
-        for help in ["", "help", "--help", "-h"] {
-            assert_eq!(cli(help).unwrap(), Command::Help);
-        }
         assert_eq!(cli("package-macos").unwrap(), Command::PackageMacos);
         assert_eq!(cli("update-ts").unwrap(), Command::UpdateTs);
-        assert_eq!(cli("check").unwrap(), Command::Check(CheckScope::All));
-        assert_eq!(
-            cli("check --rust-only").unwrap(),
-            Command::Check(CheckScope::RustOnly)
-        );
-        assert_eq!(
-            cli("check --web-only").unwrap(),
-            Command::Check(CheckScope::WebOnly)
-        );
+        for (input, rust_only, web_only) in [
+            ("check", false, false),
+            ("check --rust-only", true, false),
+            ("check --web-only", false, true),
+        ] {
+            assert_eq!(
+                cli(input).unwrap(),
+                Command::Check {
+                    rust_only,
+                    web_only
+                }
+            );
+        }
         assert_eq!(
             cli("check-isolation").unwrap(),
-            Command::CheckIsolation(OfflineMode::Online)
+            Command::CheckIsolation { offline: false }
         );
         assert_eq!(
             cli("check-isolation --offline").unwrap(),
-            Command::CheckIsolation(OfflineMode::Offline)
+            Command::CheckIsolation { offline: true }
         );
     }
 
     #[test]
     fn desktop_forwards_only_after_separator() {
-        assert_eq!(
-            cli("desktop").unwrap(),
-            Command::Desktop(BuildProfile::Debug, vec![])
-        );
+        for input in ["desktop", "desktop --"] {
+            assert_eq!(
+                cli(input).unwrap(),
+                Command::Desktop {
+                    release: false,
+                    args: vec![]
+                }
+            );
+        }
         assert_eq!(
             cli("desktop -- --release").unwrap(),
-            Command::Desktop(BuildProfile::Debug, vec!["--release".into()])
+            Command::Desktop {
+                release: false,
+                args: vec!["--release".into()]
+            }
         );
+        let raw = OsString::from_vec(vec![0xff]);
+        let cli = Cli::try_parse_from([
+            "xtask".into(),
+            "desktop".into(),
+            "--release".into(),
+            "--".into(),
+            "--help".into(),
+            "a b".into(),
+            raw.clone(),
+        ])
+        .unwrap();
         assert_eq!(
-            parse(&[
-                "desktop".into(),
-                "--release".into(),
-                "--".into(),
-                "--help".into(),
-                "a b".into()
-            ])
-            .unwrap(),
-            Command::Desktop(BuildProfile::Release, vec!["--help".into(), "a b".into()])
+            cli.command.unwrap(),
+            Command::Desktop {
+                release: true,
+                args: vec!["--help".into(), "a b".into(), raw]
+            }
         );
     }
 
     #[test]
     fn verification_accepts_optional_archive_and_gui_flag() {
-        assert_eq!(
-            cli("verify-macos").unwrap(),
-            Command::VerifyMacos(GuiSmokeMode::Run, None)
-        );
-        assert_eq!(
-            cli("verify-macos --skip-gui-smoke").unwrap(),
-            Command::VerifyMacos(GuiSmokeMode::Skip, None)
-        );
-        assert_eq!(
-            cli("verify-macos stage").unwrap(),
-            Command::VerifyMacos(GuiSmokeMode::Run, Some("stage".into()))
-        );
-        for input in [
-            "verify-macos --skip-gui-smoke a.zip",
-            "verify-macos a.zip --skip-gui-smoke",
+        for (input, skip_gui_smoke, path) in [
+            ("verify-macos", false, None),
+            ("verify-macos --skip-gui-smoke", true, None),
+            ("verify-macos stage", false, Some("stage")),
+            ("verify-macos --skip-gui-smoke a.zip", true, Some("a.zip")),
+            ("verify-macos a.zip --skip-gui-smoke", true, Some("a.zip")),
         ] {
             assert_eq!(
                 cli(input).unwrap(),
-                Command::VerifyMacos(GuiSmokeMode::Skip, Some("a.zip".into()))
+                Command::VerifyMacos {
+                    skip_gui_smoke,
+                    path: path.map(Into::into)
+                }
             );
         }
+        assert!(Cli::try_parse_from(["xtask", "verify-macos", ""]).is_err());
     }
 
     #[test]

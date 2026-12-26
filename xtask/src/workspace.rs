@@ -1,58 +1,29 @@
 //! Resolves workspace metadata, build output and host-specific archive names.
 
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 
-use crate::error::{PathContext, TaskError};
+use anyhow::{Result, bail, ensure};
+
 use crate::process::repo_root;
 
-/// Reads the release version from the root manifest.
-pub(crate) fn version() -> Result<String, TaskError> {
-    let path = repo_root().join("Cargo.toml");
-    let manifest = fs::read_to_string(&path).at(&path)?;
-    parse_version(&manifest).map(str::to_owned)
+/// Uses the version inherited from the workspace for both macOS release tasks.
+pub(crate) fn version() -> Result<&'static str> {
+    let version = env!("CARGO_PKG_VERSION");
+    validate_version(version)?;
+    Ok(version)
 }
 
-fn parse_version(manifest: &str) -> Result<&str, TaskError> {
-    let lines = manifest
-        .lines()
-        .map(|line| line.split('#').next().unwrap_or_default().trim());
-    let version = lines
-        .skip_while(|line| *line != "[workspace.package]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['))
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == "version").then_some(value.trim())
-        })
-        .ok_or_else(|| {
-            TaskError::Validation("missing [workspace.package] version in Cargo.toml".into())
-        })?;
-    let invalid = || {
-        TaskError::Validation(format!(
-            "expected MAJOR.MINOR.PATCH in Cargo.toml, found {version}"
-        ))
-    };
-    let value = version
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| {
-            version
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
-        })
-        .ok_or_else(invalid)?;
-    let mut parts = value.split('.');
-    if !(0..3).all(|_| {
-        parts
+fn validate_version(version: &str) -> Result<()> {
+    let mut parts = version.split('.');
+    ensure!(
+        (0..3).all(|_| parts
             .next()
-            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    }) || parts.next().is_some()
-    {
-        return Err(invalid());
-    }
-    Ok(value)
+            .is_some_and(|part| { !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) }))
+            && parts.next().is_none(),
+        "expected MAJOR.MINOR.PATCH in Cargo.toml, found {version}"
+    );
+    Ok(())
 }
 
 /// Resolves relative Cargo target directories from the workspace root.
@@ -65,13 +36,11 @@ pub(crate) fn target_dir() -> PathBuf {
 }
 
 /// Translates the Rust architecture to the spelling used by lipo.
-pub(crate) fn macos_arch() -> Result<&'static str, TaskError> {
+pub(crate) fn macos_arch() -> Result<&'static str> {
     match env::consts::ARCH {
         "aarch64" => Ok("arm64"),
         "x86_64" => Ok("x86_64"),
-        arch => Err(TaskError::Validation(format!(
-            "unsupported macOS architecture {arch}"
-        ))),
+        arch => bail!("unsupported macOS architecture {arch}"),
     }
 }
 
@@ -86,19 +55,12 @@ pub(crate) fn archive_path(version: &str, arch: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    //! Exercises the supported workspace manifest syntax.
-    use super::parse_version;
-
-    #[test]
-    fn reads_only_the_workspace_package() {
-        let manifest = "[package]\nversion = \"1.0.0\"\n[workspace.package]\n  version= \"2.10.9\" # release\n[dependencies]";
-        assert_eq!(parse_version(manifest).unwrap(), "2.10.9");
-        assert!(parse_version("[package]\nversion=\"1.0.0\"").is_err());
-        assert!(parse_version("[workspace.package]\n[other]\nversion=\"1.0.0\"").is_err());
-    }
+    //! Checks the numeric version required by the release bundle.
+    use super::validate_version;
 
     #[test]
     fn requires_three_ascii_numeric_components() {
+        validate_version("2.10.9").unwrap();
         for value in [
             "",
             "1",
@@ -111,10 +73,7 @@ mod tests {
             "１.2.3",
             "1.2.+3",
         ] {
-            assert!(
-                parse_version(&format!("[workspace.package]\nversion = \"{value}\"")).is_err(),
-                "{value}"
-            );
+            assert!(validate_version(value).is_err(), "{value}");
         }
     }
 }

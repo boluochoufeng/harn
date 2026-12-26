@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-use crate::error::TaskError;
-use crate::process::{capture_stdout, cargo_bin};
+use anyhow::{Result, ensure};
+
+use crate::process::{CommandError, capture_stdout, cargo_bin};
 
 /// Identifies the three packages that must build without graphics dependencies.
 const HEADLESS_PACKAGES: [&str; 3] = ["harn-daemon", "harn-cli", "harn-client"];
@@ -49,7 +50,7 @@ pub(crate) enum OfflineMode {
 }
 
 /// Checks both directions of the desktop and daemon dependency boundary.
-pub(crate) fn check(root: &Path, mode: OfflineMode) -> Result<(), TaskError> {
+pub(crate) fn check(root: &Path, mode: OfflineMode) -> Result<()> {
     let headless = tree(root, &HEADLESS_PACKAGES, mode)?;
     let desktop = tree(root, &["harn-desktop"], mode)?;
     validate(&headless, &desktop)?;
@@ -57,7 +58,7 @@ pub(crate) fn check(root: &Path, mode: OfflineMode) -> Result<(), TaskError> {
     Ok(())
 }
 
-fn tree(root: &Path, packages: &[&str], mode: OfflineMode) -> Result<String, TaskError> {
+fn tree(root: &Path, packages: &[&str], mode: OfflineMode) -> Result<String> {
     let mut cmd = Command::new(cargo_bin());
     cmd.current_dir(root).args(["tree", "--locked"]);
     if mode != OfflineMode::Online {
@@ -68,7 +69,7 @@ fn tree(root: &Path, packages: &[&str], mode: OfflineMode) -> Result<String, Tas
     }
     cmd.args(["--prefix", "none"]);
     match capture_stdout(&mut cmd) {
-        Err(err @ TaskError::Command { .. }) if mode == OfflineMode::OfflineThenOnline => {
+        Err(err) if mode == OfflineMode::OfflineThenOnline && err.is::<CommandError>() => {
             eprintln!("{err}\nRetrying cargo tree online");
             tree(root, packages, OfflineMode::Online)
         }
@@ -82,12 +83,13 @@ fn crate_names(tree: &str) -> BTreeSet<&str> {
         .collect()
 }
 
-fn validate(headless: &str, desktop: &str) -> Result<(), TaskError> {
+fn validate(headless: &str, desktop: &str) -> Result<()> {
     let headless = crate_names(headless);
     let desktop = crate_names(desktop);
-    if headless.is_empty() || desktop.is_empty() {
-        return Err(TaskError::Validation("empty dependency tree".into()));
-    }
+    ensure!(
+        !headless.is_empty() && !desktop.is_empty(),
+        "empty dependency tree"
+    );
     let offenders: Vec<_> = headless
         .into_iter()
         .filter(|name| {
@@ -96,18 +98,16 @@ fn validate(headless: &str, desktop: &str) -> Result<(), TaskError> {
                 .any(|prefix| name.starts_with(prefix))
         })
         .collect();
-    if !offenders.is_empty() {
-        return Err(TaskError::Validation(format!(
-            "graphics dependencies in {}: {}",
-            HEADLESS_PACKAGES.join(", "),
-            offenders.join(", ")
-        )));
-    }
-    if desktop.contains("harn-daemon") {
-        return Err(TaskError::Validation(
-            "harn-desktop must communicate with harn-daemon over RPC".into(),
-        ));
-    }
+    ensure!(
+        offenders.is_empty(),
+        "graphics dependencies in {}: {}",
+        HEADLESS_PACKAGES.join(", "),
+        offenders.join(", ")
+    );
+    ensure!(
+        !desktop.contains("harn-daemon"),
+        "harn-desktop must communicate with harn-daemon over RPC"
+    );
     Ok(())
 }
 
