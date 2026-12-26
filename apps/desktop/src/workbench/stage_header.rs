@@ -257,7 +257,7 @@ impl WorkbenchView {
                             .id("stage-breadcrumb")
                             .aria_label(text.clone())
                             .test_support()
-                            .flex_shrink_0()
+                            .min_w_0()
                             .max_w(px(MAX_BREADCRUMB_WIDTH_PX))
                             .text_size(px(12.))
                             .truncate()

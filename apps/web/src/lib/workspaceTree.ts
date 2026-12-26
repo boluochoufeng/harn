@@ -1,4 +1,4 @@
-import type { Thread, Workspace, WorkspaceId } from "@/generated/protocol";
+import type { Workspace, WorkspaceId } from "@/generated/protocol";
 
 /**
  * Collects all recursive descendants of `rootId` in breadth-first (parent-before-child) order,
@@ -89,30 +89,8 @@ export function orderProjectWorkspaces(projectWorkspaces: Workspace[]): OrderedW
   return result;
 }
 
-export function getWorkspaceDisplayTitle(
-  ws: Workspace,
-  isRoot: boolean,
-  wsThreads: readonly Thread[],
-): string {
-  const trimmedName = ws.name.trim();
-  if (!isRoot && trimmedName.length > 0 && trimmedName !== ws.branch_or_change) {
-    return trimmedName;
-  }
-  let firstUserThread: Thread | null = null;
-  for (const thread of wsThreads) {
-    if (thread.role.kind !== "user") continue;
-    if (
-      firstUserThread === null ||
-      thread.created_at_ms < firstUserThread.created_at_ms ||
-      (thread.created_at_ms === firstUserThread.created_at_ms &&
-        thread.id.localeCompare(firstUserThread.id) < 0)
-    ) {
-      firstUserThread = thread;
-    }
-  }
-  const threadTitle = firstUserThread?.title.trim();
-  if (threadTitle) return threadTitle;
-  return trimmedName || ws.branch_or_change;
+export function getWorkspaceDisplayTitle(ws: Workspace): string {
+  return ws.name.trim() || ws.branch_or_change;
 }
 
 export function sameWorkspaceIds(a: readonly WorkspaceId[], b: readonly WorkspaceId[]): boolean {

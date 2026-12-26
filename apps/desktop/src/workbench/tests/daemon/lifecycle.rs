@@ -794,6 +794,75 @@ fn menu_buttons_and_context_menus_preserve_selection_and_focus(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn sidebar_threads_support_cross_workspace_select_collapse_and_deletion(cx: &mut TestAppContext) {
+    let mut d = Desktop::open(cx);
+    d.wait("sidebar-thread-Build");
+    d.wait("sidebar-thread-Review");
+
+    // Add a thread inside the inactive child worktree so we can exercise cross-workspace actions.
+    let mut child_thread = live_snapshot()["threads"][0].clone();
+    child_thread["id"] = json!("ChildTask");
+    child_thread["workspace_id"] = json!("child");
+    child_thread["title"] = json!("ChildTask");
+    d.change(json!({"kind":"thread_upserted","thread":child_thread}));
+    d.wait("sidebar-thread-ChildTask");
+
+    // 1. Clicking a thread row under an inactive workspace switches both workspace and thread.
+    d.click("sidebar-thread-ChildTask");
+    d.active_thread("ChildTask");
+    d.cx.update(|_, cx| {
+        assert_eq!(
+            d.view
+                .read(cx)
+                .daemon_state()
+                .navigation
+                .active_workspace
+                .as_ref()
+                .map(|id| id.as_str()),
+            Some("child")
+        );
+    });
+
+    // 2. Deleting a thread inside an inactive workspace via its sidebar hover menu preserves selection.
+    d.click("sidebar-thread-menu-Review");
+    assert!(d.has("popup-menu"));
+    d.key("down");
+    d.key("enter");
+    d.active_thread("ChildTask");
+    d.click("form-confirm");
+    let req = d.request("thread.delete");
+    assert_eq!(req.params.as_ref().unwrap()["thread_id"], "Review");
+    d.ok(req, json!({"deleted":true}));
+    d.change(json!({"kind":"thread_removed","thread_id":"Review","workspace_id":"main","detached_child_ids":[]}));
+    d.closed();
+    assert!(!d.has("sidebar-thread-Review"));
+    d.active_thread("ChildTask");
+
+    // 3. Collapsing and expanding a workspace toggles its sidebar thread rows without switching selection.
+    d.click("ws-toggle-main");
+    assert!(!d.has("sidebar-thread-Build"));
+    assert!(element_label(&mut d.cx, "ws-row-main").contains("1 thread"));
+    d.active_thread("ChildTask");
+    d.click("ws-toggle-main");
+    d.wait("sidebar-thread-Build");
+    assert!(!element_label(&mut d.cx, "ws-row-main").contains("1 thread"));
+
+    // 4. Right-clicking a sidebar thread row opens the delete flow directly.
+    d.cx.update(|w, cx| w.right_click("sidebar-thread-Build", cx));
+    draw_frame(&mut d.cx);
+    assert!(d.has("popup-menu"));
+    d.key("down");
+    d.key("enter");
+    d.click("form-confirm");
+    let req = d.request("thread.delete");
+    assert_eq!(req.params.as_ref().unwrap()["thread_id"], "Build");
+    d.ok(req, json!({"deleted":true}));
+    d.change(json!({"kind":"thread_removed","thread_id":"Build","workspace_id":"main","detached_child_ids":[]}));
+    d.closed();
+    assert!(!d.has("sidebar-thread-Build"));
+}
+
+#[gpui_kit::test]
 fn no_resurrection_or_stolen_selection_after_late_create(cx: &mut TestAppContext) {
     let mut d = Desktop::open(cx);
     for close in [true, false] {

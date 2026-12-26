@@ -94,6 +94,8 @@ pub(crate) struct NavigationState {
     return_priority_thread: Option<ThreadId>,
     /// Holds only projects explicitly collapsed by the user.
     pub(crate) collapsed_projects: HashSet<ProjectId>,
+    /// Holds only workspaces whose sidebar thread list was explicitly collapsed by the user.
+    pub(crate) collapsed_workspaces: HashSet<WorkspaceId>,
 }
 
 impl NavigationState {
@@ -161,6 +163,8 @@ impl NavigationState {
         self.new_drafts.retain(|w| c.workspace(w).is_some());
         self.collapsed_projects
             .retain(|id| !removed.projects.contains(id));
+        self.collapsed_workspaces
+            .retain(|id| !removed.workspaces.contains(id));
         self.active_thread_by_workspace
             .retain(|w, t| !removed.workspaces.contains(w) && !removed.threads.contains(t));
         if self

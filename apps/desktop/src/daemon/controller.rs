@@ -585,6 +585,21 @@ impl<V: 'static> DaemonController<V> {
         }
     }
 
+    /// Switches directly to a sidebar thread across workspaces when it still belongs to the row.
+    pub(crate) fn select_workspace_thread(
+        &mut self,
+        workspace: &harn_protocol::WorkspaceId,
+        id: &harn_protocol::ThreadId,
+        cx: &mut Context<V>,
+    ) {
+        if let Some(thread) = self.status.catalog.as_ref().and_then(|c| c.thread(id))
+            && &thread.workspace_id == workspace
+        {
+            self.status.navigation.select_thread(thread);
+            self.sync_history(cx);
+        }
+    }
+
     /// Initiates an explicit disconnect, returning `true` if state transitioned.
     pub(crate) fn disconnect(&mut self) -> bool {
         if self.stopping() {

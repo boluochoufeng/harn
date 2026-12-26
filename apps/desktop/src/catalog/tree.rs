@@ -52,23 +52,14 @@ impl CatalogState {
                 .any(|p| p.id == w.project_id && p.root_workspace_id == w.id)
     }
 
-    /// Derives the sidebar title from a custom name or the earliest user conversation.
+    /// Derives the sidebar label from the workspace's own name, falling back to its branch.
     pub(crate) fn title<'a>(&'a self, w: &'a Workspace) -> &'a str {
         let name = w.name.trim();
-        if !self.is_root(w) && !name.is_empty() && name != w.branch_or_change {
-            return name;
+        if name.is_empty() {
+            &w.branch_or_change
+        } else {
+            name
         }
-        self.threads
-            .iter()
-            .filter(|t| t.workspace_id == w.id && t.role == ThreadRole::User)
-            .min_by_key(|t| (t.created_at_ms, &t.id))
-            .map(|t| t.title.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if name.is_empty() {
-                &w.branch_or_change
-            } else {
-                name
-            })
     }
 
     /// Nests only workers whose user parent appears in the same tab strip.

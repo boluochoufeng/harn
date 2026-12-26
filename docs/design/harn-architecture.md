@@ -261,7 +261,7 @@ sequenceDiagram
 
 现有 Web 工作台的布局采用 **空间优先 + 键盘聚焦**：
 - **注意力跳转（无顶部 Focus Bar 导航栏）**：保留后端 `FocusCounts` 统计与侧栏工作区聚合状态点，不设冗余的顶部 Focus Bar；用户通过 **`Mod+J` / `Mod+[`** 在待审批/出错/已完成线程间循环跳转与原位返回，或通过 **`Mod+K`（Search & Jump）** 置顶检索待处理线程，绝不打乱左侧空间顺序。
-- **左侧空间侧栏（Spatial Sidebar）**：按 `Environment → Project → Workspace`（支持 `parent_workspace_id` 树形缩进）固定排布，保住空间肌肉记忆；左下角常驻多账号配额 HUD 与 Settings 入口。
+- **左侧空间侧栏（Spatial Sidebar）**：按 `Environment → Project → Workspace → Thread`（支持 `parent_workspace_id` 树形缩进、Workspace 级线程展开/折叠、子 Worker 缩排以及直接点选跨工作区切换与右键/`⋯` 删除线程）固定排布，保住空间肌肉记忆；左下角常驻多账号配额 HUD 与 Settings 入口。
 - **主工作区（Workspace Stage）**：
   - 顶部 `1:N` Thread 标签栏（支持多 Agent 与 1 层子 Worker 缩排、标签右键 / Thread actions / `Mod+K` 中的空闲线程删除 `Delete thread...`、Diff 面板开关与后续 Hand Off 入口）；右侧边缘 `TurnTickRail` 提供 Turn 跳转；
   - 双视图协同：**结构化 Chat 流**（Turn 文档流、`WorkRail` 轨迹、内联审批与底部追问坞 `QuestionDock`、`Edited N file(s)` 本轮改动卡、`Queue next` 持久化排队、`Mod+F` 会话内检索）+ **右侧多实例 Side Panes / Inspector 面板**（`Changes / Diff` 审阅的 `Working tree` / `Against base`、双侧行级/范围批注与批量发回任意 Thread 含双向精确跳转，以及 `LauncherPane` 与后续接真的附属 Shell / 反代预览面板）。

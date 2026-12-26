@@ -2376,7 +2376,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     });
     render(<App transport={transport} />);
     const sidebar = within(await screen.findByLabelText("Spatial Sidebar"));
-    await sidebar.findByText("First conversation");
+    await waitFor(() => {
+      expect(sidebar.getAllByText(workspace.name).length).toBeGreaterThanOrEqual(2);
+    });
+    expect(sidebar.getAllByText("First conversation")).toHaveLength(2);
     act(() =>
       transport.pushCatalogChanged({
         kind: "thread_upserted",
@@ -2396,9 +2399,10 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
       { state: "idle" },
     ] as const) {
       act(() => transport.pushThreadStatus(second.id, status));
-      expect(sidebar.getByText(first.title)).toBeInTheDocument();
+      expect(sidebar.getAllByText(workspace.name).length).toBeGreaterThanOrEqual(2);
       expect(sidebar.getByText(linked.name)).toBeInTheDocument();
-      expect(sidebar.queryByText("Worker conversation")).toBeNull();
+      expect(sidebar.getAllByText(first.title)).toHaveLength(2);
+      expect(sidebar.getByText("Worker conversation")).toBeInTheDocument();
     }
   });
 
@@ -7067,9 +7071,9 @@ describe("Live Gate 1 mode without MockTransport extensions", () => {
     expect(listCalls()).toEqual([]);
 
     fireEvent.click(
-      within(screen.getByLabelText("Spatial Sidebar")).getByRole("button", {
-        name: /Pending decision thread/i,
-      }),
+      within(screen.getByLabelText("Spatial Sidebar"))
+        .getByText("Pending decision thread")
+        .closest("button")!,
     );
     expect(
       await screen.findByPlaceholderText("Resolve the pending decision above to continue..."),
@@ -8079,7 +8083,7 @@ describe("thread deletion controls", () => {
       await controller.deleteThread(first.id);
       const { activeThread, threads } = controller.getSnapshot();
       expect(activeThread).toEqual({ ...worker, parent_thread_id: null });
-      expect(getWorkspaceDisplayTitle(workspace, true, threads)).toBe(workspace.name);
+      expect(getWorkspaceDisplayTitle(workspace)).toBe(workspace.name);
       expect(getWorkspaceAggregateStatus(threads)).toBe("ready");
       await controller.deleteThread(second.id);
       expect(controller.getSnapshot()).toMatchObject({

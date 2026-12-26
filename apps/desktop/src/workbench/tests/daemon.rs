@@ -1491,12 +1491,17 @@ fn live_catalog_clicks_resync_and_offline_retention(cx: &mut TestAppContext) {
     assert!(element_label(&mut vcx, "tab-Review").contains("Worker"));
     assert_eq!(
         element_label(&mut vcx, "ws-row-main"),
-        "Build · main · Project folder · 2 tabs · Ready"
+        "main · main · Project folder · Ready"
     );
     assert_eq!(
-        element_label(&mut vcx, "ws-row-child"),
-        "child · child · Idle"
+        element_label(&mut vcx, "sidebar-thread-Build"),
+        "Build · Ready"
     );
+    assert_eq!(
+        element_label(&mut vcx, "sidebar-thread-Review"),
+        "Review · Ready · Worker"
+    );
+    assert_eq!(element_label(&mut vcx, "ws-row-child"), "child · Idle");
     vcx.update(|window, _| {
         assert!(window.find_all("ws-connector-main").is_empty());
         assert_eq!(window.find_all("ws-connector-child").len(), 1);

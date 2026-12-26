@@ -597,6 +597,7 @@ fn stage_header_places_new_tab_and_thread_menu_beside_tabs_across_empty_and_over
 
     // 4. Empty workspace (0 tabs): (+) sits cleanly at the left edge without a stray gap, and (⋯) is hidden.
     d.click("stage-toggle-diff");
+    d.click("ws-toggle-main");
     d.click("ws-row-child");
     d.wait("new-canvas-hero");
     assert!(!d.has("thread-menu"));
@@ -609,5 +610,42 @@ fn stage_header_places_new_tab_and_thread_menu_beside_tabs_across_empty_and_over
     assert!(
         empty_new_tab.left() - stage_bounds.left() <= px(20.),
         "empty workspace (+) should sit near the stage's left padding without an empty strip gap: stage={stage_bounds:?}, new_tab={empty_new_tab:?}"
+    );
+
+    // 5. Minimum supported stage width with collapsed sidebar, long breadcrumb, docked Diff, and tabs.
+    let mut long_ws = live_snapshot()["workspaces"][1].clone();
+    long_ws["id"] = json!("long-branch-ws");
+    long_ws["name"] = json!("very-long-feature-workspace-name");
+    long_ws["branch_or_change"] = json!("feat/very-long-branch-name-that-must-truncate");
+    d.change(json!({"kind":"workspace_upserted","workspace":long_ws}));
+    let mut long_thr = live_snapshot()["threads"][0].clone();
+    long_thr["id"] = json!("LongTab");
+    long_thr["workspace_id"] = json!("long-branch-ws");
+    long_thr["title"] = json!("LongTab");
+    d.change(json!({"kind":"thread_upserted","thread":long_thr}));
+    d.wait("sidebar-thread-LongTab");
+    d.click("sidebar-thread-LongTab");
+    d.wait("tab-LongTab");
+    d.primary("b");
+    d.wait("stage-breadcrumb");
+    d.click("stage-toggle-diff");
+    d.cx.simulate_resize(size(px(820.), px(640.)));
+    draw_frame(&mut d.cx);
+    let (stage_min, breadcrumb, new_tab_min, menu_min, diff_min) = d.cx.update(|w, _| {
+        (
+            w.find("live-stage").bounds(),
+            w.find("stage-breadcrumb").bounds(),
+            w.find("stage-new-tab").bounds(),
+            w.find("thread-menu").bounds(),
+            w.find("stage-toggle-diff").bounds(),
+        )
+    });
+    assert!(
+        breadcrumb.right() <= new_tab_min.left()
+            && new_tab_min.right() <= menu_min.left()
+            && menu_min.right() <= diff_min.left()
+            && diff_min.right() <= stage_min.right(),
+        "collapsed-sidebar header must stay within minimum stage bounds: \
+         stage={stage_min:?}, breadcrumb={breadcrumb:?}, new_tab={new_tab_min:?}, menu={menu_min:?}, diff={diff_min:?}"
     );
 }

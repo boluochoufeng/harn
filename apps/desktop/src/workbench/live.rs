@@ -1,6 +1,6 @@
 //! Presents committed local workspaces, thread metadata and read-only connection states.
 
-use super::sidebar::WorkspaceRow;
+use super::sidebar::{ThreadRow, WorkspaceRow, WorkspaceThreads};
 use super::{PaneId, WorkbenchView};
 use crate::conversation::{LiveReader, ReadingAction, Visibility};
 use crate::daemon::DaemonConnectionState;
@@ -85,23 +85,42 @@ impl WorkbenchView {
             }
             for (w, depth) in c.tree(&p.id) {
                 let id = w.id.clone();
+                let workspace_tabs = c.tabs(&id);
+                let ws_collapsed =
+                    !workspace_tabs.is_empty() && nav.collapsed_workspaces.contains(&id);
+                let threads = if workspace_tabs.is_empty() {
+                    WorkspaceThreads::Empty
+                } else if ws_collapsed {
+                    WorkspaceThreads::Collapsed {
+                        count: workspace_tabs.len(),
+                        toggle: id.clone(),
+                    }
+                } else {
+                    WorkspaceThreads::Expanded {
+                        toggle: Some(id.clone()),
+                    }
+                };
+                let is_active_ws = nav.active_workspace.as_ref() == Some(&id);
+                let active_thread = nav.active_thread();
+                let visual_depth = depth.min(MAX_DEPTH);
                 let row = WorkspaceRow {
                     id: id.as_str(),
                     title: c.title(w),
                     branch: &w.branch_or_change,
                     is_root: c.is_root(w),
-                    tab_count: c.threads.iter().filter(|t| t.workspace_id == id).count(),
-                    visual_depth: depth.min(MAX_DEPTH),
-                    selected: nav.active_workspace.as_ref() == Some(&id),
+                    threads,
+                    visual_depth,
+                    selected: is_active_ws && (active_thread.is_none() || ws_collapsed),
                     state: c.attention(&id).into(),
                 };
                 let row_group = SharedString::from(format!("ws-row-group-{id}"));
+                let click_ws_id = id.clone();
                 list = list.child(
-                    self.workspace_row(row, palette)
+                    self.workspace_row(row, palette, cx)
                         .test_support()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.reset_navigation();
-                            this.daemon.select_workspace(&id, cx);
+                            this.daemon.select_workspace(&click_ws_id, cx);
 
                             this.layout.set_focused_pane(PaneId::Sidebar);
                             window.focus(&this.sidebar_focus, cx);
@@ -123,6 +142,54 @@ impl WorkbenchView {
                         )
                         .context_menu(Self::workspace_menu(&p.id, &w.id, cx)),
                 );
+                if !ws_collapsed {
+                    for (t, nested) in workspace_tabs {
+                        let tid = t.id.clone();
+                        let ws_id = id.clone();
+                        let title = if t.title.trim().is_empty() {
+                            "Untitled thread"
+                        } else {
+                            t.title.as_str()
+                        };
+                        let thread_group =
+                            SharedString::from(format!("sidebar-thread-group-{tid}"));
+                        let thread_row = ThreadRow {
+                            id: tid.as_str(),
+                            title,
+                            workspace_depth: visual_depth,
+                            nested,
+                            selected: is_active_ws && active_thread == Some(&tid),
+                            state: crate::catalog::Attention::from(&t.status).into(),
+                        };
+                        let click_tid = tid.clone();
+                        list = list.child(
+                            self.sidebar_thread_row(thread_row, palette)
+                                .test_support()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reset_navigation();
+                                    this.daemon.select_workspace_thread(&ws_id, &click_tid, cx);
+                                    this.focus_active_center(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .opacity(0.)
+                                        .group_hover(thread_group, |s| s.opacity(1.))
+                                        .child(
+                                            Button::new(format!("sidebar-thread-menu-{tid}"))
+                                                .compact()
+                                                .ghost()
+                                                .icon(IconName::Ellipsis)
+                                                .accessibility_label(format!(
+                                                    "Thread actions for {title}"
+                                                ))
+                                                .dropdown_menu(Self::thread_menu(&tid, cx)),
+                                        ),
+                                )
+                                .context_menu(Self::thread_menu(&tid, cx)),
+                        );
+                    }
+                }
             }
         }
         list.into_any_element()

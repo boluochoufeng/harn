@@ -25,12 +25,30 @@ use crate::ui::{
 /// Visual cap on nested child worktree indentation inside the 260px sidebar.
 #[cfg(any(debug_assertions, test))]
 const MAX_FIXTURE_DEPTH: usize = 3;
+/// Caps sidebar thread row indentation so titles remain legible inside the 260px sidebar.
+const MAX_THREAD_VISUAL_DEPTH: usize = 4;
+
+/// Expresses whether a workspace's child thread rows are empty, expanded, or collapsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceThreads {
+    /// Workspace currently has no threads.
+    Empty,
+    /// Child threads are visible beneath the workspace row; `toggle` is `Some` for live rows.
+    Expanded {
+        toggle: Option<harn_protocol::WorkspaceId>,
+    },
+    /// Child threads are hidden and summarized on the workspace row behind an expand toggle.
+    Collapsed {
+        count: usize,
+        toggle: harn_protocol::WorkspaceId,
+    },
+}
 
 /// Supplies the spatial tree row independently of the navigation source.
 pub(super) struct WorkspaceRow<'a> {
     /// Identifies the workspace across redraws.
     pub(super) id: &'a str,
-    /// Shows the workspace or first conversation name.
+    /// Shows the workspace name or branch.
     pub(super) title: &'a str,
     /// Identifies the checkout in the subtitle.
     pub(super) branch: &'a str,
@@ -38,11 +56,27 @@ pub(super) struct WorkspaceRow<'a> {
     pub(super) is_root: bool,
     /// Limits indentation without changing logical ancestry.
     pub(super) visual_depth: usize,
-    /// Includes workers in the workspace total.
-    pub(super) tab_count: usize,
-    /// Highlights the active workspace.
+    /// Controls collapse chevron, count badge, and aggregate status glyph visibility.
+    pub(super) threads: WorkspaceThreads,
+    /// Highlights the active workspace when no visible child thread owns the highlight.
     pub(super) selected: bool,
     /// Summarizes the attention required across tabs.
+    pub(super) state: ThreadBadgeState,
+}
+
+/// Supplies a sidebar thread row nested beneath its owning workspace.
+pub(super) struct ThreadRow<'a> {
+    /// Identifies the thread across redraws.
+    pub(super) id: &'a str,
+    /// Displays the thread title (or untitled fallback).
+    pub(super) title: &'a str,
+    /// Visual depth of the owning workspace, used to indent threads one level deeper.
+    pub(super) workspace_depth: usize,
+    /// Marks child worker threads nested beneath their parent user thread.
+    pub(super) nested: bool,
+    /// Highlights the active thread in the stage.
+    pub(super) selected: bool,
+    /// Summarizes the thread's attention state.
     pub(super) state: ThreadBadgeState,
 }
 
@@ -439,26 +473,60 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let fixture = self.fixture();
+        // Borrow sample threads without cloning conversation turns; copy only callback IDs below.
+        let threads = fixture.catalog.threads_for_workspace(&ws.id);
+        let visual_depth = fixture
+            .catalog
+            .workspace_depth(&ws.id)
+            .min(MAX_FIXTURE_DEPTH);
+        let thread_visibility = if threads.is_empty() {
+            WorkspaceThreads::Empty
+        } else {
+            WorkspaceThreads::Expanded { toggle: None }
+        };
+        let is_active_ws = ws.id == fixture.active_workspace_id;
+        let active_thread_id = fixture.active_thread_id.as_str();
+        let ws_id_for_click = ws.id.clone();
         let row = WorkspaceRow {
             id: &ws.id,
             title: &ws.title,
             branch: &ws.branch,
-            selected: ws.id == fixture.active_workspace_id,
-            tab_count: fixture.catalog.threads_for_workspace(&ws.id).len(),
+            selected: is_active_ws && threads.is_empty(),
+            threads: thread_visibility,
             is_root: ws.kind == SampleWorkspaceKind::ProjectFolder,
-            visual_depth: fixture
-                .catalog
-                .workspace_depth(&ws.id)
-                .min(MAX_FIXTURE_DEPTH),
+            visual_depth,
             state: ws.state,
         };
-        self.workspace_row(row, palette)
-            .test_support()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.sidebar_focus, cx);
-                this.select_workspace(&ws.id, window, cx);
-            }))
-            .into_any_element()
+        let mut group = v_flex().w_full().child(
+            self.workspace_row(row, palette, cx)
+                .test_support()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.sidebar_focus, cx);
+                    this.select_workspace(&ws_id_for_click, window, cx);
+                })),
+        );
+        for thread in threads {
+            let ws_id = ws.id.clone();
+            let tid = thread.id.clone();
+            let thread_row = ThreadRow {
+                id: &thread.id,
+                title: &thread.title,
+                workspace_depth: visual_depth,
+                nested: false,
+                selected: is_active_ws && active_thread_id == thread.id,
+                state: thread.state,
+            };
+            group = group.child(
+                self.sidebar_thread_row(thread_row, palette)
+                    .test_support()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.sidebar_focus, cx);
+                        this.select_workspace(&ws_id, window, cx);
+                        this.select_thread(&tid, window, cx);
+                    })),
+            );
+        }
+        group.into_any_element()
     }
 
     /// Renders the shared sidebar geometry before binding source-specific navigation.
@@ -466,35 +534,64 @@ impl WorkbenchView {
         &self,
         row: WorkspaceRow<'_>,
         palette: HarnPalette,
+        cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
         let WorkspaceRow {
             id,
             title,
             branch,
             is_root,
-            tab_count,
             visual_depth,
+            threads,
             selected,
             state,
         } = row;
-        let subtitle = match (is_root, tab_count > 1) {
-            (true, true) => format!("{branch} · Project folder · {tab_count} tabs"),
-            (true, false) => format!("{branch} · Project folder"),
-            (false, true) => format!("{branch} · {tab_count} tabs"),
-            (false, false) => branch.to_owned(),
+        let collapsed_count = match &threads {
+            WorkspaceThreads::Collapsed { count, .. } => Some(*count),
+            WorkspaceThreads::Empty | WorkspaceThreads::Expanded { .. } => None,
         };
+        let subtitle = if is_root {
+            Some(format!("{branch} · Project folder"))
+        } else if title != branch {
+            Some(branch.to_owned())
+        } else {
+            None
+        };
+        let count_aria = match collapsed_count {
+            Some(1) => " · 1 thread".to_owned(),
+            Some(n) => format!(" · {n} threads"),
+            None => String::new(),
+        };
+        let aria = match &subtitle {
+            Some(sub) => format!("{title} · {sub}{count_aria} · {state:?}"),
+            None => format!("{title}{count_aria} · {state:?}"),
+        };
+        let show_status = matches!(
+            threads,
+            WorkspaceThreads::Empty | WorkspaceThreads::Collapsed { .. }
+        );
+        let chevron = match threads {
+            WorkspaceThreads::Expanded {
+                toggle: Some(ws_id),
+            } => Some((IconName::ChevronDown, "Collapse threads", ws_id)),
+            WorkspaceThreads::Collapsed { toggle: ws_id, .. } => {
+                Some((IconName::ChevronRight, "Expand threads", ws_id))
+            }
+            WorkspaceThreads::Empty | WorkspaceThreads::Expanded { toggle: None } => None,
+        };
+        let single_line = subtitle.is_none();
         let indent = px(10. + (visual_depth as f32) * 14.);
 
         h_flex()
             .id(SharedString::from(format!("ws-row-{id}")))
             .group(SharedString::from(format!("ws-row-group-{id}")))
-            .aria_label(format!("{title} · {subtitle} · {state:?}"))
+            .aria_label(aria)
             .relative()
             .w_full()
             .mb(px(2.))
             .pl(indent)
             .pr_2()
-            .py(px(6.))
+            .py(px(if single_line { 5. } else { 6. }))
             .gap_2()
             .rounded(px(7.))
             .cursor_pointer()
@@ -510,7 +607,7 @@ impl WorkbenchView {
                         .absolute()
                         .left(connector_left)
                         .top(px(-2.))
-                        .bottom(px(18.))
+                        .bottom(px(if single_line { 13. } else { 18. }))
                         .w(px(8.))
                         .border_l_1()
                         .border_b_1()
@@ -525,8 +622,43 @@ impl WorkbenchView {
                     .gap(px(2.))
                     .child(
                         h_flex()
-                            .gap(px(5.))
+                            .gap(px(4.))
                             .min_w_0()
+                            .when_some(chevron, |el, (icon, label, ws_id)| {
+                                let toggle_id = SharedString::from(format!("ws-toggle-{id}"));
+                                el.child(
+                                    h_flex()
+                                        .id(toggle_id)
+                                        .aria_label(format!("{label} for {title}"))
+                                        .test_support()
+                                        .size(px(16.))
+                                        .flex_shrink_0()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(palette.hover))
+                                        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                                            w.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let set = &mut this
+                                                .daemon
+                                                .navigation_mut()
+                                                .collapsed_workspaces;
+                                            if !set.remove(&ws_id) {
+                                                set.insert(ws_id.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(icon)
+                                                .size(px(12.))
+                                                .text_color(palette.fg_muted),
+                                        ),
+                                )
+                            })
                             .child(if is_root {
                                 Icon::new(IconName::Folder)
                                     .size(px(12.))
@@ -541,22 +673,99 @@ impl WorkbenchView {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.))
+                                    .when(single_line, |d| d.font_family(self.fonts.mono.clone()))
+                                    .text_size(px(if single_line { 12.5 } else { 13. }))
                                     .font_medium()
                                     .text_color(if selected { palette.fg } else { palette.fg_2 })
                                     .child(title.to_owned()),
                             ),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(px(11.5))
-                            .text_color(palette.fg_muted)
-                            .child(subtitle),
-                    ),
+                    .when_some(subtitle, |el, sub| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(px(11.5))
+                                .text_color(palette.fg_muted)
+                                .child(sub),
+                        )
+                    }),
             )
+            .when_some(collapsed_count, |el, count| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(palette.elevated)
+                        .border_1()
+                        .border_color(palette.border)
+                        .font_family(self.fonts.mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(palette.fg_muted)
+                        .child(count.to_string()),
+                )
+            })
+            .when(show_status, |el| {
+                el.child(render_status_glyph(state, palette))
+            })
+    }
+
+    /// Renders a sidebar thread row indented beneath its owning workspace.
+    pub(super) fn sidebar_thread_row(
+        &self,
+        row: ThreadRow<'_>,
+        palette: HarnPalette,
+    ) -> Stateful<gpui_kit::Div> {
+        let ThreadRow {
+            id,
+            title,
+            workspace_depth,
+            nested,
+            selected,
+            state,
+        } = row;
+        let thread_depth = (workspace_depth + 1).min(MAX_THREAD_VISUAL_DEPTH);
+        let indent = px(10. + (thread_depth as f32) * 14. + if nested { 10. } else { 0. });
+        let aria = if nested {
+            format!("{title} · {state:?} · Worker")
+        } else {
+            format!("{title} · {state:?}")
+        };
+
+        h_flex()
+            .id(SharedString::from(format!("sidebar-thread-{id}")))
+            .group(SharedString::from(format!("sidebar-thread-group-{id}")))
+            .aria_label(aria)
+            .w_full()
+            .mb(px(1.))
+            .pl(indent)
+            .pr_2()
+            .py(px(4.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(selected, |el| el.bg(palette.active))
+            .hover(|style| style.bg(palette.hover))
+            .when(nested, |el| {
+                el.child(
+                    Icon::new(LucideIcon::CornerDownRight)
+                        .size(px(12.))
+                        .text_color(palette.fg_muted),
+                )
+            })
             .child(render_status_glyph(state, palette))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .when(selected, |el| el.font_medium())
+                    .text_color(if selected { palette.fg } else { palette.fg_2 })
+                    .child(title.to_owned()),
+            )
     }
 }
 

@@ -908,7 +908,7 @@ export class WorkbenchController {
       thread, this.catalog.queues[threadId]?.items.length ?? 0, Object.values(this.catalog.workerBatches).flat(),
     );
     let blocker = rules.blocker;
-    if (this.connectionState !== "connected" || env?.status === "reconnecting") {
+    if (this.connectionState !== "connected" || env?.status !== "online") {
       blocker = "Reconnect before deleting this thread.";
     } else if (this.inFlightRemovals.has(`proj:${ws.project_id}`) ||
                this.inFlightRemovals.has(`ws:${ws.id}`) ||

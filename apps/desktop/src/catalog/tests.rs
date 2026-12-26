@@ -273,9 +273,11 @@ fn workspace_order_handles_cycles_foreign_parents_and_unbounded_depth() {
 #[test]
 fn worker_tabs_titles_and_status_updates_preserve_catalog_order() {
     let mut c = catalog();
-    assert_eq!(c.title(&c.workspaces[1]), "first");
+    assert_eq!(c.title(&c.workspaces[1]), "branch");
     c.workspaces[1].name = " Custom ".into();
     assert_eq!(c.title(&c.workspaces[1]), "Custom");
+    c.workspaces[1].name = "   ".into();
+    assert_eq!(c.title(&c.workspaces[1]), "branch");
     let mut updated = c.threads[1].clone();
     updated.title = "Changed".into();
     c.apply(Update::Catalog(Box::new(Change::ThreadUpserted {
