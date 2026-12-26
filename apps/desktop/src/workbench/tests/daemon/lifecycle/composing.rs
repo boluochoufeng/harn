@@ -517,3 +517,97 @@ fn stop_press_cannot_follow_a_turn_change_before_release(cx: &mut TestAppContext
         json!({"kind":"turn","turn_id":"b"})
     );
 }
+
+#[gpui_kit::test]
+fn stage_header_places_new_tab_and_thread_menu_beside_tabs_across_empty_and_overflow_states(
+    cx: &mut TestAppContext,
+) {
+    let mut d = Desktop::open(cx);
+    d.wait("tab-Build");
+    d.wait("tab-Review");
+    draw_frame(&mut d.cx);
+
+    // 1. Standard multi-tab layout: [ Build ] [ Review ] [ + ] [ ⋯ ]  <spacer>  [ Diff ]
+    let (build, review, new_tab, thread_menu, diff_toggle) = d.cx.update(|w, _| {
+        (
+            w.find("tab-Build").bounds(),
+            w.find("tab-Review").bounds(),
+            w.find("stage-new-tab").bounds(),
+            w.find("thread-menu").bounds(),
+            w.find("stage-toggle-diff").bounds(),
+        )
+    });
+    assert!(
+        build.right() <= review.left() && review.right() <= new_tab.left(),
+        "new-tab (+) should sit right of the last tab: build={build:?}, review={review:?}, new_tab={new_tab:?}"
+    );
+    assert!(
+        new_tab.left() - review.right() <= px(16.),
+        "new-tab (+) should be adjacent to the last tab: review={review:?}, new_tab={new_tab:?}"
+    );
+    assert!(
+        new_tab.right() <= thread_menu.left() && thread_menu.left() - new_tab.right() <= px(16.),
+        "thread-menu (⋯) should sit immediately right of (+): new_tab={new_tab:?}, menu={thread_menu:?}"
+    );
+    assert!(
+        thread_menu.right() + px(40.) < diff_toggle.left(),
+        "thread-menu (⋯) should stay beside tabs rather than pinned next to Diff: menu={thread_menu:?}, diff={diff_toggle:?}"
+    );
+
+    // 2. Composing a new thread keeps (+) right of the last tab and hides (⋯).
+    d.click("stage-new-tab");
+    d.wait("new-canvas-hero");
+    assert!(!d.has("thread-menu"));
+    let (review_draft, new_tab_draft) = d.cx.update(|w, _| {
+        (
+            w.find("tab-Review").bounds(),
+            w.find("stage-new-tab").bounds(),
+        )
+    });
+    assert!(
+        review_draft.right() <= new_tab_draft.left()
+            && new_tab_draft.left() - review_draft.right() <= px(16.),
+        "new-tab (+) should stay beside the last tab in draft mode: review={review_draft:?}, new_tab={new_tab_draft:?}"
+    );
+
+    // 3. Overflowing tabs on a narrow viewport with docked Diff keep (+) and (⋯) visible left of Diff.
+    d.click("tab-Build");
+    d.wait("thread-menu");
+    for idx in 0..8 {
+        let mut extra = live_snapshot()["threads"][0].clone();
+        extra["id"] = json!(format!("extra-{idx}"));
+        extra["title"] = json!(format!("Overflowing Thread Title {idx}"));
+        d.change(json!({"kind":"thread_upserted","thread":extra}));
+    }
+    d.wait("tab-extra-7");
+    d.click("stage-toggle-diff");
+    d.cx.simulate_resize(size(px(1040.), px(640.)));
+    draw_frame(&mut d.cx);
+    let (new_tab_narrow, menu_narrow, diff_narrow) = d.cx.update(|w, _| {
+        (
+            w.find("stage-new-tab").bounds(),
+            w.find("thread-menu").bounds(),
+            w.find("stage-toggle-diff").bounds(),
+        )
+    });
+    assert!(
+        new_tab_narrow.right() <= menu_narrow.left() && menu_narrow.right() <= diff_narrow.left(),
+        "overflowing tabs must keep (+) and (⋯) unclipped left of Diff: new_tab={new_tab_narrow:?}, menu={menu_narrow:?}, diff={diff_narrow:?}"
+    );
+
+    // 4. Empty workspace (0 tabs): (+) sits cleanly at the left edge without a stray gap, and (⋯) is hidden.
+    d.click("stage-toggle-diff");
+    d.click("ws-row-child");
+    d.wait("new-canvas-hero");
+    assert!(!d.has("thread-menu"));
+    let (stage_bounds, empty_new_tab) = d.cx.update(|w, _| {
+        (
+            w.find("live-stage").bounds(),
+            w.find("stage-new-tab").bounds(),
+        )
+    });
+    assert!(
+        empty_new_tab.left() - stage_bounds.left() <= px(20.),
+        "empty workspace (+) should sit near the stage's left padding without an empty strip gap: stage={stage_bounds:?}, new_tab={empty_new_tab:?}"
+    );
+}

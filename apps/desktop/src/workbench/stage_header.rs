@@ -23,6 +23,10 @@ use gpui_kit::{
 };
 use harn_protocol::ThreadId;
 
+/// Upper width bound for the collapsed-sidebar workspace breadcrumb so long branch names cannot
+/// crowd out thread tabs and action controls.
+const MAX_BREADCRUMB_WIDTH_PX: f32 = 180.0;
+
 impl From<Attention> for ThreadBadgeState {
     fn from(a: Attention) -> Self {
         match a {
@@ -127,13 +131,17 @@ impl WorkbenchView {
                 }
             }
         }
+        let has_tabs = !tabs.is_empty();
         let multiple = tabs.len() > 1;
         let collapsed = !self.layout.sidebar().is_visible();
         let visible = self.layout.diff().is_visible();
+        let active_workspace = self.daemon.status().navigation.active_workspace.is_some();
+        let active_thread = self.daemon.status().navigation.active_thread();
+        let composing_new = !is_fixture && active_workspace && active_thread.is_none();
+        // Size to the tabs' intrinsic width while shrinking cleanly to scroll when tabs overflow.
         let strip = h_flex()
             .id("thread-tabs")
             .min_w_0()
-            .flex_1()
             .gap(px(6.))
             .overflow_x_scroll()
             .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
@@ -229,20 +237,12 @@ impl WorkbenchView {
                     None => row.into_any_element(),
                 }
             }));
-        let header = h_flex()
-            .w_full()
-            .h(px(PANE_HEADER_HEIGHT_PX))
-            .flex_shrink_0()
-            .gap_2()
-            .border_b_1()
-            .border_color(palette.border)
-            .pl(px(if collapsed {
-                TRAFFIC_LIGHT_INSET_PX
-            } else {
-                14.
-            }))
-            .pr(px(14.))
-            .window_control_area(WindowControlArea::Drag)
+
+        let mut left = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.))
             .when(collapsed, |el| {
                 el.child(
                     icon_action_button("stage-open-sidebar", IconName::PanelLeftOpen, palette)
@@ -257,6 +257,8 @@ impl WorkbenchView {
                             .id("stage-breadcrumb")
                             .aria_label(text.clone())
                             .test_support()
+                            .flex_shrink_0()
+                            .max_w(px(MAX_BREADCRUMB_WIDTH_PX))
                             .text_size(px(12.))
                             .truncate()
                             .child(text),
@@ -271,38 +273,56 @@ impl WorkbenchView {
                         .on_click(cx.listener(|this, _, window, cx| this.jump_back(window, cx))),
                 )
             })
-            .when(
-                self.daemon.status().navigation.active_workspace.is_some(),
-                |el| {
-                    el.child(
-                        icon_action_button("stage-new-tab", IconName::Plus, palette)
-                            .test_support()
-                            .aria_label("New thread")
-                            .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx))),
-                    )
-                },
-            )
-            .child(strip)
-            .when_some(self.daemon.status().navigation.active_thread(), |el, id| {
-                el.child(
+            .when(has_tabs, |el| el.child(strip));
+
+        if !is_fixture && active_workspace {
+            left =
+                left.child(
+                    h_flex()
+                        .id("stage-new-tab")
+                        .test_support()
+                        .aria_label("New thread")
+                        .size(px(28.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(composing_new, |el| el.bg(palette.active))
+                        .hover(move |style| style.bg(palette.hover))
+                        .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
+                        .child(Icon::new(IconName::Plus).size(px(14.)).text_color(
+                            if composing_new {
+                                palette.fg
+                            } else {
+                                palette.fg_2
+                            },
+                        )),
+                );
+            // Kept outside the scrollable tab strip so its dropdown popup is never clipped.
+            if let Some(id) = active_thread {
+                left = left.child(
                     Button::new("thread-menu")
                         .compact()
                         .ghost()
+                        .flex_shrink_0()
                         .icon(IconName::Ellipsis)
                         .accessibility_label("Thread actions")
                         .dropdown_menu(Self::thread_menu(id, cx)),
-                )
-            });
+                );
+            }
+        }
         #[cfg(any(debug_assertions, test))]
-        let header = header.when(is_fixture, |el| {
-            el.child(icon_action_button("stage-new-tab", IconName::Plus, palette))
+        if is_fixture {
+            left = left
+                .child(icon_action_button("stage-new-tab", IconName::Plus, palette).rounded(px(7.)))
                 .child(icon_action_button(
                     "stage-thread-actions",
                     IconName::Ellipsis,
                     palette,
-                ))
-        });
-        let header = header.child(
+                ));
+        }
+
+        let right = h_flex().flex_shrink_0().items_center().gap(px(6.)).child(
             h_flex()
                 .id("stage-toggle-diff")
                 .test_support()
@@ -375,7 +395,7 @@ impl WorkbenchView {
                 }),
         );
         #[cfg(any(debug_assertions, test))]
-        let header = header.when(is_fixture, |el| {
+        let right = right.when(is_fixture, |el| {
             el.child(
                 icon_action_button("stage-add-side-pane", IconName::Plus, palette)
                     .test_support()
@@ -384,6 +404,24 @@ impl WorkbenchView {
                     .on_click(cx.listener(|this, _, window, cx| this.open_diff_panel(window, cx))),
             )
         });
-        header.into_any_element()
+
+        h_flex()
+            .w_full()
+            .h(px(PANE_HEADER_HEIGHT_PX))
+            .flex_shrink_0()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(palette.border)
+            .pl(px(if collapsed {
+                TRAFFIC_LIGHT_INSET_PX
+            } else {
+                14.
+            }))
+            .pr(px(14.))
+            .window_control_area(WindowControlArea::Drag)
+            .child(left)
+            .child(right)
+            .into_any_element()
     }
 }
